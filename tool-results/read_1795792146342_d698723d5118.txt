@@ -1,0 +1,877 @@
+     1→     1→package arc.graphics.g2d;
+     2→     2→
+     3→     3→import arc.*;
+     4→     4→import arc.graphics.*;
+     5→     5→import arc.graphics.gl.*;
+     6→     6→import arc.math.*;
+     7→     7→import arc.struct.*;
+     8→     8→import arc.util.*;
+     9→     9→
+    10→    10→import java.nio.*;
+    11→    11→import java.util.*;
+    12→    12→import java.util.concurrent.*;
+    13→    13→
+    14→    14→/**
+    15→    15→ *
+    16→    16→ * Class for efficiently batching and sorting sprites.
+    17→    17→ *
+    18→    18→ * Sorting optimizations written by zxtej.
+    19→    19→ * Significant request optimizations done by way-zer.
+    20→    20→ * */
+    21→    21→public class SpriteBatch extends Batch{
+    22→    22→    //xy + color + uv + mix_color
+    23→    23→    public static final int VERTEX_SIZE = 2 + 1 + 2 + 1;
+    24→    24→    public static final int SPRITE_SIZE = 4 * VERTEX_SIZE;
+    25→    25→
+    26→    26→    private static final int initialSize = 10000;
+    27→    27→    private static final float[] emptyVertices = new float[0];
+    28→    28→
+    29→    29→    /** Counts up for every draw call. Only ever reset by the user. */
+    30→    30→    public static long totalDrawCalls = 0;
+    31→    31→
+    32→    32→    static ForkJoinHolder commonPool;
+    33→    33→    boolean multithreaded = !OS.isIos && !OS.isAndroid;
+    34→    34→
+    35→    35→    protected Mesh mesh;
+    36→    36→    protected FloatBuffer buffer;
+    37→    37→
+    38→    38→    final float[] tmpVertices = new float[SPRITE_SIZE];
+    39→    39→
+    40→    40→    float[] requestVerts = new float[initialSize * SPRITE_SIZE];
+    41→    41→    int requestVertOffset = 0;
+    42→    42→
+    43→    43→    protected boolean sort, flushing;
+    44→    44→    protected DrawRequest[] requests = new DrawRequest[initialSize], copy = new DrawRequest[0];
+    45→    45→    protected int[] requestZ = new int[initialSize];
+    46→    46→    protected int numRequests = 0;
+    47→    47→    protected int[] contiguous = new int[2048], contiguousCopy = new int[2048];
+    48→    48→    protected int intZ = Float.floatToRawIntBits(z + 16f);
+    49→    49→
+    50→    50→    protected static class DrawRequest{
+    51→    51→        int verticesOffset, verticesLength;
+    52→    52→        Texture texture;
+    53→    53→        Blending blending;
+    54→    54→        Runnable run;
+    55→    55→    }
+    56→    56→
+    57→    57→    /**
+    58→    58→     * Constructs a new SpriteBatch with a size of 4096, one buffer, and the default shader.
+    59→    59→     * @see #SpriteBatch(int, Shader)
+    60→    60→     */
+    61→    61→    public SpriteBatch(){
+    62→    62→        this(4096, null);
+    63→    63→    }
+    64→    64→
+    65→    65→    /**
+    66→    66→     * Constructs a SpriteBatch with one buffer and the default shader.
+    67→    67→     * @see #SpriteBatch(int, Shader)
+    68→    68→     */
+    69→    69→    public SpriteBatch(int size){
+    70→    70→        this(size, null);
+    71→    71→    }
+    72→    72→
+    73→    73→    /**
+    74→    74→     * Constructs a new SpriteBatch. Sets the projection matrix to an orthographic projection with y-axis point upwards, x-axis
+    75→    75→     * point to the right and the origin being in the bottom left corner of the screen. The projection will be pixel perfect with
+    76→    76→     * respect to the current screen resolution.
+    77→    77→     * <p>
+    78→    78→     * The defaultShader specifies the shader to use. Note that the names for uniforms for this default shader are different than
+    79→    79→     * the ones expect for shaders set with {@link #setShader(Shader)}.
+    80→    80→     * @param size The max number of sprites in a single batch. Max of 8191.
+    81→    81→     * @param defaultShader The default shader to use. This is not owned by the SpriteBatch and must be disposed separately.
+    82→    82→     */
+    83→    83→    public SpriteBatch(int size, Shader defaultShader){
+    84→    84→        // 32767 is max vertex index, so 32767 / 4 vertices per sprite = 8191 sprites max.
+    85→    85→        if(size > 8191) throw new IllegalArgumentException("Can't have more than 8191 sprites per batch: " + size);
+    86→    86→
+    87→    87→        if(size > 0){
+    88→    88→            projectionMatrix.setOrtho(0, 0, Core.graphics.getWidth(), Core.graphics.getHeight());
+    89→    89→
+    90→    90→            mesh = new Mesh(true, false, size * 4, size * 6,
+    91→    91→            VertexAttribute.position,
+    92→    92→            VertexAttribute.color,
+    93→    93→            VertexAttribute.texCoords,
+    94→    94→            VertexAttribute.mixColor
+    95→    95→            );
+    96→    96→
+    97→    97→            int len = size * 6;
+    98→    98→            short[] indices = new short[len];
+    99→    99→            short j = 0;
+   100→   100→            for(int i = 0; i < len; i += 6, j += 4){
+   101→   101→                indices[i] = j;
+   102→   102→                indices[i + 1] = (short)(j + 1);
+   103→   103→                indices[i + 2] = (short)(j + 2);
+   104→   104→                indices[i + 3] = (short)(j + 2);
+   105→   105→                indices[i + 4] = (short)(j + 3);
+   106→   106→                indices[i + 5] = j;
+   107→   107→            }
+   108→   108→            mesh.setIndices(indices);
+   109→   109→            mesh.getVerticesBuffer().position(0);
+   110→   110→            mesh.getVerticesBuffer().limit(mesh.getVerticesBuffer().capacity());
+   111→   111→
+   112→   112→            if(defaultShader == null){
+   113→   113→                shader = createShader();
+   114→   114→                ownsShader = true;
+   115→   115→            }else{
+   116→   116→                shader = defaultShader;
+   117→   117→            }
+   118→   118→
+   119→   119→            //mark indices as dirty once for GL30
+   120→   120→            mesh.getIndicesBuffer();
+   121→   121→            buffer = mesh.getVerticesBuffer();
+   122→   122→        }else{
+   123→   123→            shader = null;
+   124→   124→        }
+   125→   125→
+   126→   126→        for(int i = 0; i < requests.length; i++){
+   127→   127→            requests[i] = new DrawRequest();
+   128→   128→        }
+   129→   129→
+   130→   130→        if(multithreaded){
+   131→   131→            try{
+   132→   132→                commonPool = new ForkJoinHolder();
+   133→   133→            }catch(Throwable t){
+   134→   134→                multithreaded = false;
+   135→   135→            }
+   136→   136→        }
+   137→   137→    }
+   138→   138→
+   139→   139→    @Override
+   140→   140→    public void dispose(){
+   141→   141→        super.dispose();
+   142→   142→        if(mesh != null){
+   143→   143→            mesh.dispose();
+   144→   144→        }
+   145→   145→    }
+   146→   146→
+   147→   147→    @Override
+   148→   148→    protected void setSort(boolean sort){
+   149→   149→        if(this.sort != sort){
+   150→   150→            flush();
+   151→   151→        }
+   152→   152→        this.sort = sort;
+   153→   153→    }
+   154→   154→
+   155→   155→    @Override
+   156→   156→    protected void setShader(Shader shader, boolean apply){
+   157→   157→        if(!flushing && sort){
+   158→   158→            throw new IllegalArgumentException("Shaders cannot be set while sorting is enabled. Set shaders inside Draw.run(...).");
+   159→   159→        }
+   160→   160→        super.setShader(shader, apply);
+   161→   161→    }
+   162→   162→
+   163→   163→    @Override
+   164→   164→    protected void setBlending(Blending blending){
+   165→   165→        this.blending = blending;
+   166→   166→    }
+   167→   167→
+   168→   168→    @Override
+   169→   169→    protected void z(float z){
+   170→   170→        if(z == this.z) return;
+   171→   171→        this.z = z;
+   172→   172→        intZ = Float.floatToRawIntBits(z + 16f);
+   173→   173→    }
+   174→   174→
+   175→   175→    @Override
+   176→   176→    protected void discard(){
+   177→   177→        super.discard();
+   178→   178→
+   179→   179→        buffer.position(0);
+   180→   180→    }
+   181→   181→
+   182→   182→    @Override
+   183→   183→    protected void draw(Texture texture, float[] spriteVertices, int offset, int count){
+   184→   184→        totalDrawCalls += count / SPRITE_SIZE;
+   185→   185→
+   186→   186→        if(sort && !flushing){
+   187→   187→            int num = numRequests;
+   188→   188→            if(num > 0){
+   189→   189→                final DrawRequest last = requests[num - 1];
+   190→   190→                if(last.run == null && last.texture == texture && last.blending == blending && requestZ[num - 1] == intZ){
+   191→   191→                    if(spriteVertices != emptyVertices){
+   192→   192→                        prepare(count);
+   193→   193→                        System.arraycopy(spriteVertices, offset, requestVerts, requestVertOffset, count);
+   194→   194→                        requestVertOffset += count;
+   195→   195→                    }
+   196→   196→                    last.verticesLength += count;
+   197→   197→                    return;
+   198→   198→                }
+   199→   199→            }
+   200→   200→            if(num >= this.requests.length) expandRequests();
+   201→   201→            final DrawRequest req = requests[num];
+   202→   202→            if(spriteVertices != emptyVertices){
+   203→   203→                req.verticesOffset = requestVertOffset;
+   204→   204→                prepare(count);
+   205→   205→                System.arraycopy(spriteVertices, offset, requestVerts, requestVertOffset, count);
+   206→   206→                requestVertOffset += count;
+   207→   207→            }else{
+   208→   208→                req.verticesOffset = offset;
+   209→   209→            }
+   210→   210→            req.verticesLength = count;
+   211→   211→            requestZ[num] = intZ;
+   212→   212→            req.texture = texture;
+   213→   213→            req.blending = blending;
+   214→   214→            req.run = null;
+   215→   215→            numRequests++;
+   216→   216→        }else{
+   217→   217→            drawSuper(texture, spriteVertices, offset, count);
+   218→   218→        }
+   219→   219→    }
+   220→   220→
+   221→   221→    @Override
+   222→   222→    protected void draw(TextureRegion region, float x, float y, float originX, float originY, float width, float height, float rotation){
+   223→   223→        if(!sort || flushing){
+   224→   224→            drawSuper(region, x, y, originX, originY, width, height, rotation);
+   225→   225→            return;
+   226→   226→        }
+   227→   227→        int pos = this.requestVertOffset;
+   228→   228→        this.requestVertOffset += 24;
+   229→   229→        prepare(24);
+   230→   230→        constructVertices(this.requestVerts, pos, region, x, y, originX, originY, width, height, rotation);
+   231→   231→        draw(region.texture, emptyVertices, pos, SPRITE_SIZE);
+   232→   232→    }
+   233→   233→
+   234→   234→    @Override
+   235→   235→    protected void draw(Runnable request){
+   236→   236→        totalDrawCalls ++; //not accurate since there can be multiple draws inside the runnable, but it's the best that can be done
+   237→   237→
+   238→   238→        if(sort && !flushing){
+   239→   239→            if(numRequests >= requests.length) expandRequests();
+   240→   240→            final DrawRequest req = requests[numRequests];
+   241→   241→            req.run = request;
+   242→   242→            req.blending = blending;
+   243→   243→            requestZ[numRequests] = intZ;
+   244→   244→            req.texture = null;
+   245→   245→            numRequests++;
+   246→   246→        }else{
+   247→   247→            request.run();
+   248→   248→        }
+   249→   249→    }
+   250→   250→
+   251→   251→    protected void prepare(int i){
+   252→   252→        if(requestVertOffset + i >= requestVerts.length) requestVerts = Arrays.copyOf(requestVerts, requestVerts.length << 1);
+   253→   253→    }
+   254→   254→
+   255→   255→    protected void expandRequests(){
+   256→   256→        final DrawRequest[] requests = this.requests, newRequests = Arrays.copyOf(requests, requests.length * 7 / 4);
+   257→   257→        for(int i = requests.length; i < newRequests.length; i++){
+   258→   258→            newRequests[i] = new DrawRequest();
+   259→   259→        }
+   260→   260→        this.requests = newRequests;
+   261→   261→        this.requestZ = Arrays.copyOf(requestZ, newRequests.length);
+   262→   262→    }
+   263→   263→
+   264→   264→    @Override
+   265→   265→    protected void flush(){
+   266→   266→        if(!flushing){
+   267→   267→            flushing = true;
+   268→   268→            flushRequests();
+   269→   269→            flushing = false;
+   270→   270→        }
+   271→   271→
+   272→   272→        if(idx == 0) return;
+   273→   273→
+   274→   274→        getShader().bind();
+   275→   275→        setupMatrices();
+   276→   276→
+   277→   277→        if(customShader != null && apply){
+   278→   278→            customShader.apply();
+   279→   279→        }
+   280→   280→
+   281→   281→        Gl.depthMask(false);
+   282→   282→        int count = idx / SPRITE_SIZE * 6;
+   283→   283→
+   284→   284→        blending.apply();
+   285→   285→
+   286→   286→        lastTexture.bind();
+   287→   287→        Mesh mesh = this.mesh;
+   288→   288→        //calling buffer() marks it as dirty, so it gets reuploaded upon render
+   289→   289→        mesh.getVerticesBuffer();
+   290→   290→
+   291→   291→        buffer.position(0);
+   292→   292→        buffer.limit(idx);
+   293→   293→
+   294→   294→        mesh.render(getShader(), Gl.triangles, 0, count);
+   295→   295→
+   296→   296→        buffer.limit(buffer.capacity());
+   297→   297→        buffer.position(0);
+   298→   298→
+   299→   299→        idx = 0;
+   300→   300→    }
+   301→   301→
+   302→   302→    protected void flushRequests(){
+   303→   303→        if(numRequests == 0) return;
+   304→   304→        sortRequests();
+   305→   305→        float preColor = colorPacked, preMixColor = mixColorPacked;
+   306→   306→        Blending preBlending = blending;
+   307→   307→
+   308→   308→        float[] vertices = this.requestVerts;
+   309→   309→        DrawRequest[] r = copy;
+   310→   310→        int num = numRequests;
+   311→   311→        for(int j = 0; j < num; j++){
+   312→   312→            final DrawRequest req = r[j];
+   313→   313→
+   314→   314→            super.setBlending(req.blending);
+   315→   315→
+   316→   316→            if(req.run != null){
+   317→   317→                req.run.run();
+   318→   318→                req.run = null;
+   319→   319→            }else if(req.texture != null){
+   320→   320→                drawSuper(req.texture, vertices, req.verticesOffset, req.verticesLength);
+   321→   321→            } // the request is invalid, but crashing wouldn't be very nice, so it is simply ignored
+   322→   322→        }
+   323→   323→
+   324→   324→        colorPacked = preColor;
+   325→   325→        mixColorPacked = preMixColor;
+   326→   326→        blending = preBlending;
+   327→   327→
+   328→   328→        numRequests = 0;
+   329→   329→        requestVertOffset = 0;
+   330→   330→    }
+   331→   331→
+   332→   332→    protected void drawSuper(Texture texture, float[] spriteVertices, int offset, int count){
+   333→   333→
+   334→   334→        int verticesLength = buffer.capacity();
+   335→   335→        int remainingVertices = verticesLength;
+   336→   336→        if(texture != lastTexture){
+   337→   337→            switchTexture(texture);
+   338→   338→        }else{
+   339→   339→            remainingVertices -= idx;
+   340→   340→            if(remainingVertices == 0){
+   341→   341→                flush();
+   342→   342→                remainingVertices = verticesLength;
+   343→   343→            }
+   344→   344→        }
+   345→   345→        int copyCount = Math.min(remainingVertices, count);
+   346→   346→
+   347→   347→        buffer.put(spriteVertices, offset, copyCount);
+   348→   348→
+   349→   349→        idx += copyCount;
+   350→   350→        count -= copyCount;
+   351→   351→        while(count > 0){
+   352→   352→            offset += copyCount;
+   353→   353→            flush();
+   354→   354→            copyCount = Math.min(verticesLength, count);
+   355→   355→            buffer.put(spriteVertices, offset, copyCount);
+   356→   356→            idx += copyCount;
+   357→   357→            count -= copyCount;
+   358→   358→        }
+   359→   359→    }
+   360→   360→
+   361→   361→    protected void drawSuper(TextureRegion region, float x, float y, float originX, float originY, float width, float height, float rotation){
+   362→   362→
+   363→   363→        Texture texture = region.texture;
+   364→   364→        if(texture != lastTexture){
+   365→   365→            switchTexture(texture);
+   366→   366→        }else if(idx == buffer.capacity()){
+   367→   367→            flush();
+   368→   368→        }
+   369→   369→
+   370→   370→        this.idx += SPRITE_SIZE;
+   371→   371→        constructVertices(this.tmpVertices, 0, region, x, y, originX, originY, width, height, rotation);
+   372→   372→        buffer.put(tmpVertices);
+   373→   373→    }
+   374→   374→
+   375→   375→    protected final void constructVertices(float[] vertices, int idx, TextureRegion region, float x, float y, float originX, float originY, float width, float height, float rotation){
+   376→   376→        float u = region.u;
+   377→   377→        float v = region.v2;
+   378→   378→        float u2 = region.u2;
+   379→   379→        float v2 = region.v;
+   380→   380→
+   381→   381→        float color = this.colorPacked;
+   382→   382→        float mixColor = this.mixColorPacked;
+   383→   383→
+   384→   384→        if(!Mathf.zero(rotation)){
+   385→   385→            //bottom left and top right corner points relative to origin
+   386→   386→            float worldOriginX = x + originX;
+   387→   387→            float worldOriginY = y + originY;
+   388→   388→            float fx = -originX;
+   389→   389→            float fy = -originY;
+   390→   390→            float fx2 = width - originX;
+   391→   391→            float fy2 = height - originY;
+   392→   392→
+   393→   393→            // rotate
+   394→   394→            float cos = Mathf.cosDeg(rotation);
+   395→   395→            float sin = Mathf.sinDeg(rotation);
+   396→   396→
+   397→   397→            float x1 = cos * fx - sin * fy + worldOriginX;
+   398→   398→            float y1 = sin * fx + cos * fy + worldOriginY;
+   399→   399→            float x2 = cos * fx - sin * fy2 + worldOriginX;
+   400→   400→            float y2 = sin * fx + cos * fy2 + worldOriginY;
+   401→   401→            float x3 = cos * fx2 - sin * fy2 + worldOriginX;
+   402→   402→            float y3 = sin * fx2 + cos * fy2 + worldOriginY;
+   403→   403→            float x4 = x1 + (x3 - x2);
+   404→   404→            float y4 = y3 - (y2 - y1);
+   405→   405→
+   406→   406→            vertices[idx] = x1;
+   407→   407→            vertices[idx + 1] = y1;
+   408→   408→            vertices[idx + 2] = color;
+   409→   409→            vertices[idx + 3] = u;
+   410→   410→            vertices[idx + 4] = v;
+   411→   411→            vertices[idx + 5] = mixColor;
+   412→   412→
+   413→   413→            vertices[idx + 6] = x2;
+   414→   414→            vertices[idx + 7] = y2;
+   415→   415→            vertices[idx + 8] = color;
+   416→   416→            vertices[idx + 9] = u;
+   417→   417→            vertices[idx + 10] = v2;
+   418→   418→            vertices[idx + 11] = mixColor;
+   419→   419→
+   420→   420→            vertices[idx + 12] = x3;
+   421→   421→            vertices[idx + 13] = y3;
+   422→   422→            vertices[idx + 14] = color;
+   423→   423→            vertices[idx + 15] = u2;
+   424→   424→            vertices[idx + 16] = v2;
+   425→   425→            vertices[idx + 17] = mixColor;
+   426→   426→
+   427→   427→            vertices[idx + 18] = x4;
+   428→   428→            vertices[idx + 19] = y4;
+   429→   429→            vertices[idx + 20] = color;
+   430→   430→            vertices[idx + 21] = u2;
+   431→   431→            vertices[idx + 22] = v;
+   432→   432→            vertices[idx + 23] = mixColor;
+   433→   433→        }else{
+   434→   434→            float fx2 = x + width;
+   435→   435→            float fy2 = y + height;
+   436→   436→
+   437→   437→            vertices[idx] = x;
+   438→   438→            vertices[idx + 1] = y;
+   439→   439→            vertices[idx + 2] = color;
+   440→   440→            vertices[idx + 3] = u;
+   441→   441→            vertices[idx + 4] = v;
+   442→   442→            vertices[idx + 5] = mixColor;
+   443→   443→
+   444→   444→            vertices[idx + 6] = x;
+   445→   445→            vertices[idx + 7] = fy2;
+   446→   446→            vertices[idx + 8] = color;
+   447→   447→            vertices[idx + 9] = u;
+   448→   448→            vertices[idx + 10] = v2;
+   449→   449→            vertices[idx + 11] = mixColor;
+   450→   450→
+   451→   451→            vertices[idx + 12] = fx2;
+   452→   452→            vertices[idx + 13] = fy2;
+   453→   453→            vertices[idx + 14] = color;
+   454→   454→            vertices[idx + 15] = u2;
+   455→   455→            vertices[idx + 16] = v2;
+   456→   456→            vertices[idx + 17] = mixColor;
+   457→   457→
+   458→   458→            vertices[idx + 18] = fx2;
+   459→   459→            vertices[idx + 19] = y;
+   460→   460→            vertices[idx + 20] = color;
+   461→   461→            vertices[idx + 21] = u2;
+   462→   462→            vertices[idx + 22] = v;
+   463→   463→            vertices[idx + 23] = mixColor;
+   464→   464→        }
+   465→   465→    }
+   466→   466→
+   467→   467→    public static Shader createShader(){
+   468→   468→        return new Shader(
+   469→   469→        "attribute vec4 a_position;\n" +
+   470→   470→        "attribute vec4 a_color;\n" +
+   471→   471→        "attribute vec2 a_texCoord0;\n" +
+   472→   472→        "attribute vec4 a_mix_color;\n" +
+   473→   473→        "uniform mat4 u_projTrans;\n" +
+   474→   474→        "varying vec4 v_color;\n" +
+   475→   475→        "varying vec4 v_mix_color;\n" +
+   476→   476→        "varying vec2 v_texCoords;\n" +
+   477→   477→        "\n" +
+   478→   478→        "void main(){\n" +
+   479→   479→        "   v_color = a_color;\n" +
+   480→   480→        "   v_color.a = v_color.a * (255.0/254.0);\n" +
+   481→   481→        "   v_mix_color = a_mix_color;\n" +
+   482→   482→        "   v_mix_color.a *= (255.0/254.0);\n" +
+   483→   483→        "   v_texCoords = a_texCoord0;\n" +
+   484→   484→        "   gl_Position = u_projTrans * a_position;\n" +
+   485→   485→        "}",
+   486→   486→
+   487→   487→        "\n" +
+   488→   488→        "varying lowp vec4 v_color;\n" +
+   489→   489→        "varying lowp vec4 v_mix_color;\n" +
+   490→   490→        "varying highp vec2 v_texCoords;\n" +
+   491→   491→        "uniform highp sampler2D u_texture;\n" +
+   492→   492→        "\n" +
+   493→   493→        "void main(){\n" +
+   494→   494→        "  vec4 c = texture2D(u_texture, v_texCoords);\n" +
+   495→   495→        "  gl_FragColor = v_color * mix(c, vec4(v_mix_color.rgb, c.a), v_mix_color.a);\n" +
+   496→   496→        "}"
+   497→   497→        );
+   498→   498→    }
+   499→   499→
+   500→   500→    //region request sorting
+   501→   501→
+   502→   502→    protected void sortRequests(){
+   503→   503→        if(multithreaded){
+   504→   504→            sortRequestsThreaded();
+   505→   505→        }else{
+   506→   506→            sortRequestsStandard();
+   507→   507→        }
+   508→   508→    }
+   509→   509→
+   510→   510→    protected void sortRequestsThreaded(){
+   511→   511→        final int numRequests = this.numRequests;
+   512→   512→        final int[] itemZ = requestZ;
+   513→   513→
+   514→   514→        int[] contiguous = this.contiguous;
+   515→   515→        int ci = 0, cl = contiguous.length;
+   516→   516→        int z = itemZ[0];
+   517→   517→        int startI = 0;
+   518→   518→        // Point3: <z, index, length>
+   519→   519→        for(int i = 1; i < numRequests; i++){
+   520→   520→            if(itemZ[i] != z){ // if contiguous section should end
+   521→   521→                contiguous[ci] = z;
+   522→   522→                contiguous[ci + 1] = startI;
+   523→   523→                contiguous[ci + 2] = i - startI;
+   524→   524→                ci += 3;
+   525→   525→                if(ci + 3 > cl){
+   526→   526→                    contiguous = Arrays.copyOf(contiguous, cl <<= 1);
+   527→   527→                }
+   528→   528→                z = itemZ[startI = i];
+   529→   529→            }
+   530→   530→        }
+   531→   531→        contiguous[ci] = z;
+   532→   532→        contiguous[ci + 1] = startI;
+   533→   533→        contiguous[ci + 2] = numRequests - startI;
+   534→   534→        this.contiguous = contiguous;
+   535→   535→
+   536→   536→        final int L = (ci / 3) + 1;
+   537→   537→
+   538→   538→        if(contiguousCopy.length < contiguous.length) this.contiguousCopy = new int[contiguous.length];
+   539→   539→
+   540→   540→        final int[] sorted = CountingSort.countingSortMapMT(contiguous, contiguousCopy, L);
+   541→   541→
+   542→   542→
+   543→   543→        final int[] locs = contiguous;
+   544→   544→        locs[0] = 0;
+   545→   545→        for(int i = 0, ptr = 0; i < L; i++){
+   546→   546→            ptr += sorted[i * 3 + 2];
+   547→   547→            locs[i + 1] = ptr;
+   548→   548→        }
+   549→   549→        if(copy.length < requests.length) copy = new DrawRequest[requests.length];
+   550→   550→        PopulateTask.tasks = sorted;
+   551→   551→        PopulateTask.src = requests;
+   552→   552→        PopulateTask.dest = copy;
+   553→   553→        PopulateTask.locs = locs;
+   554→   554→        commonPool.pool.invoke(new PopulateTask(0, L));
+   555→   555→    }
+   556→   556→
+   557→   557→    protected void sortRequestsStandard(){ // Non-threaded implementation for weak devices
+   558→   558→        final int numRequests = this.numRequests;
+   559→   559→        final int[] itemZ = requestZ;
+   560→   560→        int[] contiguous = this.contiguous;
+   561→   561→        int ci = 0, cl = contiguous.length;
+   562→   562→        int z = itemZ[0];
+   563→   563→        int startI = 0;
+   564→   564→        // Point3: <z, index, length>
+   565→   565→        for(int i = 1; i < numRequests; i++){
+   566→   566→            if(itemZ[i] != z){ // if contiguous section should end
+   567→   567→                contiguous[ci] = z;
+   568→   568→                contiguous[ci + 1] = startI;
+   569→   569→                contiguous[ci + 2] = i - startI;
+   570→   570→                ci += 3;
+   571→   571→                if(ci + 3 > cl){
+   572→   572→                    contiguous = Arrays.copyOf(contiguous, cl <<= 1);
+   573→   573→                }
+   574→   574→                z = itemZ[startI = i];
+   575→   575→            }
+   576→   576→        }
+   577→   577→        contiguous[ci] = z;
+   578→   578→        contiguous[ci + 1] = startI;
+   579→   579→        contiguous[ci + 2] = numRequests - startI;
+   580→   580→        this.contiguous = contiguous;
+   581→   581→
+   582→   582→        final int L = (ci / 3) + 1;
+   583→   583→
+   584→   584→        if(contiguousCopy.length < contiguous.length) contiguousCopy = new int[contiguous.length];
+   585→   585→
+   586→   586→        final int[] sorted = CountingSort.countingSortMap(contiguous, contiguousCopy, L);
+   587→   587→
+   588→   588→        if(copy.length < numRequests) copy = new DrawRequest[numRequests + (numRequests >> 3)];
+   589→   589→        int ptr = 0;
+   590→   590→        final DrawRequest[] items = requests, dest = copy;
+   591→   591→        for(int i = 0; i < L * 3; i += 3){
+   592→   592→            final int pos = sorted[i + 1], length = sorted[i + 2];
+   593→   593→            if(length < 10){
+   594→   594→                final int end = pos + length;
+   595→   595→                for(int sj = pos, dj = ptr; sj < end; sj++, dj++){
+   596→   596→                    dest[dj] = items[sj];
+   597→   597→                }
+   598→   598→            }else System.arraycopy(items, pos, dest, ptr, Math.min(length, dest.length - ptr));
+   599→   599→            ptr += length;
+   600→   600→        }
+   601→   601→    }
+   602→   602→
+   603→   603→    static class CountingSort{
+   604→   604→        private static final int processors = Runtime.getRuntime().availableProcessors() * 8;
+   605→   605→
+   606→   606→        static int[] locs = new int[100];
+   607→   607→        static final int[][] locses = new int[processors][100];
+   608→   608→
+   609→   609→        static final IntIntMap[] countses = new IntIntMap[processors];
+   610→   610→
+   611→   611→        private static int[] entries3 = new int[300], entries3a = new int[300];
+   612→   612→
+   613→   613→        //packed (key << 32 | payload) longs, used to order unique z-keys without boxing
+   614→   614→        private static long[] packedKeys = new long[100];
+   615→   615→        private static long[] packedKeysMT = new long[100];
+   616→   616→
+   617→   617→        private static final CountingSort.CountingSortTask[] tasks = new CountingSort.CountingSortTask[processors];
+   618→   618→        private static final CountingSort.CountingSortTask2[] task2s = new CountingSort.CountingSortTask2[processors];
+   619→   619→        private static final Future<?>[] futures = new Future<?>[processors];
+   620→   620→
+   621→   621→        static{
+   622→   622→            for(int i = 0; i < countses.length; i++) countses[i] = new IntIntMap();
+   623→   623→
+   624→   624→            for(int i = 0; i < processors; i++){
+   625→   625→                tasks[i] = new CountingSort.CountingSortTask();
+   626→   626→                task2s[i] = new CountingSort.CountingSortTask2();
+   627→   627→            }
+   628→   628→        }
+   629→   629→
+   630→   630→        static class CountingSortTask implements Runnable{
+   631→   631→            static int[] arr;
+   632→   632→            int start, end, id;
+   633→   633→
+   634→   634→            public void set(int start, int end, int id){
+   635→   635→                this.start = start;
+   636→   636→                this.end = end;
+   637→   637→                this.id = id;
+   638→   638→            }
+   639→   639→
+   640→   640→            @Override
+   641→   641→            public void run(){
+   642→   642→                final int id = this.id, start = this.start, end = this.end;
+   643→   643→                int[] locs = locses[id];
+   644→   644→                final int[] arr = CountingSort.CountingSortTask.arr;
+   645→   645→                final IntIntMap counts = countses[id];
+   646→   646→                counts.clear();
+   647→   647→                int unique = 0;
+   648→   648→                for(int i = start; i < end; i++){
+   649→   649→                    int loc = counts.putMissing(arr[i * 3], unique);
+   650→   650→                    arr[i * 3] = loc;
+   651→   651→                    if(loc == unique){
+   652→   652→                        if(unique >= locs.length){
+   653→   653→                            locs = Arrays.copyOf(locs, unique * 3 / 2);
+   654→   654→                        }
+   655→   655→                        locs[unique++] = 1;
+   656→   656→                    }else{
+   657→   657→                        locs[loc]++;
+   658→   658→                    }
+   659→   659→                }
+   660→   660→                locses[id] = locs;
+   661→   661→            }
+   662→   662→        }
+   663→   663→
+   664→   664→        static class CountingSortTask2 implements Runnable{
+   665→   665→            static int[] src, dest;
+   666→   666→            int start, end, id;
+   667→   667→
+   668→   668→            public void set(int start, int end, int id){
+   669→   669→                this.start = start;
+   670→   670→                this.end = end;
+   671→   671→                this.id = id;
+   672→   672→            }
+   673→   673→
+   674→   674→            @Override
+   675→   675→            public void run(){
+   676→   676→                final int start = this.start, end = this.end;
+   677→   677→                final int[] locs = locses[id];
+   678→   678→                final int[] src = CountingSort.CountingSortTask2.src, dest = CountingSort.CountingSortTask2.dest;
+   679→   679→                for(int i = end - 1, i3 = i * 3; i >= start; i--, i3 -= 3){
+   680→   680→                    final int destPos = --locs[src[i3]] * 3;
+   681→   681→                    dest[destPos] = src[i3];
+   682→   682→                    dest[destPos + 1] = src[i3 + 1];
+   683→   683→                    dest[destPos + 2] = src[i3 + 2];
+   684→   684→                }
+   685→   685→            }
+   686→   686→        }
+   687→   687→
+   688→   688→        static int[] countingSortMapMT(final int[] arr, final int[] swap, final int end){
+   689→   689→            final IntIntMap[] countses = CountingSort.countses;
+   690→   690→            final int[][] locs = CountingSort.locses;
+   691→   691→            final int threads = Math.min(processors, (end + 4095) / 4096); // 4096 Point3s to process per thread
+   692→   692→            final int thread_size = end / threads + 1;
+   693→   693→            final CountingSort.CountingSortTask[] tasks = CountingSort.tasks;
+   694→   694→            final CountingSort.CountingSortTask2[] task2s = CountingSort.task2s;
+   695→   695→            final Future<?>[] futures = CountingSort.futures;
+   696→   696→            CountingSort.CountingSortTask.arr = CountingSort.CountingSortTask2.src = arr;
+   697→   697→            CountingSort.CountingSortTask2.dest = swap;
+   698→   698→
+   699→   699→            for(int s = 0, thread = 0; thread < threads; thread++, s += thread_size){
+   700→   700→                CountingSort.CountingSortTask task = tasks[thread];
+   701→   701→                final int stop = Math.min(s + thread_size, end);
+   702→   702→                task.set(s, stop, thread);
+   703→   703→                task2s[thread].set(s, stop, thread);
+   704→   704→                futures[thread] = commonPool.pool.submit(task);
+   705→   705→            }
+   706→   706→
+   707→   707→            int unique = 0;
+   708→   708→            for(int i = 0; i < threads; i++){
+   709→   709→                try{
+   710→   710→                    futures[i].get();
+   711→   711→                }catch(ExecutionException | InterruptedException e){
+   712→   712→                    commonPool.pool.execute(tasks[i]);
+   713→   713→                }
+   714→   714→                unique += countses[i].size;
+   715→   715→            }
+   716→   716→
+   717→   717→            final int L = unique;
+   718→   718→            if(entries3.length < L * 3){
+   719→   719→                entries3 = new int[L * 3 * 3 / 2];
+   720→   720→                entries3a = new int[L * 3 * 3 / 2];
+   721→   721→            }
+   722→   722→            if(packedKeysMT.length < L){
+   723→   723→                packedKeysMT = new long[L * 3 / 2];
+   724→   724→            }
+   725→   725→            final int[] entries = CountingSort.entries3, entries3a = CountingSort.entries3a;
+   726→   726→            final long[] packed = CountingSort.packedKeysMT;
+   727→   727→
+   728→   728→            int j = 0;
+   729→   729→            for(int i = 0; i < threads; i++){
+   730→   730→                if(countses[i].size == 0) continue;
+   731→   731→                final IntIntMap.Entries countEntries = countses[i].entries();
+   732→   732→                final IntIntMap.Entry entry = countEntries.next();
+   733→   733→                entries[j] = entry.key;
+   734→   734→                entries[j + 1] = entry.value;
+   735→   735→                entries[j + 2] = i;
+   736→   736→                j += 3;
+   737→   737→                while(countEntries.hasNext){
+   738→   738→                    countEntries.next();
+   739→   739→                    entries[j] = entry.key;
+   740→   740→                    entries[j + 1] = entry.value;
+   741→   741→                    entries[j + 2] = i;
+   742→   742→                    j += 3;
+   743→   743→                }
+   744→   744→            }
+   745→   745→
+   746→   746→            //argsort the L unique entries by key: pack (key, original index) into one long
+   747→   747→            for(int i = 0; i < L; i++){
+   748→   748→                packed[i] = (((long)entries[i * 3]) << 32) | (i & 0xFFFFFFFFL);
+   749→   749→            }
+   750→   750→            Arrays.sort(packed, 0, L);
+   751→   751→
+   752→   752→            for(int i = 0; i < L; i++){
+   753→   753→                int from = (int)packed[i] * 3, to = i * 3;
+   754→   754→                entries3a[to] = entries[from];
+   755→   755→                entries3a[to + 1] = entries[from + 1];
+   756→   756→                entries3a[to + 2] = entries[from + 2];
+   757→   757→            }
+   758→   758→
+   759→   759→            for(int i = 0, pos = 0; i < L * 3; i += 3){
+   760→   760→                pos = (locs[entries3a[i + 2]][entries3a[i + 1]] += pos);
+   761→   761→            }
+   762→   762→
+   763→   763→            for(int thread = 0; thread < threads; thread++){
+   764→   764→                futures[thread] = commonPool.pool.submit(task2s[thread]);
+   765→   765→            }
+   766→   766→            for(int i = 0; i < threads; i++){
+   767→   767→                try{
+   768→   768→                    futures[i].get();
+   769→   769→                }catch(ExecutionException | InterruptedException e){
+   770→   770→                    commonPool.pool.execute(task2s[i]);
+   771→   771→                }
+   772→   772→            }
+   773→   773→            return swap;
+   774→   774→        }
+   775→   775→
+   776→   776→        static int[] countingSortMap(final int[] arr, final int[] swap, final int end){
+   777→   777→            int[] locs = CountingSort.locs;
+   778→   778→            final IntIntMap counts = CountingSort.countses[0];
+   779→   779→            counts.clear();
+   780→   780→
+   781→   781→            int unique = 0;
+   782→   782→            final int end3 = end * 3;
+   783→   783→            for(int i = 0; i < end3; i += 3){
+   784→   784→                int loc = counts.putMissing(arr[i], unique);
+   785→   785→                arr[i] = loc;
+   786→   786→                if(loc == unique){
+   787→   787→                    if(unique >= locs.length){
+   788→   788→                        locs = Arrays.copyOf(locs, unique * 3 / 2);
+   789→   789→                    }
+   790→   790→                    locs[unique++] = 1;
+   791→   791→                }else{
+   792→   792→                    locs[loc]++;
+   793→   793→                }
+   794→   794→            }
+   795→   795→            CountingSort.locs = locs;
+   796→   796→
+   797→   797→            if(packedKeys.length < unique){
+   798→   798→                packedKeys = new long[unique * 3 / 2];
+   799→   799→            }
+   800→   800→            final long[] packed = CountingSort.packedKeys;
+   801→   801→
+   802→   802→            //pack (key, compactIndex) for every unique z-key
+   803→   803→            final IntIntMap.Entries countEntries = counts.entries();
+   804→   804→            final IntIntMap.Entry entry = countEntries.next();
+   805→   805→            packed[0] = (((long)entry.key) << 32) | (entry.value & 0xFFFFFFFFL);
+   806→   806→            int j = 1;
+   807→   807→            while(countEntries.hasNext){
+   808→   808→                countEntries.next(); // it returns the same entry over and over again.
+   809→   809→                packed[j++] = (((long)entry.key) << 32) | (entry.value & 0xFFFFFFFFL);
+   810→   810→            }
+   811→   811→
+   812→   812→            //primitive sort: high 32 bits (key) fully determine order since keys are unique
+   813→   813→            Arrays.sort(packed, 0, unique);
+   814→   814→
+   815→   815→            int prev = (int)packed[0], next;
+   816→   816→            for(int i = 1; i < unique; i++){
+   817→   817→                next = (int)packed[i];
+   818→   818→                locs[next] += locs[prev];
+   819→   819→                prev = next;
+   820→   820→            }
+   821→   821→            for(int i = end - 1, i3 = i * 3; i >= 0; i--, i3 -= 3){
+   822→   822→                final int destPos = --locs[arr[i3]] * 3;
+   823→   823→                swap[destPos] = arr[i3];
+   824→   824→                swap[destPos + 1] = arr[i3 + 1];
+   825→   825→                swap[destPos + 2] = arr[i3 + 2];
+   826→   826→            }
+   827→   827→            return swap;
+   828→   828→        }
+   829→   829→    }
+   830→   830→
+   831→   831→    static class PopulateTask extends RecursiveAction{
+   832→   832→        int from, to;
+   833→   833→        static int[] tasks;
+   834→   834→        static DrawRequest[] src;
+   835→   835→        static DrawRequest[] dest;
+   836→   836→        static int[] locs;
+   837→   837→
+   838→   838→        //private static final int threshold = 256;
+   839→   839→        PopulateTask(int from, int to){
+   840→   840→            this.from = from;
+   841→   841→            this.to = to;
+   842→   842→        }
+   843→   843→
+   844→   844→        public PopulateTask(){
+   845→   845→        }
+   846→   846→
+   847→   847→        @Override
+   848→   848→        protected void compute(){
+   849→   849→            final int[] locs = PopulateTask.locs;
+   850→   850→            if(to - from > 1 && locs[to] - locs[from] > 2048){
+   851→   851→                final int half = (locs[to] + locs[from]) >> 1;
+   852→   852→                int mid = Arrays.binarySearch(locs, from, to, half);
+   853→   853→                if(mid < 0) mid = -mid - 1;
+   854→   854→                if(mid != from && mid != to){
+   855→   855→                    invokeAll(new PopulateTask(from, mid), new PopulateTask(mid, to));
+   856→   856→                    return;
+   857→   857→                }
+   858→   858→            }
+   859→   859→            final DrawRequest[] src = PopulateTask.src, dest = PopulateTask.dest;
+   860→   860→            final int[] tasks = PopulateTask.tasks;
+   861→   861→            for(int i = from; i < to; i++){
+   862→   862→                final int point = i * 3, pos = tasks[point + 1], length = tasks[point + 2];
+   863→   863→                if(length < 10){
+   864→   864→                    final int end = pos + length;
+   865→   865→                    for(int sj = pos, dj = locs[i]; sj < end; sj++, dj++){
+   866→   866→                        dest[dj] = src[sj];
+   867→   867→                    }
+   868→   868→                }else{
+   869→   869→                    System.arraycopy(src, pos, dest, locs[i], Math.min(length, dest.length - locs[i]));
+   870→   870→                }
+   871→   871→            }
+   872→   872→        }
+   873→   873→    }
+   874→   874→
+   875→   875→    //endregion
+   876→   876→}
+   877→   877→

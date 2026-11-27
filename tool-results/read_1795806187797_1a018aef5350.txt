@@ -1,0 +1,741 @@
+     1→/**
+     2→ * arc audio port — WebAudio replaces SoLoud.
+     3→ * Sources: arc/arc-core/src/arc/audio/{Audio.java, Sound.java, Music.java, AudioBus.java}
+     4→ * and (voice caps / min-interval behavior) mindustry/core/src/mindustry/audio/SoundControl.java.
+     5→ *
+     6→ * Graph:
+     7→ *   voice: AudioBufferSourceNode -> GainNode(per-voice volume) -> [StereoPannerNode] -> soundBus
+     8→ *   music: AudioBufferSourceNode -> GainNode(per-track volume/fades) -> musicBus
+     9→ *   soundBus / musicBus -> masterGain -> destination
+    10→ *
+    11→ * Mindustry-side control (SoundControl: ambient loops, music shuffle, uiBus) is a later wave;
+    12→ * this module provides the arc-level primitives only.
+    13→ */
+    14→import { Log } from '../util/struct';
+    15→import { Mathf } from '../util/math';
+    16→import type { AudioApi } from '../../core';
+    17→
+    18→/**
+    19→ * Max concurrent voices of the SAME sound before the oldest is stopped.
+    20→ * Task spec picks 8; the original arc SoLoud default is 6 (Audio.defaultSoundMaxConcurrent)
+    21→ * and desktop Mindustry raises it — 8 is a reasonable middle ground for the web port.
+    22→ */
+    23→const MAX_CONCURRENT_VOICES = 8;
+    24→
+    25→/** arc Sound.minInterval default (ms): replays within this window intensify the last voice instead of spawning a new one. */
+    26→const MIN_PLAY_INTERVAL_MS = 16;
+    27→
+    28→/** Volume smoothing time constant for bus gain changes (settings sliders). */
+    29→const BUS_SMOOTHING = 0.05;
+    30→
+    31→/** Smooth ramp time for Music.setVolume. */
+    32→const MUSIC_SET_VOLUME_RAMP = 0.4;
+    33→
+    34→// ---------------------------------------------------------------- singleton state
+    35→
+    36→let unlocked = false;
+    37→let soundVol = 1;
+    38→let musicVol = 1;
+    39→let mutedFlag = false;
+    40→let loggedUnlockDrop = false;
+    41→let loggedNoAudioCtx = false;
+    42→
+    43→function nowMs(): number {
+    44→  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+    45→}
+    46→
+    47→function logDropOnce(): void {
+    48→  if (!loggedUnlockDrop) {
+    49→    loggedUnlockDrop = true;
+    50→    Log.info('Audio', 'Audio locked — playback calls dropped until first user gesture');
+    51→  }
+    52→}
+    53→
+    54→/**
+    55→ * Global audio singleton. Autoplay policy: the AudioContext is created/resumed on the first
+    56→ * user gesture (pointerdown/keydown, installed once at module load). All play() calls made
+    57→ * before unlock are silently dropped (logged once).
+    58→ */
+    59→export const audio = {
+    60→  ctx: null as AudioContext | null,
+    61→  /** Master gain — kept at 1 (settings 'sfxvol'/'musvol' are applied on the buses / per-voice). */
+    62→  masterGain: null as GainNode | null,
+    63→  /** sfx bus (settings 'sfxvol' -> audio.soundVolume). */
+    64→  soundBus: null as GainNode | null,
+    65→  /** music bus (settings 'musvol' -> audio.musicVolume). */
+    66→  musicBus: null as GainNode | null,
+    67→  /** Global mute (ramps masterGain to 0). */
+    68→  muted: false,
+    69→
+    70→  get soundVolume(): number { return soundVol; },
+    71→  set soundVolume(v: number) {
+    72→    soundVol = Mathf.clamp(isFinite(v) ? v : 0, 0, 1);
+    73→    const bus = audio.soundBus;
+    74→    if (bus !== null && audio.ctx !== null) bus.gain.setTargetAtTime(soundVol, audio.ctx.currentTime, BUS_SMOOTHING);
+    75→  },
+    76→
+    77→  get musicVolume(): number { return musicVol; },
+    78→  set musicVolume(v: number) {
+    79→    musicVol = Mathf.clamp(isFinite(v) ? v : 0, 0, 1);
+    80→    const bus = audio.musicBus;
+    81→    if (bus !== null && audio.ctx !== null) bus.gain.setTargetAtTime(musicVol, audio.ctx.currentTime, BUS_SMOOTHING);
+    82→  },
+    83→
+    84→  /** Called on first user gesture (also safe to call manually); creates + resumes the context. Idempotent. */
+    85→  unlock(): void {
+    86→    if (unlocked) {
+    87→      if (audio.ctx !== null && audio.ctx.state === 'suspended') void audio.ctx.resume().catch(() => { /* retried on next unlock/visibility */ });
+    88→      return;
+    89→    }
+    90→    if (typeof AudioContext === 'undefined') {
+    91→      if (!loggedNoAudioCtx) {
+    92→        loggedNoAudioCtx = true;
+    93→        Log.warn('Audio', 'AudioContext unavailable — audio disabled');
+    94→      }
+    95→      return;
+    96→    }
+    97→    try {
+    98→      const ctx = new AudioContext();
+    99→      const master = ctx.createGain();
+   100→      master.gain.value = mutedFlag ? 0 : 1;
+   101→      const sBus = ctx.createGain();
+   102→      sBus.gain.value = soundVol;
+   103→      const mBus = ctx.createGain();
+   104→      mBus.gain.value = musicVol;
+   105→      sBus.connect(master);
+   106→      mBus.connect(master);
+   107→      master.connect(ctx.destination);
+   108→      audio.ctx = ctx;
+   109→      audio.masterGain = master;
+   110→      audio.soundBus = sBus;
+   111→      audio.musicBus = mBus;
+   112→      unlocked = true;
+   113→      void ctx.resume().catch(() => { /* retried on next unlock/visibility change */ });
+   114→      Log.info('Audio', `Initialized WebAudio @ ${ctx.sampleRate}Hz (state: ${ctx.state})`);
+   115→    } catch (err) {
+   116→      Log.err('Audio', `Failed to initialize audio, disabling sound: ${String(err)}`);
+   117→    }
+   118→  },
+   119→
+   120→  isUnlocked(): boolean {
+   121→    return unlocked;
+   122→  },
+   123→
+   124→  /** Alias so this object can be mounted directly as Core.audio (AudioApi shape). */
+   125→  get master(): { soundVolume: number; musicVolume: number } {
+   126→    return {
+   127→      get soundVolume(): number { return audio.soundVolume; },
+   128→      set soundVolume(v: number) { audio.soundVolume = v; },
+   129→      get musicVolume(): number { return audio.musicVolume; },
+   130→      set musicVolume(v: number) { audio.musicVolume = v; },
+   131→    };
+   132→  },
+   133→};
+   134→
+   135→// compile-time guarantee that the platform layer can do Core.audio = audio
+   136→const _audioApiShapeCheck: AudioApi = audio;
+   137→void _audioApiShapeCheck;
+   138→
+   139→// Autoplay unlock: first pointerdown/keydown creates+resumes the context (listeners removed after first).
+   140→if (typeof window !== 'undefined') {
+   141→  const onGesture = (): void => {
+   142→    window.removeEventListener('pointerdown', onGesture, true);
+   143→    window.removeEventListener('keydown', onGesture, true);
+   144→    audio.unlock();
+   145→  };
+   146→  window.addEventListener('pointerdown', onGesture, true);
+   147→  window.addEventListener('keydown', onGesture, true);
+   148→}
+   149→
+   150→// Tab visibility: hidden -> suspend context, visible -> resume (only when unlocked).
+   151→if (typeof document !== 'undefined') {
+   152→  document.addEventListener('visibilitychange', () => {
+   153→    if (audio.ctx === null || !unlocked) return;
+   154→    if (document.hidden) {
+   155→      void audio.ctx.suspend().catch(() => { /* ignore */ });
+   156→    } else if (audio.ctx.state === 'suspended') {
+   157→      void audio.ctx.resume().catch(() => { /* retried later */ });
+   158→    }
+   159→  });
+   160→}
+   161→
+   162→// ---------------------------------------------------------------- decode
+   163→
+   164→/**
+   165→ * Reused OfflineAudioContext for decoding before the (gesture-gated) AudioContext exists.
+   166→ * Buffers decoded at 44.1kHz play fine on a 48kHz context (WebAudio resamples on playback).
+   167→ */
+   168→let offlineDecodeCtx: OfflineAudioContext | null = null;
+   169→
+   170→function getOfflineDecodeContext(): OfflineAudioContext | null {
+   171→  if (offlineDecodeCtx !== null) return offlineDecodeCtx;
+   172→  if (typeof OfflineAudioContext === 'undefined') return null;
+   173→  try {
+   174→    offlineDecodeCtx = new OfflineAudioContext(1, 1, 44100);
+   175→  } catch {
+   176→    return null;
+   177→  }
+   178→  return offlineDecodeCtx;
+   179→}
+   180→
+   181→function decodeAudio(bytes: ArrayBuffer): Promise<AudioBuffer> {
+   182→  const ctx: BaseAudioContext | null = audio.ctx !== null ? audio.ctx : getOfflineDecodeContext();
+   183→  if (ctx === null) return Promise.reject(new Error('no AudioContext/OfflineAudioContext available for decoding'));
+   184→  return ctx.decodeAudioData(bytes);
+   185→}
+   186→
+   187→// ---------------------------------------------------------------- Sound
+   188→
+   189→/** One active playback instance of a Sound (arc/SoLoud "voice"). */
+   190→interface Voice {
+   191→  id: number;
+   192→  source: AudioBufferSourceNode;
+   193→  gain: GainNode;
+   194→  panner: StereoPannerNode | null;
+   195→}
+   196→
+   197→let nextVoiceId = 1;
+   198→
+   199→/**
+   200→ * A short audio clip that can be played numerous times in parallel; fully decoded into memory.
+   201→ * Port of arc.audio.Sound (WebAudio backend). A play() that fails / happens before unlock
+   202→ * returns 0 (arc returns -1; 0 is our falsy "no voice" handle).
+   203→ */
+   204→export class Sound {
+   205→  readonly url: string;
+   206→  /** arc Sound.bus — output bus override (defaults to audio.soundBus). Set by SoundControl for the ui bus. */
+   207→  bus: GainNode | null = null;
+   208→
+   209→  private buffer: AudioBuffer | null = null;
+   210→  private loadPromise: Promise<void> | null = null;
+   211→  private failed = false;
+   212→  private minInterval = MIN_PLAY_INTERVAL_MS;
+   213→  private voices: Voice[] = [];
+   214→  private lastVoice = 0;
+   215→  private lastVolume = 0;
+   216→  private lastTimePlayed = -Infinity;
+   217→
+   218→  /** url of an .ogg under /assets/ (e.g. '/assets/sounds/block/click.ogg'). */
+   219→  constructor(url: string) {
+   220→    this.url = url;
+   221→  }
+   222→
+   223→  /** Lazy fetch + decodeAudioData. Never rejects: failures are logged once and the sound is marked failed. */
+   224→  load(): Promise<void> {
+   225→    if (this.buffer !== null || this.failed) return Promise.resolve();
+   226→    if (this.loadPromise === null) this.loadPromise = this.doLoad();
+   227→    return this.loadPromise;
+   228→  }
+   229→
+   230→  private async doLoad(): Promise<void> {
+   231→    if (this.url === '') { this.failed = true; return; } // placeholder sound
+   232→    try {
+   233→      const res = await fetch(this.url);
+   234→      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+   235→      this.buffer = await decodeAudio(await res.arrayBuffer());
+   236→    } catch (err) {
+   237→      this.failed = true;
+   238→      Log.err('Audio', `Failed to decode sound ${this.url}: ${err instanceof Error ? err.message : String(err)}`);
+   239→    }
+   240→  }
+   241→
+   242→  isLoaded(): boolean {
+   243→    return this.buffer !== null;
+   244→  }
+   245→
+   246→  /** @return length in seconds (0 when not loaded). */
+   247→  getLength(): number {
+   248→    return this.buffer !== null ? this.buffer.duration : 0;
+   249→  }
+   250→
+   251→  /** Sets the minimum interval between distinct voices, in ms (arc setMinInterval). */
+   252→  setMinInterval(intervalMs: number): void {
+   253→    this.minInterval = intervalMs;
+   254→  }
+   255→
+   256→  /** arc Sound.setBus — routes future voices to a different bus (e.g. the ui bus). */
+   257→  setBus(bus: GainNode | null): void {
+   258→    this.bus = bus;
+   259→  }
+   260→
+   261→  /**
+   262→   * Plays the sound, concurrently with any other instances.
+   263→   * @param volume volume, typically [0,1] (NaN/Inf are treated as 0, like arc)
+   264→   * @param pan stereo pan, -1 (full left) .. 1 (full right)
+   265→   * @param pitch playback rate multiplier (arc clamps to 0.0001..10; Mindustry uses 0.1..4)
+   266→   * @param checkFrame when true (default, like Mindustry's overloads), replays within
+   267→   *                   {@link MIN_PLAY_INTERVAL_MS} intensify the last voice instead of
+   268→   *                   spawning a new one
+   269→   * @return voice handle, or 0 when dropped (not loaded / audio locked / failed)
+   270→   */
+   271→  play(volume = 1, pan = 0, pitch = 1, checkFrame = true): number {
+   272→    return this.playInternal(volume, pan, pitch, false, checkFrame);
+   273→  }
+   274→
+   275→  /** Plays the sound, looping (same parameter semantics as {@link play}). */
+   276→  loop(volume = 1, pan = 0, pitch = 1, checkFrame = true): number {
+   277→    return this.playInternal(volume, pan, pitch, true, checkFrame);
+   278→  }
+   279→
+   280→  private playInternal(volume: number, pan: number, pitch: number, loop: boolean, checkFrame: boolean): number {
+   281→    const ctx = audio.ctx;
+   282→    if (!unlocked || ctx === null) {
+   283→      logDropOnce();
+   284→      return 0;
+   285→    }
+   286→    if (this.buffer === null) {
+   287→      // arc lazy-load semantics: kick off the load, replay once ready (non-looping), this call is dropped.
+   288→      if (!this.failed && this.loadPromise === null && this.url !== '') {
+   289→        const fvolume = volume, fpan = pan, fpitch = pitch;
+   290→        void this.load().then(() => {
+   291→          if (this.buffer !== null && !loop) this.playInternal(fvolume, fpan, fpitch, loop, false);
+   292→        });
+   293→      }
+   294→      return 0;
+   295→    }
+   296→    const bus = this.bus !== null ? this.bus : audio.soundBus;
+   297→    if (bus === null) return 0;
+   298→
+   299→    if (!isFinite(volume)) volume = 0;
+   300→    if (!isFinite(pan)) pan = 0;
+   301→    if (!isFinite(pitch)) pitch = 1;
+   302→
+   303→    // arc checkFrame: replay within minInterval -> intensify the last voice instead of a new one
+   304→    if (checkFrame && nowMs() - this.lastTimePlayed <= this.minInterval) {
+   305→      if (volume > this.lastVolume) {
+   306→        const last = this.findVoice(this.lastVoice);
+   307→        if (last !== null) {
+   308→          this.lastVolume = Math.max(this.lastVolume, Math.min(this.lastVolume + volume, volume * 1.25));
+   309→          last.gain.gain.setTargetAtTime(this.lastVolume, ctx.currentTime, 0.03);
+   310→          if (last.panner !== null) last.panner.pan.setTargetAtTime(Mathf.clamp(pan, -1, 1), ctx.currentTime, 0.03);
+   311→        }
+   312→      }
+   313→      return 0;
+   314→    }
+   315→    this.lastTimePlayed = nowMs();
+   316→    this.lastVolume = volume;
+   317→
+   318→    // Voice cap for the same sound: stop the oldest beyond MAX_CONCURRENT_VOICES.
+   319→    while (this.voices.length >= MAX_CONCURRENT_VOICES) {
+   320→      const oldest = this.voices.shift();
+   321→      if (oldest !== undefined) this.killVoice(oldest);
+   322→    }
+   323→
+   324→    const source = ctx.createBufferSource();
+   325→    source.buffer = this.buffer;
+   326→    source.loop = loop;
+   327→    source.playbackRate.value = Mathf.clamp(pitch, 0.0001, 10);
+   328→
+   329→    const gain = ctx.createGain();
+   330→    gain.gain.value = Math.max(0, volume);
+   331→
+   332→    let panner: StereoPannerNode | null = null;
+   333→    if (pan !== 0 && typeof ctx.createStereoPanner === 'function') {
+   334→      panner = ctx.createStereoPanner();
+   335→      panner.pan.value = Mathf.clamp(pan, -1, 1);
+   336→      source.connect(gain);
+   337→      gain.connect(panner);
+   338→      panner.connect(bus);
+   339→    } else {
+   340→      source.connect(gain);
+   341→      gain.connect(bus);
+   342→    }
+   343→
+   344→    const voice: Voice = { id: nextVoiceId++, source, gain, panner };
+   345→    source.onended = () => { this.removeVoice(voice.id); };
+   346→    this.voices.push(voice);
+   347→    try {
+   348→      source.start(0);
+   349→    } catch (err) {
+   350→      Log.debug('Audio', `Failed to start voice: ${String(err)}`);
+   351→      this.removeVoice(voice.id);
+   352→      this.killVoice(voice);
+   353→      return 0;
+   354→    }
+   355→    this.lastVoice = voice.id;
+   356→    return voice.id;
+   357→  }
+   358→
+   359→  /** Stops all voices of this sound (arc AudioSource.stop). */
+   360→  stop(): void {
+   361→    const vs = this.voices;
+   362→    this.voices = [];
+   363→    for (const v of vs) this.killVoice(v);
+   364→    this.lastVoice = 0;
+   365→  }
+   366→
+   367→  /** Stops a single voice by handle (no-op for unknown handles). */
+   368→  stopVoice(id: number): void {
+   369→    const idx = this.voices.findIndex(v => v.id === id);
+   370→    if (idx < 0) return;
+   371→    const [v] = this.voices.splice(idx, 1);
+   372→    this.killVoice(v);
+   373→  }
+   374→
+   375→  /** Number of currently active voices (arc Core.audio.countPlaying(sound) equivalent). */
+   376→  voiceCount(): number {
+   377→    return this.voices.length;
+   378→  }
+   379→
+   380→  private findVoice(id: number): Voice | null {
+   381→    for (const v of this.voices) if (v.id === id) return v;
+   382→    return null;
+   383→  }
+   384→
+   385→  private removeVoice(id: number): void {
+   386→    const idx = this.voices.findIndex(v => v.id === id);
+   387→    if (idx >= 0) this.voices.splice(idx, 1);
+   388→  }
+   389→
+   390→  private killVoice(v: Voice): void {
+   391→    v.source.onended = null;
+   392→    try { v.source.stop(); } catch { /* already stopped */ }
+   393→    try { v.source.disconnect(); } catch { /* already disconnected */ }
+   394→    try { v.gain.disconnect(); } catch { /* already disconnected */ }
+   395→    if (v.panner !== null) {
+   396→      try { v.panner.disconnect(); } catch { /* already disconnected */ }
+   397→    }
+   398→  }
+   399→}
+   400→
+   401→// ---------------------------------------------------------------- Music
+   402→
+   403→type MusicState = 'idle' | 'playing' | 'paused';
+   404→
+   405→/**
+   406→ * A music track. One source node at a time; play() always restarts from 0 and always loops
+   407→ * (Mindustry music loops). Volume semantics: per-track volume (setVolume/fades) * musicBus
+   408→ * (musicvol setting) * masterGain — so fadeIn's "volume 0 -> musicVolume*master" is the
+   409→ * effective audible volume.
+   410→ * Port of arc.audio.Music.
+   411→ */
+   412→export class Music {
+   413→  readonly url: string;
+   414→
+   415→  private buffer: AudioBuffer | null = null;
+   416→  private loadPromise: Promise<void> | null = null;
+   417→  private failed = false;
+   418→  private source: AudioBufferSourceNode | null = null;
+   419→  private trackGain: GainNode | null = null;
+   420→  private state: MusicState = 'idle';
+   421→  private offset = 0; // seconds into the track (pause position)
+   422→  private startedAt = 0; // ctx.currentTime when the current source started
+   423→  private volume = 1; // per-track volume (arc Music.volume)
+   424→  private fadeTimer: ReturnType<typeof setTimeout> | null = null;
+   425→  private fadeResolve: (() => void) | null = null;
+   426→
+   427→  constructor(url: string) {
+   428→    this.url = url;
+   429→  }
+   430→
+   431→  /** Lazy fetch + decodeAudioData. Never rejects: failures are logged once and the music is marked failed. */
+   432→  load(): Promise<void> {
+   433→    if (this.buffer !== null || this.failed) return Promise.resolve();
+   434→    if (this.loadPromise === null) this.loadPromise = this.doLoad();
+   435→    return this.loadPromise;
+   436→  }
+   437→
+   438→  private async doLoad(): Promise<void> {
+   439→    if (this.url === '') { this.failed = true; return; } // placeholder music
+   440→    try {
+   441→      const res = await fetch(this.url);
+   442→      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+   443→      this.buffer = await decodeAudio(await res.arrayBuffer());
+   444→    } catch (err) {
+   445→      this.failed = true;
+   446→      Log.err('Audio', `Failed to decode music ${this.url}: ${err instanceof Error ? err.message : String(err)}`);
+   447→    }
+   448→  }
+   449→
+   450→  isLoaded(): boolean {
+   451→    return this.buffer !== null;
+   452→  }
+   453→
+   454→  /** @return length in seconds (0 when not loaded). */
+   455→  getLength(): number {
+   456→    return this.buffer !== null ? this.buffer.duration : 0;
+   457→  }
+   458→
+   459→  /** Starts playback from 0 (disposing any previous source). No-op when locked or not loaded. */
+   460→  play(): void {
+   461→    const ctx = audio.ctx;
+   462→    if (!unlocked || ctx === null) {
+   463→      logDropOnce();
+   464→      return;
+   465→    }
+   466→    if (this.buffer === null) return; // arc Music: not loaded -> silent no-op (load() is the caller's job)
+   467→    this.disposeSource();
+   468→    this.offset = 0;
+   469→    this.cancelFade();
+   470→    const gain = this.ensureGain(ctx);
+   471→    const t = ctx.currentTime;
+   472→    gain.gain.cancelScheduledValues(t);
+   473→    gain.gain.setValueAtTime(this.volume, t);
+   474→    this.startSource(ctx, 0);
+   475→  }
+   476→
+   477→  pause(): void {
+   478→    const ctx = audio.ctx;
+   479→    if (this.state !== 'playing' || ctx === null || this.source === null) return;
+   480→    this.offset += ctx.currentTime - this.startedAt;
+   481→    this.disposeSource();
+   482→    this.state = 'paused';
+   483→  }
+   484→
+   485→  resume(): void {
+   486→    const ctx = audio.ctx;
+   487→    if (this.state !== 'paused' || ctx === null || this.buffer === null) return;
+   488→    this.startSource(ctx, this.offset);
+   489→  }
+   490→
+   491→  /** Stops playback and disposes the source node; play() will restart from 0. */
+   492→  stop(): void {
+   493→    this.cancelFade();
+   494→    this.disposeSource();
+   495→    this.offset = 0;
+   496→    this.state = 'idle';
+   497→  }
+   498→
+   499→  isPlaying(): boolean {
+   500→    return this.state === 'playing' && this.source !== null;
+   501→  }
+   502→
+   503→  /** Sets the per-track volume with a 0.4s smooth ramp. */
+   504→  setVolume(v: number): void {
+   505→    if (!isFinite(v)) v = 0;
+   506→    this.volume = v;
+   507→    const g = this.trackGain;
+   508→    const ctx = audio.ctx;
+   509→    if (g === null || ctx === null) return;
+   510→    this.cancelFade();
+   511→    const t = ctx.currentTime;
+   512→    g.gain.cancelScheduledValues(t);
+   513→    g.gain.setValueAtTime(g.gain.value, t);
+   514→    g.gain.linearRampToValueAtTime(v, t + MUSIC_SET_VOLUME_RAMP);
+   515→  }
+   516→
+   517→  /** Ramps 0 -> per-track volume over durationSec (effective: 0 -> musicVolume*master). Resolves when done. */
+   518→  fadeIn(durationSec = 1.3): Promise<void> {
+   519→    return this.fadeTo(this.volume, durationSec, true);
+   520→  }
+   521→
+   522→  /** Ramps current -> 0 over durationSec (does not stop the source; call stop() afterwards like SoundControl does). */
+   523→  fadeOut(durationSec = 1): Promise<void> {
+   524→    return this.fadeTo(0, durationSec, false);
+   525→  }
+   526→
+   527→  private fadeTo(target: number, durationSec: number, fromZero: boolean): Promise<void> {
+   528→    return new Promise<void>(resolve => {
+   529→      const ctx = audio.ctx;
+   530→      const g = this.trackGain;
+   531→      if (ctx === null || g === null) { resolve(); return; } // not started/unlocked: nothing audible
+   532→      this.cancelFade();
+   533→      const dur = Math.max(0.01, durationSec);
+   534→      const t = ctx.currentTime;
+   535→      g.gain.cancelScheduledValues(t);
+   536→      g.gain.setValueAtTime(fromZero ? 0 : g.gain.value, t);
+   537→      g.gain.linearRampToValueAtTime(target, t + dur);
+   538→      this.fadeResolve = resolve;
+   539→      this.fadeTimer = setTimeout(() => {
+   540→        this.fadeTimer = null;
+   541→        this.fadeResolve = null;
+   542→        resolve();
+   543→      }, dur * 1000);
+   544→    });
+   545→  }
+   546→
+   547→  /** Supersede any running fade: clear its timer and resolve its promise immediately. */
+   548→  private cancelFade(): void {
+   549→    if (this.fadeTimer !== null) {
+   550→      clearTimeout(this.fadeTimer);
+   551→      this.fadeTimer = null;
+   552→    }
+   553→    if (this.fadeResolve !== null) {
+   554→      const r = this.fadeResolve;
+   555→      this.fadeResolve = null;
+   556→      r();
+   557→    }
+   558→  }
+   559→
+   560→  private ensureGain(ctx: AudioContext): GainNode {
+   561→    if (this.trackGain === null) {
+   562→      const g = ctx.createGain();
+   563→      g.gain.value = this.volume;
+   564→      if (audio.musicBus !== null) g.connect(audio.musicBus);
+   565→      this.trackGain = g;
+   566→    }
+   567→    return this.trackGain;
+   568→  }
+   569→
+   570→  private startSource(ctx: AudioContext, offset: number): void {
+   571→    if (this.buffer === null) return;
+   572→    const gain = this.ensureGain(ctx);
+   573→    const source = ctx.createBufferSource();
+   574→    source.buffer = this.buffer;
+   575→    source.loop = true; // Mindustry music always loops
+   576→    source.connect(gain);
+   577→    let off = Math.max(0, offset);
+   578→    if (this.buffer.duration > 0) off = off % this.buffer.duration; // wrap looped pause positions
+   579→    source.start(0, off);
+   580→    this.source = source;
+   581→    this.startedAt = ctx.currentTime;
+   582→    this.state = 'playing';
+   583→  }
+   584→
+   585→  private disposeSource(): void {
+   586→    if (this.source === null) return;
+   587→    this.source.onended = null;
+   588→    try { this.source.stop(); } catch { /* not started / already stopped */ }
+   589→    try { this.source.disconnect(); } catch { /* already disconnected */ }
+   590→    this.source = null;
+   591→  }
+   592→}
+   593→
+   594→// ---------------------------------------------------------------- positional helpers (arc Sound.calcPan/calcFalloff, camera passed in by the caller)
+   595→
+   596→/**
+   597→ * Stereo pan for a world x-position relative to the camera (arc Sound.calcPan — pan only
+   598→ * depends on x in arc). @param camWidth camera viewport width in world units.
+   599→ */
+   600→export function calcPan(x: number, camX: number, camWidth: number): number {
+   601→  return Mathf.clamp((x - camX) / (camWidth / 2), -0.9, 0.9);
+   602→}
+   603→
+   604→/** Distance falloff for a world position (arc Sound.calcFalloff; Audio.falloff = 16000 by default). */
+   605→export function calcFalloff(x: number, y: number, camX: number, camY: number, falloff = 16000, falloffOffset = 0): number {
+   606→  const dx = x - camX, dy = y - camY;
+   607→  const dst2 = Math.max(dx * dx + dy * dy - falloffOffset * falloffOffset, 0);
+   608→  return Mathf.clamp(1 / (dst2 / falloff), 0, 1);
+   609→}
+   610→
+   611→// ---------------------------------------------------------------- manifest + Mindustry registry glue
+   612→
+   613→interface SoundManifest {
+   614→  sounds: Record<string, string>;
+   615→  music: Record<string, string>;
+   616→}
+   617→
+   618→let manifest: SoundManifest | null = null;
+   619→let manifestPromise: Promise<SoundManifest> | null = null;
+   620→let loggedManifestFail = false;
+   621→
+   622→/**
+   623→ * Loads /assets/manifest.json once (module-level cache). Safe to call repeatedly.
+   624→ * Boot should await this (or {@link preloadCoreSounds}) before using getSound/getMusic.
+   625→ */
+   626→export function initAudioManifest(): Promise<SoundManifest> {
+   627→  if (manifest !== null) return Promise.resolve(manifest);
+   628→  if (manifestPromise === null) {
+   629→    manifestPromise = fetch('/assets/manifest.json')
+   630→      .then(res => {
+   631→        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+   632→        return res.json() as Promise<unknown>;
+   633→      })
+   634→      .then(data => {
+   635→        if (typeof data !== 'object' || data === null) throw new Error('bad manifest');
+   636→        const m = data as { sounds?: unknown; music?: unknown };
+   637→        if (typeof m.sounds !== 'object' || m.sounds === null || typeof m.music !== 'object' || m.music === null) {
+   638→          throw new Error('bad manifest: missing sounds/music sections');
+   639→        }
+   640→        manifest = { sounds: m.sounds as Record<string, string>, music: m.music as Record<string, string> };
+   641→        return manifest;
+   642→      })
+   643→      .catch(err => {
+   644→        manifestPromise = null; // allow a later retry
+   645→        if (!loggedManifestFail) {
+   646→          loggedManifestFail = true;
+   647→          Log.err('Audio', `Failed to load sound manifest: ${err instanceof Error ? err.message : String(err)}`);
+   648→        }
+   649→        throw err;
+   650→      });
+   651→  }
+   652→  return manifestPromise;
+   653→}
+   654→
+   655→/** Mindustry Sounds registry (name -> Sound), populated lazily by getSound(). */
+   656→export const Sounds: Record<string, Sound> = {};
+   657→/** Mindustry Musics registry (name -> Music), populated lazily by getMusic(). */
+   658→export const Musics: Record<string, Music> = {};
+   659→
+   660→function makeFromManifest(name: string, section: 'sounds' | 'music', registry: Record<string, Sound | Music>, ctor: new (url: string) => Sound | Music): Sound | Music | null {
+   661→  if (manifest === null) return null;
+   662→  const path: string | undefined = manifest[section][name];
+   663→  if (path === undefined) return null;
+   664→  const instance = new ctor(`/assets/${path}`);
+   665→  registry[name] = instance;
+   666→  return instance;
+   667→}
+   668→
+   669→/**
+   670→ * Gets (or lazily creates) a sound by manifest name, e.g. getSound('click').
+   671→ * If the manifest has not been loaded yet, a silent placeholder is returned and the real
+   672→ * sound is created + load()-ed into Sounds[name] as soon as the manifest arrives.
+   673→ */
+   674→export function getSound(name: string): Sound {
+   675→  const cached: Sound | undefined = Sounds[name];
+   676→  if (cached !== undefined) return cached;
+   677→  if (manifest === null) {
+   678→    void initAudioManifest()
+   679→      .then(() => {
+   680→        if (Sounds[name] === undefined) {
+   681→          const real = makeFromManifest(name, 'sounds', Sounds, Sound) as Sound | null;
+   682→          if (real !== null) void real.load();
+   683→        }
+   684→      })
+   685→      .catch(() => { /* already logged */ });
+   686→    return new Sound(''); // silent placeholder for this call
+   687→  }
+   688→  const sound = makeFromManifest(name, 'sounds', Sounds, Sound) as Sound | null;
+   689→  if (sound === null) {
+   690→    Log.warn('Audio', `Unknown sound: ${name}`);
+   691→    const dummy = new Sound('');
+   692→    Sounds[name] = dummy;
+   693→    return dummy;
+   694→  }
+   695→  return sound;
+   696→}
+   697→
+   698→/** Gets (or lazily creates) a music track by manifest name, e.g. getMusic('menu'). Same semantics as getSound. */
+   699→export function getMusic(name: string): Music {
+   700→  const cached: Music | undefined = Musics[name];
+   701→  if (cached !== undefined) return cached;
+   702→  if (manifest === null) {
+   703→    void initAudioManifest()
+   704→      .then(() => {
+   705→        if (Musics[name] === undefined) {
+   706→          const real = makeFromManifest(name, 'music', Musics, Music) as Music | null;
+   707→          if (real !== null) void real.load();
+   708→        }
+   709→      })
+   710→      .catch(() => { /* already logged */ });
+   711→    return new Music(''); // silent placeholder for this call
+   712→  }
+   713→  const music = makeFromManifest(name, 'music', Musics, Music) as Music | null;
+   714→  if (music === null) {
+   715→    Log.warn('Audio', `Unknown music: ${name}`);
+   716→    const dummy = new Music('');
+   717→    Musics[name] = dummy;
+   718→    return dummy;
+   719→  }
+   720→  return music;
+   721→}
+   722→
+   723→/**
+   724→ * Light preload of the core UI sounds used before/during early boot UI.
+   725→ * Manifest names 'tap'/'message' from the original spec don't exist in this manifest;
+   726→ * the actual small UI set is: click, uiButton, uiBack, uiNotify, uiUnlock.
+   727→ */
+   728→const CORE_SOUND_NAMES = ['click', 'uiButton', 'uiBack', 'uiNotify', 'uiUnlock'];
+   729→
+   730→export async function preloadCoreSounds(): Promise<void> {
+   731→  try {
+   732→    await initAudioManifest();
+   733→  } catch {
+   734→    return; // already logged; sounds stay lazy
+   735→  }
+   736→  for (const name of CORE_SOUND_NAMES) {
+   737→    const s = getSound(name);
+   738→    if (s.url !== '') await s.load();
+   739→  }
+   740→}
+   741→

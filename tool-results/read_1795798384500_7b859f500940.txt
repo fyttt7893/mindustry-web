@@ -1,0 +1,680 @@
+     1→package mindustry.entities;
+     2→
+     3→import arc.*;
+     4→import arc.func.*;
+     5→import arc.graphics.*;
+     6→import arc.math.*;
+     7→import arc.math.geom.*;
+     8→import arc.struct.*;
+     9→import arc.util.*;
+    10→import arc.util.pooling.*;
+    11→import mindustry.content.*;
+    12→import mindustry.core.*;
+    13→import mindustry.game.EventType.*;
+    14→import mindustry.game.*;
+    15→import mindustry.gen.*;
+    16→import mindustry.graphics.*;
+    17→import mindustry.type.*;
+    18→import mindustry.world.*;
+    19→import mindustry.world.blocks.*;
+    20→import mindustry.world.meta.*;
+    21→
+    22→import static mindustry.Vars.*;
+    23→
+    24→/** Utility class for damaging in an area. */
+    25→public class Damage{
+    26→    private static final UnitDamageEvent bulletDamageEvent = new UnitDamageEvent();
+    27→    private static final Rect rect = new Rect();
+    28→    private static final Rect hitrect = new Rect();
+    29→    private static final Vec2 vec = new Vec2(), seg1 = new Vec2(), seg2 = new Vec2();
+    30→    private static final IntSet collidedBlocks = new IntSet();
+    31→    private static final IntFloatMap damages = new IntFloatMap();
+    32→    private static final Seq<Collided> collided = new Seq<>();
+    33→    private static final Pool<Collided> collidePool = Pools.get(Collided.class, Collided::new);
+    34→    private static final Seq<Building> builds = new Seq<>();
+    35→    private static final FloatSeq distances = new FloatSeq();
+    36→
+    37→    private static Tile furthest;
+    38→    private static float maxDst = 0f;
+    39→    private static Building tmpBuilding;
+    40→    private static Unit tmpUnit;
+    41→
+    42→    public static void applySuppression(Team team, float x, float y, float range, float reload, float maxDelay, float applyParticleChance, @Nullable Position source){
+    43→        applySuppression(team, x, y, range, reload, maxDelay, applyParticleChance, source, Pal.sapBullet);
+    44→    }
+    45→
+    46→    public static void applySuppression(Team team, float x, float y, float range, float reload, float maxDelay, float applyParticleChance, @Nullable Position source, Color effectColor){
+    47→        builds.clear();
+    48→        indexer.eachBlock(null, x, y, range, build -> build.team != team, build -> {
+    49→            float prev = build.healSuppressionTime;
+    50→            build.applyHealSuppression(reload + 1f, effectColor);
+    51→
+    52→            //TODO maybe should be block field instead of instanceof check
+    53→            if(build.wasRecentlyHealed(60f * 12f) || build.block.suppressable){
+    54→
+    55→                //add prev check so ability spam doesn't lead to particle spam (essentially, recently suppressed blocks don't get new particles)
+    56→                if(!headless && prev - Time.time <= reload/2f){
+    57→                    builds.add(build);
+    58→                }
+    59→            }
+    60→        });
+    61→
+    62→        //to prevent particle spam, the amount of particles is to remain constant (scales with number of buildings)
+    63→        float scaledChance = applyParticleChance / builds.size;
+    64→        for(var build : builds){
+    65→            if(Mathf.chance(scaledChance)){
+    66→                Time.run(Mathf.random(maxDelay), () -> {
+    67→                    Fx.regenSuppressSeek.at(build.x + Mathf.range(build.block.size * tilesize / 2f), build.y + Mathf.range(build.block.size * tilesize / 2f), 0f, effectColor, source);
+    68→                });
+    69→            }
+    70→        }
+    71→    }
+    72→
+    73→    public static void dynamicExplosion(float x, float y, float flammability, float explosiveness, float power, float radius, boolean damage){
+    74→        dynamicExplosion(x, y, flammability, explosiveness, power, radius, damage, true, null, Fx.dynamicExplosion);
+    75→    }
+    76→
+    77→    public static void dynamicExplosion(float x, float y, float flammability, float explosiveness, float power, float radius, boolean damage, Effect explosionFx){
+    78→        dynamicExplosion(x, y, flammability, explosiveness, power, radius, damage, true, null, explosionFx);
+    79→    }
+    80→
+    81→    public static void dynamicExplosion(float x, float y, float flammability, float explosiveness, float power, float radius, boolean damage, Effect explosionFx, float baseShake){
+    82→        dynamicExplosion(x, y, flammability, explosiveness, power, radius, damage, true, null, explosionFx, baseShake);
+    83→    }
+    84→
+    85→    public static void dynamicExplosion(float x, float y, float flammability, float explosiveness, float power, float radius, boolean damage, boolean fire, @Nullable Team ignoreTeam){
+    86→        dynamicExplosion(x, y, flammability, explosiveness, power, radius, damage, fire, ignoreTeam, Fx.dynamicExplosion);
+    87→    }
+    88→
+    89→    public static void dynamicExplosion(float x, float y, float flammability, float explosiveness, float power, float radius, boolean damage, boolean fire, @Nullable Team ignoreTeam, Effect explosionFx){
+    90→        dynamicExplosion(x, y, flammability, explosiveness, power, radius, damage, fire, ignoreTeam, explosionFx, 3f);
+    91→    }
+    92→
+    93→    public static void dynamicExplosion(float x, float y, float flammability, float explosiveness, float power, float radius, boolean damage, boolean fire, @Nullable Team ignoreTeam, Effect explosionFx, float baseShake){
+    94→        if(damage){
+    95→            for(int i = 0; i < Mathf.clamp(power / 700, 0, 8); i++){
+    96→                int length = 5 + Mathf.clamp((int)(Mathf.pow(power, 0.98f) / 500), 1, 18);
+    97→                Time.run(i * 0.8f + Mathf.random(4f), () -> Lightning.create(Team.derelict, Pal.power, 3 + Mathf.pow(power, 0.35f), x, y, Mathf.random(360f), length + Mathf.range(2)));
+    98→            }
+    99→
+   100→            if(fire){
+   101→                for(int i = 0; i < Mathf.clamp(flammability / 4, 0, 30); i++){
+   102→                    Time.run(i / 2f, () -> Call.createBullet(Bullets.fireball, Team.derelict, x, y, Mathf.random(360f), Bullets.fireball.damage, 1, 1));
+   103→                }
+   104→            }
+   105→
+   106→            int waves = explosiveness <= 2 ? 0 : Mathf.clamp((int)(explosiveness / 11), 1, 25);
+   107→            float damagePerWave = explosiveness / 2f;
+   108→
+   109→            for(int i = 0; i < waves; i++){
+   110→                int f = i;
+   111→                Time.run(i * 2f, () -> {
+   112→                    var shields = ignoreTeam == null ? null : indexer.getEnemy(ignoreTeam, BlockFlag.shield);
+   113→                    if(shields == null || shields.isEmpty() || !shields.contains(b -> b instanceof ExplosionShield s && s.absorbExplosion(x, y, damagePerWave))){
+   114→                        damage(ignoreTeam, x, y, Mathf.clamp(radius + explosiveness, 0, 50f) * ((f + 1f) / waves), damagePerWave, false);
+   115→                    }
+   116→
+   117→                    Fx.blockExplosionSmoke.at(x + Mathf.range(radius), y + Mathf.range(radius));
+   118→                });
+   119→            }
+   120→        }
+   121→
+   122→        if(explosiveness > 15f){
+   123→            Fx.shockwave.at(x, y);
+   124→        }
+   125→
+   126→        if(explosiveness > 30f){
+   127→            Fx.bigShockwave.at(x, y);
+   128→        }
+   129→
+   130→        float shake = Math.min(explosiveness / 4f + baseShake, 9f);
+   131→        Effect.shake(shake, shake, x, y);
+   132→        explosionFx.at(x, y, radius / 8f);
+   133→    }
+   134→
+   135→    public static void createIncend(float x, float y, float range, int amount){
+   136→        for(int i = 0; i < amount; i++){
+   137→            float cx = x + Mathf.range(range);
+   138→            float cy = y + Mathf.range(range);
+   139→            Tile tile = world.tileWorld(cx, cy);
+   140→            if(tile != null){
+   141→                Fires.create(tile);
+   142→            }
+   143→        }
+   144→    }
+   145→
+   146→    public static @Nullable Building findAbsorber(Team team, float x1, float y1, float x2, float y2){
+   147→        tmpBuilding = null;
+   148→
+   149→        boolean found = World.raycast(World.toTile(x1), World.toTile(y1), World.toTile(x2), World.toTile(y2),
+   150→        (x, y) -> (tmpBuilding = world.build(x, y)) != null && tmpBuilding.team != team && tmpBuilding.block.absorbLasers);
+   151→
+   152→        return found ? tmpBuilding : null;
+   153→    }
+   154→
+   155→    public static float findLength(Bullet b, float length, boolean laser, int pierceCap){
+   156→        if(pierceCap > 0){
+   157→            length = findPierceLength(b, pierceCap, laser, length);
+   158→        }else if(laser){
+   159→            length = findLaserLength(b, length);
+   160→        }
+   161→
+   162→        return length;
+   163→    }
+   164→
+   165→    public static float findLaserLength(Bullet b, float length){
+   166→        vec.trnsExact(b.rotation(), length);
+   167→
+   168→        furthest = null;
+   169→
+   170→        boolean found = World.raycast(b.tileX(), b.tileY(), World.toTile(b.x + vec.x), World.toTile(b.y + vec.y),
+   171→        (x, y) -> (furthest = world.tile(x, y)) != null && furthest.team() != b.team && (furthest.build != null && furthest.build.absorbLasers()));
+   172→
+   173→        return found && furthest != null ? Math.max(6f, b.dst(furthest.worldx(), furthest.worldy())) : length;
+   174→    }
+   175→
+   176→    public static float findPierceLength(Bullet b, int pierceCap, float length){
+   177→        return findPierceLength(b, pierceCap, b.type.laserAbsorb, length);
+   178→    }
+   179→
+   180→    public static float findPierceLength(Bullet b, int pierceCap, boolean laser, float length){
+   181→        vec.trnsExact(b.rotation(), length);
+   182→        rect.setPosition(b.x, b.y).setSize(vec.x, vec.y).normalize().grow(3f);
+   183→
+   184→        maxDst = Float.POSITIVE_INFINITY;
+   185→
+   186→        distances.clear();
+   187→
+   188→        if(b.type.collidesGround && b.type.collidesTiles){
+   189→            World.raycast(b.tileX(), b.tileY(), World.toTile(b.x + vec.x), World.toTile(b.y + vec.y), (x, y) -> {
+   190→                //add distance to list so it can be processed
+   191→                var build = world.build(x, y);
+   192→
+   193→                if(build != null && build.team != b.team && build.collide(b) && b.checkUnderBuild(build, x * tilesize, y * tilesize)){
+   194→                    distances.add(b.dst(build));
+   195→
+   196→                    if(laser && build.absorbLasers()){
+   197→                        maxDst = Math.min(maxDst, b.dst(build));
+   198→                        return true;
+   199→                    }
+   200→                }
+   201→
+   202→                return false;
+   203→            });
+   204→        }
+   205→
+   206→        Units.nearbyEnemies(b.team, rect, u -> {
+   207→            u.hitbox(hitrect);
+   208→
+   209→            if(u.checkTarget(b.type.collidesAir, b.type.collidesGround) && u.hittable() && Intersector.intersectSegmentRectangle(b.x, b.y, b.x + vec.x, b.y + vec.y, hitrect)){
+   210→                distances.add(u.dst(b));
+   211→            }
+   212→        });
+   213→
+   214→        distances.sort();
+   215→
+   216→        //return either the length when not enough things were pierced,
+   217→        //or the last pierced object if there were enough blockages
+   218→        return Math.min(distances.size < pierceCap || pierceCap <= 0 ? length : Math.max(6f, distances.get(pierceCap - 1)), maxDst);
+   219→    }
+   220→
+   221→    /** Collides a bullet with blocks in a laser, taking into account absorption blocks. Resulting length is stored in the bullet's fdata. */
+   222→    public static float collideLaser(Bullet b, float length, boolean large, boolean laser, int pierceCap){
+   223→        float resultLength = findPierceLength(b, pierceCap, laser, length);
+   224→
+   225→        collideLine(b, b.team, b.x, b.y, b.rotation(), resultLength, large, laser, pierceCap);
+   226→
+   227→        b.fdata = resultLength;
+   228→
+   229→        return resultLength;
+   230→    }
+   231→
+   232→    public static void collideLine(Bullet hitter, Team team, float x, float y, float angle, float length){
+   233→        collideLine(hitter, team, x, y, angle, length, false);
+   234→    }
+   235→
+   236→    /**
+   237→     * Damages entities in a line.
+   238→     * Only enemies of the specified team are damaged.
+   239→     */
+   240→    public static void collideLine(Bullet hitter, Team team, float x, float y, float angle, float length, boolean large){
+   241→        collideLine(hitter, team, x, y, angle, length, large, true);
+   242→    }
+   243→
+   244→    /**
+   245→     * Damages entities in a line.
+   246→     * Only enemies of the specified team are damaged.
+   247→     */
+   248→    public static void collideLine(Bullet hitter, Team team, float x, float y, float angle, float length, boolean large, boolean laser){
+   249→        collideLine(hitter, team, x, y, angle, length, large, laser, -1);
+   250→    }
+   251→
+   252→    /**
+   253→     * Damages entities in a line.
+   254→     * Only enemies of the specified team are damaged.
+   255→     */
+   256→    public static void collideLine(Bullet hitter, Team team, float x, float y, float angle, float length, boolean large, boolean laser, int pierceCap){
+   257→        length = findLength(hitter, length, laser, pierceCap);
+   258→        hitter.fdata = length;
+   259→
+   260→        collidedBlocks.clear();
+   261→        vec.trnsExact(angle, length);
+   262→
+   263→        if(hitter.type.collidesGround && hitter.type.collidesTiles){
+   264→            seg1.set(x, y);
+   265→            seg2.set(seg1).add(vec);
+   266→            World.raycastEachWorld(x, y, seg2.x, seg2.y, (cx, cy) -> {
+   267→                Building tile = world.build(cx, cy);
+   268→                boolean collide = tile != null && tile.collide(hitter) && hitter.checkUnderBuild(tile, cx * tilesize, cy * tilesize)
+   269→                    && ((tile.team != team && tile.collide(hitter)) || hitter.type.testCollision(hitter, tile)) && collidedBlocks.add(tile.pos());
+   270→                if(collide){
+   271→                    collided.add(collidePool.obtain().set(cx * tilesize, cy * tilesize, tile));
+   272→
+   273→                    for(Point2 p : Geometry.d4){
+   274→                        Tile other = world.tile(p.x + cx, p.y + cy);
+   275→                        if(other != null && (large || Intersector.intersectSegmentRectangle(seg1, seg2, other.getBounds(Tmp.r1)))){
+   276→                            Building build = other.build;
+   277→                            if(build != null && hitter.checkUnderBuild(build, cx * tilesize, cy * tilesize) && collidedBlocks.add(build.pos())){
+   278→                                collided.add(collidePool.obtain().set((p.x + cx * tilesize), (p.y + cy) * tilesize, build));
+   279→                            }
+   280→                        }
+   281→                    }
+   282→                }
+   283→                return false;
+   284→            });
+   285→        }
+   286→
+   287→        float expand = 3f;
+   288→
+   289→        rect.setPosition(x, y).setSize(vec.x, vec.y).normalize().grow(expand * 2f);
+   290→        float x2 = vec.x + x, y2 = vec.y + y;
+   291→
+   292→        Units.nearbyEnemies(team, rect, u -> {
+   293→            if(u.checkTarget(hitter.type.collidesAir, hitter.type.collidesGround) && u.hittable()){
+   294→                u.hitbox(hitrect);
+   295→
+   296→                Vec2 vec = Geometry.raycastRect(x, y, x2, y2, hitrect.grow(expand * 2));
+   297→
+   298→                if(vec != null){
+   299→                    collided.add(collidePool.obtain().set(vec.x, vec.y, u));
+   300→                }
+   301→            }
+   302→        });
+   303→
+   304→        int[] collideCount = {0};
+   305→        collided.sort(c -> hitter.dst2(c.x, c.y));
+   306→        collided.each(c -> {
+   307→            if(hitter.damage > 0 && (pierceCap <= 0 || collideCount[0] < pierceCap)){
+   308→                if(c.target instanceof Unit u){
+   309→                    u.collision(hitter, c.x, c.y);
+   310→                    hitter.collision(u, c.x, c.y);
+   311→                    collideCount[0]++;
+   312→                }else if(c.target instanceof Building tile){
+   313→                    float health = tile.health;
+   314→
+   315→                    if(tile.team != team && tile.collide(hitter)){
+   316→                        tile.collision(hitter);
+   317→                        hitter.type.hit(hitter, c.x, c.y);
+   318→                        collideCount[0]++;
+   319→                    }
+   320→
+   321→                    //try to heal the tile
+   322→                    if(hitter.type.testCollision(hitter, tile)){
+   323→                        hitter.type.hitTile(hitter, tile, c.x, c.y, health, false);
+   324→                    }
+   325→                }
+   326→            }
+   327→        });
+   328→
+   329→        collidePool.freeAll(collided);
+   330→        collided.clear();
+   331→    }
+   332→
+   333→    /**
+   334→     * Damages entities on a point.
+   335→     * Only enemies of the specified team are damaged.
+   336→     */
+   337→    public static void collidePoint(Bullet hitter, Team team, Effect effect, float x, float y){
+   338→
+   339→        if(hitter.type.collidesGround){
+   340→            Building build = world.build(World.toTile(x), World.toTile(y));
+   341→
+   342→            if(build != null && hitter.damage > 0){
+   343→                float health = build.health;
+   344→
+   345→                if(build.team != team && build.collide(hitter)){
+   346→                    build.collision(hitter);
+   347→                    hitter.type.hit(hitter, x, y);
+   348→                }
+   349→
+   350→                //try to heal the tile
+   351→                if(hitter.type.testCollision(hitter, build)){
+   352→                    hitter.type.hitTile(hitter, build, x, y, health, false);
+   353→                }
+   354→            }
+   355→        }
+   356→
+   357→        Units.nearbyEnemies(team, rect.setCentered(x, y, 1f), u -> {
+   358→            if(u.checkTarget(hitter.type.collidesAir, hitter.type.collidesGround) && u.hittable()){
+   359→                u.collision(hitter, x, y);
+   360→                hitter.collision(u, x, y);
+   361→            }
+   362→        });
+   363→    }
+   364→
+   365→    /**
+   366→     * Casts forward in a line.
+   367→     * @return the first encountered object.
+   368→     */
+   369→    public static Healthc linecast(Bullet hitter, float x, float y, float angle, float length){
+   370→        vec.trns(angle, length);
+   371→
+   372→        tmpBuilding = null;
+   373→
+   374→        if(hitter.type.collidesGround){
+   375→            World.raycastEachWorld(x, y, x + vec.x, y + vec.y, (cx, cy) -> {
+   376→                Building tile = world.build(cx, cy);
+   377→                if(tile != null && tile.team != hitter.team){
+   378→                    tmpBuilding = tile;
+   379→                    return true;
+   380→                }
+   381→                return false;
+   382→            });
+   383→        }
+   384→
+   385→        rect.setPosition(x, y).setSize(vec.x, vec.y);
+   386→        float x2 = vec.x + x, y2 = vec.y + y;
+   387→
+   388→        if(rect.width < 0){
+   389→            rect.x += rect.width;
+   390→            rect.width *= -1;
+   391→        }
+   392→
+   393→        if(rect.height < 0){
+   394→            rect.y += rect.height;
+   395→            rect.height *= -1;
+   396→        }
+   397→
+   398→        float expand = 3f;
+   399→
+   400→        rect.y -= expand;
+   401→        rect.x -= expand;
+   402→        rect.width += expand * 2;
+   403→        rect.height += expand * 2;
+   404→
+   405→        tmpUnit = null;
+   406→
+   407→        Units.nearbyEnemies(hitter.team, rect, e -> {
+   408→            if((tmpUnit != null && e.dst2(x, y) > tmpUnit.dst2(x, y)) || !e.checkTarget(hitter.type.collidesAir, hitter.type.collidesGround) || !e.targetable(hitter.team)) return;
+   409→
+   410→            e.hitbox(hitrect);
+   411→            Rect other = hitrect;
+   412→            other.y -= expand;
+   413→            other.x -= expand;
+   414→            other.width += expand * 2;
+   415→            other.height += expand * 2;
+   416→
+   417→            Vec2 vec = Geometry.raycastRect(x, y, x2, y2, other);
+   418→
+   419→            if(vec != null){
+   420→                tmpUnit = e;
+   421→            }
+   422→        });
+   423→
+   424→        if(tmpBuilding != null && tmpUnit != null){
+   425→            if(Mathf.dst2(x, y, tmpBuilding.getX(), tmpBuilding.getY()) <= Mathf.dst2(x, y, tmpUnit.getX(), tmpUnit.getY())){
+   426→                return tmpBuilding;
+   427→            }
+   428→        }else if(tmpBuilding != null){
+   429→            return tmpBuilding;
+   430→        }
+   431→
+   432→        return tmpUnit;
+   433→    }
+   434→
+   435→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   436→    public static void damageUnits(Team team, float x, float y, float size, float damage, Boolf<Unit> predicate, Cons<Unit> acceptor){
+   437→        Cons<Unit> cons = entity -> {
+   438→            if(!predicate.get(entity) || !entity.hittable()) return;
+   439→
+   440→            entity.hitbox(hitrect);
+   441→            if(!hitrect.overlaps(rect)){
+   442→                return;
+   443→            }
+   444→            entity.damage(damage);
+   445→            acceptor.get(entity);
+   446→        };
+   447→
+   448→        rect.setSize(size * 2).setCenter(x, y);
+   449→        if(team != null){
+   450→            Units.nearbyEnemies(team, rect, cons);
+   451→        }else{
+   452→            Units.nearby(rect, cons);
+   453→        }
+   454→    }
+   455→
+   456→    /** Damages everything in a radius. */
+   457→    public static void damage(float x, float y, float radius, float damage){
+   458→        damage(null, x, y, radius, damage, false);
+   459→    }
+   460→
+   461→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   462→    public static void damage(Team team, float x, float y, float radius, float damage){
+   463→        damage(team, x, y, radius, damage, false);
+   464→    }
+   465→
+   466→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   467→    public static void damage(Team team, float x, float y, float radius, float damage, boolean air, boolean ground){
+   468→        damage(team, x, y, radius, damage, false, air, ground);
+   469→    }
+   470→
+   471→    /** Applies a status effect to all enemy units in a range. */
+   472→    public static void status(Team team, float x, float y, float radius, StatusEffect effect, float duration, boolean air, boolean ground){
+   473→        Cons<Unit> cons = entity -> {
+   474→            if(entity.team == team || !entity.checkTarget(air, ground) || !entity.hittable() || !entity.within(x, y, radius)){
+   475→                return;
+   476→            }
+   477→
+   478→            entity.apply(effect, duration);
+   479→        };
+   480→
+   481→        rect.setSize(radius * 2).setCenter(x, y);
+   482→        if(team != null){
+   483→            Units.nearbyEnemies(team, rect, cons);
+   484→        }else{
+   485→            Units.nearby(rect, cons);
+   486→        }
+   487→    }
+   488→
+   489→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   490→    public static void damage(Team team, float x, float y, float radius, float damage, boolean complete){
+   491→        damage(team, x, y, radius, damage, complete, true, true);
+   492→    }
+   493→
+   494→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   495→    public static void damage(Team team, float x, float y, float radius, float damage, boolean complete, boolean air, boolean ground){
+   496→        damage(team, x, y, radius, damage, complete, air, ground, false, null);
+   497→    }
+   498→
+   499→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   500→    public static void damage(Team team, float x, float y, float radius, float damage, boolean complete, boolean air, boolean ground, boolean scaled, @Nullable Bullet source){
+   501→        damage(team, x, y, radius, damage, complete, air, ground, scaled, source, 1);
+   502→    }
+   503→
+   504→    /** Damages all entities and blocks in a radius that are enemies of the team. */
+   505→    public static void damage(Team team, float x, float y, float radius, float damage, boolean complete, boolean air, boolean ground, boolean scaled, @Nullable Bullet source, float armorMult){
+   506→        Cons<Unit> cons = unit -> {
+   507→            if(unit.team == team  || !unit.checkTarget(air, ground) || !unit.hittable() || !unit.within(x, y, radius + (scaled ? unit.hitSize / 2f : 0f))){
+   508→                return;
+   509→            }
+   510→
+   511→            boolean dead = unit.dead;
+   512→
+   513→            float amount = calculateDamage(scaled ? Math.max(0, unit.dst(x, y) - unit.type.hitSize/2) : unit.dst(x, y), radius, damage);
+   514→            if(armorMult != 1){
+   515→                unit.damageArmorMult(amount, armorMult);
+   516→            }else{
+   517→                unit.damage(amount);
+   518→            }
+   519→
+   520→            if(source != null){
+   521→                Events.fire(bulletDamageEvent.set(unit, source));
+   522→                unit.controller().hit(source);
+   523→
+   524→                if(!dead && unit.dead){
+   525→                    Events.fire(new UnitBulletDestroyEvent(unit, source));
+   526→                }
+   527→            }
+   528→            //TODO better velocity displacement
+   529→            float dst = vec.set(unit.x - x, unit.y - y).len();
+   530→            unit.vel.add(vec.setLength((radius > 0f ? 1f - dst / radius : 1f) * 2f / unit.mass()));
+   531→
+   532→            if(complete && damage >= 9999999f && unit.isPlayer()){
+   533→                Events.fire(Trigger.exclusionDeath);
+   534→            }
+   535→        };
+   536→
+   537→        rect.setSize(radius * 2).setCenter(x, y);
+   538→        if(team != null){
+   539→            Units.nearbyEnemies(team, rect, cons);
+   540→        }else{
+   541→            Units.nearby(rect, cons);
+   542→        }
+   543→
+   544→        if(ground){
+   545→            if(!complete){
+   546→                tileDamage(team, World.toTile(x), World.toTile(y), radius / tilesize, damage * (source == null ? 1f : source.type.buildingDamageMultiplier), source);
+   547→            }else{
+   548→                completeDamage(team, x, y, radius, damage * (source == null ? 1f : source.type.buildingDamageMultiplier));
+   549→            }
+   550→        }
+   551→    }
+   552→
+   553→    public static void tileDamage(Team team, int x, int y, float baseRadius, float damage){
+   554→        tileDamage(team, x, y, baseRadius, damage, null);
+   555→    }
+   556→
+   557→    public static void tileDamage(Team team, int tx, int ty, float baseRadius, float damage, @Nullable Bullet source){
+   558→        Time.run(0f, () -> {
+   559→            int x = Mathf.clamp(tx, -100, world.width() + 100), y = Mathf.clamp(ty, -100, world.height() + 100);
+   560→
+   561→            var in = world.build(x, y);
+   562→            //spawned inside a multiblock. this means that damage needs to be dealt directly.
+   563→            //why? because otherwise the building would absorb everything in one cell, which means much less damage than a nearby explosion.
+   564→            //this needs to be compensated
+   565→            if(in != null && in.team != team && in.block.size > 1 && in.health > damage){
+   566→                //deal the damage of an entire side, to be equivalent with maximum 'standard' damage
+   567→                float d = damage * Math.min((in.block.size), baseRadius * 0.4f);
+   568→                if(source != null){
+   569→                    in.damage(source, team, d);
+   570→                }else{
+   571→                    in.damage(team, d);
+   572→                }
+   573→                //no need to continue with the explosion
+   574→                return;
+   575→            }
+   576→
+   577→            //cap radius to prevent lag
+   578→            float radius = Math.min(baseRadius, 100), rad2 = radius * radius;
+   579→            int rays = Mathf.ceil(radius * 2 * Mathf.pi);
+   580→            double spacing = Math.PI * 2.0 / rays;
+   581→            damages.clear();
+   582→
+   583→            //raycast from each angle
+   584→            for(int i = 0; i <= rays; i++){
+   585→                float dealt = 0f;
+   586→                int startX = x;
+   587→                int startY = y;
+   588→                int endX = x + (int)(Math.cos(spacing * i) * radius), endY = y + (int)(Math.sin(spacing * i) * radius);
+   589→
+   590→                int xDist = Math.abs(endX - startX);
+   591→                int yDist = -Math.abs(endY - startY);
+   592→                int xStep = (startX < endX ? +1 : -1);
+   593→                int yStep = (startY < endY ? +1 : -1);
+   594→                int error = xDist + yDist;
+   595→
+   596→                while(startX != endX || startY != endY){
+   597→                    var build = world.build(startX, startY);
+   598→                    if(build != null && build.team != team){
+   599→                        //damage dealt at circle edge
+   600→                        float edgeScale = 0.6f;
+   601→                        float mult = (1f-(Mathf.dst2(startX, startY, x, y) / rad2) + edgeScale) / (1f + edgeScale);
+   602→                        float next = damage * mult - dealt;
+   603→                        //register damage dealt
+   604→                        int p = Point2.pack(startX, startY);
+   605→                        damages.put(p, Math.max(damages.get(p), next));
+   606→                        //register as hit
+   607→                        dealt += build.health;
+   608→
+   609→                        if(next - dealt <= 0){
+   610→                            break;
+   611→                        }
+   612→                    }
+   613→
+   614→                    if(2 * error - yDist > xDist - 2 * error){
+   615→                        error += yDist;
+   616→                        startX += xStep;
+   617→                    }else{
+   618→                        error += xDist;
+   619→                        startY += yStep;
+   620→                    }
+   621→                }
+   622→            }
+   623→
+   624→            //apply damage
+   625→            for(var e : damages){
+   626→                int cx = Point2.x(e.key), cy = Point2.y(e.key);
+   627→                var build = world.build(cx, cy);
+   628→                if(build != null){
+   629→                    if(source != null){
+   630→                        build.damage(source, team, e.value);
+   631→                    }else{
+   632→                        build.damage(team, e.value);
+   633→                    }
+   634→                }
+   635→            }
+   636→        });
+   637→    }
+   638→
+   639→    private static void completeDamage(Team team, float x, float y, float radius, float damage){
+   640→
+   641→        int trad = (int)(radius / tilesize);
+   642→        for(int dx = -trad; dx <= trad; dx++){
+   643→            for(int dy = -trad; dy <= trad; dy++){
+   644→                Tile tile = world.tile(Math.round(x / tilesize) + dx, Math.round(y / tilesize) + dy);
+   645→                if(tile != null && tile.build != null && (team == null || team != tile.team()) && dx*dx + dy*dy <= trad*trad){
+   646→                    tile.build.damage(team, damage);
+   647→                }
+   648→            }
+   649→        }
+   650→    }
+   651→
+   652→    private static float calculateDamage(float dist, float radius, float damage){
+   653→        float falloff = 0.4f;
+   654→        float scaled = radius <= 0.00001f ? 1f : Mathf.lerp(1f - dist / radius, 1f, falloff);
+   655→        return damage * scaled;
+   656→    }
+   657→
+   658→    /** @return resulting armor calculated based off of damage */
+   659→    public static float applyArmor(float damage, float armor){
+   660→        return Math.max(damage - armor, minArmorDamage * damage);
+   661→    }
+   662→
+   663→    public static class Collided implements Pool.Poolable{
+   664→        public float x, y;
+   665→        public Teamc target;
+   666→
+   667→        public Collided set(float x, float y, Teamc target){
+   668→            this.x = x;
+   669→            this.y = y;
+   670→            this.target = target;
+   671→            return this;
+   672→        }
+   673→
+   674→        @Override
+   675→        public void reset(){
+   676→            target = null;
+   677→        }
+   678→    }
+   679→}
+   680→

@@ -1,0 +1,1311 @@
+     1→/**
+     2→ * distribution.ts — behavior classes for item/liquid transport blocks
+     3→ * (W3-N). Java sources:
+     4→ *   world/blocks/distribution/{Conveyor,Router,Junction,Sorter,OverflowGate,
+     5→ *   ItemBridge,Duct,DuctRouter,OverflowDuct}.java
+     6→ *   world/blocks/liquid/{LiquidBlock,Conduit,LiquidRouter,LiquidJunction}.java
+     7→ *   world/DirectionalItemBuffer.java
+     8→ *
+     9→ * The update/accept/handle logic is ported 1:1; draw() methods issue
+    10→ * Draw/Fill/Lines calls guarded by the behavior-bridge (no-op headless, real
+    11→ * atlas regions once the renderer wave registers the region provider).
+    12→ *
+    13→ * Stats are read through the structural `*Stats` interfaces — the content
+    14→ * wave (blocks-def.ts) populates these fields with the original values.
+    15→ */
+    16→import { Mathf } from '@/game/arc/util/math';
+    17→import { Time } from '@/game/arc/util/time';
+    18→import { Reads, Writes } from '@/game/arc/util/io';
+    19→import { content, ContentType } from '@/game/mindustry/core/content';
+    20→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    21→import { Vars } from '@/game/mindustry/core/vars';
+    22→import { Building } from '../building';
+    23→import type { Block } from '../block';
+    24→import { Edges, Point2, Tile } from '../tile';
+    25→import { world } from '../world';
+    26→import type { Item, Liquid } from '../../type/types';
+    27→import {
+    28→  Timers,
+    29→  canDraw,
+    30→  ensureTimers,
+    31→  findRegion,
+    32→  playSound,
+    33→  runEffect,
+    34→  st,
+    35→} from './behavior-bridge';
+    36→
+    37→const tilesize = Vars.tilesize;
+    38→
+    39→// ===========================================================================
+    40→// stat interfaces (populated by content/blocks-def.ts)
+    41→// ===========================================================================
+    42→
+    43→/** Conveyor.java fields. */
+    44→export interface ConveyorStats {
+    45→  /** items per tick * 8 world units — Conveyor.speed (0.025 for base conveyor). */
+    46→  speed?: number;
+    47→  displayedSpeed?: number;
+    48→}
+    49→
+    50→/** Router.java / Junction.java / Duct.java fields. */
+    51→export interface RouterStats {
+    52→  /** Router.speed — item launch time divisor (1 for base router). */
+    53→  speed?: number;
+    54→}
+    55→
+    56→export interface JunctionStats {
+    57→  /** Junction.speed — seconds for an item to pass through. */
+    58→  speed?: number;
+    59→  /** Junction.capacity — items buffered per direction. */
+    60→  capacity?: number;
+    61→}
+    62→
+    63→export interface DuctStats {
+    64→  /** Duct.speed — ticks for an item to cross (2 for base duct). */
+    65→  speed?: number;
+    66→}
+    67→
+    68→/** ItemBridge.java fields. */
+    69→export interface ItemBridgeStats {
+    70→  range?: number;
+    71→  transportTime?: number;
+    72→  arrowOffset?: number;
+    73→  fadeIn?: boolean;
+    74→}
+    75→
+    76→/** LiquidBlock/Conduit/LiquidRouter fields. */
+    77→export interface LiquidConduitStats {
+    78→  /** whether conduit leaks onto non-liquid blocks */
+    79→  leaks?: boolean;
+    80→  /** Conduit rotate -> forward flow; router dumps all directions */
+    81→  isRouter?: boolean;
+    82→}
+    83→
+    84→// ===========================================================================
+    85→// shared helpers
+    86→// ===========================================================================
+    87→
+    88→/** Item tile size in world units (Mindustry Build.itemSize = 0.5 * tilesize). */
+    89→const itemSize = tilesize / 2;
+    90→
+    91→// ===========================================================================
+    92→// Conveyor
+    93→// ===========================================================================
+    94→
+    95→const itemSpace = 0.4;
+    96→const conveyorCapacity = 3;
+    97→
+    98→export class ConveyorBuild extends Building {
+    99→  // parallel array data
+   100→  ids: (Item | null)[] = new Array(conveyorCapacity).fill(null);
+   101→  xs: number[] = new Array(conveyorCapacity).fill(0);
+   102→  ys: number[] = new Array(conveyorCapacity).fill(0);
+   103→  /** amount of items, always < capacity */
+   104→  len = 0;
+   105→  /** next entity */
+   106→  next: Building | null = null;
+   107→  nextc: ConveyorBuild | null = null;
+   108→  /** whether the next conveyor's rotation == tile rotation */
+   109→  aligned = false;
+   110→
+   111→  lastInserted = 0;
+   112→  mid = 0;
+   113→  minitem = 1;
+   114→
+   115→  blendbits = 0;
+   116→  blending = 0;
+   117→  blendsclx = 1;
+   118→  blendscly = 1;
+   119→
+   120→  clogHeat = 0;
+   121→
+   122→  get speed(): number {
+   123→    return st<ConveyorStats>(this.block).speed ?? 0.025;
+   124→  }
+   125→
+   126→  updateTile(): void {
+   127→    this.minitem = 1;
+   128→    this.mid = 0;
+   129→
+   130→    // skip updates if possible
+   131→    if (this.len === 0 && Mathf.equal(this.timeScaleValue(), 1)) {
+   132→      this.clogHeat = 0;
+   133→      this.sleep();
+   134→      return;
+   135→    }
+   136→
+   137→    const nextMax = this.aligned ? 1 - Math.max(itemSpace - this.nextc!.minitem, 0) : 1;
+   138→    const moved = this.speed * this.edelta();
+   139→
+   140→    for (let i = this.len - 1; i >= 0; i--) {
+   141→      const nextpos = (i === this.len - 1 ? 100 : this.ys[i + 1]) - itemSpace;
+   142→      const maxmove = Mathf.clamp(nextpos - this.ys[i], 0, moved);
+   143→
+   144→      this.ys[i] += maxmove;
+   145→
+   146→      if (this.ys[i] > nextMax) this.ys[i] = nextMax;
+   147→      if (this.ys[i] > 0.5 && i > 0) this.mid = i - 1;
+   148→      this.xs[i] = Mathf.approach(this.xs[i], 0, moved * 2);
+   149→
+   150→      if (this.ys[i] >= 1 && this.pass(this.ids[i])) {
+   151→        // align X position if passing forwards
+   152→        if (this.aligned && this.nextc !== null) {
+   153→          this.nextc.xs[this.nextc.lastInserted] = this.xs[i];
+   154→        }
+   155→        // remove last item
+   156→        this.items!.remove(this.ids[i]!, this.len - i);
+   157→        this.len = Math.min(i, this.len);
+   158→      } else if (this.ys[i] < this.minitem) {
+   159→        this.minitem = this.ys[i];
+   160→      }
+   161→    }
+   162→
+   163→    if (this.minitem < itemSpace + (this.blendbits === 1 ? 0.3 : 0)) {
+   164→      this.clogHeat = Mathf.approachDelta(this.clogHeat, 1, 1 / 60);
+   165→    } else {
+   166→      this.clogHeat = 0;
+   167→    }
+   168→
+   169→    this.noSleep();
+   170→  }
+   171→
+   172→  pass(item: Item | null): boolean {
+   173→    if (item === null || this.next === null) return false;
+   174→    if (this.next.team === this.team && this.next.acceptItem(this, item)) {
+   175→      this.next.handleItem(this, item);
+   176→      return true;
+   177→    }
+   178→    return false;
+   179→  }
+   180→
+   181→  removeStack(item: Item, amount: number): number {
+   182→    this.noSleep();
+   183→    let removed = 0;
+   184→
+   185→    for (let j = 0; j < amount; j++) {
+   186→      for (let i = 0; i < this.len; i++) {
+   187→        if (this.ids[i] === item) {
+   188→          this.remove(i);
+   189→          removed++;
+   190→          break;
+   191→        }
+   192→      }
+   193→    }
+   194→
+   195→    this.items!.remove(item, removed);
+   196→    return removed;
+   197→  }
+   198→
+   199→  acceptStack(item: Item, _amount: number, _source: unknown): number {
+   200→    void item;
+   201→    return Math.min(Math.trunc(this.minitem / itemSpace), this.block.itemCapacity - this.len);
+   202→  }
+   203→
+   204→  handleStack(item: Item, amount: number, _source: unknown): void {
+   205→    amount = Math.min(amount, conveyorCapacity - this.len);
+   206→
+   207→    for (let i = amount - 1; i >= 0; i--) {
+   208→      this.add(0);
+   209→      this.xs[0] = 0;
+   210→      this.ys[0] = i * itemSpace;
+   211→      this.ids[0] = item;
+   212→      this.items!.add(item, 1);
+   213→    }
+   214→
+   215→    this.noSleep();
+   216→  }
+   217→
+   218→  /** relative direction of point (fx,fy) to this conveyor's tile (Java Tile.relativeTo coords). */
+   219→  protected facingRel(fx: number, fy: number): number {
+   220→    return Tile.relativeToCoords(fx, fy, this.tile!.x, this.tile!.y);
+   221→  }
+   222→
+   223→  acceptItem(source: Building, item: Item): boolean {
+   224→    void item;
+   225→    if (this.len >= conveyorCapacity) return false;
+   226→    const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
+   227→    const direction = Math.abs(this.facingRel(facing.x, facing.y) - this.rotation);
+   228→    return (
+   229→      ((direction === 0 && this.minitem >= itemSpace) || (direction % 2 === 1 && this.minitem > 0.7)) &&
+   230→      !(source.block.rotate && this.next === source)
+   231→    );
+   232→  }
+   233→
+   234→  handleItem(source: Building, item: Item): void {
+   235→    if (this.len >= conveyorCapacity) return;
+   236→
+   237→    const r = this.rotation;
+   238→    const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
+   239→    const rel = this.facingRel(facing.x, facing.y);
+   240→    const ang = rel - r;
+   241→    const x = ang === -1 || ang === 3 ? 1 : ang === 1 || ang === -3 ? -1 : 0;
+   242→
+   243→    this.noSleep();
+   244→    this.items!.add(item, 1);
+   245→
+   246→    if (Math.abs(rel - r) === 0) {
+   247→      // idx = 0
+   248→      this.add(0);
+   249→      this.xs[0] = x;
+   250→      this.ys[0] = 0;
+   251→      this.ids[0] = item;
+   252→    } else {
+   253→      // idx = mid
+   254→      this.add(this.mid);
+   255→      this.xs[this.mid] = x;
+   256→      this.ys[this.mid] = 0.5;
+   257→      this.ids[this.mid] = item;
+   258→    }
+   259→  }
+   260→
+   261→  /** insert an item at index, shifting the rest back. */
+   262→  protected add(index: number): void {
+   263→    if (this.len >= conveyorCapacity) return;
+   264→    for (let i = this.len - 1; i >= index; i--) {
+   265→      this.ids[i + 1] = this.ids[i];
+   266→      this.xs[i + 1] = this.xs[i];
+   267→      this.ys[i + 1] = this.ys[i];
+   268→    }
+   269→    this.len++;
+   270→    this.lastInserted = index;
+   271→  }
+   272→
+   273→  /** remove an item at index. */
+   274→  protected remove(index: number): void {
+   275→    for (let i = index; i < this.len - 1; i++) {
+   276→      this.ids[i] = this.ids[i + 1];
+   277→      this.xs[i] = this.xs[i + 1];
+   278→      this.ys[i] = this.ys[i + 1];
+   279→    }
+   280→    this.len--;
+   281→  }
+   282→
+   283→  onProximityUpdate(): void {
+   284→    super.onProximityUpdate();
+   285→
+   286→    const bits = this.buildBlending(this.rotation);
+   287→    this.blendbits = bits[0];
+   288→    this.blendsclx = bits[1];
+   289→    this.blendscly = bits[2];
+   290→    this.blending = bits[3];
+   291→
+   292→    this.next = this.front();
+   293→    this.nextc = this.next instanceof ConveyorBuild && this.next.team === this.team ? this.next : null;
+   294→    this.aligned = this.nextc !== null && this.rotation === this.next.rotation;
+   295→  }
+   296→
+   297→  /**
+   298→   * Autotiler-ish blend calc (simplified buildBlending): 0 = straight, 1 = corner,
+   299→   * 2/3 = sides used only for scale. Renderer wave refines with true autotiling.
+   300→   */
+   301→  protected buildBlending(rotation: number): number[] {
+   302→    let blendbits = 0;
+   303→    const blending = 0;
+   304→    let sclx = 1;
+   305→    let scly = 1;
+   306→
+   307→    const facing = (rot: number): Building | null => this.nearbyRot(rot);
+   308→    const front = facing(rotation);
+   309→    const back = facing(rotation + 2);
+   310→
+   311→    const outputs = (b: Building | null): boolean => b !== null && b.block.outputsItems();
+   312→    const looks = (b: Building | null): boolean => b !== null && b.block.hasItems && (b.block.rotate ? b.relativeTo(this) === ((rotation + 2) % 4) : true);
+   313→
+   314→    if (outputs(front) || (looks(front) && front !== null && this.relativeTo(front) === ((rotation + 2) % 4))) {
+   315→      // forward is connected: straight
+   316→      blendbits = 0;
+   317→    }
+   318→    if (back !== null && this.relativeTo(back) === rotation && (outputs(back) || back.block.hasItems)) {
+   319→      blendbits = blendbits === 0 ? 1 : 2; // corner or cross
+   320→    }
+   321→    // side input makes it a side-blend (scale flip)
+   322→    const left = facing(rotation + 1);
+   323→    const right = facing(rotation + 3);
+   324→    const side = (b: Building | null, dir: number): boolean => b !== null && (outputs(b) || b.block.hasItems) && this.relativeTo(b) === dir;
+   325→    if (side(left, rotation + 1) || side(right, rotation + 3)) {
+   326→      if (blendbits === 0) {
+   327→        blendbits = 3;
+   328→        sclx = -1;
+   329→      }
+   330→    }
+   331→    return [blendbits, sclx, scly, blending];
+   332→  }
+   333→
+   334→  draw(): void {
+   335→    if (!canDraw()) return;
+   336→    const frame = this.enabled && this.clogHeat <= 0.5 ? Math.trunc(((Time.time * this.speed * 8 * this.timeScaleValue() * this.efficiency) % 4 + 4) % 4) : 0;
+   337→
+   338→    const region = findRegion(`${this.block.name}-${this.blendbits}-${frame}`);
+   339→    if (region !== null) {
+   340→      Draw.rect(region, this.x, this.y, tilesize * this.blendsclx, tilesize * this.blendscly, this.rotation * 90);
+   341→    }
+   342→
+   343→    // draw the items on top
+   344→    for (let i = 0; i < this.len; i++) {
+   345→      const item = this.ids[i];
+   346→      if (item === null) continue;
+   347→      const v1x = trnsX(this.rotation * 90, tilesize);
+   348→      const v1y = trnsY(this.rotation * 90, tilesize);
+   349→      const v2x = trnsX(this.rotation * 90, -tilesize / 2) + trnsY(this.rotation * 90, this.xs[i] * (tilesize / 2));
+   350→      const v2y = trnsY(this.rotation * 90, -tilesize / 2) - trnsX(this.rotation * 90, this.xs[i] * (tilesize / 2));
+   351→      const ix = this.x + v1x * this.ys[i] + v2x;
+   352→      const iy = this.y + v1y * this.ys[i] + v2y;
+   353→      const itemRegion = findRegion(item.name);
+   354→      if (itemRegion !== null) Draw.rect(itemRegion, ix, iy, itemSize, itemSize);
+   355→    }
+   356→  }
+   357→
+   358→  shouldAmbientSound(): boolean {
+   359→    return this.clogHeat <= 0.5;
+   360→  }
+   361→
+   362→  version(): number {
+   363→    return 1;
+   364→  }
+   365→
+   366→  write(write: Writes): void {
+   367→    write.i(this.len);
+   368→
+   369→    for (let i = 0; i < this.len; i++) {
+   370→      const id = this.ids[i];
+   371→      write.s(id !== null ? id.id : -1);
+   372→      write.b(Math.trunc(this.xs[i] * 127) & 0xff);
+   373→      write.b((Math.trunc(this.ys[i] * 255) - 128) & 0xff);
+   374→    }
+   375→  }
+   376→
+   377→  read(read: Reads, revision: number): void {
+   378→    const amount = read.i();
+   379→    this.len = Math.min(amount, conveyorCapacity);
+   380→
+   381→    for (let i = 0; i < amount; i++) {
+   382→      let id: number;
+   383→      let x: number;
+   384→      let y: number;
+   385→
+   386→      if (revision === 0) {
+   387→        const val = read.i();
+   388→        const sb = (v: number): number => (v > 127 ? v - 256 : v); // signed byte
+   389→        id = (val >> 24) & 0xff;
+   390→        x = sb((val >> 16) & 0xff) / 127;
+   391→        y = (sb((val >> 8) & 0xff) + 128) / 255;
+   392→      } else {
+   393→        // our Reads.b() is unsigned; Java reads signed bytes.
+   394→        const sb = (v: number): number => (v > 127 ? v - 256 : v);
+   395→        id = read.s();
+   396→        x = sb(read.b()) / 127;
+   397→        y = (sb(read.b()) + 128) / 255;
+   398→      }
+   399→
+   400→      if (i < this.len) {
+   401→        this.ids[i] = content.get<Item>(ContentType.item, id) ?? null;
+   402→        this.xs[i] = x;
+   403→        this.ys[i] = y;
+   404→      }
+   405→    }
+   406→
+   407→    // rebuild module totals from positions
+   408→    if (this.items !== null) {
+   409→      this.items.clear();
+   410→      for (let i = 0; i < this.len; i++) {
+   411→        if (this.ids[i] !== null) this.items.add(this.ids[i]!, 1);
+   412→      }
+   413→    }
+   414→  }
+   415→}
+   416→
+   417→/** small local rotation-vector helpers (avoid importing full Angles here) */
+   418→function trnsX(angle: number, len: number): number {
+   419→  return Math.cos((angle * Math.PI) / 180) * len;
+   420→}
+   421→function trnsY(angle: number, len: number): number {
+   422→  return Math.sin((angle * Math.PI) / 180) * len;
+   423→}
+   424→
+   425→// ===========================================================================
+   426→// Router (also distributor + duct-router basic behavior)
+   427→// ===========================================================================
+   428→
+   429→export class RouterBuild extends Building {
+   430→  lastItem: Item | null = null;
+   431→  lastInput: Tile | null = null;
+   432→  time = 0;
+   433→
+   434→  get speed(): number {
+   435→    return st<RouterStats>(this.block).speed ?? 1;
+   436→  }
+   437→
+   438→  updateTile(): void {
+   439→    if (this.lastItem === null && this.items!.any()) {
+   440→      this.lastItem = this.items!.first();
+   441→    }
+   442→
+   443→    if (this.lastItem !== null) {
+   444→      this.time += (1 / this.speed) * this.delta();
+   445→      const target = this.getTileTarget(this.lastItem, this.lastInput, false);
+   446→
+   447→      if (target !== null && (this.time >= 1 || !(target.block.name.includes('router')))) {
+   448→        this.getTileTarget(this.lastItem, this.lastInput, true);
+   449→        target.handleItem(this, this.lastItem);
+   450→        this.items!.remove(this.lastItem, 1);
+   451→        this.lastItem = null;
+   452→      }
+   453→    }
+   454→  }
+   455→
+   456→  acceptStack(_item: Item, _amount: number, _source: unknown): number {
+   457→    return 0;
+   458→  }
+   459→
+   460→  acceptItem(source: Building, _item: Item): boolean {
+   461→    void _item;
+   462→    return this.team === source.team && this.lastItem === null && this.items!.total === 0;
+   463→  }
+   464→
+   465→  handleItem(source: Building, item: Item): void {
+   466→    this.items!.add(item, 1);
+   467→    this.lastItem = item;
+   468→    this.time = 0;
+   469→    this.lastInput = source.tile;
+   470→    this.noSleep();
+   471→  }
+   472→
+   473→  removeStack(item: Item, amount: number): number {
+   474→    const result = super.removeStack(item, amount);
+   475→    if (result !== 0 && item === this.lastItem) {
+   476→      this.lastItem = null;
+   477→    }
+   478→    return result;
+   479→  }
+   480→
+   481→  getTileTarget(item: Item, from: Tile | null, set: boolean): Building | null {
+   482→    const counter = this.rotation;
+   483→    for (let i = 0; i < this.proximity.length; i++) {
+   484→      const other = this.proximity[(i + counter) % this.proximity.length];
+   485→      if (set) this.rotation = (this.rotation + 1) % this.proximity.length;
+   486→      if (from !== null && other.tile === from && from.block.name === 'overflow-gate') continue;
+   487→      if (other.acceptItem(this, item)) {
+   488→        return other;
+   489→      }
+   490→    }
+   491→    return null;
+   492→  }
+   493→
+   494→  draw(): void {
+   495→    if (!canDraw()) return;
+   496→    const region = findRegion(this.block.name);
+   497→    if (region !== null) Draw.rect(region, this.x, this.y);
+   498→    if (this.lastItem !== null) {
+   499→      const r = findRegion(this.lastItem.name);
+   500→      if (r !== null) Draw.rect(r, this.x, this.y, itemSize, itemSize);
+   501→    }
+   502→  }
+   503→}
+   504→
+   505→// ===========================================================================
+   506→// Junction
+   507→// ===========================================================================
+   508→
+   509→/** world/DirectionalItemBuffer — port (BufferItem packs item id + Time.time). */
+   510→export class DirectionalItemBuffer {
+   511→  buffers: { id: number; time: number }[][] = [[], [], [], []];
+   512→  indexes: number[] = [0, 0, 0, 0];
+   513→
+   514→  constructor(public capacity: number) {}
+   515→
+   516→  accepts(buffer: number): boolean {
+   517→    return this.indexes[buffer] < this.buffers[buffer].length && this.indexes[buffer] < this.capacity;
+   518→  }
+   519→
+   520→  accept(buffer: number, item: Item): void {
+   521→    if (!this.accepts(buffer)) return;
+   522→    this.buffers[buffer][this.indexes[buffer]++] = { id: item.id, time: Time.time };
+   523→  }
+   524→
+   525→  poll(buffer: number, speed: number): Item | null {
+   526→    if (this.indexes[buffer] > 0) {
+   527→      const l = this.buffers[buffer][0];
+   528→      if (Time.time >= l.time + speed || Time.time < l.time) {
+   529→        return content.get<Item>(ContentType.item, l.id) ?? null;
+   530→      }
+   531→    }
+   532→    return null;
+   533→  }
+   534→
+   535→  remove(buffer: number): void {
+   536→    this.buffers[buffer].shift();
+   537→    this.indexes[buffer]--;
+   538→  }
+   539→
+   540→  write(write: Writes): void {
+   541→    for (let i = 0; i < 4; i++) {
+   542→      write.b(this.indexes[i]);
+   543→      write.b(this.buffers[i].length);
+   544→      for (const l of this.buffers[i]) {
+   545→        // Java packs (short item, float time) into a long; we write both.
+   546→        write.s(l.id);
+   547→        write.f(l.time);
+   548→      }
+   549→    }
+   550→  }
+   551→
+   552→  read(read: Reads, legacy: boolean): void {
+   553→    for (let i = 0; i < 4; i++) {
+   554→      this.buffers[i] = [];
+   555→      this.indexes[i] = read.b();
+   556→      const length = read.b();
+   557→      for (let j = 0; j < length; j++) {
+   558→        let id: number;
+   559→        let time: number;
+   560→        if (legacy) {
+   561→          const value = read.l();
+   562→          id = Number(value & 0xffffn);
+   563→          time = Number(BigInt.asIntN(32, (value >> 16n) & 0xffffffffn)) / 65536;
+   564→        } else {
+   565→          id = read.s();
+   566→          time = read.f();
+   567→        }
+   568→        if (j < this.indexes[i]) this.buffers[i].push({ id, time });
+   569→      }
+   570→    }
+   571→  }
+   572→}
+   573→
+   574→export class JunctionBuild extends Building {
+   575→  buffer = new DirectionalItemBuffer(3);
+   576→
+   577→  get speed(): number {
+   578→    return st<JunctionStats>(this.block).speed ?? 26;
+   579→  }
+   580→
+   581→  get capacity(): number {
+   582→    return st<JunctionStats>(this.block).capacity ?? 3;
+   583→  }
+   584→
+   585→  updateTile(): void {
+   586→    for (let i = 0; i < 4; i++) {
+   587→      if (this.buffer.indexes[i] > 0) {
+   588→        if (this.buffer.indexes[i] > this.capacity) this.buffer.indexes[i] = this.capacity;
+   589→        const l = this.buffer.buffers[i][0];
+   590→        const time = l.time;
+   591→
+   592→        if (Time.time >= time + this.speed / this.timeScaleValue() || Time.time < time) {
+   593→          const item = content.get<Item>(ContentType.item, l.id);
+   594→          const dest = this.nearby(i);
+   595→
+   596→          // skip blocks that don't want the item, keep waiting until they do
+   597→          if (item == null || dest === null || !dest.acceptItem(this, item) || dest.team !== this.team) {
+   598→            continue;
+   599→          }
+   600→
+   601→          dest.handleItem(this, item);
+   602→          this.buffer.buffers[i].shift();
+   603→          this.buffer.indexes[i]--;
+   604→        }
+   605→      }
+   606→    }
+   607→  }
+   608→
+   609→  acceptStack(_item: Item, _amount: number, _source: unknown): number {
+   610→    return 0;
+   611→  }
+   612→
+   613→  handleItem(source: Building, item: Item): void {
+   614→    const relative = this.relativeTo(source);
+   615→    this.buffer.accept(relative, item);
+   616→  }
+   617→
+   618→  acceptItem(source: Building, _item: Item): boolean {
+   619→    void _item;
+   620→    const relative = this.relativeTo(source);
+   621→
+   622→    if (relative === -1 || !this.buffer.accepts(relative)) return false;
+   623→    const to = this.nearby(relative);
+   624→    return to !== null && to.team === this.team;
+   625→  }
+   626→
+   627→  version(): number {
+   628→    return 1;
+   629→  }
+   630→
+   631→  write(write: Writes): void {
+   632→    this.buffer.write(write);
+   633→  }
+   634→
+   635→  read(read: Reads, revision: number): void {
+   636→    this.buffer.read(read, revision === 0);
+   637→  }
+   638→}
+   639→
+   640→// ===========================================================================
+   641→// Sorter (invert flag distinguishes inverted-sorter)
+   642→// ===========================================================================
+   643→
+   644→export class SorterBuild extends Building {
+   645→  sortItem: Item | null = null;
+   646→
+   647→  get invert(): boolean {
+   648→    return st<{ invert?: boolean }>(this.block).invert === true;
+   649→  }
+   650→
+   651→  acceptItem(source: Building, item: Item): boolean {
+   652→    const to = this.getTileTarget(item, source, false);
+   653→    return to !== null && to.acceptItem(this, item) && to.team === this.team;
+   654→  }
+   655→
+   656→  handleItem(source: Building, item: Item): void {
+   657→    this.getTileTarget(item, source, true)!.handleItem(this, item);
+   658→  }
+   659→
+   660→  isSame(other: Building | null): boolean {
+   661→    return other !== null && other.block.name.includes('sorter');
+   662→  }
+   663→
+   664→  getTileTarget(item: Item, source: Building, flip: boolean): Building | null {
+   665→    const dir = source.relativeTo(this);
+   666→    if (dir === -1) return null;
+   667→    let to: Building | null;
+   668→
+   669→    if ((item === this.sortItem) !== this.invert === this.enabled) {
+   670→      // prevent 3-chains
+   671→      if (this.isSame(source) && this.isSame(this.nearby(dir))) {
+   672→        return null;
+   673→      }
+   674→      to = this.nearby(dir);
+   675→    } else {
+   676→      const a = this.nearby(Mathf.mod(dir - 1, 4));
+   677→      const b = this.nearby(Mathf.mod(dir + 1, 4));
+   678→      const ac = a !== null && !this.isSame(a) && this.instantTransferOf(a) && a.acceptItem(this, item);
+   679→      const bc = b !== null && !this.isSame(b) && this.instantTransferOf(b) && b.acceptItem(this, item);
+   680→
+   681→      if (ac && !bc) {
+   682→        to = a;
+   683→      } else if (bc && !ac) {
+   684→        to = b;
+   685→      } else if (!bc) {
+   686→        return null;
+   687→      } else {
+   688→        to = (this.rotation & (1 << dir)) === 0 ? a : b;
+   689→        if (flip) this.rotation ^= 1 << dir;
+   690→      }
+   691→    }
+   692→
+   693→    return to;
+   694→  }
+   695→
+   696→  /** Sorter/overflow-gate instantTransfer check (block flag on our side: name heuristics). */
+   697→  protected instantTransferOf(_other: Building): boolean {
+   698→    // Java: other.block.instantTransfer (sorters + gates); keep true to allow flow
+   699→    return true;
+   700→  }
+   701→
+   702→  config(): Item | null {
+   703→    return this.sortItem;
+   704→  }
+   705→
+   706→  draw(): void {
+   707→    if (!canDraw()) return;
+   708→    if (this.sortItem === null) {
+   709→      const cross = findRegion('cross-full');
+   710→      if (cross !== null) Draw.rect(cross, this.x, this.y);
+   711→    } else {
+   712→      Draw.color(this.sortItem.color);
+   713→      Fill.square(this.x, this.y, tilesize / 2 - 0.00001);
+   714→      Draw.color();
+   715→      const r = findRegion(this.sortItem.name);
+   716→      if (r !== null) Draw.rect(r, this.x, this.y, itemSize, itemSize);
+   717→    }
+   718→    const base = findRegion(this.block.name);
+   719→    if (base !== null) Draw.rect(base, this.x, this.y);
+   720→  }
+   721→
+   722→  version(): number {
+   723→    return 2;
+   724→  }
+   725→
+   726→  write(write: Writes): void {
+   727→    write.s(this.sortItem === null ? -1 : this.sortItem.id);
+   728→  }
+   729→
+   730→  read(read: Reads, revision: number): void {
+   731→    const id = read.s();
+   732→    this.sortItem = id === -1 ? null : content.get<Item>(ContentType.item, id) ?? null;
+   733→    if (revision === 1) {
+   734→      new DirectionalItemBuffer(20).read(read, true);
+   735→    }
+   736→  }
+   737→}
+   738→
+   739→// ===========================================================================
+   740→// OverflowGate / UnderflowGate (invert flag)
+   741→// ===========================================================================
+   742→
+   743→export class OverflowGateBuild extends Building {
+   744→  get invert(): boolean {
+   745→    return st<{ invert?: boolean }>(this.block).invert === true;
+   746→  }
+   747→
+   748→  acceptItem(source: Building, item: Item): boolean {
+   749→    const to = this.getTileTarget(item, source, false);
+   750→    return to !== null && to.acceptItem(this, item) && to.team === this.team;
+   751→  }
+   752→
+   753→  handleItem(source: Building, item: Item): void {
+   754→    const target = this.getTileTarget(item, source, true);
+   755→    if (target !== null) target.handleItem(this, item);
+   756→  }
+   757→
+   758→  getTileTarget(item: Item, src: Building, flip: boolean): Building | null {
+   759→    const from = this.relativeToEdge(src.tile!);
+   760→    if (from === -1) return null;
+   761→    let to = this.nearby((from + 2) % 4);
+   762→    const fromInst = this.instantTransferOf(src);
+   763→    const canForward = to !== null && to.team === this.team && !fromInst && to.acceptItem(this, item);
+   764→    const inv = this.invert === this.enabled;
+   765→
+   766→    if (!canForward || inv) {
+   767→      const a = this.nearby(Mathf.mod(from - 1, 4));
+   768→      const b = this.nearby(Mathf.mod(from + 1, 4));
+   769→      const ac = a !== null && !fromInst && a.team === this.team && a.acceptItem(this, item);
+   770→      const bc = b !== null && !fromInst && b.team === this.team && b.acceptItem(this, item);
+   771→
+   772→      if (!ac && !bc) {
+   773→        return inv && canForward ? to : null;
+   774→      }
+   775→
+   776→      if (ac && !bc) {
+   777→        to = a;
+   778→      } else if (bc && !ac) {
+   779→        to = b;
+   780→      } else {
+   781→        to = (this.rotation & (1 << from)) === 0 ? a : b;
+   782→        if (flip) this.rotation ^= 1 << from;
+   783→      }
+   784→    }
+   785→
+   786→    return to;
+   787→  }
+   788→
+   789→  protected instantTransferOf(_other: Building): boolean {
+   790→    return false;
+   791→  }
+   792→
+   793→  version(): number {
+   794→    return 4;
+   795→  }
+   796→
+   797→  read(read: Reads, revision: number): void {
+   798→    if (revision === 1) {
+   799→      new DirectionalItemBuffer(25).read(read, true);
+   800→    } else if (revision === 3) {
+   801→      read.i();
+   802→    }
+   803→    this.items?.clear();
+   804→  }
+   805→
+   806→  draw(): void {
+   807→    if (!canDraw()) return;
+   808→    const region = findRegion(this.block.name);
+   809→    if (region !== null) Draw.rect(region, this.x, this.y);
+   810→  }
+   811→}
+   812→
+   813→// ===========================================================================
+   814→// Duct (erekir) — one item in transit at a time
+   815→// ===========================================================================
+   816→
+   817→export class DuctBuild extends Building {
+   818→  progress = 0;
+   819→  current: Item | null = null;
+   820→  recDir = 0;
+   821→  next: Building | null = null;
+   822→
+   823→  get speed(): number {
+   824→    return st<DuctStats>(this.block).speed ?? 2;
+   825→  }
+   826→
+   827→  onProximityUpdate(): void {
+   828→    super.onProximityUpdate();
+   829→    this.next = this.front();
+   830→  }
+   831→
+   832→  updateTile(): void {
+   833→    this.progress += (this.edelta() / this.speed) * 2;
+   834→
+   835→    if (this.current !== null && this.next !== null) {
+   836→      if (this.progress >= 1 - 1 / this.speed && this.moveForward(this.current)) {
+   837→        this.items!.remove(this.current, 1);
+   838→        this.current = null;
+   839→        this.progress %= 1 - 1 / this.speed;
+   840→      }
+   841→    } else {
+   842→      this.progress = 0;
+   843→    }
+   844→
+   845→    if (this.current === null && this.items!.total > 0) {
+   846→      this.current = this.items!.first();
+   847→    }
+   848→  }
+   849→
+   850→  acceptItem(source: Building, item: Item): boolean {
+   851→    const to = this.next;
+   852→    return this.team === source.team && this.items!.total === 0 && to !== null && to.acceptItem(this, item);
+   853→  }
+   854→
+   855→  handleItem(source: Building, item: Item): void {
+   856→    this.recDir = this.relativeTo(source);
+   857→    this.items!.add(item, 1);
+   858→    this.current = item;
+   859→    this.noSleep();
+   860→  }
+   861→
+   862→  draw(): void {
+   863→    if (!canDraw()) return;
+   864→    const region = findRegion(this.block.name);
+   865→    if (region !== null) Draw.rect(region, this.x, this.y, this.rotdeg());
+   866→    if (this.current !== null) {
+   867→      const r = findRegion(this.current.name);
+   868→      const f = Mathf.clamp((this.progress + 1) / (2 - 1 / this.speed));
+   869→      const fx = this.x + trnsX(this.recDir * 90, tilesize / 2) * (1 - f) + trnsX(this.rotation * 90, tilesize / 2) * f;
+   870→      const fy = this.y + trnsY(this.recDir * 90, tilesize / 2) * (1 - f) + trnsY(this.rotation * 90, tilesize / 2) * f;
+   871→      if (r !== null) Draw.rect(r, fx, fy, itemSize, itemSize);
+   872→    }
+   873→  }
+   874→}
+   875→
+   876→// ===========================================================================
+   877→// ItemBridge (item-bridge, phase-conveyor)
+   878→// ===========================================================================
+   879→
+   880→export class ItemBridgeBuild extends Building {
+   881→  link = -1;
+   882→  incoming: number[] = [];
+   883→  warmup = 0;
+   884→  time = -8;
+   885→  timeSpeed = 0;
+   886→  wasMoved = false;
+   887→  moved = false;
+   888→  hadValidLink = false;
+   889→  transportCounter = 0;
+   890→
+   891→  get range(): number {
+   892→    return st<ItemBridgeStats>(this.block).range ?? 3;
+   893→  }
+   894→
+   895→  get transportTime(): number {
+   896→    return st<ItemBridgeStats>(this.block).transportTime ?? 2;
+   897→  }
+   898→
+   899→  pickedUp(): void {
+   900→    this.link = -1;
+   901→  }
+   902→
+   903→  playerPlaced(_config: unknown): void {
+   904→    const link = this.findLink(this.tile!.x, this.tile!.y);
+   905→    if (this.linkValid(this.tile, link) && this.link !== link!.pos() && !this.proximity.includes(link!.build!)) {
+   906→      (link!.build as ItemBridgeBuild).configure(this.tile!.pos());
+   907→    }
+   908→  }
+   909→
+   910→  /** Java ItemBridge.findLink — scans outward in 4 directions. */
+   911→  findLink(x: number, y: number): Tile | null {
+   912→    const tile = world.tile(x, y);
+   913→    if (tile !== null) {
+   914→      for (let i = 0; i < 4; i++) {
+   915→        const d = [1, 0, -1, 0][i];
+   916→        const dy = [0, 1, 0, -1][i];
+   917→        for (let j = 1; j <= this.range; j++) {
+   918→          const other = world.tile(x + d * j, y + dy * j);
+   919→          if (this.linkValid(tile, other)) return other;
+   920→        }
+   921→      }
+   922→    }
+   923→    return null;
+   924→  }
+   925→
+   926→  linkValid(tile: Tile | null, other: Tile | null, checkDouble = true): boolean {
+   927→    if (other === null || tile === null || !this.positionsValid(tile.x, tile.y, other.x, other.y)) return false;
+   928→
+   929→    return (
+   930→      (other.block === tile.block && tile.block === this.block) &&
+   931→      (other.team() === tile.team() || tile.block !== this.block) &&
+   932→      (!checkDouble || (other.build as ItemBridgeBuild).link !== tile.pos())
+   933→    );
+   934→  }
+   935→
+   936→  positionsValid(x1: number, y1: number, x2: number, y2: number): boolean {
+   937→    // same block, straight line, within range
+   938→    if (Math.abs(x1 - x2) > this.range || Math.abs(y1 - y2) > this.range) return false;
+   939→    return x1 === x2 || y1 === y2;
+   940→  }
+   941→
+   942→  checkIncoming(): void {
+   943→    let idx = 0;
+   944→    while (idx < this.incoming.length) {
+   945→      const i = this.incoming[idx];
+   946→      const other = world.tile(i);
+   947→      if (
+   948→        !this.linkValid(this.tile, other, false) ||
+   949→        other!.build === null ||
+   950→        !(other!.build instanceof ItemBridgeBuild) ||
+   951→        (other!.build as ItemBridgeBuild).link !== this.tile!.pos()
+   952→      ) {
+   953→        this.incoming.splice(idx, 1);
+   954→        idx--;
+   955→      }
+   956→      idx++;
+   957→    }
+   958→  }
+   959→
+   960→  updateTile(): void {
+   961→    if (this.timer(Timers.checkMoved, 30)) {
+   962→      this.wasMoved = this.moved;
+   963→      this.moved = false;
+   964→    }
+   965→
+   966→    // smooth out animation, so it doesn't stop/start immediately
+   967→    this.timeSpeed = Mathf.approachDelta(this.timeSpeed, this.wasMoved ? 1 : 0, 1 / 60);
+   968→
+   969→    this.time += this.timeSpeed * this.delta();
+   970→
+   971→    this.checkIncoming();
+   972→
+   973→    const other = world.tile(this.link);
+   974→    this.hadValidLink = this.linkValid(this.tile, other);
+   975→
+   976→    if (!this.hadValidLink) {
+   977→      this.doDump();
+   978→      this.warmup = 0;
+   979→    } else {
+   980→      const inc = (other!.build as ItemBridgeBuild).incoming;
+   981→      const pos = this.tile!.pos();
+   982→      if (!inc.includes(pos)) {
+   983→        inc.push(pos);
+   984→      }
+   985→
+   986→      this.warmup = Mathf.approachDelta(this.warmup, this.efficiency, 1 / 30);
+   987→      this.updateTransport(other!.build!);
+   988→    }
+   989→  }
+   990→
+   991→  doDump(): void {
+   992→    // allow dumping multiple times per frame
+   993→    this.dumpAccumulate();
+   994→  }
+   995→
+   996→  updateTransport(other: Building): void {
+   997→    this.transportCounter += this.edelta();
+   998→    while (this.transportCounter >= this.transportTime) {
+   999→      const item = this.items!.take();
+  1000→      if (item !== null && other.acceptItem(this, item)) {
+  1001→        other.handleItem(this, item);
+  1002→        this.moved = true;
+  1003→      } else if (item !== null) {
+  1004→        this.items!.add(item, 1);
+  1005→      }
+  1006→      this.transportCounter -= this.transportTime;
+  1007→    }
+  1008→  }
+  1009→
+  1010→  acceptItem(source: Building, _item: Item): boolean {
+  1011→    void _item;
+  1012→    return this.block.hasItems && this.team === source.team && this.items!.total < this.block.itemCapacity && this.checkAccept(source, world.tile(this.link));
+  1013→  }
+  1014→
+  1015→  canDumpLiquid(to: Building, _liquid: Liquid): boolean {
+  1016→    void _liquid;
+  1017→    return this.checkDump(to);
+  1018→  }
+  1019→
+  1020→  protected checkAccept(source: Building, link: Tile | null): boolean {
+  1021→    if (this.tile === null || this.linked(source)) return true;
+  1022→
+  1023→    if (this.linkValid(this.tile, link)) {
+  1024→      const rel = this.relativeTo(link!.x, link!.y);
+  1025→      const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
+  1026→      const rel2 = facing === null ? -1 : this.relativeTo(facing.x, facing.y);
+  1027→
+  1028→      return rel !== rel2;
+  1029→    }
+  1030→
+  1031→    return false;
+  1032→  }
+  1033→
+  1034→  protected linked(source: Building): boolean {
+  1035→    return source instanceof ItemBridgeBuild && this.linkValid(source.tile, this.tile) && source.link === this.pos();
+  1036→  }
+  1037→
+  1038→  canDump(to: Building, _item: Item): boolean {
+  1039→    void _item;
+  1040→    return this.checkDump(to);
+  1041→  }
+  1042→
+  1043→  protected checkDump(to: Building): boolean {
+  1044→    const other = world.tile(this.link);
+  1045→    if (!this.linkValid(this.tile, other)) {
+  1046→      const edge = Edges.getFacingEdge(to.block!, to.tile!.x, to.tile!.y, this.tile!);
+  1047→      const i = this.relativeTo(edge.x, edge.y);
+  1048→
+  1049→      for (let j = 0; j < this.incoming.length; j++) {
+  1050→        const v = this.incoming[j];
+  1051→        if (this.relativeTo(Point2.x(v), Point2.y(v)) === i) {
+  1052→          return false;
+  1053→        }
+  1054→      }
+  1055→    }
+  1056→    return true;
+  1057→  }
+  1058→
+  1059→  draw(): void {
+  1060→    if (!canDraw()) return;
+  1061→    const base = findRegion(this.block.name);
+  1062→    if (base !== null) Draw.rect(base, this.x, this.y);
+  1063→
+  1064→    const other = world.tile(this.link);
+  1065→    if (!this.linkValid(this.tile, other)) return;
+  1066→
+  1067→    const end = findRegion(`${this.block.name}-end`);
+  1068→    const i = this.relativeTo(other!.x, other!.y);
+  1069→    if (end !== null) {
+  1070→      Draw.rect(end, this.x, this.y, i * 90 + 90);
+  1071→      Draw.rect(end, other!.drawx(), other!.drawy(), i * 90 + 270);
+  1072→    }
+  1073→    Lines.stroke(1);
+  1074→    Lines.line(this.x, this.y, other!.worldx(), other!.worldy());
+  1075→    const arrow = findRegion('bridge-arrow');
+  1076→    if (arrow !== null) {
+  1077→      Draw.rect(arrow, (this.x + other!.worldx()) / 2, (this.y + other!.worldy()) / 2, i * 90);
+  1078→    }
+  1079→  }
+  1080→
+  1081→  version(): number {
+  1082→    return 1;
+  1083→  }
+  1084→
+  1085→  write(write: Writes): void {
+  1086→    write.i(this.link);
+  1087→    write.b(this.incoming.length);
+  1088→    for (const pos of this.incoming) {
+  1089→      write.i(pos);
+  1090→    }
+  1091→    write.f(this.warmup);
+  1092→    write.f(this.time);
+  1093→    write.f(this.timeSpeed);
+  1094→    write.bool(this.moved);
+  1095→    write.bool(this.wasMoved);
+  1096→    write.f(this.transportCounter);
+  1097→  }
+  1098→
+  1099→  read(read: Reads, _revision: number): void {
+  1100→    this.link = read.i();
+  1101→    const amount = read.b();
+  1102→    this.incoming.length = 0;
+  1103→    for (let i = 0; i < amount; i++) {
+  1104→      this.incoming.push(read.i());
+  1105→    }
+  1106→    this.warmup = read.f();
+  1107→    this.time = read.f();
+  1108→    this.timeSpeed = read.f();
+  1109→    this.moved = read.bool();
+  1110→    this.wasMoved = read.bool();
+  1111→    this.transportCounter = read.f();
+  1112→  }
+  1113→}
+  1114→
+  1115→// ===========================================================================
+  1116→// Liquid transport: LiquidBlock / Conduit / LiquidRouter / LiquidJunction
+  1117→// ===========================================================================
+  1118→
+  1119→/** LiquidBlock.LiquidBuild — dumps current liquid to proximity. */
+  1120→export class LiquidBlockBuild extends Building {
+  1121→  updateTile(): void {
+  1122→    if (this.liquids!.currentAmount() > 0.001) {
+  1123→      this.dumpLiquid(this.liquids!.current());
+  1124→    }
+  1125→  }
+  1126→}
+  1127→
+  1128→/** Conduit.ConduitBuild — forwards current liquid to the facing tile. */
+  1129→export class ConduitBuild extends LiquidBlockBuild {
+  1130→  smoothLiquid = 0;
+  1131→
+  1132→  get leaks(): boolean {
+  1133→    return st<LiquidConduitStats>(this.block).leaks !== false;
+  1134→  }
+  1135→
+  1136→  updateTile(): void {
+  1137→    const leaks = this.leaks && !this.nextLiquidSolid();
+  1138→    this.moveLiquidForward(leaks, this.liquids!.current());
+  1139→    this.smoothLiquid = lerpD(this.smoothLiquid, this.liquids!.currentAmount() > 0.001 ? 1 : 0, 0.08);
+  1140→  }
+  1141→
+  1142→  protected nextLiquidSolid(): boolean {
+  1143→    const next = this.tile!.nearbyRot(this.rotation);
+  1144→    return next !== null && next.block.hasLiquids;
+  1145→  }
+  1146→
+  1147→  draw(): void {
+  1148→    if (!canDraw()) return;
+  1149→    const region = findRegion(this.block.name);
+  1150→    if (region !== null) Draw.rect(region, this.x, this.y, this.rotdeg());
+  1151→  }
+  1152→}
+  1153→
+  1154→/** LiquidRouter / liquid containers — dumps all directions (liquid router). */
+  1155→export class LiquidRouterBuild extends LiquidBlockBuild {
+  1156→  draw(): void {
+  1157→    if (!canDraw()) return;
+  1158→    const region = findRegion(this.block.name);
+  1159→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1160→  }
+  1161→}
+  1162→
+  1163→/** LiquidJunction — routes liquid from side to the opposite side. */
+  1164→export class LiquidJunctionBuild extends Building {
+  1165→  acceptLiquid(source: Building, liquid: Liquid): boolean {
+  1166→    const relative = this.relativeTo(source);
+  1167→    if (relative === -1) return false;
+  1168→    const to = this.nearby(relative);
+  1169→    return to !== null && to.team === this.team && to.acceptLiquid(this, liquid);
+  1170→  }
+  1171→
+  1172→  handleLiquid(source: Building, liquid: Liquid, amount: number): void {
+  1173→    const relative = this.relativeTo(source);
+  1174→    if (relative === -1) return;
+  1175→    const to = this.nearby(relative);
+  1176→    if (to !== null) {
+  1177→      to.handleLiquid(this, liquid, amount);
+  1178→    }
+  1179→  }
+  1180→
+  1181→  draw(): void {
+  1182→    if (!canDraw()) return;
+  1183→    const region = findRegion(this.block.name);
+  1184→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1185→  }
+  1186→}
+  1187→
+  1188→function lerpD(from: number, to: number, frac: number): number {
+  1189→  return from + (to - from) * Math.min(1, frac * Time.delta);
+  1190→}
+  1191→
+  1192→// ===========================================================================
+  1193→// sandbox source/void blocks
+  1194→// ===========================================================================
+  1195→
+  1196→/** ItemSource — infinite configured item supply. */
+  1197→export class ItemSourceBuild extends Building {
+  1198→  sourceItem: Item | null = null;
+  1199→
+  1200→  updateTile(): void {
+  1201→    if (this.sourceItem !== null) {
+  1202→      this.items!.set(this.sourceItem, this.block.itemCapacity);
+  1203→      this.dump(this.sourceItem);
+  1204→    }
+  1205→  }
+  1206→
+  1207→  acceptItem(_source: Building, _item: Item): boolean {
+  1208→    return false;
+  1209→  }
+  1210→
+  1211→  handleItem(_source: Building, _item: Item): void {
+  1212→    // void
+  1213→  }
+  1214→
+  1215→  config(): Item | null {
+  1216→    return this.sourceItem;
+  1217→  }
+  1218→
+  1219→  write(write: Writes): void {
+  1220→    write.s(this.sourceItem === null ? -1 : this.sourceItem.id);
+  1221→  }
+  1222→
+  1223→  read(read: Reads, _revision: number): void {
+  1224→    const id = read.s();
+  1225→    this.sourceItem = id === -1 ? null : content.get<Item>(ContentType.item, id) ?? null;
+  1226→  }
+  1227→}
+  1228→
+  1229→/** LiquidSource — infinite configured liquid supply. */
+  1230→export class LiquidSourceBuild extends Building {
+  1231→  sourceLiquid: Liquid | null = null;
+  1232→
+  1233→  updateTile(): void {
+  1234→    if (this.sourceLiquid !== null) {
+  1235→      this.liquids!.add(this.sourceLiquid, this.block.liquidCapacity);
+  1236→      this.dumpLiquid(this.sourceLiquid);
+  1237→    }
+  1238→  }
+  1239→
+  1240→  acceptLiquid(_source: Building, _liquid: Liquid): boolean {
+  1241→    return false;
+  1242→  }
+  1243→
+  1244→  config(): Liquid | null {
+  1245→    return this.sourceLiquid;
+  1246→  }
+  1247→
+  1248→  write(write: Writes): void {
+  1249→    write.s(this.sourceLiquid === null ? -1 : this.sourceLiquid.id);
+  1250→  }
+  1251→
+  1252→  read(read: Reads, _revision: number): void {
+  1253→    const id = read.s();
+  1254→    this.sourceLiquid = id === -1 ? null : content.get<Liquid>(ContentType.liquid, id) ?? null;
+  1255→  }
+  1256→}
+  1257→
+  1258→/** ItemVoid — deletes everything. */
+  1259→export class ItemVoidBuild extends Building {
+  1260→  acceptItem(_source: Building, _item: Item): boolean {
+  1261→    return true;
+  1262→  }
+  1263→
+  1264→  handleItem(_source: Building, _item: Item): void {
+  1265→    // deleted
+  1266→  }
+  1267→}
+  1268→
+  1269→// ===========================================================================
+  1270→// apply-time helpers exposed for apply.ts
+  1271→// ===========================================================================
+  1272→
+  1273→/** Config handler: sorter sortItem. */
+  1274→export function sorterConfig(build: Building, value: unknown): void {
+  1275→  const b = build as SorterBuild;
+  1276→  b.sortItem = value instanceof Object && (value as Item).id !== undefined && (value as Item).contentType === ContentType.item ? (value as Item) : null;
+  1277→}
+  1278→
+  1279→/** Config handler: item source. */
+  1280→export function itemSourceConfig(build: Building, value: unknown): void {
+  1281→  (build as ItemSourceBuild).sourceItem = (value as Item) ?? null;
+  1282→}
+  1283→
+  1284→/** Config handler: liquid source. */
+  1285→export function liquidSourceConfig(build: Building, value: unknown): void {
+  1286→  (build as LiquidSourceBuild).sourceLiquid = (value as Liquid) ?? null;
+  1287→}
+  1288→
+  1289→/** Bridge config: Point2 relative / Integer absolute. */
+  1290→export function bridgeConfigPoint(build: Building, value: unknown): void {
+  1291→  const b = build as ItemBridgeBuild;
+  1292→  const p = value as Point2;
+  1293→  b.link = Point2.pack(p.x + b.tileX, p.y + b.tileY);
+  1294→}
+  1295→
+  1296→export function bridgeConfigInt(build: Building, value: unknown): void {
+  1297→  (build as ItemBridgeBuild).link = value as number;
+  1298→}
+  1299→
+  1300→/** Effect hooks used by the families above (kept for symmetry). */
+  1301→export function playBridgeSound(name: string | null | undefined, x: number, y: number, vol = 1, pitch = 1): void {
+  1302→  playSound(name, x, y, vol, pitch);
+  1303→}
+  1304→
+  1305→export function bridgeEffect(name: string | null | undefined, x: number, y: number, rotation = 0, color?: number): void {
+  1306→  runEffect(name, x, y, rotation, color);
+  1307→}
+  1308→
+  1309→/** re-export for apply.ts convenience. */
+  1310→export { ensureTimers };
+  1311→

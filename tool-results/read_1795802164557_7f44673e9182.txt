@@ -1,0 +1,894 @@
+     1→/**
+     2→ * turrets.ts — behavior classes for turret blocks (W3-N).
+     3→ * Java sources:
+     4→ *   world/blocks/defense/turrets/{BaseTurret,ReloadTurret,Turret,ItemTurret,
+     5→ *   PowerTurret,LaserTurret}.java
+     6→ *
+     7→ * Port notes:
+     8→ * - Java TurretBuild shadows `Building.rotation` (0-3) with a float rotation
+     9→ *   in degrees. Here the float lives in `turRotation`; the integer tile
+    10→ *   rotation is synced each update when `block.rotate`.
+    11→ * - Target finding uses the behavior-bridge unit query (registered by the
+    12→ *   entities wave) + a world.builds() scan for enemy buildings. Default sort
+    13→ *   is closest-first (Java UnitSorts.closest).
+    14→ * - `Predict.intercept` is approximated by aiming at the current target
+    15→ *   position (unit velocity is not part of the bridge contract yet).
+    16→ * - Shoot patterns are simplified: `shots` bullets per volley, evenly spread
+    17→ *   by `spread` degrees; barrel delays (firstShotDelay etc.) are not delayed
+    18→ *   in time (documented deviation).
+    19→ */
+    20→import { Mathf } from '@/game/arc/util/math';
+    21→import { Time } from '@/game/arc/util/time';
+    22→import { Reads, Writes } from '@/game/arc/util/io';
+    23→import { content, ContentType } from '@/game/mindustry/core/content';
+    24→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    25→import { Vars } from '@/game/mindustry/core/vars';
+    26→import { Building } from '../building';
+    27→import type { Block } from '../block';
+    28→import { BlockStatus } from '../block';
+    29→import { world } from '../world';
+    30→import type { Item } from '../../type/types';
+    31→import {
+    32→  BulletRef,
+    33→  BulletTypeRef,
+    34→  Timers,
+    35→  UnitRef,
+    36→  angleTo,
+    37→  canDraw,
+    38→  chanceDelta,
+    39→  findRegion,
+    40→  moveTowardAngle,
+    41→  playSound,
+    42→  queryUnits,
+    43→  st,
+    44→  trnsx,
+    45→  trnsy,
+    46→} from './behavior-bridge';
+    47→
+    48→const tilesize = Vars.tilesize;
+    49→
+    50→// ===========================================================================
+    51→// stat interfaces (populated by content/blocks-def.ts)
+    52→// ===========================================================================
+    53→
+    54→/** BaseTurret + Turret fields. */
+    55→export interface TurretStats {
+    56→  range?: number;
+    57→  reload?: number;
+    58→  rotateSpeed?: number;
+    59→  /** inaccuracy in degrees */
+    60→  inaccuracy?: number;
+    61→  /** degrees within which the turret can shoot */
+    62→  shootCone?: number;
+    63→  targetAir?: boolean;
+    64→  targetGround?: boolean;
+    65→  /** whether buildings can be targeted (Turret.targetBlocks, default true) */
+    66→  targetBlocks?: boolean;
+    67→  /** turret can heal ally buildings (targetHealing) */
+    68→  targetHealing?: boolean;
+    69→  /** shots per volley (ShootPattern.shots) */
+    70→  shots?: number;
+    71→  /** degrees between shots in a volley */
+    72→  spread?: number;
+    73→  ammoPerShot?: number;
+    74→  maxAmmo?: number;
+    75→  /** barrel sprite offset (Turret.shootX/shootY; -inf = auto) */
+    76→  shootX?: number;
+    77→  shootY?: number;
+    78→  recoil?: number;
+    79→  recoilTime?: number;
+    80→  cooldownTime?: number;
+    81→  /** shoot warmup */
+    82→  shootWarmupSpeed?: number;
+    83→  minWarmup?: number;
+    84→  moveWhileCharging?: boolean;
+    85→  targetInterval?: number;
+    86→  newTargetInterval?: number;
+    87→  /** name of the shoot sound (audio wave) */
+    88→  shootSound?: string;
+    89→  loopSound?: string;
+    90→  soundPitchMin?: number;
+    91→  soundPitchMax?: number;
+    92→  /** coolant: liquid name + amount per tick (Turret coolEffect consumer) */
+    93→  coolantLiquid?: string;
+    94→  coolantAmount?: number;
+    95→  coolantMultiplier?: number;
+    96→  /** whether the turret rotates to the target (default true) */
+    97→  rotate?: boolean;
+    98→}
+    99→
+   100→/** ItemTurret ammo entry stat carriers can provide (item -> bullet name). */
+   101→export type AmmoTypesStat =
+   102→  | Map<Item, BulletTypeRef | string>
+   103→  | [Item, BulletTypeRef | string][]
+   104→  | { item: Item; bullet?: BulletTypeRef | string; type?: BulletTypeRef | string }[]
+   105→  | Record<string, BulletTypeRef | string>;
+   106→
+   107→export interface ItemTurretStats extends TurretStats {
+   108→  ammoTypes?: AmmoTypesStat;
+   109→}
+   110→
+   111→export interface PowerTurretStats extends TurretStats {
+   112→  shootType?: BulletTypeRef | string;
+   113→}
+   114→
+   115→export interface LaserTurretStats extends PowerTurretStats {
+   116→  shootDuration?: number;
+   117→  firingMoveFract?: number;
+   118→}
+   119→
+   120→// ===========================================================================
+   121→// ammo entries
+   122→// ===========================================================================
+   123→
+   124→export class ItemEntry {
+   125→  amount = 0;
+   126→  private resolved: BulletTypeRef | null | undefined;
+   127→
+   128→  constructor(public item: Item, public bullet: BulletTypeRef | string) {}
+   129→
+   130→  type(): BulletTypeRef | null {
+   131→    if (this.resolved === undefined || (this.resolved === null && typeof this.bullet === 'string')) {
+   132→      this.resolved = resolveByName(this.bullet);
+   133→    }
+   134→    return this.resolved;
+   135→  }
+   136→}
+   137→
+   138→function resolveByName(name: string): BulletTypeRef | null {
+   139→  const b = content.getByName<Partial<BulletTypeRef> & { create?: BulletTypeRef['create'] }>(ContentType.bullet, name);
+   140→  if (b != null && typeof b.create === 'function') return b as BulletTypeRef;
+   141→  return null;
+   142→}
+   143→
+   144→/** Normalize AmmoTypesStat into [item, bullet][] pairs. */
+   145→export function normalizeAmmoTypes(stat: AmmoTypesStat | undefined): [Item, BulletTypeRef | string][] {
+   146→  if (stat == null) return [];
+   147→  const out: [Item, BulletTypeRef | string][] = [];
+   148→  if (stat instanceof Map) {
+   149→    for (const [item, bullet] of stat) out.push([item, bullet]);
+   150→  } else if (Array.isArray(stat)) {
+   151→    for (const entry of stat) {
+   152→      if (Array.isArray(entry)) {
+   153→        out.push([entry[0], entry[1]]);
+   154→      } else if (entry && entry.item != null) {
+   155→        const bullet = entry.bullet ?? entry.type;
+   156→        if (bullet != null) out.push([entry.item, bullet]);
+   157→      }
+   158→    }
+   159→  } else {
+   160→    for (const itemName of Object.keys(stat)) {
+   161→      const item = content.getByName<Item>(ContentType.item, itemName);
+   162→      if (item != null) out.push([item, (stat as Record<string, BulletTypeRef | string>)[itemName]]);
+   163→    }
+   164→  }
+   165→  return out.filter(([item]) => item != null);
+   166→}
+   167→
+   168→// ===========================================================================
+   169→// TurretBuild base
+   170→// ===========================================================================
+   171→
+   172→/** A turret target: unit or building. */
+   173→export interface TargetPos {
+   174→  x: number;
+   175→  y: number;
+   176→  hitSize: number;
+   177→  team: { id: number };
+   178→  dead: boolean;
+   179→  isValid(): boolean;
+   180→}
+   181→
+   182→export class TurretBuild extends Building {
+   183→  /** float turret rotation in degrees (Java TurretBuild.rotation). */
+   184→  turRotation = 0;
+   185→  reloadCounter = 0;
+   186→  target: TargetPos | null = null;
+   187→  targetPosX = 0;
+   188→  targetPosY = 0;
+   189→  logicControlTime = -1;
+   190→  logicShooting = false;
+   191→  wasShooting = false;
+   192→  isShooting = false;
+   193→  shootWarmup = 0;
+   194→  warmupHold = 0;
+   195→  charge = 0;
+   196→  curRecoil = 0;
+   197→  heat = 0;
+   198→  totalShots = 0;
+   199→  barrelCounter = 0;
+   200→  queuedBullets = 0;
+   201→  activationTimer = 0;
+   202→
+   203→  // ------------------------------------------------------------------ stats
+   204→
+   205→  get range(): number {
+   206→    const base = st<TurretStats>(this.block).range ?? 80;
+   207→    const ammo = this.peekAmmo();
+   208→    return ammo != null && ammo.range != null ? base + ammo.range : base;
+   209→  }
+   210→
+   211→  get reload(): number {
+   212→    return st<TurretStats>(this.block).reload ?? 10;
+   213→  }
+   214→
+   215→  get rotateSpeed(): number {
+   216→    return st<TurretStats>(this.block).rotateSpeed ?? 5;
+   217→  }
+   218→
+   219→  get shootCone(): number {
+   220→    return st<TurretStats>(this.block).shootCone ?? 8;
+   221→  }
+   222→
+   223→  get ammoPerShot(): number {
+   224→    return st<TurretStats>(this.block).ammoPerShot ?? 1;
+   225→  }
+   226→
+   227→  get maxAmmo(): number {
+   228→    return st<TurretStats>(this.block).maxAmmo ?? 30;
+   229→  }
+   230→
+   231→  get rotatesToTarget(): boolean {
+   232→    return st<TurretStats>(this.block).rotate !== false;
+   233→  }
+   234→
+   235→  get shootsAir(): boolean {
+   236→    return st<TurretStats>(this.block).targetAir !== false;
+   237→  }
+   238→
+   239→  get shootsGround(): boolean {
+   240→    return st<TurretStats>(this.block).targetGround !== false;
+   241→  }
+   242→
+   243→  // ------------------------------------------------------------- turret API
+   244→
+   245→  /** @return whether the turret has ammo. */
+   246→  hasAmmo(): boolean {
+   247→    if (!this.canConsume()) return false;
+   248→    return this.cheating() ? this.peekAmmo() != null : this.totalAmmoCount() > 0;
+   249→  }
+   250→
+   251→  /** ammo entries count hook (ItemTurretBuild overrides). */
+   252→  totalAmmoCount(): number {
+   253→    return 0;
+   254→  }
+   255→
+   256→  peekAmmo(): BulletTypeRef | null {
+   257→    return null;
+   258→  }
+   259→
+   260→  useAmmo(): BulletTypeRef | null {
+   261→    return this.peekAmmo();
+   262→  }
+   263→
+   264→  shouldConsume(): boolean {
+   265→    return this.isShooting || this.reloadCounter < this.reload;
+   266→  }
+   267→
+   268→  status(): BlockStatus {
+   269→    if (this.enabled && !this.hasAmmo()) return BlockStatus.noInput;
+   270→    return super.status();
+   271→  }
+   272→
+   273→  // ------------------------------------------------------------- update
+   274→
+   275→  updateTile(): void {
+   276→    if (!this.validateTarget()) this.target = null;
+   277→    this.isShooting = this.target != null;
+   278→
+   279→    const warmupTarget = (this.isShooting && this.canConsume()) || this.charging() ? 1 : 0;
+   280→    if (warmupTarget > 0) this.warmupHold = 1;
+   281→    if (this.warmupHold > 0) {
+   282→      this.warmupHold -= Time.delta / warmupMaintainTime;
+   283→    }
+   284→    const effectiveWarmup = this.warmupHold > 0 ? 1 : warmupTarget;
+   285→
+   286→    this.shootWarmup = lerpD(
+   287→      this.shootWarmup,
+   288→      effectiveWarmup,
+   289→      (st<TurretStats>(this.block).shootWarmupSpeed ?? 0.08) * (warmupTarget > 0 ? this.efficiency : 1)
+   290→    );
+   291→
+   292→    this.wasShooting = false;
+   293→
+   294→    this.curRecoil = Mathf.approachDelta(this.curRecoil, 0, 1 / (st<TurretStats>(this.block).recoilTime ?? this.reload));
+   295→    this.heat = Mathf.approachDelta(this.heat, 0, 1 / (st<TurretStats>(this.block).cooldownTime ?? this.reload));
+   296→    this.charge = this.charging() ? Mathf.approachDelta(this.charge, 1, 1 / 10) : 0;
+   297→
+   298→    if (this.logicControlTime > 0) {
+   299→      this.logicControlTime -= Time.delta;
+   300→    }
+   301→
+   302→    if (this.rotatesToTarget) {
+   303→      // sync underlying 0-3 rotation from the float rotation
+   304→      this.rotation = Mathf.mod(Math.round(this.turRotation / 90), 4);
+   305→    }
+   306→
+   307→    this.handleReload();
+   308→
+   309→    if (this.activationTimer > 0) {
+   310→      this.activationTimer -= Time.delta;
+   311→      return;
+   312→    }
+   313→
+   314→    if (this.hasAmmo()) {
+   315→      if (Number.isNaN(this.reloadCounter)) this.reloadCounter = 0;
+   316→
+   317→      const stats = st<TurretStats>(this.block);
+   318→      if (this.timer(Timers.target, this.target != null ? (stats.newTargetInterval ?? stats.targetInterval ?? 20) : (stats.targetInterval ?? 20))) {
+   319→        this.findTarget();
+   320→      }
+   321→
+   322→      if (this.validateTarget()) {
+   323→        this.targetPosition();
+   324→
+   325→        const canShoot = this.target != null && this.within2(this.target.x, this.target.y, this.range + this.target.hitSize / 1.9);
+   326→
+   327→        const targetRot = angleTo(this.x, this.y, this.targetPosX, this.targetPosY);
+   328→
+   329→        if (this.shouldTurn()) {
+   330→          this.turnToTarget(targetRot);
+   331→        }
+   332→
+   333→        if (Math.abs(Mathf.angleDist(this.turRotation, targetRot)) < this.shootCone && canShoot) {
+   334→          this.wasShooting = true;
+   335→          this.updateShooting();
+   336→        }
+   337→      } else {
+   338→        this.target = null;
+   339→      }
+   340→    }
+   341→  }
+   342→
+   343→  protected warmupTarget2(base: number): number {
+   344→    return this.warmupHold > 0 ? 1 : base;
+   345→  }
+   346→
+   347→
+   348→  protected validateTarget(): boolean {
+   349→    return !this.invalidateTarget(this.target, this.team, this.x, this.y, this.range);
+   350→  }
+   351→
+   352→  /** Units.invalidateTarget port. */
+   353→  protected invalidateTarget(target: TargetPos | null, team: { id: number }, x: number, y: number, range: number): boolean {
+   354→    return (
+   355→      target == null ||
+   356→      target.dead ||
+   357→      !target.isValid() ||
+   358→      target.team.id === team.id ||
+   359→      !this.within2(target.x, target.y, range + target.hitSize / 2)
+   360→    );
+   361→  }
+   362→
+   363→  protected within2(x: number, y: number, r: number): boolean {
+   364→    const dx = this.x - x, dy = this.y - y;
+   365→    return dx * dx + dy * dy <= r * r;
+   366→  }
+   367→
+   368→  /** find a target (units via the bridge, buildings via world scan). */
+   369→  protected findTarget(): void {
+   370→    this.target = this.findEnemy(this.range);
+   371→  }
+   372→
+   373→  protected findEnemy(range: number): TargetPos | null {
+   374→    const stats = st<TurretStats>(this.block);
+   375→    const targetBlocks = stats.targetBlocks !== false;
+   376→
+   377→    let bestUnit: UnitRef | null = null;
+   378→    if (this.shootsAir || this.shootsGround) {
+   379→      const units = queryUnits(null, this.x, this.y, range, (u) => {
+   380→        if (u.dead || !u.isValid()) return false;
+   381→        if (u.team.id === this.team.id) return false;
+   382→        if (u.isGrounded() && !this.shootsGround) return false;
+   383→        if (!u.isGrounded() && !this.shootsAir) return false;
+   384→        return true;
+   385→      });
+   386→      // closest first
+   387→      let bestDst = Infinity;
+   388→      for (const u of units) {
+   389→        const d = (u.x - this.x) * (u.x - this.x) + (u.y - this.y) * (u.y - this.y);
+   390→        if (d < bestDst) {
+   391→          bestDst = d;
+   392→          bestUnit = u;
+   393→        }
+   394→      }
+   395→    }
+   396→
+   397→    let bestBuild: Building | null = null;
+   398→    if (targetBlocks && this.shootsGround) {
+   399→      let bestDst = Infinity;
+   400→      for (const b of world.builds()) {
+   401→        if (b.team.id === this.team.id || b.dead || !b.isValid()) continue;
+   402→        const d = (b.x - this.x) * (b.x - this.x) + (b.y - this.y) * (b.y - this.y);
+   403→        if (d > range * range) continue;
+   404→        if (d < bestDst) {
+   405→          bestDst = d;
+   406→          bestBuild = b;
+   407→        }
+   408→      }
+   409→    }
+   410→
+   411→    if (bestUnit != null && bestBuild != null) {
+   412→      const du = (bestUnit.x - this.x) ** 2 + (bestUnit.y - this.y) ** 2;
+   413→      const db = (bestBuild.x - this.x) ** 2 + (bestBuild.y - this.y) ** 2;
+   414→      return du < db ? this.unitTarget(bestUnit) : bestBuild;
+   415→    }
+   416→    if (bestUnit != null) return this.unitTarget(bestUnit);
+   417→    return bestBuild;
+   418→  }
+   419→
+   420→  protected unitTarget(u: UnitRef): TargetPos {
+   421→    return u as unknown as TargetPos;
+   422→  }
+   423→
+   424→  /** aim at target (no velocity prediction — see file docs). */
+   425→  protected targetPosition(): void {
+   426→    if (this.target == null) return;
+   427→    this.targetPosX = this.target.x;
+   428→    this.targetPosY = this.target.y;
+   429→  }
+   430→
+   431→  protected turnToTarget(targetRot: number): number {
+   432→    this.turRotation = moveTowardAngle(this.turRotation, targetRot, this.rotateSpeed * this.delta() * this.potentialEfficiency);
+   433→    return this.turRotation;
+   434→  }
+   435→
+   436→  protected shouldTurn(): boolean {
+   437→    return true;
+   438→  }
+   439→
+   440→  protected charging(): boolean {
+   441→    // barrel first-shot delays are not modeled (see file docs)
+   442→    return false;
+   443→  }
+   444→
+   445→  protected handleReload(): void {
+   446→    if (this.reloadCounter < this.reload) {
+   447→      this.updateReload();
+   448→      this.updateCooling();
+   449→    }
+   450→  }
+   451→
+   452→  protected updateReload(): void {
+   453→    this.reloadCounter += this.delta() * this.ammoReloadMultiplier();
+   454→  }
+   455→
+   456→  protected ammoReloadMultiplier(): number {
+   457→    const ammo = this.peekAmmo();
+   458→    return ammo != null && ammo.reloadMultiplier != null ? ammo.reloadMultiplier : 1;
+   459→  }
+   460→
+   461→  protected updateCooling(): void {
+   462→    const stats = st<TurretStats>(this.block);
+   463→    const coolantLiquid = stats.coolantLiquid;
+   464→    if (coolantLiquid != null && this.liquids != null && this.liquids.currentAmount() > 0.01 && this.efficiency > 0) {
+   465→      const liquid = this.liquids.current();
+   466→      const amount = stats.coolantAmount ?? 0.5;
+   467→      const used = Math.min(this.liquids.get(liquid), amount) * this.delta();
+   468→      this.reloadCounter += used * liquid.heatCapacity * (stats.coolantMultiplier ?? 5) * this.ammoReloadMultiplier();
+   469→      this.liquids.remove(liquid, used);
+   470→
+   471→      if (chanceDelta(0.06 * amount)) {
+   472→        // coolEffect — entities wave
+   473→      }
+   474→    }
+   475→  }
+   476→
+   477→  protected updateShooting(): void {
+   478→    if (this.reloadCounter >= this.reload && !this.charging() && this.shootWarmup >= (st<TurretStats>(this.block).minWarmup ?? 0)) {
+   479→      const type = this.peekAmmo();
+   480→      if (type != null) {
+   481→        this.shoot(type);
+   482→        this.reloadCounter %= this.reload;
+   483→      }
+   484→    }
+   485→  }
+   486→
+   487→  protected shoot(type: BulletTypeRef): void {
+   488→    const stats = st<TurretStats>(this.block);
+   489→    const shots = Math.max(1, stats.shots ?? 1);
+   490→    const spread = stats.spread ?? 4;
+   491→
+   492→    for (let i = 0; i < shots; i++) {
+   493→      this.queuedBullets++;
+   494→      const angleOffset = (i - (shots - 1) / 2) * spread;
+   495→      this.bullet(type, 0, 0, angleOffset);
+   496→    }
+   497→
+   498→    this.barrelCounter++;
+   499→  }
+   500→
+   501→  protected bullet(type: BulletTypeRef, xOffset: number, yOffset: number, angleOffset: number): void {
+   502→    this.queuedBullets--;
+   503→
+   504→    if (this.dead || !this.hasAmmo()) return;
+   505→
+   506→    const stats = st<TurretStats>(this.block);
+   507→    const bulletX = this.x + trnsx(this.turRotation - 90, (stats.shootX ?? 0) + xOffset, (stats.shootY ?? this.block.size * tilesize / 2) + yOffset);
+   508→    const bulletY = this.y + trnsy(this.turRotation - 90, (stats.shootX ?? 0) + xOffset, (stats.shootY ?? this.block.size * tilesize / 2) + yOffset);
+   509→    const shootAngle = this.turRotation + angleOffset + rangeVal((stats.inaccuracy ?? 0) + (type.inaccuracy ?? 0));
+   510→
+   511→    const velocityRnd = 0;
+   512→    const bullet = type.create(this, this.team, bulletX, bulletY, shootAngle, -1, 1 - velocityRnd, 1, null, null, this.targetPosX, this.targetPosY);
+   513→
+   514→    this.handleBullet(bullet, xOffset, yOffset, shootAngle - this.turRotation);
+   515→
+   516→    playSound(stats.shootSound ?? 'shoot', bulletX, bulletY, 1, Mathf.random(stats.soundPitchMin ?? 0.9, stats.soundPitchMax ?? 1.1));
+   517→
+   518→    this.curRecoil = 1;
+   519→    this.heat = 1;
+   520→    this.totalShots++;
+   521→
+   522→    this.useAmmo();
+   523→  }
+   524→
+   525→  /** LaserTurret hook. */
+   526→  protected handleBullet(_bullet: BulletRef | null, _offsetX: number, _offsetY: number, _angleOffset: number): void {}
+   527→
+   528→  // ------------------------------------------------------------- logic control
+   529→
+   530→  /** logic `control shoot` */
+   531→  controlShoot(x: number, y: number, shoot: boolean): void {
+   532→    this.targetPosX = x;
+   533→    this.targetPosY = y;
+   534→    this.logicControlTime = 60 * 10;
+   535→    this.logicShooting = shoot;
+   536→  }
+   537→
+   538→  /** logic `control shootp` */
+   539→  controlShootTarget(pos: TargetPos | null, shoot: boolean): void {
+   540→    this.logicControlTime = 60 * 10;
+   541→    this.logicShooting = shoot;
+   542→    if (pos != null) {
+   543→      this.targetPosX = pos.x;
+   544→      this.targetPosY = pos.y;
+   545→    }
+   546→  }
+   547→
+   548→  get logicControlled(): boolean {
+   549→    return this.logicControlTime > 0;
+   550→  }
+   551→
+   552→  // ------------------------------------------------------------- save
+   553→
+   554→  version(): number {
+   555→    return 1;
+   556→  }
+   557→
+   558→  write(write: Writes): void {
+   559→    write.f(this.reloadCounter);
+   560→    write.f(this.turRotation);
+   561→  }
+   562→
+   563→  read(read: Reads, revision: number): void {
+   564→    if (revision >= 1) {
+   565→      this.reloadCounter = read.f();
+   566→      this.turRotation = read.f();
+   567→    }
+   568→  }
+   569→
+   570→  draw(): void {
+   571→    if (!canDraw()) return;
+   572→    const base = findRegion(this.block.name);
+   573→    if (base !== null) Draw.rect(base, this.x, this.y);
+   574→
+   575→    const turretRegion = findRegion(`${this.block.name}-preview`) ?? findRegion(this.block.name);
+   576→    if (turretRegion !== null) {
+   577→      const recoilOffset = Math.pow(this.curRecoil, 1) * (st<TurretStats>(this.block).recoil ?? 1);
+   578→      const rx = this.x + trnsx(this.turRotation, -recoilOffset);
+   579→      const ry = this.y + trnsy(this.turRotation, -recoilOffset);
+   580→      Draw.rect(turretRegion, rx, ry, this.turRotation - 90);
+   581→    }
+   582→
+   583→    if (this.heat > 0.01) {
+   584→      const heatRegion = findRegion(`${this.block.name}-heat`);
+   585→      if (heatRegion !== null) {
+   586→        Draw.color('#ff9c5a');
+   587→        Draw.rect(heatRegion, this.x, this.y, this.turRotation - 90);
+   588→        Draw.color();
+   589→      }
+   590→    }
+   591→  }
+   592→
+   593→  drawSelect(): void {
+   594→    if (!canDraw()) return;
+   595→    Lines.stroke(1);
+   596→    Draw.color('#ffd37f');
+   597→    Lines.circle(this.x, this.y, this.range);
+   598→    Draw.color();
+   599→  }
+   600→}
+   601→
+   602→/** Java Mathf.range(v) — random in [-v, v]. */
+   603→function rangeVal(v: number): number {
+   604→  return Math.random() * 2 * v - v;
+   605→}
+   606→
+   607→function lerpD(from: number, to: number, frac: number): number {
+   608→  return from + (to - from) * Math.min(1, frac * Time.delta);
+   609→}
+   610→
+   611→/** Java Turret.warmupMaintainTime. */
+   612→const warmupMaintainTime = 60;
+   613→
+   614→// ===========================================================================
+   615→// ItemTurret
+   616→// ===========================================================================
+   617→
+   618→export class ItemTurretBuild extends TurretBuild {
+   619→  ammo: ItemEntry[] = [];
+   620→  totalAmmo = 0;
+   621→
+   622→  onProximityAdded(): void {
+   623→    super.onProximityAdded();
+   624→
+   625→    // add first ammo item to cheaty blocks so they can shoot properly
+   626→    if (!this.hasAmmo() && this.cheating() && this.ammoTypes().length > 0) {
+   627→      this.handleItem(this, this.ammoTypes()[0][0]);
+   628→    }
+   629→  }
+   630→
+   631→  /** normalized [item, bullet][] pairs. */
+   632→  ammoTypes(): [Item, BulletTypeRef | string][] {
+   633→    return normalizeAmmoTypes(st<ItemTurretStats>(this.block).ammoTypes);
+   634→  }
+   635→
+   636→  ammoTypeOf(item: Item): BulletTypeRef | string | null {
+   637→    for (const [i, bullet] of this.ammoTypes()) {
+   638→      if (i === item) return bullet;
+   639→    }
+   640→    return null;
+   641→  }
+   642→
+   643→  totalAmmoCount(): number {
+   644→    return this.totalAmmo;
+   645→  }
+   646→
+   647→  getAmmoContent(): Item | null {
+   648→    return this.ammo.length > 0 ? this.ammo[this.ammo.length - 1].item : null;
+   649→  }
+   650→
+   651→  getAmmoFraction(): number {
+   652→    return this.totalAmmo / this.maxAmmo;
+   653→  }
+   654→
+   655→  acceptStack(item: Item, amount: number, _source: unknown): number {
+   656→    const type = this.ammoTypeOf(item);
+   657→    if (type == null) return 0;
+   658→    const mult = this.ammoMultiplierOf(type);
+   659→    return Math.min(Math.trunc((this.maxAmmo - this.totalAmmo) / mult), amount);
+   660→  }
+   661→
+   662→  handleStack(item: Item, amount: number, _source: unknown): void {
+   663→    for (let i = 0; i < amount; i++) {
+   664→      this.handleItem(this, item);
+   665→    }
+   666→  }
+   667→
+   668→  removeStack(_item: Item, _amount: number): number {
+   669→    // currently can't remove items from turrets
+   670→    return 0;
+   671→  }
+   672→
+   673→  handleItem(_source: Building | null, item: Item): void {
+   674→    const type = this.ammoTypeOf(item);
+   675→    if (type == null) return;
+   676→    const mult = this.ammoMultiplierOf(type);
+   677→    this.totalAmmo += mult;
+   678→
+   679→    // find ammo entry by type
+   680→    for (let i = 0; i < this.ammo.length; i++) {
+   681→      const entry = this.ammo[i];
+   682→      if (entry.item === item) {
+   683→        entry.amount += mult;
+   684→        // move to the right (top of stack)
+   685→        this.ammo.splice(i, 1);
+   686→        this.ammo.push(entry);
+   687→        return;
+   688→      }
+   689→    }
+   690→
+   691→    // must not be found
+   692→    this.ammo.push(new ItemEntry(item, type));
+   693→  }
+   694→
+   695→  protected ammoMultiplierOf(type: BulletTypeRef | string): number {
+   696→    if (typeof type !== 'string' && type.ammoMultiplier != null) return type.ammoMultiplier;
+   697→    return 1;
+   698→  }
+   699→
+   700→  acceptItem(_source: Building, item: Item): boolean {
+   701→    const type = this.ammoTypeOf(item);
+   702→    return type != null && this.totalAmmo + this.ammoMultiplierOf(type) <= this.maxAmmo;
+   703→  }
+   704→
+   705→  hasAmmo(): boolean {
+   706→    // skip first entry if it has less than the required amount of ammo
+   707→    if (this.ammo.length >= 2 && this.ammo[this.ammo.length - 1].amount < this.ammoPerShot) {
+   708→      for (let i = 0; i < this.ammo.length; i++) {
+   709→        if (this.ammo[i].amount >= this.ammoPerShot) {
+   710→          const entry = this.ammo.splice(i, 1)[0];
+   711→          this.ammo.push(entry);
+   712→          break;
+   713→        }
+   714→      }
+   715→    }
+   716→
+   717→    if (!this.canConsume()) return false;
+   718→
+   719→    return this.ammo.length > 0 && (this.ammo[this.ammo.length - 1].amount >= this.ammoPerShot || this.cheating());
+   720→  }
+   721→
+   722→  peekAmmo(): BulletTypeRef | null {
+   723→    return this.ammo.length === 0 ? null : this.ammo[this.ammo.length - 1].type();
+   724→  }
+   725→
+   726→  useAmmo(): BulletTypeRef | null {
+   727→    if (this.cheating()) return this.peekAmmo();
+   728→
+   729→    const entry = this.ammo[this.ammo.length - 1];
+   730→    entry.amount -= this.ammoPerShot;
+   731→    if (entry.amount <= 0) this.ammo.pop();
+   732→    this.totalAmmo -= this.ammoPerShot;
+   733→    this.totalAmmo = Math.max(this.totalAmmo, 0);
+   734→    return entry.type();
+   735→  }
+   736→
+   737→  version(): number {
+   738→    return 2;
+   739→  }
+   740→
+   741→  write(write: Writes): void {
+   742→    super.write(write);
+   743→    write.b(this.ammo.length);
+   744→    for (const entry of this.ammo) {
+   745→      write.s(entry.item.id);
+   746→      write.s(Math.min(entry.amount, 32767));
+   747→    }
+   748→  }
+   749→
+   750→  read(read: Reads, revision: number): void {
+   751→    super.read(read, revision);
+   752→    this.ammo.length = 0;
+   753→    this.totalAmmo = 0;
+   754→    const amount = read.b();
+   755→    for (let i = 0; i < amount; i++) {
+   756→      const item = content.get<Item>(ContentType.item, revision < 2 ? read.b() : read.s());
+   757→      const itemAmount = Math.min(read.s(), this.maxAmmo);
+   758→
+   759→      // only add ammo if this is a valid ammo type
+   760→      if (item != null && this.ammoTypeOf(item) != null) {
+   761→        this.totalAmmo += itemAmount;
+   762→        this.ammo.push(new ItemEntry(item, this.ammoTypeOf(item)!));
+   763→        this.ammo[this.ammo.length - 1].amount = itemAmount;
+   764→      }
+   765→    }
+   766→  }
+   767→}
+   768→
+   769→// ===========================================================================
+   770→// PowerTurret
+   771→// ===========================================================================
+   772→
+   773→export class PowerTurretBuild extends TurretBuild {
+   774→  getAmmoFraction(): number {
+   775→    return this.power === null ? 0 : this.power.status;
+   776→  }
+   777→
+   778→  useAmmo(): BulletTypeRef | null {
+   779→    // nothing used directly
+   780→    return this.shootType();
+   781→  }
+   782→
+   783→  hasAmmo(): boolean {
+   784→    // you can always rotate, but never shoot if there's no power
+   785→    return true;
+   786→  }
+   787→
+   788→  peekAmmo(): BulletTypeRef | null {
+   789→    return this.shootType();
+   790→  }
+   791→
+   792→  shootType(): BulletTypeRef | null {
+   793→    const raw = st<PowerTurretStats>(this.block).shootType ?? null;
+   794→    if (raw == null) return null;
+   795→    if (typeof raw !== 'string') return raw;
+   796→    return resolveByName(raw);
+   797→  }
+   798→}
+   799→
+   800→// ===========================================================================
+   801→// LaserTurret (continuous beam: meltdown, lance)
+   802→// ===========================================================================
+   803→
+   804→export class BulletEntry {
+   805→  constructor(
+   806→    public bullet: BulletRef,
+   807→    public x: number,
+   808→    public y: number,
+   809→    public rotation: number,
+   810→    public life: number
+   811→  ) {}
+   812→}
+   813→
+   814→export class LaserTurretBuild extends PowerTurretBuild {
+   815→  bullets: BulletEntry[] = [];
+   816→
+   817→  get shootDuration(): number {
+   818→    return st<LaserTurretStats>(this.block).shootDuration ?? 100;
+   819→  }
+   820→
+   821→  shouldConsume(): boolean {
+   822→    // still consumes power when bullet is around
+   823→    if (this.bullets.length > 0 || (this.target != null || this.wasShooting) && this.enabled) return true;
+   824→    return this.isShooting;
+   825→  }
+   826→
+   827→  placed(): void {
+   828→    super.placed();
+   829→    this.reloadCounter = this.reload;
+   830→  }
+   831→
+   832→  updateTile(): void {
+   833→    super.updateTile();
+   834→
+   835→    // remove dead bullets
+   836→    this.bullets = this.bullets.filter((b) => b.bullet.isAdded() && b.bullet.type != null && b.life > 0 && b.bullet.owner === this);
+   837→
+   838→    if (this.bullets.length > 0) {
+   839→      const stats = st<TurretStats>(this.block);
+   840→      const shootX = stats.shootX ?? 0;
+   841→      const shootY = stats.shootY ?? (this.block.size * tilesize) / 2;
+   842→
+   843→      for (const entry of this.bullets) {
+   844→        const bulletX = this.x + trnsx(this.turRotation - 90, shootX + entry.x, shootY + entry.y);
+   845→        const bulletY = this.y + trnsy(this.turRotation - 90, shootX + entry.x, shootY + entry.y);
+   846→        const angle = this.turRotation + entry.rotation;
+   847→
+   848→        entry.bullet.rotation = angle;
+   849→        entry.bullet.x = bulletX;
+   850→        entry.bullet.y = bulletY;
+   851→        // Java: bullet.time = type.lifetime * type.optimalLifeFract (bullet-type
+   852→        // fields are owned by the bullets wave; keepAlive keeps the beam alive)
+   853→        entry.bullet.keepAlive = true;
+   854→        entry.life -= (Time.delta * this.timeScaleValue()) / Math.max(this.efficiency, 0.00001);
+   855→      }
+   856→
+   857→      this.wasShooting = true;
+   858→      this.heat = 1;
+   859→      this.curRecoil = 1;
+   860→    } else if (this.reloadCounter > 0) {
+   861→      // laser turrets cool down by coolant only
+   862→      this.updateCooling();
+   863→    }
+   864→  }
+   865→
+   866→  progressValue(): number {
+   867→    return 1 - Mathf.clamp(this.reloadCounter / this.reload);
+   868→  }
+   869→
+   870→  updateShooting(): void {
+   871→    if (this.bullets.length > 0) return;
+   872→
+   873→    if (this.reloadCounter <= 0 && this.efficiency > 0 && this.shootWarmup >= (st<TurretStats>(this.block).minWarmup ?? 0)) {
+   874→      const type = this.peekAmmo();
+   875→      if (type != null) {
+   876→        this.shoot(type);
+   877→        this.reloadCounter = this.reload;
+   878→      }
+   879→    }
+   880→  }
+   881→
+   882→  turnToTarget(targetRot: number): number {
+   883→    const fract = this.bullets.length > 0 ? (st<LaserTurretStats>(this.block).firingMoveFract ?? 0.25) : 1;
+   884→    this.turRotation = moveTowardAngle(this.turRotation, targetRot, this.efficiency * this.rotateSpeed * this.delta() * fract);
+   885→    return this.turRotation;
+   886→  }
+   887→
+   888→  handleBullet(bullet: BulletRef | null, offsetX: number, offsetY: number, angleOffset: number): void {
+   889→    if (bullet != null) {
+   890→      this.bullets.push(new BulletEntry(bullet, offsetX, offsetY, angleOffset, this.shootDuration));
+   891→    }
+   892→  }
+   893→}
+   894→

@@ -1,0 +1,773 @@
+     1→package arc.graphics.gl;
+     2→
+     3→import arc.*;
+     4→import arc.files.*;
+     5→import arc.graphics.*;
+     6→import arc.math.*;
+     7→import arc.math.geom.*;
+     8→import arc.struct.*;
+     9→import arc.util.*;
+    10→
+    11→import java.nio.*;
+    12→
+    13→/**
+    14→ * <p>
+    15→ * A shader program encapsulates a vertex and fragment shader pair linked to form a shader program.
+    16→ * </p>
+    17→ *
+    18→ * <p>
+    19→ * After construction a Shader can be used to draw {@link Mesh}. To make the GPU use a specific Shader the programs
+    20→ * {@link Shader#bind()} method must be used which effectively binds the program.
+    21→ * </p>
+    22→ *
+    23→ * <p>
+    24→ * When a Shader is bound one can set uniforms, vertex attributes and attributes as needed via the respective methods.
+    25→ * </p>
+    26→ *
+    27→ *
+    28→ * <p>
+    29→ * A Shader must be disposed via a call to {@link Shader#dispose()} when it is no longer needed
+    30→ * </p>
+    31→ *
+    32→ * <p>
+    33→ * ShaderPrograms are managed. In case the OpenGL context is lost all shaders get invalidated and have to be reloaded. This
+    34→ * happens on Android when a user switches to another application or receives an incoming call. Managed ShaderPrograms are
+    35→ * automatically reloaded when the OpenGL context is recreated so you don't have to do this manually.
+    36→ * </p>
+    37→ * @author mzechner
+    38→ */
+    39→public class Shader implements Disposable{
+    40→    /** default name for position attributes **/
+    41→    public static final String positionAttribute = "a_position";
+    42→    /** default name for normal attributes **/
+    43→    public static final String normalAttribute = "a_normal";
+    44→    /** default name for color attributes **/
+    45→    public static final String colorAttribute = "a_color";
+    46→    /** default name for mix color attributes **/
+    47→    public static final String mixColorAttribute = "a_mix_color";
+    48→    /** default name for texcoords attributes, append texture unit number **/
+    49→    public static final String texcoordAttribute = "a_texCoord";
+    50→    /** flag indicating whether attributes & uniforms must be present at all times **/
+    51→    public static boolean pedantic = false;
+    52→    /**
+    53→     * code that is always added to the vertex shader code. Note that this is added
+    54→     * as-is, you should include a newline (`\n`) if needed.
+    55→     */
+    56→    public static String prependVertexCode = "";
+    57→    /**
+    58→     * code that is always added to every fragment shader code. Note that this is added
+    59→     * as-is, you should include a newline (`\n`) if needed.
+    60→     */
+    61→    public static String prependFragmentCode = "";
+    62→    /** uniform lookup **/
+    63→    private final ObjectIntMap<String> uniforms = new ObjectIntMap<>();
+    64→    /** uniform types **/
+    65→    private final ObjectIntMap<String> uniformTypes = new ObjectIntMap<>();
+    66→    /** uniform sizes **/
+    67→    private final ObjectIntMap<String> uniformSizes = new ObjectIntMap<>();
+    68→    /** attribute lookup **/
+    69→    private final ObjectIntMap<String> attributes = new ObjectIntMap<>();
+    70→    /** attribute types **/
+    71→    private final ObjectIntMap<String> attributeTypes = new ObjectIntMap<>();
+    72→    /** attribute sizes **/
+    73→    private final ObjectIntMap<String> attributeSizes = new ObjectIntMap<>();
+    74→    /** vertex shader source **/
+    75→    private final String vertexShaderSource;
+    76→    /** fragment shader source **/
+    77→    private final String fragmentShaderSource;
+    78→    IntBuffer params = Buffers.newIntBuffer(1);
+    79→    IntBuffer type = Buffers.newIntBuffer(1);
+    80→    /** the log **/
+    81→    private String log = "";
+    82→    /** whether this program compiled successfully **/
+    83→    private boolean isCompiled;
+    84→    /** uniform names **/
+    85→    private String[] uniformNames;
+    86→    /** attribute names **/
+    87→    private String[] attributeNames;
+    88→    /** program handle **/
+    89→    private int program;
+    90→    /** vertex shader handle **/
+    91→    private int vertexShaderHandle;
+    92→    /** fragment shader handle **/
+    93→    private int fragmentShaderHandle;
+    94→    private boolean disposed;
+    95→
+    96→    /**
+    97→     * Constructs a new Shader and immediately compiles it.
+    98→     * @param vertexShader the vertex shader
+    99→     * @param fragmentShader the fragment shader
+   100→     */
+   101→    public Shader(String vertexShader, String fragmentShader){
+   102→        if(vertexShader == null) throw new IllegalArgumentException("vertex shader must not be null");
+   103→        if(fragmentShader == null) throw new IllegalArgumentException("fragment shader must not be null");
+   104→
+   105→        if(prependVertexCode != null && prependVertexCode.length() > 0) vertexShader = prependVertexCode + vertexShader;
+   106→        if(prependFragmentCode != null && prependFragmentCode.length() > 0) fragmentShader = prependFragmentCode + fragmentShader;
+   107→
+   108→        vertexShader = preprocess(vertexShader, false);
+   109→        fragmentShader = preprocess(fragmentShader, true);
+   110→
+   111→        this.vertexShaderSource = vertexShader;
+   112→        this.fragmentShaderSource = fragmentShader;
+   113→
+   114→        compileShaders(vertexShader, fragmentShader);
+   115→        if(isCompiled()){
+   116→            fetchAttributes();
+   117→            fetchUniforms();
+   118→        }else{
+   119→            throw new IllegalArgumentException("Failed to compile shader: " + log);
+   120→        }
+   121→    }
+   122→
+   123→    public Shader(Fi vertexShader, Fi fragmentShader){
+   124→        this(vertexShader.readString(), fragmentShader.readString());
+   125→
+   126→        if(!log.isEmpty()){
+   127→            Log.debug("Shader " + vertexShader + " | " + fragmentShader + ":\n" + log);
+   128→        }
+   129→    }
+   130→
+   131→    /**Applies all relevant uniforms, if applicable. Should be overridden.*/
+   132→    public void apply(){}
+   133→
+   134→    protected String preprocess(String source, boolean fragment){
+   135→
+   136→        //disallow gles qualifiers
+   137→        if(source.contains("#ifdef GL_ES")){
+   138→            throw new ArcRuntimeException("Shader contains GL_ES specific code; this should be handled by the preprocessor. Code: \n```\n" + source + "\n```");
+   139→        }
+   140→
+   141→        //disallow explicit versions
+   142→        if(source.contains("#version")){
+   143→            throw new ArcRuntimeException("Shader contains explicit version requirement; this should be handled by the preprocessor. Code: \n```\n" + source + "\n```");
+   144→        }
+   145→
+   146→        //add GL_ES precision qualifiers
+   147→        if(fragment){
+   148→            source =
+   149→            "#ifdef GL_ES\n" +
+   150→            "precision " + (source.contains("#define HIGHP") && !source.contains("//#define HIGHP") ? "highp" : "mediump") + " float;\n" +
+   151→            "precision mediump int;\n" +
+   152→            "#else\n" +
+   153→            "#define lowp  \n" +
+   154→            "#define mediump \n" +
+   155→            "#define highp \n" +
+   156→            "#endif\n" + source;
+   157→        }else{
+   158→            //strip away precision qualifiers
+   159→            source =
+   160→            "#ifndef GL_ES\n" +
+   161→            "#define lowp  \n" +
+   162→            "#define mediump \n" +
+   163→            "#define highp \n" +
+   164→            "#endif\n" + source;
+   165→        }
+   166→
+   167→        //preprocess source to function correctly with OpenGL 3.x core
+   168→        //note that this is required on Mac
+   169→        if(Core.gl30 != null){
+   170→
+   171→            //if there already is a version, do nothing
+   172→            //if on a desktop platform, pick 150 or 130 depending on supported version
+   173→            //if on anything else, it's GLES, so pick 300 ES
+   174→            String version =
+   175→                source.contains("#version ") ? "" :
+   176→                Core.app.isDesktop() ? (Core.graphics.getGLVersion().atLeast(3, 2) ? "150" : "130") :
+   177→                "300 es";
+   178→
+   179→            return
+   180→                "#version " + version + "\n"
+   181→                + (fragment ? "out" + (Core.app.isMobile() ? " lowp" : "") + " vec4 fragColor;\n" : "")
+   182→                + source
+   183→                .replace("varying", fragment ? "in" : "out")
+   184→                .replace("attribute", fragment ? "???" : "in")
+   185→                .replace("texture2D(", "texture(")
+   186→                .replace("textureCube(", "texture(")
+   187→                .replace("gl_FragColor", "fragColor");
+   188→        }
+   189→        return source;
+   190→    }
+   191→
+   192→    /**
+   193→     * Loads and compiles the shaders, creates a new program and links the shaders.
+   194→     */
+   195→    private void compileShaders(String vertexShader, String fragmentShader){
+   196→        vertexShaderHandle = loadShader(GL20.GL_VERTEX_SHADER, vertexShader);
+   197→        fragmentShaderHandle = loadShader(GL20.GL_FRAGMENT_SHADER, fragmentShader);
+   198→
+   199→        if(vertexShaderHandle == -1 || fragmentShaderHandle == -1){
+   200→            isCompiled = false;
+   201→            return;
+   202→        }
+   203→
+   204→        program = linkProgram(createProgram());
+   205→        if(program == -1){
+   206→            isCompiled = false;
+   207→            return;
+   208→        }
+   209→
+   210→        isCompiled = true;
+   211→    }
+   212→
+   213→    private int loadShader(int type, String source){
+   214→        IntBuffer intbuf = Buffers.newIntBuffer(1);
+   215→
+   216→        int shader = Gl.createShader(type);
+   217→        if(shader == 0) return -1;
+   218→
+   219→        Gl.shaderSource(shader, source);
+   220→        Gl.compileShader(shader);
+   221→        Gl.getShaderiv(shader, GL20.GL_COMPILE_STATUS, intbuf);
+   222→
+   223→        String infoLog = Gl.getShaderInfoLog(shader);
+   224→        if(!infoLog.isEmpty()){
+   225→            log += type == GL20.GL_VERTEX_SHADER ? "Vertex shader\n" : "Fragment shader:\n";
+   226→            log += infoLog;
+   227→        }
+   228→
+   229→        int compiled = intbuf.get(0);
+   230→        if(compiled == 0){
+   231→            return -1;
+   232→        }
+   233→
+   234→        return shader;
+   235→    }
+   236→
+   237→    protected int createProgram(){
+   238→        int program = Gl.createProgram();
+   239→        return program != 0 ? program : -1;
+   240→    }
+   241→
+   242→    private int linkProgram(int program){
+   243→        if(program == -1) return -1;
+   244→
+   245→        Gl.attachShader(program, vertexShaderHandle);
+   246→        Gl.attachShader(program, fragmentShaderHandle);
+   247→        Gl.linkProgram(program);
+   248→
+   249→        ByteBuffer tmp = ByteBuffer.allocateDirect(4);
+   250→        tmp.order(ByteOrder.nativeOrder());
+   251→        IntBuffer intbuf = tmp.asIntBuffer();
+   252→
+   253→        Gl.getProgramiv(program, GL20.GL_LINK_STATUS, intbuf);
+   254→        int linked = intbuf.get(0);
+   255→        if(linked == 0){
+   256→            log = Gl.getProgramInfoLog(program);
+   257→            return -1;
+   258→        }
+   259→
+   260→        return program;
+   261→    }
+   262→
+   263→    /**
+   264→     * @return the log info for the shader compilation and program linking stage. The shader needs to be bound for this method to
+   265→     * have an effect.
+   266→     */
+   267→    public String getLog(){
+   268→        if(isCompiled){
+   269→            log = Gl.getProgramInfoLog(program);
+   270→            return log;
+   271→        }else{
+   272→            return log;
+   273→        }
+   274→    }
+   275→
+   276→    /** @return whether this Shader compiled successfully. */
+   277→    public boolean isCompiled(){
+   278→        return isCompiled;
+   279→    }
+   280→
+   281→    private int fetchAttributeLocation(String name){
+   282→        // -2 == not yet cached
+   283→        // -1 == cached but not found
+   284→        int location;
+   285→        if((location = attributes.get(name, -2)) == -2){
+   286→            location = Gl.getAttribLocation(program, name);
+   287→            attributes.put(name, location);
+   288→        }
+   289→        return location;
+   290→    }
+   291→
+   292→    private int fetchUniformLocation(String name){
+   293→        return fetchUniformLocation(name, pedantic);
+   294→    }
+   295→
+   296→    public int fetchUniformLocation(String name, boolean pedantic){
+   297→        // -2 == not yet cached
+   298→        // -1 == cached but not found
+   299→        int location;
+   300→        if((location = uniforms.get(name, -2)) == -2){
+   301→            location = Gl.getUniformLocation(program, name);
+   302→            if(location == -1 && pedantic)
+   303→                throw new IllegalArgumentException("no uniform with name '" + name + "' in shader");
+   304→            uniforms.put(name, location);
+   305→        }
+   306→        return location;
+   307→    }
+   308→
+   309→    /**
+   310→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   311→     * @param name the name of the uniform
+   312→     * @param value the value
+   313→     */
+   314→    public void setUniformi(String name, int value){
+   315→        int location = fetchUniformLocation(name);
+   316→        Gl.uniform1i(location, value);
+   317→    }
+   318→
+   319→    public void setUniformi(int location, int value){
+   320→        Gl.uniform1i(location, value);
+   321→    }
+   322→
+   323→    /**
+   324→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   325→     * @param name the name of the uniform
+   326→     * @param value1 the first value
+   327→     * @param value2 the second value
+   328→     */
+   329→    public void setUniformi(String name, int value1, int value2){
+   330→        int location = fetchUniformLocation(name);
+   331→        Gl.uniform2i(location, value1, value2);
+   332→    }
+   333→
+   334→    public void setUniformi(int location, int value1, int value2){
+   335→        Gl.uniform2i(location, value1, value2);
+   336→    }
+   337→
+   338→    /**
+   339→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   340→     * @param name the name of the uniform
+   341→     * @param value1 the first value
+   342→     * @param value2 the second value
+   343→     * @param value3 the third value
+   344→     */
+   345→    public void setUniformi(String name, int value1, int value2, int value3){
+   346→        int location = fetchUniformLocation(name);
+   347→        Gl.uniform3i(location, value1, value2, value3);
+   348→    }
+   349→
+   350→    public void setUniformi(int location, int value1, int value2, int value3){
+   351→        Gl.uniform3i(location, value1, value2, value3);
+   352→    }
+   353→
+   354→    /**
+   355→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   356→     * @param name the name of the uniform
+   357→     * @param value1 the first value
+   358→     * @param value2 the second value
+   359→     * @param value3 the third value
+   360→     * @param value4 the fourth value
+   361→     */
+   362→    public void setUniformi(String name, int value1, int value2, int value3, int value4){
+   363→        int location = fetchUniformLocation(name);
+   364→        Gl.uniform4i(location, value1, value2, value3, value4);
+   365→    }
+   366→
+   367→    public void setUniformi(int location, int value1, int value2, int value3, int value4){
+   368→        Gl.uniform4i(location, value1, value2, value3, value4);
+   369→    }
+   370→
+   371→    /**
+   372→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   373→     * @param name the name of the uniform
+   374→     * @param value the value
+   375→     */
+   376→    public void setUniformf(String name, float value){
+   377→        int location = fetchUniformLocation(name);
+   378→        Gl.uniform1f(location, value);
+   379→    }
+   380→
+   381→    public void setUniformf(int location, float value){
+   382→        Gl.uniform1f(location, value);
+   383→    }
+   384→
+   385→    /**
+   386→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   387→     * @param name the name of the uniform
+   388→     * @param value1 the first value
+   389→     * @param value2 the second value
+   390→     */
+   391→    public void setUniformf(String name, float value1, float value2){
+   392→        int location = fetchUniformLocation(name);
+   393→        Gl.uniform2f(location, value1, value2);
+   394→    }
+   395→
+   396→    public void setUniformf(int location, float value1, float value2){
+   397→        Gl.uniform2f(location, value1, value2);
+   398→    }
+   399→
+   400→    /**
+   401→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   402→     * @param name the name of the uniform
+   403→     * @param value1 the first value
+   404→     * @param value2 the second value
+   405→     * @param value3 the third value
+   406→     */
+   407→    public void setUniformf(String name, float value1, float value2, float value3){
+   408→        int location = fetchUniformLocation(name);
+   409→        Gl.uniform3f(location, value1, value2, value3);
+   410→    }
+   411→
+   412→    public void setUniformf(int location, float value1, float value2, float value3){
+   413→        Gl.uniform3f(location, value1, value2, value3);
+   414→    }
+   415→
+   416→    /**
+   417→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   418→     * @param name the name of the uniform
+   419→     * @param value1 the first value
+   420→     * @param value2 the second value
+   421→     * @param value3 the third value
+   422→     * @param value4 the fourth value
+   423→     */
+   424→    public void setUniformf(String name, float value1, float value2, float value3, float value4){
+   425→        int location = fetchUniformLocation(name);
+   426→        Gl.uniform4f(location, value1, value2, value3, value4);
+   427→    }
+   428→
+   429→    public void setUniformf(int location, float value1, float value2, float value3, float value4){
+   430→        Gl.uniform4f(location, value1, value2, value3, value4);
+   431→    }
+   432→
+   433→    public void setUniform1fv(String name, float[] values, int offset, int length){
+   434→        int location = fetchUniformLocation(name);
+   435→        Gl.uniform1fv(location, length, values, offset);
+   436→    }
+   437→
+   438→    public void setUniform1fv(int location, float[] values, int offset, int length){
+   439→        Gl.uniform1fv(location, length, values, offset);
+   440→    }
+   441→
+   442→    public void setUniform2fv(String name, float[] values, int offset, int length){
+   443→        int location = fetchUniformLocation(name);
+   444→        Gl.uniform2fv(location, length / 2, values, offset);
+   445→    }
+   446→
+   447→    public void setUniform2fv(int location, float[] values, int offset, int length){
+   448→        Gl.uniform2fv(location, length / 2, values, offset);
+   449→    }
+   450→
+   451→    public void setUniform3fv(String name, float[] values, int offset, int length){
+   452→        int location = fetchUniformLocation(name);
+   453→        Gl.uniform3fv(location, length / 3, values, offset);
+   454→    }
+   455→
+   456→    public void setUniform3fv(int location, float[] values, int offset, int length){
+   457→        Gl.uniform3fv(location, length / 3, values, offset);
+   458→    }
+   459→
+   460→    public void setUniform4fv(String name, float[] values, int offset, int length){
+   461→        int location = fetchUniformLocation(name);
+   462→        Gl.uniform4fv(location, length / 4, values, offset);
+   463→    }
+   464→
+   465→    public void setUniform4fv(int location, float[] values, int offset, int length){
+   466→        Gl.uniform4fv(location, length / 4, values, offset);
+   467→    }
+   468→
+   469→    /**
+   470→     * Sets the uniform matrix with the given name. The {@link Shader} must be bound for this to work.
+   471→     * @param name the name of the uniform
+   472→     * @param matrix the matrix
+   473→     */
+   474→    public void setUniformMatrix(String name, Mat matrix){
+   475→        setUniformMatrix(name, matrix, false);
+   476→    }
+   477→
+   478→    /**
+   479→     * Sets the uniform matrix with the given name. The {@link Shader} must be bound for this to work.
+   480→     * @param name the name of the uniform
+   481→     * @param matrix the matrix
+   482→     * @param transpose whether the uniform matrix should be transposed
+   483→     */
+   484→    public void setUniformMatrix(String name, Mat matrix, boolean transpose){
+   485→        setUniformMatrix(fetchUniformLocation(name), matrix, transpose);
+   486→    }
+   487→
+   488→    public void setUniformMatrix(int location, Mat matrix){
+   489→        setUniformMatrix(location, matrix, false);
+   490→    }
+   491→
+   492→    public void setUniformMatrix(int location, Mat matrix, boolean transpose){
+   493→        Gl.uniformMatrix3fv(location, 1, transpose, matrix.val, 0);
+   494→    }
+   495→
+   496→    public void setUniformMatrix4(String name, float[] val){
+   497→        Gl.uniformMatrix4fv(fetchUniformLocation(name), 1, false, val, 0);
+   498→    }
+   499→
+   500→    public void setUniformMatrix4(String name, Mat mat){
+   501→        Gl.uniformMatrix4fv(fetchUniformLocation(name), 1, false, copyTransform(mat), 0);
+   502→    }
+   503→
+   504→    public void setUniformMatrix4(String name, Mat mat, float near, float far){
+   505→        Gl.uniformMatrix4fv(fetchUniformLocation(name), 1, false, copyTransform(mat, near, far), 0);
+   506→    }
+   507→
+   508→    /**
+   509→     * Sets an array of uniform matrices with the given name. The {@link Shader} must be bound for this to work.
+   510→     * @param name the name of the uniform
+   511→     * @param buffer buffer containing the matrix data
+   512→     * @param transpose whether the uniform matrix should be transposed
+   513→     */
+   514→    public void setUniformMatrix3fv(String name, FloatBuffer buffer, int count, boolean transpose){
+   515→        buffer.position(0);
+   516→        int location = fetchUniformLocation(name);
+   517→        Gl.uniformMatrix3fv(location, count, transpose, buffer);
+   518→    }
+   519→
+   520→    /**
+   521→     * Sets an array of uniform matrices with the given name. The {@link Shader} must be bound for this to work.
+   522→     * @param name the name of the uniform
+   523→     * @param buffer buffer containing the matrix data
+   524→     * @param transpose whether the uniform matrix should be transposed
+   525→     */
+   526→    public void setUniformMatrix4fv(String name, FloatBuffer buffer, int count, boolean transpose){
+   527→        buffer.position(0);
+   528→        int location = fetchUniformLocation(name);
+   529→        Gl.uniformMatrix4fv(location, count, transpose, buffer);
+   530→    }
+   531→
+   532→    public void setUniformMatrix4fv(int location, float[] values, int offset, int length){
+   533→        Gl.uniformMatrix4fv(location, length / 16, false, values, offset);
+   534→    }
+   535→
+   536→    public void setUniformMatrix4fv(String name, float[] values, int offset, int length){
+   537→        setUniformMatrix4fv(fetchUniformLocation(name), values, offset, length);
+   538→    }
+   539→
+   540→    /**
+   541→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   542→     * @param name the name of the uniform
+   543→     * @param values x and y as the first and second values respectively
+   544→     */
+   545→    public void setUniformf(String name, Vec2 values){
+   546→        setUniformf(name, values.x, values.y);
+   547→    }
+   548→
+   549→    public void setUniformf(int location, Vec2 values){
+   550→        setUniformf(location, values.x, values.y);
+   551→    }
+   552→
+   553→    /**
+   554→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   555→     * @param name the name of the uniform
+   556→     * @param values x, y and z as the first, second and third values respectively
+   557→     */
+   558→    public void setUniformf(String name, Vec3 values){
+   559→        setUniformf(name, values.x, values.y, values.z);
+   560→    }
+   561→
+   562→    public void setUniformf(int location, Vec3 values){
+   563→        setUniformf(location, values.x, values.y, values.z);
+   564→    }
+   565→
+   566→    /**
+   567→     * Sets the uniform with the given name. The {@link Shader} must be bound for this to work.
+   568→     * @param name the name of the uniform
+   569→     * @param values r, g, b and a as the first through fourth values respectively
+   570→     */
+   571→    public void setUniformf(String name, Color values){
+   572→        setUniformf(name, values.r, values.g, values.b, values.a);
+   573→    }
+   574→
+   575→    public void setUniformf(int location, Color values){
+   576→        setUniformf(location, values.r, values.g, values.b, values.a);
+   577→    }
+   578→
+   579→    /**
+   580→     * Makes OpenGL ES 2.0 use this vertex and fragment shader pair.
+   581→     */
+   582→    public void bind(){
+   583→        Gl.useProgram(program);
+   584→    }
+   585→
+   586→    /** Disposes all resources associated with this shader. Must be called when the shader is no longer used. */
+   587→    @Override
+   588→    public void dispose(){
+   589→        if(disposed) return;
+   590→
+   591→        Gl.useProgram(0);
+   592→        Gl.deleteShader(vertexShaderHandle);
+   593→        Gl.deleteShader(fragmentShaderHandle);
+   594→        Gl.deleteProgram(program);
+   595→        disposed = true;
+   596→    }
+   597→
+   598→    @Override
+   599→    public boolean isDisposed(){
+   600→        return disposed;
+   601→    }
+   602→
+   603→    /**
+   604→     * Disables the vertex attribute with the given name
+   605→     * @param name the vertex attribute name
+   606→     */
+   607→    public void disableVertexAttribute(String name){
+   608→        int location = fetchAttributeLocation(name);
+   609→        if(location == -1) return;
+   610→        Gl.disableVertexAttribArray(location);
+   611→    }
+   612→
+   613→    private void fetchUniforms(){
+   614→        params.clear();
+   615→        Gl.getProgramiv(program, GL20.GL_ACTIVE_UNIFORMS, params);
+   616→        int numUniforms = params.get(0);
+   617→
+   618→        uniformNames = new String[numUniforms];
+   619→
+   620→        for(int i = 0; i < numUniforms; i++){
+   621→            params.clear();
+   622→            params.put(0, 1);
+   623→            type.clear();
+   624→            String name = Gl.getActiveUniform(program, i, params, type);
+   625→            int location = Gl.getUniformLocation(program, name);
+   626→            uniforms.put(name, location);
+   627→            uniformTypes.put(name, type.get(0));
+   628→            uniformSizes.put(name, params.get(0));
+   629→            uniformNames[i] = name;
+   630→        }
+   631→    }
+   632→
+   633→    private void fetchAttributes(){
+   634→        params.clear();
+   635→        Gl.getProgramiv(program, GL20.GL_ACTIVE_ATTRIBUTES, params);
+   636→        int numAttributes = params.get(0);
+   637→
+   638→        attributeNames = new String[numAttributes];
+   639→
+   640→        for(int i = 0; i < numAttributes; i++){
+   641→            params.clear();
+   642→            params.put(0, 1);
+   643→            type.clear();
+   644→            String name = Gl.getActiveAttrib(program, i, params, type);
+   645→            int location = Gl.getAttribLocation(program, name);
+   646→            attributes.put(name, location);
+   647→            attributeTypes.put(name, type.get(0));
+   648→            attributeSizes.put(name, params.get(0));
+   649→            attributeNames[i] = name;
+   650→        }
+   651→    }
+   652→
+   653→    /**
+   654→     * @param name the name of the attribute
+   655→     * @return whether the attribute is available in the shader
+   656→     */
+   657→    public boolean hasAttribute(String name){
+   658→        return attributes.containsKey(name);
+   659→    }
+   660→
+   661→    /**
+   662→     * @param name the name of the attribute
+   663→     * @return the type of the attribute, one of {@link GL20#GL_FLOAT}, {@link GL20#GL_FLOAT_VEC2} etc.
+   664→     */
+   665→    public int getAttributeType(String name){
+   666→        return attributeTypes.get(name, 0);
+   667→    }
+   668→
+   669→    /**
+   670→     * @param name the name of the attribute
+   671→     * @return the location of the attribute or -1.
+   672→     */
+   673→    public int getAttributeLocation(String name){
+   674→        return attributes.get(name, -1);
+   675→    }
+   676→
+   677→    /**
+   678→     * @param name the name of the attribute
+   679→     * @return the size of the attribute or 0.
+   680→     */
+   681→    public int getAttributeSize(String name){
+   682→        return attributeSizes.get(name, 0);
+   683→    }
+   684→
+   685→    /**
+   686→     * @param name the name of the uniform
+   687→     * @return whether the uniform is available in the shader
+   688→     */
+   689→    public boolean hasUniform(String name){
+   690→        return uniforms.containsKey(name);
+   691→    }
+   692→
+   693→    /**
+   694→     * @param name the name of the uniform
+   695→     * @return the type of the uniform, one of {@link GL20#GL_FLOAT}, {@link GL20#GL_FLOAT_VEC2} etc.
+   696→     */
+   697→    public int getUniformType(String name){
+   698→        return uniformTypes.get(name, 0);
+   699→    }
+   700→
+   701→    /**
+   702→     * @param name the name of the uniform
+   703→     * @return the location of the uniform or -1.
+   704→     */
+   705→    public int getUniformLocation(String name){
+   706→        return uniforms.get(name, -1);
+   707→    }
+   708→
+   709→    /**
+   710→     * @param name the name of the uniform
+   711→     * @return the size of the uniform or 0.
+   712→     */
+   713→    public int getUniformSize(String name){
+   714→        return uniformSizes.get(name, 0);
+   715→    }
+   716→
+   717→    /** @return the attributes */
+   718→    public String[] getAttributes(){
+   719→        return attributeNames;
+   720→    }
+   721→
+   722→    /** @return the uniforms */
+   723→    public String[] getUniforms(){
+   724→        return uniformNames;
+   725→    }
+   726→
+   727→    /** @return the source of the vertex shader */
+   728→    public String getVertexShaderSource(){
+   729→        return vertexShaderSource;
+   730→    }
+   731→
+   732→    /** @return the source of the fragment shader */
+   733→    public String getFragmentShaderSource(){
+   734→        return fragmentShaderSource;
+   735→    }
+   736→
+   737→    private static final float[] val = new float[16];
+   738→
+   739→
+   740→    //mistakes were made
+   741→    public static float[] copyTransform(Mat matrix){
+   742→        val[4] = matrix.val[Mat.M01];
+   743→        val[1] = matrix.val[Mat.M10];
+   744→
+   745→        val[0] = matrix.val[Mat.M00];
+   746→        val[5] = matrix.val[Mat.M11];
+   747→        val[10] = matrix.val[Mat.M22];
+   748→        val[12] = matrix.val[Mat.M02];
+   749→        val[13] = matrix.val[Mat.M12];
+   750→        val[15] = 1;
+   751→        return val;
+   752→    }
+   753→
+   754→    public static float[] copyTransform(Mat matrix, float near, float far){
+   755→        val[4] = matrix.val[Mat.M01];
+   756→        val[1] = matrix.val[Mat.M10];
+   757→
+   758→        val[0] = matrix.val[Mat.M00];
+   759→        val[5] = matrix.val[Mat.M11];
+   760→        val[10] = matrix.val[Mat.M22];
+   761→        val[12] = matrix.val[Mat.M02];
+   762→        val[13] = matrix.val[Mat.M12];
+   763→        val[15] = 1;
+   764→
+   765→        float z_orth = -2 / (far - near);
+   766→        float tz = -(far + near) / (far - near);
+   767→
+   768→        val[10] = z_orth;
+   769→        val[14] = tz;
+   770→        return val;
+   771→    }
+   772→}
+   773→

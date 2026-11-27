@@ -1,0 +1,747 @@
+     1→package mindustry.ai;
+     2→
+     3→import arc.*;
+     4→import arc.func.*;
+     5→import arc.math.*;
+     6→import arc.math.geom.*;
+     7→import arc.struct.*;
+     8→import arc.util.TaskQueue;
+     9→import arc.util.*;
+    10→import mindustry.annotations.Annotations.*;
+    11→import mindustry.core.*;
+    12→import mindustry.game.EventType.*;
+    13→import mindustry.game.*;
+    14→import mindustry.gen.*;
+    15→import mindustry.world.*;
+    16→import mindustry.world.blocks.environment.*;
+    17→import mindustry.world.blocks.storage.*;
+    18→import mindustry.world.meta.*;
+    19→
+    20→import java.util.*;
+    21→
+    22→import static mindustry.Vars.*;
+    23→import static mindustry.world.meta.BlockFlag.*;
+    24→
+    25→public class Pathfinder implements Runnable{
+    26→    private static final long maxUpdate = Time.millisToNanos(8);
+    27→    private static final int neverRefresh = Integer.MAX_VALUE;
+    28→    private static final int updateFPS = 60;
+    29→    private static final int updateInterval = 1000 / updateFPS;
+    30→
+    31→    /** cached world size */
+    32→    static int wwidth, wheight;
+    33→
+    34→    static final int impassable = -1;
+    35→
+    36→    public static final int
+    37→    fieldCore = 0,
+    38→    maxFields = 10;
+    39→
+    40→    public static final Seq<Prov<Flowfield>> fieldTypes = Seq.with(
+    41→    EnemyCoreField::new
+    42→    );
+    43→
+    44→    public static final int
+    45→    costGround = 0,
+    46→    costLegs = 1,
+    47→    costNaval = 2,
+    48→    costNeoplasm = 3,
+    49→    costNone = 4,
+    50→    costHover = 5,
+    51→
+    52→    maxCosts = 8;
+    53→
+    54→    public static final Seq<PathCost> costTypes = Seq.with(
+    55→    //ground
+    56→    (team, tile) ->
+    57→    (PathTile.allDeep(tile) || ((PathTile.team(tile) == team && !PathTile.teamPassable(tile)) || PathTile.team(tile) == 0) && PathTile.solid(tile)) ? impassable : 1 +
+    58→    PathTile.health(tile) * 5 +
+    59→    (PathTile.nearSolid(tile) ? 2 : 0) +
+    60→    (PathTile.nearLiquid(tile) ? 6 : 0) +
+    61→    (PathTile.deep(tile) ? 6000 : 0) +
+    62→    (PathTile.damages(tile) ? 30 : 0),
+    63→
+    64→    //legs
+    65→    (team, tile) ->
+    66→    PathTile.legSolid(tile) ? impassable : 1 +
+    67→    (PathTile.deep(tile) ? 6000 : 0) + //leg units can now drown
+    68→    (PathTile.solid(tile) ? 5 : 0),
+    69→
+    70→    //water
+    71→    (team, tile) ->
+    72→    (!PathTile.liquid(tile) || (PathTile.solid(tile) && (PathTile.team(tile) == team || PathTile.team(tile) == 0)) ? 7000 : 1 + PathTile.health(tile) * 5) +
+    73→    (PathTile.nearGround(tile) || PathTile.nearSolid(tile) ? 14 : 0) +
+    74→    (PathTile.deep(tile) ? 0 : 1) +
+    75→    (PathTile.damages(tile) ? 35 : 0),
+    76→
+    77→    //neoplasm veins
+    78→    (team, tile) ->
+    79→    (PathTile.deep(tile) || (PathTile.team(tile) == 0 && PathTile.solid(tile))) ? impassable : 1 +
+    80→    (PathTile.health(tile) * 3) +
+    81→    (PathTile.nearSolid(tile) ? 2 : 0) +
+    82→    (PathTile.nearLiquid(tile) ? 2 : 0),
+    83→
+    84→    //none (flat cost)
+    85→    (team, tile) -> 1,
+    86→
+    87→    //hover
+    88→    (team, tile) ->
+    89→    (((PathTile.team(tile) == team && !PathTile.teamPassable(tile)) || PathTile.team(tile) == 0) && PathTile.solid(tile)) ? impassable : 1 +
+    90→    PathTile.health(tile) * 5 +
+    91→    (PathTile.nearSolid(tile) ? 2 : 0)
+    92→    );
+    93→
+    94→    /** tile data, see PathTileStruct - kept as a separate array for threading reasons */
+    95→    int[] tiles = {};
+    96→
+    97→    /** maps team, cost, type to flow field*/
+    98→    Flowfield[][][] cache;
+    99→    /** unordered array of path data for iteration only. DO NOT iterate or access this in the main thread. */
+   100→    Seq<Flowfield> threadList = new Seq<>(), mainList = new Seq<>();
+   101→    /** handles task scheduling on the update thread. */
+   102→    TaskQueue queue = new TaskQueue();
+   103→    /** Current pathfinding thread */
+   104→    @Nullable Thread thread;
+   105→    IntSeq tmpArray = new IntSeq();
+   106→
+   107→    boolean needsRefresh;
+   108→    /** Last time flowfields were refreshed, for timestamp-based refresh interval. */
+   109→    private long lastRefreshTime;
+   110→    /** Minimum interval between flowfield refreshes in milliseconds. */
+   111→    private static final long refreshIntervalMs = 100;
+   112→
+   113→    public Pathfinder(){
+   114→        clearCache();
+   115→
+   116→        Events.on(WorldLoadEvent.class, event -> {
+   117→            stop();
+   118→
+   119→            //reset and update internal tile array
+   120→            tiles = new int[world.width() * world.height()];
+   121→            wwidth = world.width();
+   122→            wheight = world.height();
+   123→            threadList = new Seq<>();
+   124→            mainList = new Seq<>();
+   125→            clearCache();
+   126→
+   127→            for(int i = 0; i < tiles.length; i++){
+   128→                Tile tile = world.tiles.geti(i);
+   129→                tiles[i] = packTile(tile);
+   130→            }
+   131→
+   132→            //don't bother setting up paths unless necessary
+   133→            if(state.rules.waveTeam.needsFlowField() && !net.client()){
+   134→                preloadPath(getField(state.rules.waveTeam, costGround, fieldCore));
+   135→                Log.debug("Preloading ground enemy flowfield.");
+   136→
+   137→                //preload water on naval maps
+   138→                if(spawner.getSpawns().contains(t -> t.floor().isLiquid)){
+   139→                    preloadPath(getField(state.rules.waveTeam, costNaval, fieldCore));
+   140→                    Log.debug("Preloading naval enemy flowfield.");
+   141→                }
+   142→
+   143→            }
+   144→
+   145→            start();
+   146→        });
+   147→
+   148→        Events.on(ResetEvent.class, event -> stop());
+   149→
+   150→        Events.on(TileChangeEvent.class, event -> {
+   151→            if(state.isEditor()) return;
+   152→
+   153→            updateTile(event.tile);
+   154→        });
+   155→
+   156→        //remove nearSolid flag for tiles
+   157→        Events.on(TilePreChangeEvent.class, event -> {
+   158→            if(state.isEditor()) return;
+   159→
+   160→            Tile tile = event.tile;
+   161→
+   162→            if(tile.solid()){
+   163→                for(int i = 0; i < 4; i++){
+   164→                    Tile other = tile.nearby(i);
+   165→                    if(other != null){
+   166→                        //other tile needs to update its nearSolid to be false if it's not solid and this tile just got un-solidified
+   167→                        if(!other.solid()){
+   168→                            boolean otherNearSolid = false;
+   169→                            for(int j = 0; j < 4; j++){
+   170→                                Tile othernear = other.nearby(j);
+   171→                                if(othernear != null && othernear.solid()){
+   172→                                    otherNearSolid = true;
+   173→                                    break;
+   174→                                }
+   175→                            }
+   176→                            int arr = other.array();
+   177→                            //the other tile is no longer near solid, remove the solid bit
+   178→                            if(!otherNearSolid && tiles.length > arr){
+   179→                                tiles[arr] &= ~(PathTile.bitMaskNearSolid);
+   180→                            }
+   181→                        }
+   182→                    }
+   183→                }
+   184→            }
+   185→        });
+   186→
+   187→        Events.run(Trigger.afterGameUpdate, () -> {
+   188→            if(!needsRefresh) return;
+   189→
+   190→            long now = Time.millis();
+   191→            if(now - lastRefreshTime < refreshIntervalMs) return;
+   192→
+   193→            lastRefreshTime = now;
+   194→            needsRefresh = false;
+   195→
+   196→            //can't iterate through array so use the map, which should not lead to problems
+   197→            for(Flowfield path : mainList){
+   198→                //paths with a refresh rate should not be updated by tiles changing
+   199→                if(path != null && path.needsRefresh()){
+   200→                    synchronized(path.targets){
+   201→                        //TODO: this is super slow and forces a refresh for every tile changed!
+   202→                        path.updateTargetPositions();
+   203→                    }
+   204→                }
+   205→            }
+   206→
+   207→            //mark every flow field as dirty, so it updates when it's done
+   208→            queue.post(() -> {
+   209→                for(Flowfield data : threadList){
+   210→                    data.dirty = true;
+   211→                }
+   212→            });
+   213→        });
+   214→    }
+   215→
+   216→    private void clearCache(){
+   217→        cache = new Flowfield[256][maxCosts][maxFields];
+   218→    }
+   219→
+   220→    /** Packs a tile into its internal representation. */
+   221→    public int packTile(Tile tile){
+   222→        boolean nearLiquid = false, nearSolid = false, nearLegSolid = false, nearGround = false, solid = tile.solid(), allDeep = tile.floor().isDeep(), nearDeep = allDeep;
+   223→
+   224→        for(int i = 0; i < 4; i++){
+   225→            Tile other = tile.nearby(i);
+   226→            if(other != null){
+   227→                Floor floor = other.floor();
+   228→                boolean osolid = other.solid();
+   229→                if(floor.isLiquid && floor.isDeep()) nearLiquid = true;
+   230→                //TODO potentially strange behavior when teamPassable is false for other teams?
+   231→                if(osolid && !other.block().teamPassable) nearSolid = true;
+   232→                if(!floor.isLiquid) nearGround = true;
+   233→                if(!floor.isDeep()){
+   234→                    allDeep = false;
+   235→                }else{
+   236→                    nearDeep = true;
+   237→                }
+   238→                if(other.legSolid()) nearLegSolid = true;
+   239→
+   240→                //other tile is now near solid
+   241→                if(solid && !tile.block().teamPassable && other.array() < tiles.length){
+   242→                    tiles[other.array()] |= PathTile.bitMaskNearSolid;
+   243→                }
+   244→            }
+   245→        }
+   246→
+   247→        //check diagonals for allDeep
+   248→        if(allDeep){
+   249→            for(int i = 0; i < 4; i++){
+   250→                Tile other = tile.nearby(Geometry.d8edge[i]);
+   251→                if(other != null && !other.floor().isDeep()){
+   252→                    allDeep = false;
+   253→                    break;
+   254→                }
+   255→            }
+   256→        }
+   257→
+   258→        int tid = tile.getTeamID();
+   259→
+   260→        return PathTile.get(
+   261→        tile.build == null || !solid || tile.block() instanceof CoreBlock ? 0 : Math.min((int)(tile.build.health / 40), 80),
+   262→        tid == 0 && tile.build != null && state.rules.coreCapture ? 255 : tid, //use teamid = 255 when core capture is enabled to mark out derelict structures
+   263→        solid,
+   264→        tile.floor().isLiquid,
+   265→        tile.legSolid(),
+   266→        nearLiquid,
+   267→        nearGround,
+   268→        nearSolid,
+   269→        nearLegSolid,
+   270→        tile.floor().isDeep(),
+   271→        tile.floor().damages(),
+   272→        allDeep,
+   273→        nearDeep,
+   274→        tile.block().teamPassable
+   275→        );
+   276→    }
+   277→
+   278→    public int get(int x, int y){
+   279→        return tiles[x + y * wwidth];
+   280→    }
+   281→
+   282→    /** Starts or restarts the pathfinding thread. */
+   283→    private void start(){
+   284→        stop();
+   285→        if(net.client()) return;
+   286→
+   287→        thread = new Thread(this, "Pathfinder");
+   288→        thread.setPriority(Thread.MIN_PRIORITY);
+   289→        thread.setDaemon(true);
+   290→        thread.start();
+   291→    }
+   292→
+   293→    /** Stops the pathfinding thread. */
+   294→    private void stop(){
+   295→        if(thread != null){
+   296→            thread.interrupt();
+   297→            thread = null;
+   298→        }
+   299→        queue.clear();
+   300→        needsRefresh = false;
+   301→    }
+   302→
+   303→    /** Update a tile in the internal pathfinding grid.
+   304→     * Causes a complete pathfinding recalculation. Main thread only. */
+   305→    public void updateTile(Tile tile){
+   306→        if(net.client()) return;
+   307→
+   308→        tile.getLinkedTiles(t -> {
+   309→            int pos = t.array();
+   310→            if(pos < tiles.length){
+   311→                tiles[pos] = packTile(t);
+   312→            }
+   313→        });
+   314→
+   315→        controlPath.updateTile(tile);
+   316→
+   317→        //queue a refresh sometime in the future
+   318→        needsRefresh = true;
+   319→    }
+   320→
+   321→    /** Thread implementation. */
+   322→    @Override
+   323→    public void run(){
+   324→        while(true){
+   325→            if(net.client()) return;
+   326→            try{
+   327→
+   328→                if(state.isPlaying()){
+   329→                    queue.run();
+   330→
+   331→                    //each update time (not total!) no longer than maxUpdate
+   332→                    for(Flowfield data : threadList){
+   333→
+   334→                        //if it's dirty and there is nothing to update, begin updating once more
+   335→                        if(data.dirty && data.frontier.size == 0){
+   336→                            updateTargets(data);
+   337→                            data.dirty = false;
+   338→                        }
+   339→
+   340→                        updateFrontier(data, maxUpdate);
+   341→                    }
+   342→                }
+   343→
+   344→                try{
+   345→                    Thread.sleep(updateInterval);
+   346→                }catch(InterruptedException e){
+   347→                    //stop looping when interrupted externally
+   348→                    return;
+   349→                }
+   350→            }catch(Throwable e){
+   351→                e.printStackTrace();
+   352→            }
+   353→        }
+   354→    }
+   355→
+   356→    public Flowfield getField(Team team, int costType, int fieldType){
+   357→        if(cache[team.id][costType][fieldType] == null){
+   358→            Flowfield field = fieldTypes.get(fieldType).get();
+   359→            field.team = team;
+   360→            field.cost = costTypes.get(costType);
+   361→            field.targets.clear();
+   362→            field.getPositions(field.targets);
+   363→
+   364→            cache[team.id][costType][fieldType] = field;
+   365→            queue.post(() -> registerPath(field));
+   366→        }
+   367→        return cache[team.id][costType][fieldType];
+   368→    }
+   369→
+   370→    /** Gets next tile to travel to. Main thread only. */
+   371→    public @Nullable Tile getTargetTile(Tile tile, Flowfield path){
+   372→        return getTargetTile(tile, path, true);
+   373→    }
+   374→
+   375→    /** Gets next tile to travel to. Main thread only. */
+   376→    public @Nullable Tile getTargetTile(Tile tile, Flowfield path, boolean diagonals){
+   377→        return getTargetTile(tile, path, diagonals, 0);
+   378→    }
+   379→
+   380→    /** Gets next tile to travel to. Main thread only. */
+   381→    public @Nullable Tile getTargetTile(Tile tile, Flowfield path, boolean diagonals, int avoidanceId){
+   382→        if(tile == null) return null;
+   383→
+   384→        //uninitialized flowfields are not applicable
+   385→        //also ignore paths with no targets, there is no destination
+   386→        if(!path.initialized || path.targets.size == 0){
+   387→            return tile;
+   388→        }
+   389→
+   390→        //if refresh rate is positive, queue a refresh
+   391→        if(path.refreshRate > 0 && path.refreshRate != neverRefresh && Time.timeSinceMillis(path.lastUpdateTime) > path.refreshRate && path.frontier.size == 0){
+   392→            path.lastUpdateTime = Time.millis();
+   393→
+   394→            tmpArray.clear();
+   395→            path.getPositions(tmpArray);
+   396→
+   397→            synchronized(path.targets){
+   398→                path.updateTargetPositions();
+   399→
+   400→                //queue an update
+   401→                queue.post(() -> updateTargets(path));
+   402→            }
+   403→        }
+   404→
+   405→        //use complete weights if possible; these contain a complete flow field that is not being updated
+   406→        int[] values = path.hasComplete ? path.completeWeights : path.weights;
+   407→        int res = path.resolution;
+   408→        int ww = path.width;
+   409→        int apos = tile.x/res + tile.y/res * ww;
+   410→        int value = values[apos];
+   411→
+   412→        var points = diagonals ? Geometry.d8 : Geometry.d4;
+   413→        int[] avoid = avoidanceId <= 0 ? null : avoidance.getAvoidance();
+   414→
+   415→        Tile current = null;
+   416→        int tl = 0;
+   417→        for(Point2 point : points){
+   418→            int dx = tile.x + point.x * res, dy = tile.y + point.y * res;
+   419→
+   420→            Tile other = world.tile(dx, dy);
+   421→            if(other == null) continue;
+   422→
+   423→            int packed = dx/res + dy/res * ww;
+   424→            int avoidance = avoid == null ? 0 : avoid[packed] > Integer.MAX_VALUE - avoidanceId ? 1 : 0;
+   425→            int cost = values[packed] + avoidance;
+   426→
+   427→            if(cost < value && avoidance == 0 && (current == null || cost < tl) && path.passable(packed) &&
+   428→            !(point.x != 0 && point.y != 0 && (!path.passable(((tile.x + point.x)/res + tile.y/res*ww)) || !path.passable((tile.x/res + (tile.y + point.y)/res*ww))))){ //diagonal corner trap
+   429→                current = other;
+   430→                tl = cost;
+   431→            }
+   432→        }
+   433→
+   434→        if(current == null || tl == impassable || (path.cost == costTypes.items[costGround] && current.dangerous() && !tile.dangerous())) return tile;
+   435→
+   436→        return current;
+   437→    }
+   438→
+   439→    /** Increments the search and sets up flow sources. Does not change the frontier. */
+   440→    private void updateTargets(Flowfield path){
+   441→
+   442→        //increment search, but do not clear the frontier
+   443→        path.search++;
+   444→
+   445→        //search overflow; reset everything.
+   446→        if(path.search >= Short.MAX_VALUE){
+   447→            Arrays.fill(path.searches, (short)0);
+   448→            path.search = 1;
+   449→        }
+   450→
+   451→        synchronized(path.targets){
+   452→            //add targets
+   453→            for(int i = 0; i < path.targets.size; i++){
+   454→                int pos = path.targets.get(i);
+   455→
+   456→                if(pos >= path.weights.length) continue;
+   457→
+   458→                path.weights[pos] = 0;
+   459→                path.searches[pos] = (short)path.search;
+   460→                path.frontier.addFirst(pos);
+   461→            }
+   462→        }
+   463→    }
+   464→
+   465→    private void preloadPath(Flowfield path){
+   466→        path.updateTargetPositions();
+   467→        registerPath(path);
+   468→        updateFrontier(path, -1);
+   469→    }
+   470→
+   471→    /**
+   472→     * TODO wrong docs
+   473→     * Created a new flowfield that aims to get to a certain target for a certain team.
+   474→     * Pathfinding thread only.
+   475→     */
+   476→    private void registerPath(Flowfield path){
+   477→        path.lastUpdateTime = Time.millis();
+   478→        path.setup();
+   479→
+   480→        threadList.add(path);
+   481→
+   482→        //add to main thread's list of paths
+   483→        Core.app.post(() -> mainList.add(path));
+   484→
+   485→        //fill with impassables by default
+   486→        Arrays.fill(path.weights, impassable);
+   487→
+   488→        //add targets
+   489→        for(int i = 0; i < path.targets.size; i++){
+   490→            int pos = path.targets.get(i);
+   491→            path.weights[pos] = 0;
+   492→            path.frontier.addFirst(pos);
+   493→        }
+   494→    }
+   495→
+   496→    /** Update the frontier for a path. Pathfinding thread only. */
+   497→    private void updateFrontier(Flowfield path, long nsToRun){
+   498→        boolean hadAny = path.frontier.size > 0;
+   499→        long start = Time.nanos();
+   500→
+   501→        int counter = 0;
+   502→        int w = path.width, h = path.height;
+   503→
+   504→        while(path.frontier.size > 0){
+   505→            int tile = path.frontier.removeLast();
+   506→            if(path.weights == null) return; //something went horribly wrong, bail
+   507→            int cost = path.weights[tile];
+   508→
+   509→            //pathfinding overflowed for some reason, time to bail. the next block update will handle this, hopefully
+   510→            if(path.frontier.size >= w * h){
+   511→                path.frontier.clear();
+   512→                return;
+   513→            }
+   514→
+   515→            if(cost != impassable){
+   516→                for(Point2 point : Geometry.d4){
+   517→
+   518→                    int dx = (tile % w) + point.x, dy = (tile / w) + point.y;
+   519→
+   520→                    if(dx < 0 || dy < 0 || dx >= w || dy >= h) continue;
+   521→
+   522→                    int newPos = dx + dy * w;
+   523→                    int otherCost = path.getCost(tiles, newPos);
+   524→
+   525→                    if((path.weights[newPos] > cost + otherCost || path.searches[newPos] < path.search) && otherCost != impassable){
+   526→                        path.frontier.addFirst(newPos);
+   527→                        path.weights[newPos] = cost + otherCost;
+   528→                        path.searches[newPos] = (short)path.search;
+   529→                    }
+   530→                }
+   531→            }
+   532→
+   533→            //every N iterations, check the time spent - this prevents extra calls to nano time, which itself is slow
+   534→            if(nsToRun >= 0 && (counter++) >= 200){
+   535→                counter = 0;
+   536→                if(Time.timeSinceNanos(start) >= nsToRun){
+   537→                    return;
+   538→                }
+   539→            }
+   540→        }
+   541→
+   542→        //there WERE some things in the frontier, but now they are gone, so the path is done; copy over latest data
+   543→        if(hadAny && path.frontier.size == 0){
+   544→            System.arraycopy(path.weights, 0, path.completeWeights, 0, path.weights.length);
+   545→            path.hasComplete = true;
+   546→        }
+   547→    }
+   548→
+   549→    public static class EnemyCoreField extends Flowfield{
+   550→        private final static BlockFlag[] randomTargets = {storage, generator, launchPad, factory, repair, battery, reactor, drill};
+   551→        private Rand rand = new Rand();
+   552→
+   553→        @Override
+   554→        protected void getPositions(IntSeq out){
+   555→            if(state.rules.randomWaveAI && team == state.rules.waveTeam){
+   556→                rand.setSeed(state.rules.waves ? state.wave : (int)(state.tick / (5400)) + hashCode());
+   557→
+   558→                //maximum amount of different target flag types they will attack
+   559→                int max = 1;
+   560→
+   561→                for(int attempt = 0; attempt < 5 && max > 0; attempt++){
+   562→                    var targets = indexer.getEnemy(team, randomTargets[rand.random(randomTargets.length - 1)]);
+   563→                    if(!targets.isEmpty()){
+   564→                        boolean any = false;
+   565→                        for(Building other : targets){
+   566→                            if(((other.items != null && other.items.any()) || other.status() != BlockStatus.noInput) && other.block.targetable){
+   567→                                out.add(other.tile.array());
+   568→                                any = true;
+   569→                            }
+   570→                        }
+   571→                        if(any){
+   572→                            max --;
+   573→                        }
+   574→                    }
+   575→                }
+   576→            }
+   577→
+   578→            for(Building other : indexer.getEnemy(team, BlockFlag.core)){
+   579→                out.add(other.tile.array());
+   580→            }
+   581→
+   582→            //spawn points are also enemies.
+   583→            if(state.rules.waves && team == state.rules.defaultTeam){
+   584→                for(Tile other : spawner.getSpawns()){
+   585→                    out.add(other.array());
+   586→                }
+   587→            }
+   588→        }
+   589→    }
+   590→
+   591→    public static class PositionTarget extends Flowfield{
+   592→        public final Position position;
+   593→
+   594→        public PositionTarget(Position position){
+   595→            this.position = position;
+   596→            this.refreshRate = 900;
+   597→        }
+   598→
+   599→        @Override
+   600→        public void getPositions(IntSeq out){
+   601→            out.add(world.packArray(World.toTile(position.getX()), World.toTile(position.getY())));
+   602→        }
+   603→    }
+   604→
+   605→    /**
+   606→     * Data for a flow field to some set of destinations.
+   607→     * Concrete subclasses must specify a way to fetch costs and destinations.
+   608→     */
+   609→    public static abstract class Flowfield{
+   610→        /** Refresh rate in milliseconds. <= 0 to disable. */
+   611→        protected int refreshRate;
+   612→        /** Team this path is for. Set before using. */
+   613→        protected Team team = Team.derelict;
+   614→        /** Function for calculating path cost. Set before using. */
+   615→        protected PathCost cost = costTypes.get(costGround);
+   616→        /** Whether there are valid weights in the complete array. */
+   617→        protected volatile boolean hasComplete;
+   618→        /** If true, this flow field needs updating. This flag is only set to false once the flow field finishes and the weights are copied over. */
+   619→        protected boolean dirty = false;
+   620→
+   621→        /** costs of getting to a specific tile */
+   622→        public int[] weights;
+   623→        /** search IDs of each position - the highest, most recent search is prioritized and overwritten */
+   624→        public short[] searches;
+   625→        /** the last "complete" weights of this tilemap. */
+   626→        public int[] completeWeights;
+   627→
+   628→        /** Scaling factor. For example, resolution = 2 means tiles are twice as large. */
+   629→        public final int resolution;
+   630→        public final int width, height;
+   631→
+   632→        /** search frontier, these are Pos objects */
+   633→        final IntQueue frontier = new IntQueue();
+   634→        /** all target positions; these positions have a cost of 0, and must be synchronized on! */
+   635→        final IntSeq targets = new IntSeq();
+   636→        /** current search ID */
+   637→        int search = 1;
+   638→        /** last updated time */
+   639→        long lastUpdateTime;
+   640→        /** whether this flow field is ready to be used */
+   641→        boolean initialized;
+   642→
+   643→        public Flowfield(){
+   644→            this(1);
+   645→        }
+   646→
+   647→        public Flowfield(int resolution){
+   648→            this.resolution = resolution;
+   649→            this.width = Mathf.ceil((float)wwidth / resolution);
+   650→            this.height = Mathf.ceil((float)wheight / resolution);
+   651→        }
+   652→
+   653→        void setup(){
+   654→            int length = width * height;
+   655→
+   656→            this.weights = new int[length];
+   657→            this.searches = new short[length];
+   658→            this.completeWeights = new int[length];
+   659→            this.frontier.ensureCapacity((length) / 4);
+   660→            this.initialized = true;
+   661→        }
+   662→
+   663→        public int getCost(int[] tiles, int pos){
+   664→            return cost.getCost(team.id, tiles[pos]);
+   665→        }
+   666→
+   667→        public boolean hasTargets(){
+   668→            return targets.size > 0;
+   669→        }
+   670→
+   671→        /** @return the next tile to travel to for this flowfield. Main thread only. */
+   672→        public @Nullable Tile getNextTile(Tile from, boolean diagonals){
+   673→            return pathfinder.getTargetTile(from, this, diagonals);
+   674→        }
+   675→
+   676→        /** @return the next tile to travel to for this flowfield. Main thread only. */
+   677→        public @Nullable Tile getNextTile(Tile from){
+   678→            return pathfinder.getTargetTile(from, this);
+   679→        }
+   680→
+   681→        /** @return the next tile to travel to for this flowfield. Main thread only. */
+   682→        public @Nullable Tile getNextTile(Tile from, int unitAvoidanceId){
+   683→            return pathfinder.getTargetTile(from, this, true, unitAvoidanceId);
+   684→        }
+   685→
+   686→        public boolean hasCompleteWeights(){
+   687→            return hasComplete && completeWeights != null;
+   688→        }
+   689→
+   690→        public void updateTargetPositions(){
+   691→            targets.clear();
+   692→            getPositions(targets);
+   693→        }
+   694→
+   695→        /** @return whether this flow field should be refreshed after the current block update */
+   696→        public boolean needsRefresh(){
+   697→            return refreshRate == 0;
+   698→        }
+   699→
+   700→        protected boolean passable(int pos){
+   701→            int amount = cost.getCost(team.id, pathfinder.tiles[pos]);
+   702→            //edge case: naval reports costs of 6000+ for non-liquids, even though they are not technically passable
+   703→            return amount != impassable && !(cost == costTypes.get(costNaval) && amount >= 6000);
+   704→        }
+   705→
+   706→        /** Gets targets to pathfind towards. This must run on the main thread. */
+   707→        protected abstract void getPositions(IntSeq out);
+   708→    }
+   709→
+   710→    public interface PathCost{
+   711→        int getCost(int team, int tile);
+   712→    }
+   713→
+   714→    /** Holds a copy of tile data for a specific tile position. */
+   715→    @Struct
+   716→    class PathTileStruct{
+   717→        //scaled block health
+   718→        @StructField(8) int health;
+   719→        //team of block, if applicable (0 by default)
+   720→        @StructField(8) int team;
+   721→        //general solid state
+   722→        boolean solid;
+   723→        //whether this block is a liquid that boats can move on
+   724→        boolean liquid;
+   725→        //whether this block is solid for leg units that can move over some solid blocks
+   726→        boolean legSolid;
+   727→        //whether this block is near liquids
+   728→        boolean nearLiquid;
+   729→        //whether this block is near a solid floor tile
+   730→        boolean nearGround;
+   731→        //whether this block is near a solid object
+   732→        boolean nearSolid;
+   733→        //whether this block is near a block that is solid for legged units
+   734→        boolean nearLegSolid;
+   735→        //whether this block is deep / drownable
+   736→        boolean deep;
+   737→        //whether the floor damages
+   738→        boolean damages;
+   739→        //whether all tiles nearby are deep
+   740→        boolean allDeep;
+   741→        //whether it is near deep water
+   742→        boolean nearDeep;
+   743→        //block teamPassable is true
+   744→        boolean teamPassable;
+   745→    }
+   746→}
+   747→

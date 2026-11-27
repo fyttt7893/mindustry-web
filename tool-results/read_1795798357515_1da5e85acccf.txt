@@ -1,0 +1,1859 @@
+     1→/**
+     2→ * GameState + GameRules — port of mindustry.core.GameState and
+     3→ * mindustry.game.Rules (v159.7), including the arc-Json serialization shape
+     4→ * used by save files ("rules" tag in the save meta region).
+     5→ *
+     6→ * Serialization notes (verified against a real v159.7 .msav map):
+     7→ * - arc Json emits *minimal* JSON: keys and string values are unquoted when
+     8→ *   they match arc's minimal patterns; numbers with integral value are written
+     9→ *   as integers (JsonWriter.value). `parseArcJson` below reads both this
+    10→ *   format and standard quoted JSON.
+    11→ * - `Json.writeFields` skips any field that deep-equals a freshly constructed
+    12→ *   prototype (arc collections implement deep equals), so e.g. an empty
+    13→ *   `bannedBlocks` is omitted but `attributes` (no equals) is always written.
+    14→ * - Field order follows the Java declaration order (reflection order).
+    15→ * - Mindustry JsonIO serializers used here: Team -> int id, Color -> 8-digit
+    16→ *   RRGGBBAA hex string, content refs -> name strings, ItemStack ->
+    17→ *   {item, amount}, ObjectSet -> {"values":[...]}, ObjectIntMap/StringMap ->
+    18→ *   plain objects, Sector -> "planet-id" string (kept as string here),
+    19→ *   SpawnGroup/TeamRules/Attributes write custom shapes.
+    20→ */
+    21→import { Color } from '@/game/arc/graphics/color';
+    22→import { Time } from '@/game/arc/util/time';
+    23→import { Events, ResetEvent, StateChangeEvent, WaveEvent } from './events';
+    24→import { Team, Teams, bindGameState, colorHex, rgbaPacked, setTeamsInstance } from './teams';
+    25→
+    26→// ===========================================================================
+    27→// minimal-JSON codec (arc.util.serialization.Json / JsonWriter, OutputType.minimal)
+    28→// ===========================================================================
+    29→
+    30→export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+    31→
+    32→/** Java Number output: integral values collapse to their long form (JsonWriter.value). */
+    33→export function arcNumber(v: number): string {
+    34→  if (Number.isInteger(v) && Math.abs(v) <= 9_007_199_254_740_991) return String(v);
+    35→  // non-integral: Java uses Float.toString; JS String() is the shortest
+    36→  // round-trip form and matches for all values in the rules domain
+    37→  // (exponent notation differs only outside 1e-3..1e7, unused by rules).
+    38→  return String(v);
+    39→}
+    40→
+    41→/** arc OutputType.minimal name quoting (minimalNamePattern + // and /* checks). */
+    42→export function quoteArcName(name: string): string {
+    43→  const escaped = name.replace(/\\/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t');
+    44→  if (!name.includes('//') && !name.includes('/*') && /^[^":,}/ ][^:]*$/.test(escaped)) return escaped;
+    45→  return `"${escaped.replace(/"/g, '\\"')}"`;
+    46→}
+    47→
+    48→/** arc OutputType.minimal value quoting (minimalValuePattern). */
+    49→export function quoteArcValue(value: string): string {
+    50→  if (value === 'true' || value === 'false' || value === 'null') return `"${value}"`;
+    51→  const escaped = value.replace(/\\/g, '\\\\').replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t');
+    52→  if (
+    53→    !value.includes('//') &&
+    54→    !value.includes('/*') &&
+    55→    escaped.length > 0 &&
+    56→    escaped[escaped.length - 1] !== ' ' &&
+    57→    /^[^":,{[\]/ ][^}\],]*$/.test(escaped)
+    58→  ) {
+    59→    return escaped;
+    60→  }
+    61→  return `"${escaped.replace(/"/g, '\\"')}"`;
+    62→}
+    63→
+    64→/** Writes a JsonValue in arc minimal-JSON form. */
+    65→export function arcWrite(v: JsonValue): string {
+    66→  if (v === null) return 'null';
+    67→  if (typeof v === 'boolean') return v ? 'true' : 'false';
+    68→  if (typeof v === 'number') return arcNumber(v);
+    69→  if (typeof v === 'string') return quoteArcValue(v);
+    70→  if (Array.isArray(v)) return `[${v.map(arcWrite).join(',')}]`;
+    71→  const keys = Object.keys(v);
+    72→  return `{${keys.map((k) => `${quoteArcName(k)}:${arcWrite(v[k])}`).join(',')}}`;
+    73→}
+    74→
+    75→/**
+    76→ * Parses arc minimal JSON (unquoted keys/values, no whitespace) and standard
+    77→ * JSON. Throws a descriptive Error on malformed input.
+    78→ */
+    79→export function parseArcJson(text: string): JsonValue {
+    80→  let pos = 0;
+    81→  const len = text.length;
+    82→
+    83→  function err(msg: string): never {
+    84→    throw new Error(`parseArcJson: ${msg} at offset ${pos} (near "${text.slice(Math.max(0, pos - 12), pos + 12)}")`);
+    85→  }
+    86→
+    87→  function skipWs(): void {
+    88→    while (pos < len) {
+    89→      const c = text.charCodeAt(pos);
+    90→      if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) pos++;
+    91→      else break;
+    92→    }
+    93→  }
+    94→
+    95→  function parseString(): string {
+    96→    // assumes text[pos] === '"'
+    97→    pos++;
+    98→    let out = '';
+    99→    while (pos < len) {
+   100→      const c = text[pos];
+   101→      if (c === '"') {
+   102→        pos++;
+   103→        return out;
+   104→      }
+   105→      if (c === '\\') {
+   106→        pos++;
+   107→        const e = text[pos];
+   108→        switch (e) {
+   109→          case '"': out += '"'; break;
+   110→          case '\\': out += '\\'; break;
+   111→          case '/': out += '/'; break;
+   112→          case 'b': out += '\b'; break;
+   113→          case 'f': out += '\f'; break;
+   114→          case 'n': out += '\n'; break;
+   115→          case 'r': out += '\r'; break;
+   116→          case 't': out += '\t'; break;
+   117→          case 'u':
+   118→            out += String.fromCharCode(parseInt(text.slice(pos + 1, pos + 5), 16));
+   119→            pos += 4;
+   120→            break;
+   121→          case undefined: err('unterminated escape');
+   122→            break;
+   123→          default: err(`invalid escape "\\${e}"`);
+   124→        }
+   125→        pos++;
+   126→        continue;
+   127→      }
+   128→      out += c;
+   129→      pos++;
+   130→    }
+   131→    err('unterminated string');
+   132→  }
+   133→
+   134→  function parseName(): string {
+   135→    skipWs();
+   136→    if (text[pos] === '"') return parseString();
+   137→    const start = pos;
+   138→    while (pos < len && text[pos] !== ':' && text[pos] !== '{' && text[pos] !== '}') pos++;
+   139→    return text.slice(start, pos).trim();
+   140→  }
+   141→
+   142→  function parseValue(depth: number): JsonValue {
+   143→    if (depth > 128) err('nesting too deep');
+   144→    skipWs();
+   145→    const c = text[pos];
+   146→    if (c === '{') {
+   147→      pos++;
+   148→      const out: { [key: string]: JsonValue } = {};
+   149→      skipWs();
+   150→      if (text[pos] === '}') {
+   151→        pos++;
+   152→        return out;
+   153→      }
+   154→      for (;;) {
+   155→        const name = parseName();
+   156→        skipWs();
+   157→        if (text[pos] !== ':') err(`expected ':' after name "${name}"`);
+   158→        pos++;
+   159→        out[name] = parseValue(depth + 1);
+   160→        skipWs();
+   161→        if (text[pos] === ',') {
+   162→          pos++;
+   163→          skipWs();
+   164→          continue;
+   165→        }
+   166→        if (text[pos] === '}') {
+   167→          pos++;
+   168→          return out;
+   169→        }
+   170→        err("expected ',' or '}' in object");
+   171→      }
+   172→    }
+   173→    if (c === '[') {
+   174→      pos++;
+   175→      const out: JsonValue[] = [];
+   176→      skipWs();
+   177→      if (text[pos] === ']') {
+   178→        pos++;
+   179→        return out;
+   180→      }
+   181→      for (;;) {
+   182→        out.push(parseValue(depth + 1));
+   183→        skipWs();
+   184→        if (text[pos] === ',') {
+   185→          pos++;
+   186→          skipWs();
+   187→          continue;
+   188→        }
+   189→        if (text[pos] === ']') {
+   190→          pos++;
+   191→          return out;
+   192→        }
+   193→        err("expected ',' or ']' in array");
+   194→      }
+   195→    }
+   196→    if (c === '"') return parseString();
+   197→    // unquoted literal: number | true | false | null | bare string
+   198→    const start = pos;
+   199→    while (pos < len && text[pos] !== ',' && text[pos] !== '}' && text[pos] !== ']') pos++;
+   200→    const raw = text.slice(start, pos).trim();
+   201→    if (raw.length === 0) err('expected a value');
+   202→    if (raw === 'true') return true;
+   203→    if (raw === 'false') return false;
+   204→    if (raw === 'null') return null;
+   205→    if (/^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(raw)) {
+   206→      const n = Number(raw);
+   207→      if (Number.isFinite(n)) return n;
+   208→    }
+   209→    return raw;
+   210→  }
+   211→
+   212→  const result = parseValue(0);
+   213→  skipWs();
+   214→  if (pos !== len) err('trailing content after JSON value');
+   215→  return result;
+   216→}
+   217→
+   218→// typed accessors over JsonValue
+   219→export function jobj(v: JsonValue | undefined): { [key: string]: JsonValue } | null {
+   220→  return v !== undefined && v !== null && !Array.isArray(v) && typeof v === 'object' ? v : null;
+   221→}
+   222→export function jarr(v: JsonValue | undefined): JsonValue[] | null {
+   223→  return Array.isArray(v) ? v : null;
+   224→}
+   225→export function jstr(v: JsonValue | undefined): string | null {
+   226→  return typeof v === 'string' ? v : null;
+   227→}
+   228→export function jnum(v: JsonValue | undefined, def: number): number {
+   229→  return typeof v === 'number' ? v : def;
+   230→}
+   231→export function jbool(v: JsonValue | undefined, def: boolean): boolean {
+   232→  return typeof v === 'boolean' ? v : def;
+   233→}
+   234→
+   235→/** Deep structural equality (mirrors arc collection equals + Color.abgr equality). */
+   236→export function deepEqual(a: unknown, b: unknown): boolean {
+   237→  if (a === b) return true;
+   238→  if (a instanceof Color && b instanceof Color) return rgbaPacked(a) === rgbaPacked(b);
+   239→  if (a instanceof Set && b instanceof Set) {
+   240→    if (a.size !== b.size) return false;
+   241→    for (const e of a) if (!b.has(e)) return false;
+   242→    return true;
+   243→  }
+   244→  if (a instanceof Map && b instanceof Map) {
+   245→    if (a.size !== b.size) return false;
+   246→    for (const [k, v] of a) {
+   247→      if (!b.has(k) || !deepEqual(v, b.get(k))) return false;
+   248→    }
+   249→    return true;
+   250→  }
+   251→  if (Array.isArray(a) && Array.isArray(b)) {
+   252→    if (a.length !== b.length) return false;
+   253→    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
+   254→    return true;
+   255→  }
+   256→  if (a !== null && b !== null && typeof a === 'object' && typeof b === 'object') {
+   257→    const ka = Object.keys(a as Record<string, unknown>);
+   258→    const kb = Object.keys(b as Record<string, unknown>);
+   259→    if (ka.length !== kb.length) return false;
+   260→    for (const k of ka) {
+   261→      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+   262→      if (!deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+   263→    }
+   264→    return true;
+   265→  }
+   266→  return false;
+   267→}
+   268→
+   269→function colorFromJson(v: JsonValue | undefined, def: Color): Color {
+   270→  const out = def.cpy();
+   271→  const s = jstr(v);
+   272→  if (s !== null) {
+   273→    out.setHex(s);
+   274→    return out;
+   275→  }
+   276→  const o = jobj(v);
+   277→  if (o !== null) {
+   278→    out.set(jnum(o.r, out.r), jnum(o.g, out.g), jnum(o.b, out.b), jnum(o.a, out.a));
+   279→  }
+   280→  return out;
+   281→}
+   282→
+   283→/** {"values": [...]} (arc ObjectSet) or a plain array -> Set. */
+   284→function setFromJson(v: JsonValue | undefined): Set<string> {
+   285→  const out = new Set<string>();
+   286→  const o = jobj(v);
+   287→  const arr = o !== null ? jarr(o.values) : jarr(v);
+   288→  if (arr !== null) {
+   289→    for (const e of arr) {
+   290→      const s = jstr(e);
+   291→      if (s !== null) out.add(s);
+   292→    }
+   293→  }
+   294→  return out;
+   295→}
+   296→
+   297→function setToJson(s: Set<string>): string {
+   298→  return `{"values":[${Array.from(s, (e) => quoteArcValue(e)).join(',')}]}`;
+   299→}
+   300→
+   301→function recordFromJson(v: JsonValue | undefined): Record<string, number> {
+   302→  const out: Record<string, number> = {};
+   303→  const o = jobj(v);
+   304→  if (o !== null) {
+   305→    for (const k of Object.keys(o)) out[k] = jnum(o[k], 0);
+   306→  }
+   307→  return out;
+   308→}
+   309→
+   310→function recordToJson(r: Record<string, number>): string {
+   311→  return `{${Object.keys(r).map((k) => `${quoteArcName(k)}:${arcNumber(r[k])}`).join(',')}}`;
+   312→}
+   313→
+   314→// ===========================================================================
+   315→// mindustry.world.meta.Env + Vars.defaultEnv
+   316→// ===========================================================================
+   317→
+   318→/** Environmental flags for different types of locations (mindustry.world.meta.Env). */
+   319→export const Env = {
+   320→  /** is on a planet */
+   321→  terrestrial: 1,
+   322→  /** is in space, no atmosphere */
+   323→  space: 1 << 1,
+   324→  /** is underwater, on a planet */
+   325→  underwater: 1 << 2,
+   326→  /** has spores */
+   327→  spores: 1 << 3,
+   328→  /** has a scorching env effect */
+   329→  scorching: 1 << 4,
+   330→  /** has oil reservoirs */
+   331→  groundOil: 1 << 5,
+   332→  /** has water reservoirs */
+   333→  groundWater: 1 << 6,
+   334→  /** has oxygen in the atmosphere */
+   335→  oxygen: 1 << 7,
+   336→  /** all attributes combined, only used for bitmasking purposes */
+   337→  any: 0xffffffff,
+   338→  /** no attributes (0) */
+   339→  none: 0,
+   340→} as const;
+   341→
+   342→/** Vars.defaultEnv = Env.terrestrial | Env.spores | Env.groundOil | Env.groundWater | Env.oxygen = 233. */
+   343→export const defaultEnv: number = Env.terrestrial | Env.spores | Env.groundOil | Env.groundWater | Env.oxygen;
+   344→
+   345→// ===========================================================================
+   346→// Attributes (mindustry.world.blocks.Attributes)
+   347→// ===========================================================================
+   348→
+   349→/** Registration order of mindustry.world.meta.Attribute (JSON iteration order). */
+   350→export const AttributeNames: readonly string[] = ['heat', 'spores', 'water', 'oil', 'light', 'sand', 'steam'];
+   351→
+   352→/** Environmental/global attributes (mindustry.world.blocks.Attributes). */
+   353→export class Attributes {
+   354→  private values: Map<string, number> = new Map();
+   355→
+   356→  clear(): void {
+   357→    this.values.clear();
+   358→  }
+   359→
+   360→  get(attr: string): number {
+   361→    return this.values.get(attr) ?? 0;
+   362→  }
+   363→
+   364→  set(attr: string, value: number): void {
+   365→    this.values.set(attr, value);
+   366→  }
+   367→
+   368→  add(other: Attributes, scl = 1): void {
+   369→    for (const [k, v] of other.values) {
+   370→      this.values.set(k, (this.values.get(k) ?? 0) + v * scl);
+   371→    }
+   372→  }
+   373→
+   374→  /** attribute names in write order (known registration order first, then extras). */
+   375→  private orderedNames(): string[] {
+   376→    const names: string[] = [];
+   377→    for (const n of AttributeNames) if (this.values.has(n)) names.push(n);
+   378→    const extras = Array.from(this.values.keys())
+   379→      .filter((n) => !AttributeNames.includes(n))
+   380→      .sort();
+   381→    return names.concat(extras);
+   382→  }
+   383→
+   384→  toJson(): string {
+   385→    const parts: string[] = [];
+   386→    for (const name of this.orderedNames()) {
+   387→      const v = this.values.get(name);
+   388→      if (v !== undefined && v !== 0) parts.push(`${quoteArcName(name)}:${arcNumber(v)}`);
+   389→    }
+   390→    return `{${parts.join(',')}}`;
+   391→  }
+   392→
+   393→  static fromJson(v: JsonValue | undefined): Attributes {
+   394→    const out = new Attributes();
+   395→    const o = jobj(v);
+   396→    if (o !== null) {
+   397→      for (const k of Object.keys(o)) out.values.set(k, jnum(o[k], 0));
+   398→    }
+   399→    return out;
+   400→  }
+   401→
+   402→  equals(o: Attributes): boolean {
+   403→    return deepEqual(this.values, o.values);
+   404→  }
+   405→}
+   406→
+   407→// ===========================================================================
+   408→// ItemStack (item names as strings until the content wave replaces the refs)
+   409→// ===========================================================================
+   410→
+   411→export class ItemStack {
+   412→  constructor(public item: string, public amount: number) {}
+   413→
+   414→  /** Java ItemStack.list(item, amount). */
+   415→  static list(item: string, amount: number): ItemStack[] {
+   416→    return [new ItemStack(item, amount)];
+   417→  }
+   418→
+   419→  /** JsonIO ItemStack serializer: {"item": name, "amount": n}. */
+   420→  toJson(): string {
+   421→    return `{${quoteArcName('item')}:${quoteArcValue(this.item)},${quoteArcName('amount')}:${arcNumber(this.amount)}}`;
+   422→  }
+   423→
+   424→  static fromJson(v: JsonValue | undefined): ItemStack {
+   425→    const o = jobj(v);
+   426→    if (o === null) return new ItemStack('copper', 0);
+   427→    return new ItemStack(jstr(o.item) ?? 'copper', jnum(o.amount, 0));
+   428→  }
+   429→}
+   430→
+   431→// ===========================================================================
+   432→// SpawnGroup (mindustry.game.SpawnGroup) — custom JsonSerializable write/read
+   433→// ===========================================================================
+   434→
+   435→export class SpawnGroup {
+   436→  public static readonly never = 2147483647;
+   437→
+   438→  /** The unit type spawned (unit name). */
+   439→  public type = 'dagger';
+   440→  /** When this spawn should end. */
+   441→  public end = SpawnGroup.never;
+   442→  /** When this spawn should start. */
+   443→  public begin = 0;
+   444→  /** The spacing, in waves, of spawns. For example, 2 = spawns every other wave. */
+   445→  public spacing = 1;
+   446→  /** Maximum amount of units that spawn. */
+   447→  public max = 40;
+   448→  /** How many waves need to pass before the amount of units spawned increases by 1 (JSON name "scaling"). */
+   449→  public unitScaling = SpawnGroup.never;
+   450→  /** Shield points that this unit has. */
+   451→  public shields = 0;
+   452→  /** How much shields get increased by per wave. */
+   453→  public shieldScaling = 0;
+   454→  /** Amount of enemies spawned initially, with no scaling (JSON name "amount"). */
+   455→  public unitAmount = 1;
+   456→  /** If not -1, the unit will only spawn in spawnpoints with these packed coordinates. */
+   457→  public spawn = -1;
+   458→  /** Seq of payloads that this unit will spawn with (unit names). */
+   459→  public payloads: string[] | null = null;
+   460→  /** Status effect applied to the spawned unit (status name). Null to disable. */
+   461→  public effect: string | null = null;
+   462→  /** Items this unit spawns with. Null to disable. */
+   463→  public items: ItemStack | null = null;
+   464→  /** Team that units spawned use (team id). Null for default wave team. */
+   465→  public team: number | null = null;
+   466→
+   467→  constructor(type?: string) {
+   468→    if (type !== undefined) this.type = type;
+   469→  }
+   470→
+   471→  canSpawn(position: number): boolean {
+   472→    return this.spawn === -1 || this.spawn === position;
+   473→  }
+   474→
+   475→  /** @return amount of units spawned on a specific wave. */
+   476→  getSpawned(wave: number): number {
+   477→    if (this.spacing === 0) this.spacing = 1;
+   478→    if (wave < this.begin || wave > this.end || (wave - this.begin) % this.spacing !== 0) {
+   479→      return 0;
+   480→    }
+   481→    return Math.min(this.unitAmount + Math.trunc((wave - this.begin) / this.spacing / this.unitScaling), this.max);
+   482→  }
+   483→
+   484→  /** @return amount of shields each unit has at a specific wave. */
+   485→  getShield(wave: number): number {
+   486→    return Math.max(this.shields + this.shieldScaling * (wave - this.begin), 0);
+   487→  }
+   488→
+   489→  copy(): SpawnGroup {
+   490→    const out = new SpawnGroup(this.type);
+   491→    out.end = this.end;
+   492→    out.begin = this.begin;
+   493→    out.spacing = this.spacing;
+   494→    out.max = this.max;
+   495→    out.unitScaling = this.unitScaling;
+   496→    out.shields = this.shields;
+   497→    out.shieldScaling = this.shieldScaling;
+   498→    out.unitAmount = this.unitAmount;
+   499→    out.spawn = this.spawn;
+   500→    out.payloads = this.payloads === null ? null : this.payloads.slice();
+   501→    out.effect = this.effect;
+   502→    out.items = this.items === null ? null : new ItemStack(this.items.item, this.items.amount);
+   503→    out.team = this.team;
+   504→    return out;
+   505→  }
+   506→
+   507→  /** Java SpawnGroup.write(Json). */
+   508→  toJson(): string {
+   509→    const w: string[] = [];
+   510→    w.push(`${quoteArcName('type')}:${quoteArcValue(this.type)}`);
+   511→    if (this.begin !== 0) w.push(`${quoteArcName('begin')}:${arcNumber(this.begin)}`);
+   512→    if (this.end !== SpawnGroup.never) w.push(`${quoteArcName('end')}:${arcNumber(this.end)}`);
+   513→    if (this.spacing !== 1) w.push(`${quoteArcName('spacing')}:${arcNumber(this.spacing)}`);
+   514→    if (this.max !== 40) w.push(`${quoteArcName('max')}:${arcNumber(this.max)}`);
+   515→    if (this.unitScaling !== SpawnGroup.never) w.push(`${quoteArcName('scaling')}:${arcNumber(this.unitScaling)}`);
+   516→    if (this.shields !== 0) w.push(`${quoteArcName('shields')}:${arcNumber(this.shields)}`);
+   517→    if (this.shieldScaling !== 0) w.push(`${quoteArcName('shieldScaling')}:${arcNumber(this.shieldScaling)}`);
+   518→    if (this.unitAmount !== 1) w.push(`${quoteArcName('amount')}:${arcNumber(this.unitAmount)}`);
+   519→    if (this.effect !== null) w.push(`${quoteArcName('effect')}:${quoteArcValue(this.effect)}`);
+   520→    if (this.spawn !== -1) w.push(`${quoteArcName('spawn')}:${arcNumber(this.spawn)}`);
+   521→    if (this.payloads !== null && this.payloads.length > 0) {
+   522→      w.push(`${quoteArcName('payloads')}:[${this.payloads.map((u) => quoteArcValue(u)).join(',')}]`);
+   523→    }
+   524→    if (this.items !== null && this.items.amount > 0) {
+   525→      w.push(`${quoteArcName('items')}:${this.items.toJson()}`);
+   526→    }
+   527→    if (this.team !== null) w.push(`${quoteArcName('team')}:${arcNumber(this.team)}`);
+   528→    return `{${w.join(',')}}`;
+   529→  }
+   530→
+   531→  /** Java SpawnGroup.read(Json, JsonValue). Legacy unit-name remapping (LegacyIO.unitMap) is handled by the content/save wave. */
+   532→  static fromJson(v: JsonValue | undefined): SpawnGroup {
+   533→    const o = jobj(v);
+   534→    const out = new SpawnGroup();
+   535→    if (o === null) return out;
+   536→    out.type = jstr(o.type) ?? 'dagger';
+   537→    out.begin = jnum(o.begin, 0);
+   538→    out.end = jnum(o.end, SpawnGroup.never);
+   539→    out.spacing = jnum(o.spacing, 1);
+   540→    out.max = jnum(o.max, 40);
+   541→    out.unitScaling = jnum(o.scaling, SpawnGroup.never);
+   542→    out.shields = jnum(o.shields, 0);
+   543→    out.shieldScaling = jnum(o.shieldScaling, 0);
+   544→    out.unitAmount = jnum(o.amount, 1);
+   545→    out.spawn = jnum(o.spawn, -1);
+   546→    const payloads = jarr(o.payloads);
+   547→    if (payloads !== null) {
+   548→      out.payloads = payloads.map((u) => jstr(u) ?? '').filter((u) => u.length > 0);
+   549→      if (out.payloads.length === 0) out.payloads = null;
+   550→    }
+   551→    if (o.items !== undefined) out.items = ItemStack.fromJson(o.items);
+   552→    if (o.team !== undefined) out.team = jnum(o.team, 0);
+   553→    // missing effect resolves to the "none" status effect (Java quirk; it is then written back out)
+   554→    out.effect = jstr(o.effect) ?? 'none';
+   555→    return out;
+   556→  }
+   557→}
+   558→
+   559→// ===========================================================================
+   560→// WeatherEntry (mindustry.type.Weather.WeatherEntry)
+   561→// ===========================================================================
+   562→
+   563→export class WeatherEntry {
+   564→  /** The type of weather used (weather name). */
+   565→  public weather = 'rain';
+   566→  /** Minimum and maximum spacing between weather events. Does not include the time of the event itself. */
+   567→  public minFrequency = 0;
+   568→  public maxFrequency = 0;
+   569→  public minDuration = 0;
+   570→  public maxDuration = 0;
+   571→  /** Cooldown time before the next weather event takes place. This is *state*, not configuration. */
+   572→  public cooldown = 0;
+   573→  /** Intensity of the weather produced. */
+   574→  public intensity = 1;
+   575→  /** If true, this weather is always active. */
+   576→  public always = false;
+   577→
+   578→  constructor(weather?: string, minFrequency?: number, maxFrequency?: number, minDuration?: number, maxDuration?: number) {
+   579→    if (weather !== undefined) {
+   580→      this.weather = weather;
+   581→      this.minFrequency = minFrequency ?? 0;
+   582→      this.maxFrequency = maxFrequency ?? 0;
+   583→      this.minDuration = minDuration ?? 0;
+   584→      this.maxDuration = maxDuration ?? 0;
+   585→      // specifies cooldown to something random (Java: Mathf.random(minFrequency, maxFrequency))
+   586→      this.cooldown = this.minFrequency + Math.random() * Math.max(0, this.maxFrequency - this.minFrequency);
+   587→    }
+   588→  }
+   589→
+   590→  toJson(): string {
+   591→    const d = new WeatherEntry();
+   592→    const w: string[] = [];
+   593→    if (this.weather !== d.weather) w.push(`${quoteArcName('weather')}:${quoteArcValue(this.weather)}`);
+   594→    if (this.minFrequency !== d.minFrequency) w.push(`${quoteArcName('minFrequency')}:${arcNumber(this.minFrequency)}`);
+   595→    if (this.maxFrequency !== d.maxFrequency) w.push(`${quoteArcName('maxFrequency')}:${arcNumber(this.maxFrequency)}`);
+   596→    if (this.minDuration !== d.minDuration) w.push(`${quoteArcName('minDuration')}:${arcNumber(this.minDuration)}`);
+   597→    if (this.maxDuration !== d.maxDuration) w.push(`${quoteArcName('maxDuration')}:${arcNumber(this.maxDuration)}`);
+   598→    if (this.cooldown !== d.cooldown) w.push(`${quoteArcName('cooldown')}:${arcNumber(this.cooldown)}`);
+   599→    if (this.intensity !== d.intensity) w.push(`${quoteArcName('intensity')}:${arcNumber(this.intensity)}`);
+   600→    if (this.always !== d.always) w.push(`${quoteArcName('always')}:${this.always ? 'true' : 'false'}`);
+   601→    return `{${w.join(',')}}`;
+   602→  }
+   603→
+   604→  static fromJson(v: JsonValue | undefined): WeatherEntry {
+   605→    const o = jobj(v);
+   606→    const out = new WeatherEntry();
+   607→    if (o === null) return out;
+   608→    out.weather = jstr(o.weather) ?? out.weather;
+   609→    out.minFrequency = jnum(o.minFrequency, 0);
+   610→    out.maxFrequency = jnum(o.maxFrequency, 0);
+   611→    out.minDuration = jnum(o.minDuration, 0);
+   612→    out.maxDuration = jnum(o.maxDuration, 0);
+   613→    out.cooldown = jnum(o.cooldown, 0);
+   614→    out.intensity = jnum(o.intensity, 1);
+   615→    out.always = jbool(o.always, false);
+   616→    return out;
+   617→  }
+   618→}
+   619→
+   620→// ===========================================================================
+   621→// Rules.TeamRule / Rules.TeamRules
+   622→// ===========================================================================
+   623→
+   624→/** A team-specific ruleset (Rules.TeamRule). */
+   625→export class TeamRule {
+   626→  /** Whether, when AI is enabled, ships should be spawned from the core. TODO remove / unnecessary? */
+   627→  public aiCoreSpawn = true;
+   628→  /** Whether the core no-build radius/polygonal protection applies to this team, unprotected teams are ignored by team assigner. */
+   629→  public protectCores = true;
+   630→  /** Whether the placeRangeCheck applies to this team. */
+   631→  public checkPlacement = true;
+   632→  /** If true, blocks don't require power or resources. */
+   633→  public cheat = false;
+   634→  /** If true, the core is always filled to capacity with all items. */
+   635→  public fillItems = false;
+   636→  /** If true, resources are not consumed when building. */
+   637→  public infiniteResources = false;
+   638→  /** EXPERIMENTAL, DO NOT USE: Pre-built base AI. */
+   639→  public prebuildAi = false;
+   640→  /** AI that builds random schematics. */
+   641→  public buildAi = false;
+   642→  /** Tier of builder AI. [0, 1] */
+   643→  public buildAiTier = 1;
+   644→  /** Enables "RTS" unit AI. */
+   645→  public rtsAi = false;
+   646→  /** Minimum size of attack squads. */
+   647→  public rtsMinSquad = 4;
+   648→  /** Maximum size of attack squads. */
+   649→  public rtsMaxSquad = 50;
+   650→  /** Minimum "advantage" needed for a squad to attack. Higher -> more cautious. */
+   651→  public rtsMinWeight = 1.2;
+   652→  /** Time until unit factories activate. Used for enemy teams in attack maps. */
+   653→  public unitFactoryActivationDelay = 0;
+   654→  /** How fast unit factories build units. */
+   655→  public unitBuildSpeedMultiplier = 1;
+   656→  /** How much damage units deal. */
+   657→  public unitDamageMultiplier = 1;
+   658→  /** How much damage unit crash damage deals. (Compounds with unitDamageMultiplier) */
+   659→  public unitCrashDamageMultiplier = 1;
+   660→  /** How fast units can mine. */
+   661→  public unitMineSpeedMultiplier = 1;
+   662→  /** Multiplier of resources that units take to build. */
+   663→  public unitCostMultiplier = 1;
+   664→  /** How much health units start with. */
+   665→  public unitHealthMultiplier = 1;
+   666→  /** How much health blocks start with. */
+   667→  public blockHealthMultiplier = 1;
+   668→  /** How much damage blocks (turrets) deal. */
+   669→  public blockDamageMultiplier = 1;
+   670→  /** Multiplier for building speed. */
+   671→  public buildSpeedMultiplier = 1;
+   672→  /** Extra spacing added to the no-build zone around the core. */
+   673→  public extraCoreBuildRadius = 0;
+   674→
+   675→  /** For JSON, the no-arg constructor defaults apply (Java quirk: derelict special-casing only happens on get()). */
+   676→  constructor(team?: Team) {
+   677→    if (team !== undefined && team === Team.derelict) {
+   678→      this.protectCores = false;
+   679→      this.checkPlacement = false;
+   680→    }
+   681→  }
+   682→
+   683→  toJson(): string {
+   684→    const d = new TeamRule();
+   685→    const w: string[] = [];
+   686→    const bool = (name: string, v: boolean, dv: boolean): void => {
+   687→      if (v !== dv) w.push(`${quoteArcName(name)}:${v ? 'true' : 'false'}`);
+   688→    };
+   689→    const num = (name: string, v: number, dv: number): void => {
+   690→      if (v !== dv) w.push(`${quoteArcName(name)}:${arcNumber(v)}`);
+   691→    };
+   692→    bool('aiCoreSpawn', this.aiCoreSpawn, d.aiCoreSpawn);
+   693→    bool('protectCores', this.protectCores, d.protectCores);
+   694→    bool('checkPlacement', this.checkPlacement, d.checkPlacement);
+   695→    bool('cheat', this.cheat, d.cheat);
+   696→    bool('fillItems', this.fillItems, d.fillItems);
+   697→    bool('infiniteResources', this.infiniteResources, d.infiniteResources);
+   698→    bool('prebuildAi', this.prebuildAi, d.prebuildAi);
+   699→    bool('buildAi', this.buildAi, d.buildAi);
+   700→    num('buildAiTier', this.buildAiTier, d.buildAiTier);
+   701→    bool('rtsAi', this.rtsAi, d.rtsAi);
+   702→    num('rtsMinSquad', this.rtsMinSquad, d.rtsMinSquad);
+   703→    num('rtsMaxSquad', this.rtsMaxSquad, d.rtsMaxSquad);
+   704→    num('rtsMinWeight', this.rtsMinWeight, d.rtsMinWeight);
+   705→    num('unitFactoryActivationDelay', this.unitFactoryActivationDelay, d.unitFactoryActivationDelay);
+   706→    num('unitBuildSpeedMultiplier', this.unitBuildSpeedMultiplier, d.unitBuildSpeedMultiplier);
+   707→    num('unitDamageMultiplier', this.unitDamageMultiplier, d.unitDamageMultiplier);
+   708→    num('unitCrashDamageMultiplier', this.unitCrashDamageMultiplier, d.unitCrashDamageMultiplier);
+   709→    num('unitMineSpeedMultiplier', this.unitMineSpeedMultiplier, d.unitMineSpeedMultiplier);
+   710→    num('unitCostMultiplier', this.unitCostMultiplier, d.unitCostMultiplier);
+   711→    num('unitHealthMultiplier', this.unitHealthMultiplier, d.unitHealthMultiplier);
+   712→    num('blockHealthMultiplier', this.blockHealthMultiplier, d.blockHealthMultiplier);
+   713→    num('blockDamageMultiplier', this.blockDamageMultiplier, d.blockDamageMultiplier);
+   714→    num('buildSpeedMultiplier', this.buildSpeedMultiplier, d.buildSpeedMultiplier);
+   715→    num('extraCoreBuildRadius', this.extraCoreBuildRadius, d.extraCoreBuildRadius);
+   716→    return `{${w.join(',')}}`;
+   717→  }
+   718→
+   719→  static fromJson(v: JsonValue | undefined): TeamRule {
+   720→    const o = jobj(v);
+   721→    const out = new TeamRule();
+   722→    if (o === null) return out;
+   723→    out.aiCoreSpawn = jbool(o.aiCoreSpawn, out.aiCoreSpawn);
+   724→    out.protectCores = jbool(o.protectCores, out.protectCores);
+   725→    out.checkPlacement = jbool(o.checkPlacement, out.checkPlacement);
+   726→    out.cheat = jbool(o.cheat, out.cheat);
+   727→    out.fillItems = jbool(o.fillItems, out.fillItems);
+   728→    out.infiniteResources = jbool(o.infiniteResources, out.infiniteResources);
+   729→    out.prebuildAi = jbool(o.prebuildAi, out.prebuildAi);
+   730→    out.buildAi = jbool(o.buildAi, out.buildAi);
+   731→    out.buildAiTier = jnum(o.buildAiTier, out.buildAiTier);
+   732→    out.rtsAi = jbool(o.rtsAi, out.rtsAi);
+   733→    out.rtsMinSquad = jnum(o.rtsMinSquad, out.rtsMinSquad);
+   734→    out.rtsMaxSquad = jnum(o.rtsMaxSquad, out.rtsMaxSquad);
+   735→    out.rtsMinWeight = jnum(o.rtsMinWeight, out.rtsMinWeight);
+   736→    out.unitFactoryActivationDelay = jnum(o.unitFactoryActivationDelay, out.unitFactoryActivationDelay);
+   737→    out.unitBuildSpeedMultiplier = jnum(o.unitBuildSpeedMultiplier, out.unitBuildSpeedMultiplier);
+   738→    out.unitDamageMultiplier = jnum(o.unitDamageMultiplier, out.unitDamageMultiplier);
+   739→    out.unitCrashDamageMultiplier = jnum(o.unitCrashDamageMultiplier, out.unitCrashDamageMultiplier);
+   740→    out.unitMineSpeedMultiplier = jnum(o.unitMineSpeedMultiplier, out.unitMineSpeedMultiplier);
+   741→    out.unitCostMultiplier = jnum(o.unitCostMultiplier, out.unitCostMultiplier);
+   742→    out.unitHealthMultiplier = jnum(o.unitHealthMultiplier, out.unitHealthMultiplier);
+   743→    out.blockHealthMultiplier = jnum(o.blockHealthMultiplier, out.blockHealthMultiplier);
+   744→    out.blockDamageMultiplier = jnum(o.blockDamageMultiplier, out.blockDamageMultiplier);
+   745→    out.buildSpeedMultiplier = jnum(o.buildSpeedMultiplier, out.buildSpeedMultiplier);
+   746→    out.extraCoreBuildRadius = jnum(o.extraCoreBuildRadius, out.extraCoreBuildRadius);
+   747→    return out;
+   748→  }
+   749→}
+   750→
+   751→/** A simple map for storing TeamRules (Rules.TeamRules). */
+   752→export class TeamRules {
+   753→  public values: (TeamRule | null)[] = new Array<TeamRule | null>(256).fill(null);
+   754→
+   755→  public get(team: Team): TeamRule {
+   756→    const out = this.values[team.id];
+   757→    if (out === null || out === undefined) {
+   758→      const created = new TeamRule(team);
+   759→      this.values[team.id] = created;
+   760→      return created;
+   761→    }
+   762→    return out;
+   763→  }
+   764→
+   765→  /** Java TeamRules.write(Json): {"id": {...}} for every non-null entry, in id order. */
+   766→  toJson(): string {
+   767→    const parts: string[] = [];
+   768→    for (let id = 0; id < this.values.length; id++) {
+   769→      const rule = this.values[id];
+   770→      if (rule !== null && rule !== undefined) {
+   771→        parts.push(`${quoteArcName(String(id))}:${rule.toJson()}`);
+   772→      }
+   773→    }
+   774→    return `{${parts.join(',')}}`;
+   775→  }
+   776→
+   777→  static fromJson(v: JsonValue | undefined): TeamRules {
+   778→    const out = new TeamRules();
+   779→    const o = jobj(v);
+   780→    if (o === null) return out;
+   781→    for (const key of Object.keys(o)) {
+   782→      const id = parseInt(key, 10);
+   783→      if (Number.isInteger(id) && id >= 0 && id < 256) {
+   784→        out.values[id] = TeamRule.fromJson(o[key]);
+   785→      }
+   786→    }
+   787→    return out;
+   788→  }
+   789→
+   790→  equals(o: TeamRules): boolean {
+   791→    if (this.values.length !== o.values.length) return false;
+   792→    for (let i = 0; i < this.values.length; i++) {
+   793→      const a = this.values[i];
+   794→      const b = o.values[i];
+   795→      if ((a === null || a === undefined) !== (b === null || b === undefined)) return false;
+   796→      if (a != null && b != null && !deepEqual(a, b)) return false;
+   797→    }
+   798→    return true;
+   799→  }
+   800→}
+   801→
+   802→// ===========================================================================
+   803→// Gamemode (mindustry.game.Gamemode)
+   804→// ===========================================================================
+   805→
+   806→/** Defines preset rule sets (mindustry.game.Gamemode). */
+   807→export enum Gamemode {
+   808→  survival,
+   809→  sandbox,
+   810→  attack,
+   811→  pvp,
+   812→  editor,
+   813→}
+   814→
+   815→
+   816→export const GamemodeAll: Gamemode[] = [Gamemode.survival, Gamemode.sandbox, Gamemode.attack, Gamemode.pvp, Gamemode.editor];
+   817→
+   818→/** Applies this preset to this ruleset (Gamemode.apply). */
+   819→export function apply(mode: Gamemode, rules: GameRules): GameRules {
+   820→  switch (mode) {
+   821→    case Gamemode.survival:
+   822→      rules.waveTimer = true;
+   823→      rules.waves = true;
+   824→      break;
+   825→    case Gamemode.sandbox:
+   826→      rules.infiniteResources = true;
+   827→      rules.allowEditRules = true;
+   828→      rules.waves = true;
+   829→      rules.waveTimer = false;
+   830→      break;
+   831→    case Gamemode.attack:
+   832→      rules.attackMode = true;
+   833→      rules.waveTimer = true;
+   834→      rules.waveSpacing = 2 * Time.toMinutes;
+   835→      rules.teams.get(rules.waveTeam).infiniteResources = true;
+   836→      break;
+   837→    case Gamemode.pvp:
+   838→      rules.pvp = true;
+   839→      rules.enemyCoreBuildRadius = 600;
+   840→      rules.buildCostMultiplier = 1;
+   841→      rules.buildSpeedMultiplier = 1;
+   842→      rules.unitBuildSpeedMultiplier = 2;
+   843→      rules.attackMode = true;
+   844→      break;
+   845→    case Gamemode.editor:
+   846→      rules.infiniteResources = true;
+   847→      rules.instantBuild = true;
+   848→      rules.editor = true;
+   849→      rules.waves = false;
+   850→      rules.waveTimer = false;
+   851→      break;
+   852→  }
+   853→  return rules;
+   854→}
+   855→
+   856→/** @return whether this mode can be played on the specified map. */
+   857→export function valid(mode: Gamemode, map: { spawns?: number; teams?: number }): boolean {
+   858→  switch (mode) {
+   859→    case Gamemode.survival:
+   860→      return (map.spawns ?? 0) > 0;
+   861→    case Gamemode.attack:
+   862→    case Gamemode.pvp:
+   863→      return (map.teams ?? 0) > 1;
+   864→    default:
+   865→      return true;
+   866→  }
+   867→}
+   868→
+   869→/** Gamemode is hidden from selection menus. */
+   870→export function hidden(mode: Gamemode): boolean {
+   871→  return mode === Gamemode.editor;
+   872→}
+   873→// ===========================================================================
+   874→// GameRules (mindustry.game.Rules)
+   875→// ===========================================================================
+   876→
+   877→/** Defines current rules on how the game should function. Does not store game state, just configuration. */
+   878→export class GameRules {
+   879→  /** Allows editing the rules in-game. Essentially a cheat mode toggle. */
+   880→  public allowEditRules = false;
+   881→  /** Sandbox mode: Enables infinite resources, build range and build speed. */
+   882→  public infiniteResources = false;
+   883→  /** Team-specific rules. */
+   884→  public teams = new TeamRules();
+   885→  /** Whether the waves come automatically on a timer. If not, waves come when the play button is pressed. */
+   886→  public waveTimer = true;
+   887→  /** Whether the waves can be manually summoned with the play button. */
+   888→  public waveSending = true;
+   889→  /** Whether waves are spawnable at all. */
+   890→  public waves = false;
+   891→  /** Whether air units spawn at spawns instead of the edge of the map. */
+   892→  public airUseSpawns = false;
+   893→  /** If true, units spawn at enemy cores in attack maps with waves enabled. */
+   894→  public wavesSpawnAtCores = true;
+   895→  /** Whether the game objective is PvP. Note that this enables automatic hosting. */
+   896→  public pvp = false;
+   897→  /** Whether is waiting for players enabled in PvP. */
+   898→  public pvpAutoPause = true;
+   899→  /** Whether pause is enabled or not in singleplayer. */
+   900→  public pauseDisabled = false;
+   901→  /** Whether to pause the wave timer until all enemies are destroyed. */
+   902→  public waitEnemies = false;
+   903→  /** Determines if gamemode is attack mode. */
+   904→  public attackMode = false;
+   905→  /** Whether this is the editor gamemode. */
+   906→  public editor = false;
+   907→  /** Whether blocks can be repaired by clicking them. */
+   908→  public derelictRepair = true;
+   909→  /** Whether a gameover can happen at all. Set this to false to implement custom gameover conditions. */
+   910→  public canGameOver = true;
+   911→  /** Whether cores change teams when they are destroyed. */
+   912→  public coreCapture = false;
+   913→  /** Whether reactors can explode and damage other blocks. */
+   914→  public reactorExplosions = true;
+   915→  /** Whether to allow manual unit control. */
+   916→  public possessionAllowed = true;
+   917→  /** Whether schematics are allowed. */
+   918→  public schematicsAllowed = true;
+   919→  /** Whether friendly explosions can occur and set fire/damage other blocks. */
+   920→  public damageExplosions = true;
+   921→  /** Whether fire (and neoplasm spread) is enabled. */
+   922→  public fire = true;
+   923→  /** If true, air and ground units target random things each wave instead of only the core/generators. */
+   924→  public randomWaveAI = false;
+   925→  /** EXPERIMENTAL! If true, blocks will update in units and share power. */
+   926→  public unitPayloadUpdate = false;
+   927→  /** If true, units' payloads are destroy()ed when the unit is destroyed. */
+   928→  public unitPayloadsExplode = false;
+   929→  /** Whether cores add to unit limit. */
+   930→  public unitCapVariable = true;
+   931→  /** If true, unit spawn points are hidden. */
+   932→  public hideSpawns = true;
+   933→  /** Multiplies power output of solar panels. */
+   934→  public solarMultiplier = 1;
+   935→  /** How fast unit factories build units. */
+   936→  public unitBuildSpeedMultiplier = 1;
+   937→  /** Multiplier of resources that units take to build. */
+   938→  public unitCostMultiplier = 1;
+   939→  /** How much damage units deal. */
+   940→  public unitDamageMultiplier = 1;
+   941→  /** How much health units start with. */
+   942→  public unitHealthMultiplier = 1;
+   943→  /** How much damage unit crash damage deals. (Compounds with unitDamageMultiplier) */
+   944→  public unitCrashDamageMultiplier = 1;
+   945→  /** How fast units can mine. */
+   946→  public unitMineSpeedMultiplier = 1;
+   947→  /** Time until unit factories activate (global). */
+   948→  public unitFactoryActivationDelay = 0;
+   949→  /** If true, ghost blocks will appear upon destruction, letting builder blocks/units rebuild them. */
+   950→  public ghostBlocks = true;
+   951→  /** If true, pings of players from other teams will be shown. */
+   952→  public showOtherTeamPings = false;
+   953→  /** Whether to allow logic to control units. */
+   954→  public logicUnitControl = true;
+   955→  /** Whether to allow units to build with logic. */
+   956→  public logicUnitBuild = true;
+   957→  /** Whether to allow units to deconstruct blocks with logic. */
+   958→  public logicUnitDeconstruct = false;
+   959→  /** If false, world processors can't link to player structures. This is used in the campaign; see issue #12091. */
+   960→  public worldProcessorPlayerLink = true;
+   961→  /** If true, world processors can be edited and placed on this map. */
+   962→  public allowEditWorldProcessors = false;
+   963→  /** If true, world processors no longer update. Used for testing. */
+   964→  public disableWorldProcessors = false;
+   965→  /** How much health blocks start with. */
+   966→  public blockHealthMultiplier = 1;
+   967→  /** How much damage blocks (turrets) deal. */
+   968→  public blockDamageMultiplier = 1;
+   969→  /** Multiplier for buildings resource cost. */
+   970→  public buildCostMultiplier = 1;
+   971→  /** Multiplier for building speed. */
+   972→  public buildSpeedMultiplier = 1;
+   973→  /** Multiplier for percentage of materials refunded when deconstructing. */
+   974→  public deconstructRefundMultiplier = 0.5;
+   975→  /** Multiplier for time in timer objectives. */
+   976→  public objectiveTimerMultiplier = 1;
+   977→  /** No-build zone around enemy core radius. */
+   978→  public enemyCoreBuildRadius = 400;
+   979→  /** If true, no-build zones are calculated based on the closest core. */
+   980→  public polygonCoreProtection = false;
+   981→  /** If true, blocks cannot be placed near blocks that are near the enemy team. */
+   982→  public placeRangeCheck = false;
+   983→  /** If true, dead teams in PvP automatically have their blocks & units converted to derelict upon death. */
+   984→  public cleanupDeadTeams = true;
+   985→  /** If true, items can only be deposited in the core. */
+   986→  public onlyDepositCore = false;
+   987→  /** If true, Serpulo unloaders can take items from the core. */
+   988→  public allowCoreUnloaders = true;
+   989→  /** Cooldown, in seconds, of item depositing for players. */
+   990→  public itemDepositCooldown = 0.5;
+   991→  /** If true, every enemy block in the radius of the (enemy) core is destroyed upon death. Used for campaign maps. */
+   992→  public coreDestroyClear = false;
+   993→  /** If true, banned blocks are hidden from the build menu. */
+   994→  public hideBannedBlocks = false;
+   995→  /** If true, most blocks (including environmental walls) can be deconstructed. Only meant for sandbox/test maps. */
+   996→  public allowEnvironmentDeconstruct = false;
+   997→  /** If true, buildings will be constructed instantly. Highly experimental! */
+   998→  public instantBuild = false;
+   999→  /** If true, bannedBlocks becomes a whitelist. */
+  1000→  public blockWhitelist = false;
+  1001→  /** If true, bannedUnits becomes a whitelist. */
+  1002→  public unitWhitelist = false;
+  1003→  /** Radius around enemy wave drop zones. */
+  1004→  public dropZoneRadius = 300;
+  1005→  /** Time between waves in ticks. */
+  1006→  public waveSpacing = 2 * Time.toMinutes;
+  1007→  /** Starting wave spacing; if <=0, uses waveSpacing * 2. */
+  1008→  public initialWaveSpacing = 0;
+  1009→  /** Wave after which the player 'wins'. Use a value <= 0 to disable. */
+  1010→  public winWave = 0;
+  1011→  /** Base unit cap. Can still be increased by blocks. */
+  1012→  public unitCap = 0;
+  1013→  /** If true, the unit cap is disabled. */
+  1014→  public disableUnitCap = false;
+  1015→  /** Environment drag multiplier. */
+  1016→  public dragMultiplier = 1;
+  1017→  /** Environmental flags that dictate visuals & how blocks function. */
+  1018→  public env = defaultEnv;
+  1019→  /** Attributes of the environment. */
+  1020→  public attributes = new Attributes();
+  1021→  /**
+  1022→   * Sector for saves that have them. Java stores a Sector object serialized as
+  1023→   * "planetName-sectorId"; this port keeps that exact string (see getPlanet()).
+  1024→   */
+  1025→  public sector: string | null = null;
+  1026→  /** Overrides random ambient music to be played (music names; Java Seq<MusicContainer>). */
+  1027→  public ambientMusic: string[] | null = null;
+  1028→  /** Overrides music that is played in certain situations (music names). */
+  1029→  public darkMusic: string[] | null = null;
+  1030→  /** If true, this overrides the game setting to always play ambient music. */
+  1031→  public alwaysPlayMusic = false;
+  1032→  /** If true, automatic music is disabled. */
+  1033→  public disableMusic = false;
+  1034→  /** Multiplier for music volume (max value is 1). */
+  1035→  public musicVolume = 1;
+  1036→  /** Spawn layout. */
+  1037→  public spawns: SpawnGroup[] = [];
+  1038→  /** Starting items put in cores. */
+  1039→  public loadout: ItemStack[] = ItemStack.list('copper', 100);
+  1040→  /** Weather events that occur here. */
+  1041→  public weather: WeatherEntry[] = [];
+  1042→  /** Block placement limits by type (block name -> limit). */
+  1043→  public blockLimits: Record<string, number> = {};
+  1044→  /** Blocks that cannot be placed (names). */
+  1045→  public bannedBlocks: Set<string> = new Set();
+  1046→  /** Units that cannot be built (names). */
+  1047→  public bannedUnits: Set<string> = new Set();
+  1048→  /** Reveals blocks normally hidden by build visibility (names). */
+  1049→  public revealedBlocks: Set<string> = new Set();
+  1050→  /** Unlocked content names. Only used in multiplayer when the campaign is enabled. */
+  1051→  public researched: Set<string> = new Set();
+  1052→  /** In-map objective executor (raw JSON values; MapObjectives is ported in the objectives wave). */
+  1053→  public objectives: JsonValue[] = [];
+  1054→  /** Flags set by objectives. Used in world processors. */
+  1055→  public objectiveFlags: Set<string> = new Set();
+  1056→  /** If true, fog of war is enabled. */
+  1057→  public fog = false;
+  1058→  /** If fog = true, this is whether static (black) fog is enabled. */
+  1059→  public staticFog = true;
+  1060→  /** Color for static, undiscovered fog of war areas. */
+  1061→  public staticColor = new Color(0, 0, 0, 1);
+  1062→  /** Color for discovered but un-monitored fog of war areas. */
+  1063→  public dynamicColor = new Color(0, 0, 0, 0.5);
+  1064→  /** Whether ambient lighting is enabled. */
+  1065→  public lighting = false;
+  1066→  /** Ambient light color, used when lighting is enabled. */
+  1067→  public ambientLight = new Color(0.01, 0.01, 0.04, 0.99);
+  1068→  /** team of the player by default. */
+  1069→  public defaultTeam: Team = Team.sharded;
+  1070→  /** team of the enemy in waves/sectors. */
+  1071→  public waveTeam: Team = Team.crux;
+  1072→  /** color of clouds that is displayed when the player is landing. */
+  1073→  public cloudColor = new Color(0, 0, 0, 0);
+  1074→  /** name of the custom mode that this ruleset describes, or null. */
+  1075→  public modeName: string | null = null;
+  1076→  /** Mission string displayed instead of wave/core counter. Null to disable. */
+  1077→  public mission: string | null = null;
+  1078→  /** Whether cores incinerate items when full, just like in the campaign. */
+  1079→  public coreIncinerates = true;
+  1080→  /** If false, borders fade out into darkness. Only use with custom backgrounds! */
+  1081→  public borderDarkness = true;
+  1082→  /** If true, the map play area is cropped based on the rectangle below. */
+  1083→  public limitMapArea = false;
+  1084→  /** Map area limit rectangle. */
+  1085→  public limitX = 0;
+  1086→  public limitY = 0;
+  1087→  public limitWidth = 1;
+  1088→  public limitHeight = 1;
+  1089→  /** If true, blocks outside the map area are disabled. */
+  1090→  public disableOutsideArea = true;
+  1091→  /** special tags for additional info. */
+  1092→  public tags: Record<string, string> = {};
+  1093→  /** Name of callback to call for background rendering in mods; see Renderer#addCustomBackground. */
+  1094→  public customBackgroundCallback: string | null = null;
+  1095→  /** path to background texture with extension (e.g. "sprites/space.png"). */
+  1096→  public backgroundTexture: string | null = null;
+  1097→  /** background texture move speed scaling - bigger numbers mean slower movement. 0 to disable. */
+  1098→  public backgroundSpeed = 27000;
+  1099→  /** background texture scaling factor. */
+  1100→  public backgroundScl = 1;
+  1101→  /** background UV offsets. */
+  1102→  public backgroundOffsetX = 0.1;
+  1103→  public backgroundOffsetY = 0.1;
+  1104→  /** Parameters for planet rendered in the background (raw JSON; PlanetParams in Java). */
+  1105→  public planetBackground: JsonValue | null = null;
+  1106→  /** Rules from this planet are applied. If it's `sun`, mixed tech is enabled. */
+  1107→  public planet = 'serpulo';
+  1108→  /** If the `data` instruction is allowed for world processors. */
+  1109→  public allowLogicData = false;
+  1110→
+  1111→  /** A fresh ruleset with every default applied. */
+  1112→  static defaults(): GameRules {
+  1113→    return new GameRules();
+  1114→  }
+  1115→
+  1116→  /** Copies this ruleset exactly (Java JsonIO.copy: read(write(object))). */
+  1117→  copy(): GameRules {
+  1118→    return GameRules.fromJson(this.toJson());
+  1119→  }
+  1120→
+  1121→  /** Copies original map rule data from `source` that may contain new (patched) content. */
+  1122→  retainContentFields(source: GameRules, isPatchContent: (name: string) => boolean = () => false): void {
+  1123→    // these fields can't be modified in the custom rules anyway, so force-overwriting them is fine
+  1124→    this.spawns = source.spawns;
+  1125→    this.objectives = source.objectives;
+  1126→    this.weather = source.weather;
+  1127→
+  1128→    if (source.bannedBlocks.size > 0 && Array.from(source.bannedBlocks).some(isPatchContent)) {
+  1129→      this.bannedBlocks = new Set(source.bannedBlocks);
+  1130→    }
+  1131→    if (source.bannedUnits.size > 0 && Array.from(source.bannedUnits).some(isPatchContent)) {
+  1132→      this.bannedUnits = new Set(source.bannedUnits);
+  1133→    }
+  1134→    if (source.loadout.some((i) => isPatchContent(i.item))) {
+  1135→      this.loadout = source.loadout.map((i) => new ItemStack(i.item, i.amount));
+  1136→    }
+  1137→  }
+  1138→
+  1139→  /** Returns the gamemode that best fits these rules. */
+  1140→  mode(): Gamemode {
+  1141→    if (this.pvp) {
+  1142→      return Gamemode.pvp;
+  1143→    } else if (this.editor) {
+  1144→      return Gamemode.editor;
+  1145→    } else if (this.attackMode) {
+  1146→      return Gamemode.attack;
+  1147→    } else if (this.infiniteResources) {
+  1148→      return Gamemode.sandbox;
+  1149→    } else {
+  1150→      return Gamemode.survival;
+  1151→    }
+  1152→  }
+  1153→
+  1154→  hasEnv(env: number): boolean {
+  1155→    return (this.env & env) !== 0;
+  1156→  }
+  1157→
+  1158→  buildRadius(team: Team): number {
+  1159→    return !this.teams.get(team).protectCores ? 0 : this.enemyCoreBuildRadius + this.teams.get(team).extraCoreBuildRadius;
+  1160→  }
+  1161→
+  1162→  unitBuildSpeed(team: Team): number {
+  1163→    return this.unitBuildSpeedMultiplier * this.teams.get(team).unitBuildSpeedMultiplier;
+  1164→  }
+  1165→
+  1166→  unitCost(team: Team): number {
+  1167→    return this.unitCostMultiplier * this.teams.get(team).unitCostMultiplier;
+  1168→  }
+  1169→
+  1170→  unitDamage(team: Team): number {
+  1171→    return this.unitDamageMultiplier * this.teams.get(team).unitDamageMultiplier;
+  1172→  }
+  1173→
+  1174→  unitHealth(team: Team): number {
+  1175→    // a 0 here would be a very bad idea.
+  1176→    return Math.max(this.unitHealthMultiplier * this.teams.get(team).unitHealthMultiplier, 0.000001);
+  1177→  }
+  1178→
+  1179→  unitCrashDamage(team: Team): number {
+  1180→    return this.unitDamage(team) * this.unitCrashDamageMultiplier * this.teams.get(team).unitCrashDamageMultiplier;
+  1181→  }
+  1182→
+  1183→  unitMineSpeed(team: Team): number {
+  1184→    return this.unitMineSpeedMultiplier * this.teams.get(team).unitMineSpeedMultiplier;
+  1185→  }
+  1186→
+  1187→  blockHealth(team: Team): number {
+  1188→    return this.blockHealthMultiplier * this.teams.get(team).blockHealthMultiplier;
+  1189→  }
+  1190→
+  1191→  blockDamage(team: Team): number {
+  1192→    return this.blockDamageMultiplier * this.teams.get(team).blockDamageMultiplier;
+  1193→  }
+  1194→
+  1195→  buildSpeed(team: Team): number {
+  1196→    return this.buildSpeedMultiplier * this.teams.get(team).buildSpeedMultiplier;
+  1197→  }
+  1198→
+  1199→  isBannedBlock(block: string): boolean {
+  1200→    return this.blockWhitelist !== this.bannedBlocks.has(block);
+  1201→  }
+  1202→
+  1203→  isBannedUnit(unit: string): boolean {
+  1204→    return this.unitWhitelist !== this.bannedUnits.has(unit);
+  1205→  }
+  1206→
+  1207→  unitActivationDelay(team: Team): number {
+  1208→    return this.unitFactoryActivationDelay + this.teams.get(team).unitFactoryActivationDelay;
+  1209→  }
+  1210→
+  1211→  equals(o: GameRules): boolean {
+  1212→    const a = this as unknown as Record<string, unknown>;
+  1213→    const b = o as unknown as Record<string, unknown>;
+  1214→    for (const k of Object.keys(a)) {
+  1215→      if (!deepEqual(a[k], b[k])) return false;
+  1216→    }
+  1217→    return true;
+  1218→  }
+  1219→
+  1220→  /**
+  1221→   * Serializes to the exact arc-Json shape Mindustry writes into save meta
+  1222→   * ('rules' tag): Java field names, declaration order, prototype
+  1223→   * default-skip, arc minimal quoting.
+  1224→   */
+  1225→  toJson(): string {
+  1226→    const d = GameRules.defaults();
+  1227→    const w: string[] = [];
+  1228→    const bool = (name: string, v: boolean, dv: boolean): void => {
+  1229→      if (v !== dv) w.push(`${quoteArcName(name)}:${v ? 'true' : 'false'}`);
+  1230→    };
+  1231→    const num = (name: string, v: number, dv: number): void => {
+  1232→      if (v !== dv) w.push(`${quoteArcName(name)}:${arcNumber(v)}`);
+  1233→    };
+  1234→
+  1235→    bool('allowEditRules', this.allowEditRules, d.allowEditRules);
+  1236→    bool('infiniteResources', this.infiniteResources, d.infiniteResources);
+  1237→    // teams: never deep-equals the prototype (no equals in Java) -> always written
+  1238→    w.push(`${quoteArcName('teams')}:${this.teams.toJson()}`);
+  1239→    bool('waveTimer', this.waveTimer, d.waveTimer);
+  1240→    bool('waveSending', this.waveSending, d.waveSending);
+  1241→    bool('waves', this.waves, d.waves);
+  1242→    bool('airUseSpawns', this.airUseSpawns, d.airUseSpawns);
+  1243→    bool('wavesSpawnAtCores', this.wavesSpawnAtCores, d.wavesSpawnAtCores);
+  1244→    bool('pvp', this.pvp, d.pvp);
+  1245→    bool('pvpAutoPause', this.pvpAutoPause, d.pvpAutoPause);
+  1246→    bool('pauseDisabled', this.pauseDisabled, d.pauseDisabled);
+  1247→    bool('waitEnemies', this.waitEnemies, d.waitEnemies);
+  1248→    bool('attackMode', this.attackMode, d.attackMode);
+  1249→    bool('editor', this.editor, d.editor);
+  1250→    bool('derelictRepair', this.derelictRepair, d.derelictRepair);
+  1251→    bool('canGameOver', this.canGameOver, d.canGameOver);
+  1252→    bool('coreCapture', this.coreCapture, d.coreCapture);
+  1253→    bool('reactorExplosions', this.reactorExplosions, d.reactorExplosions);
+  1254→    bool('possessionAllowed', this.possessionAllowed, d.possessionAllowed);
+  1255→    bool('schematicsAllowed', this.schematicsAllowed, d.schematicsAllowed);
+  1256→    bool('damageExplosions', this.damageExplosions, d.damageExplosions);
+  1257→    bool('fire', this.fire, d.fire);
+  1258→    bool('randomWaveAI', this.randomWaveAI, d.randomWaveAI);
+  1259→    bool('unitPayloadUpdate', this.unitPayloadUpdate, d.unitPayloadUpdate);
+  1260→    bool('unitPayloadsExplode', this.unitPayloadsExplode, d.unitPayloadsExplode);
+  1261→    bool('unitCapVariable', this.unitCapVariable, d.unitCapVariable);
+  1262→    bool('hideSpawns', this.hideSpawns, d.hideSpawns);
+  1263→    num('solarMultiplier', this.solarMultiplier, d.solarMultiplier);
+  1264→    num('unitBuildSpeedMultiplier', this.unitBuildSpeedMultiplier, d.unitBuildSpeedMultiplier);
+  1265→    num('unitCostMultiplier', this.unitCostMultiplier, d.unitCostMultiplier);
+  1266→    num('unitDamageMultiplier', this.unitDamageMultiplier, d.unitDamageMultiplier);
+  1267→    num('unitHealthMultiplier', this.unitHealthMultiplier, d.unitHealthMultiplier);
+  1268→    num('unitCrashDamageMultiplier', this.unitCrashDamageMultiplier, d.unitCrashDamageMultiplier);
+  1269→    num('unitMineSpeedMultiplier', this.unitMineSpeedMultiplier, d.unitMineSpeedMultiplier);
+  1270→    num('unitFactoryActivationDelay', this.unitFactoryActivationDelay, d.unitFactoryActivationDelay);
+  1271→    bool('ghostBlocks', this.ghostBlocks, d.ghostBlocks);
+  1272→    bool('showOtherTeamPings', this.showOtherTeamPings, d.showOtherTeamPings);
+  1273→    bool('logicUnitControl', this.logicUnitControl, d.logicUnitControl);
+  1274→    bool('logicUnitBuild', this.logicUnitBuild, d.logicUnitBuild);
+  1275→    bool('logicUnitDeconstruct', this.logicUnitDeconstruct, d.logicUnitDeconstruct);
+  1276→    bool('worldProcessorPlayerLink', this.worldProcessorPlayerLink, d.worldProcessorPlayerLink);
+  1277→    bool('allowEditWorldProcessors', this.allowEditWorldProcessors, d.allowEditWorldProcessors);
+  1278→    bool('disableWorldProcessors', this.disableWorldProcessors, d.disableWorldProcessors);
+  1279→    num('blockHealthMultiplier', this.blockHealthMultiplier, d.blockHealthMultiplier);
+  1280→    num('blockDamageMultiplier', this.blockDamageMultiplier, d.blockDamageMultiplier);
+  1281→    num('buildCostMultiplier', this.buildCostMultiplier, d.buildCostMultiplier);
+  1282→    num('buildSpeedMultiplier', this.buildSpeedMultiplier, d.buildSpeedMultiplier);
+  1283→    num('deconstructRefundMultiplier', this.deconstructRefundMultiplier, d.deconstructRefundMultiplier);
+  1284→    num('objectiveTimerMultiplier', this.objectiveTimerMultiplier, d.objectiveTimerMultiplier);
+  1285→    num('enemyCoreBuildRadius', this.enemyCoreBuildRadius, d.enemyCoreBuildRadius);
+  1286→    bool('polygonCoreProtection', this.polygonCoreProtection, d.polygonCoreProtection);
+  1287→    bool('placeRangeCheck', this.placeRangeCheck, d.placeRangeCheck);
+  1288→    bool('cleanupDeadTeams', this.cleanupDeadTeams, d.cleanupDeadTeams);
+  1289→    bool('onlyDepositCore', this.onlyDepositCore, d.onlyDepositCore);
+  1290→    bool('allowCoreUnloaders', this.allowCoreUnloaders, d.allowCoreUnloaders);
+  1291→    num('itemDepositCooldown', this.itemDepositCooldown, d.itemDepositCooldown);
+  1292→    bool('coreDestroyClear', this.coreDestroyClear, d.coreDestroyClear);
+  1293→    bool('hideBannedBlocks', this.hideBannedBlocks, d.hideBannedBlocks);
+  1294→    bool('allowEnvironmentDeconstruct', this.allowEnvironmentDeconstruct, d.allowEnvironmentDeconstruct);
+  1295→    bool('instantBuild', this.instantBuild, d.instantBuild);
+  1296→    bool('blockWhitelist', this.blockWhitelist, d.blockWhitelist);
+  1297→    bool('unitWhitelist', this.unitWhitelist, d.unitWhitelist);
+  1298→    num('dropZoneRadius', this.dropZoneRadius, d.dropZoneRadius);
+  1299→    num('waveSpacing', this.waveSpacing, d.waveSpacing);
+  1300→    num('initialWaveSpacing', this.initialWaveSpacing, d.initialWaveSpacing);
+  1301→    num('winWave', this.winWave, d.winWave);
+  1302→    num('unitCap', this.unitCap, d.unitCap);
+  1303→    bool('disableUnitCap', this.disableUnitCap, d.disableUnitCap);
+  1304→    num('dragMultiplier', this.dragMultiplier, d.dragMultiplier);
+  1305→    num('env', this.env, d.env);
+  1306→    // attributes: no equals in Java -> always written
+  1307→    w.push(`${quoteArcName('attributes')}:${this.attributes.toJson()}`);
+  1308→    if (this.sector !== d.sector) w.push(`${quoteArcName('sector')}:${this.sector === null ? 'null' : quoteArcValue(this.sector)}`);
+  1309→    if (!deepEqual(this.ambientMusic, d.ambientMusic)) {
+  1310→      w.push(`${quoteArcName('ambientMusic')}:[${(this.ambientMusic ?? []).map((m) => quoteArcValue(m)).join(',')}]`);
+  1311→    }
+  1312→    if (!deepEqual(this.darkMusic, d.darkMusic)) {
+  1313→      w.push(`${quoteArcName('darkMusic')}:[${(this.darkMusic ?? []).map((m) => quoteArcValue(m)).join(',')}]`);
+  1314→    }
+  1315→    bool('alwaysPlayMusic', this.alwaysPlayMusic, d.alwaysPlayMusic);
+  1316→    bool('disableMusic', this.disableMusic, d.disableMusic);
+  1317→    num('musicVolume', this.musicVolume, d.musicVolume);
+  1318→    if (!deepEqual(this.spawns, d.spawns)) {
+  1319→      w.push(`${quoteArcName('spawns')}:[${this.spawns.map((s) => s.toJson()).join(',')}]`);
+  1320→    }
+  1321→    if (!deepEqual(this.loadout, d.loadout)) {
+  1322→      w.push(`${quoteArcName('loadout')}:[${this.loadout.map((s) => s.toJson()).join(',')}]`);
+  1323→    }
+  1324→    if (!deepEqual(this.weather, d.weather)) {
+  1325→      w.push(`${quoteArcName('weather')}:[${this.weather.map((s) => s.toJson()).join(',')}]`);
+  1326→    }
+  1327→    if (!deepEqual(this.blockLimits, d.blockLimits)) {
+  1328→      w.push(`${quoteArcName('blockLimits')}:${recordToJson(this.blockLimits)}`);
+  1329→    }
+  1330→    if (!deepEqual(this.bannedBlocks, d.bannedBlocks)) {
+  1331→      w.push(`${quoteArcName('bannedBlocks')}:${setToJson(this.bannedBlocks)}`);
+  1332→    }
+  1333→    if (!deepEqual(this.bannedUnits, d.bannedUnits)) {
+  1334→      w.push(`${quoteArcName('bannedUnits')}:${setToJson(this.bannedUnits)}`);
+  1335→    }
+  1336→    if (!deepEqual(this.revealedBlocks, d.revealedBlocks)) {
+  1337→      w.push(`${quoteArcName('revealedBlocks')}:${setToJson(this.revealedBlocks)}`);
+  1338→    }
+  1339→    if (!deepEqual(this.researched, d.researched)) {
+  1340→      w.push(`${quoteArcName('researched')}:${setToJson(this.researched)}`);
+  1341→    }
+  1342→    // objectives: MapObjectives has a custom serializer -> always written
+  1343→    w.push(`${quoteArcName('objectives')}:[${this.objectives.map((o) => arcWrite(o)).join(',')}]`);
+  1344→    if (!deepEqual(this.objectiveFlags, d.objectiveFlags)) {
+  1345→      w.push(`${quoteArcName('objectiveFlags')}:${setToJson(this.objectiveFlags)}`);
+  1346→    }
+  1347→    bool('fog', this.fog, d.fog);
+  1348→    bool('staticFog', this.staticFog, d.staticFog);
+  1349→    if (!deepEqual(this.staticColor, d.staticColor)) {
+  1350→      w.push(`${quoteArcName('staticColor')}:${quoteArcValue(colorHex(this.staticColor))}`);
+  1351→    }
+  1352→    if (!deepEqual(this.dynamicColor, d.dynamicColor)) {
+  1353→      w.push(`${quoteArcName('dynamicColor')}:${quoteArcValue(colorHex(this.dynamicColor))}`);
+  1354→    }
+  1355→    bool('lighting', this.lighting, d.lighting);
+  1356→    if (!deepEqual(this.ambientLight, d.ambientLight)) {
+  1357→      w.push(`${quoteArcName('ambientLight')}:${quoteArcValue(colorHex(this.ambientLight))}`);
+  1358→    }
+  1359→    if (this.defaultTeam !== d.defaultTeam) {
+  1360→      w.push(`${quoteArcName('defaultTeam')}:${arcNumber(this.defaultTeam.id)}`);
+  1361→    }
+  1362→    if (this.waveTeam !== d.waveTeam) {
+  1363→      w.push(`${quoteArcName('waveTeam')}:${arcNumber(this.waveTeam.id)}`);
+  1364→    }
+  1365→    if (!deepEqual(this.cloudColor, d.cloudColor)) {
+  1366→      w.push(`${quoteArcName('cloudColor')}:${quoteArcValue(colorHex(this.cloudColor))}`);
+  1367→    }
+  1368→    if (this.modeName !== d.modeName) {
+  1369→      w.push(`${quoteArcName('modeName')}:${this.modeName === null ? 'null' : quoteArcValue(this.modeName)}`);
+  1370→    }
+  1371→    if (this.mission !== d.mission) {
+  1372→      w.push(`${quoteArcName('mission')}:${this.mission === null ? 'null' : quoteArcValue(this.mission)}`);
+  1373→    }
+  1374→    bool('coreIncinerates', this.coreIncinerates, d.coreIncinerates);
+  1375→    bool('borderDarkness', this.borderDarkness, d.borderDarkness);
+  1376→    bool('limitMapArea', this.limitMapArea, d.limitMapArea);
+  1377→    num('limitX', this.limitX, d.limitX);
+  1378→    num('limitY', this.limitY, d.limitY);
+  1379→    num('limitWidth', this.limitWidth, d.limitWidth);
+  1380→    num('limitHeight', this.limitHeight, d.limitHeight);
+  1381→    bool('disableOutsideArea', this.disableOutsideArea, d.disableOutsideArea);
+  1382→    if (!deepEqual(this.tags, d.tags)) {
+  1383→      const parts = Object.keys(this.tags).map((k) => `${quoteArcName(k)}:${quoteArcValue(this.tags[k])}`);
+  1384→      w.push(`${quoteArcName('tags')}:{${parts.join(',')}}`);
+  1385→    }
+  1386→    if (this.customBackgroundCallback !== d.customBackgroundCallback) {
+  1387→      w.push(
+  1388→        `${quoteArcName('customBackgroundCallback')}:${this.customBackgroundCallback === null ? 'null' : quoteArcValue(this.customBackgroundCallback)}`
+  1389→      );
+  1390→    }
+  1391→    if (this.backgroundTexture !== d.backgroundTexture) {
+  1392→      w.push(
+  1393→        `${quoteArcName('backgroundTexture')}:${this.backgroundTexture === null ? 'null' : quoteArcValue(this.backgroundTexture)}`
+  1394→      );
+  1395→    }
+  1396→    num('backgroundSpeed', this.backgroundSpeed, d.backgroundSpeed);
+  1397→    num('backgroundScl', this.backgroundScl, d.backgroundScl);
+  1398→    num('backgroundOffsetX', this.backgroundOffsetX, d.backgroundOffsetX);
+  1399→    num('backgroundOffsetY', this.backgroundOffsetY, d.backgroundOffsetY);
+  1400→    if (!deepEqual(this.planetBackground, d.planetBackground)) {
+  1401→      w.push(`${quoteArcName('planetBackground')}:${arcWrite(this.planetBackground ?? null)}`);
+  1402→    }
+  1403→    if (this.planet !== d.planet) w.push(`${quoteArcName('planet')}:${quoteArcValue(this.planet)}`);
+  1404→    bool('allowLogicData', this.allowLogicData, d.allowLogicData);
+  1405→
+  1406→    return `{${w.join(',')}}`;
+  1407→  }
+  1408→
+  1409→  /** Parses a rules JSON (arc minimal form or standard JSON); missing fields keep their defaults. */
+  1410→  static fromJson(json: string | JsonValue): GameRules {
+  1411→    const data: JsonValue = typeof json === 'string' ? parseArcJson(json) : json;
+  1412→    const o = jobj(data);
+  1413→    const r = new GameRules();
+  1414→    if (o === null) return r;
+  1415→
+  1416→    r.allowEditRules = jbool(o.allowEditRules, r.allowEditRules);
+  1417→    r.infiniteResources = jbool(o.infiniteResources, r.infiniteResources);
+  1418→    if (o.teams !== undefined) r.teams = TeamRules.fromJson(o.teams);
+  1419→    r.waveTimer = jbool(o.waveTimer, r.waveTimer);
+  1420→    r.waveSending = jbool(o.waveSending, r.waveSending);
+  1421→    r.waves = jbool(o.waves, r.waves);
+  1422→    r.airUseSpawns = jbool(o.airUseSpawns, r.airUseSpawns);
+  1423→    r.wavesSpawnAtCores = jbool(o.wavesSpawnAtCores, r.wavesSpawnAtCores);
+  1424→    r.pvp = jbool(o.pvp, r.pvp);
+  1425→    r.pvpAutoPause = jbool(o.pvpAutoPause, r.pvpAutoPause);
+  1426→    r.pauseDisabled = jbool(o.pauseDisabled, r.pauseDisabled);
+  1427→    r.waitEnemies = jbool(o.waitEnemies, r.waitEnemies);
+  1428→    r.attackMode = jbool(o.attackMode, r.attackMode);
+  1429→    r.editor = jbool(o.editor, r.editor);
+  1430→    r.derelictRepair = jbool(o.derelictRepair, r.derelictRepair);
+  1431→    r.canGameOver = jbool(o.canGameOver, r.canGameOver);
+  1432→    r.coreCapture = jbool(o.coreCapture, r.coreCapture);
+  1433→    r.reactorExplosions = jbool(o.reactorExplosions, r.reactorExplosions);
+  1434→    r.possessionAllowed = jbool(o.possessionAllowed, r.possessionAllowed);
+  1435→    r.schematicsAllowed = jbool(o.schematicsAllowed, r.schematicsAllowed);
+  1436→    r.damageExplosions = jbool(o.damageExplosions, r.damageExplosions);
+  1437→    r.fire = jbool(o.fire, r.fire);
+  1438→    r.randomWaveAI = jbool(o.randomWaveAI, r.randomWaveAI);
+  1439→    r.unitPayloadUpdate = jbool(o.unitPayloadUpdate, r.unitPayloadUpdate);
+  1440→    r.unitPayloadsExplode = jbool(o.unitPayloadsExplode, r.unitPayloadsExplode);
+  1441→    r.unitCapVariable = jbool(o.unitCapVariable, r.unitCapVariable);
+  1442→    r.hideSpawns = jbool(o.hideSpawns, r.hideSpawns);
+  1443→    r.solarMultiplier = jnum(o.solarMultiplier, r.solarMultiplier);
+  1444→    r.unitBuildSpeedMultiplier = jnum(o.unitBuildSpeedMultiplier, r.unitBuildSpeedMultiplier);
+  1445→    r.unitCostMultiplier = jnum(o.unitCostMultiplier, r.unitCostMultiplier);
+  1446→    r.unitDamageMultiplier = jnum(o.unitDamageMultiplier, r.unitDamageMultiplier);
+  1447→    r.unitHealthMultiplier = jnum(o.unitHealthMultiplier, r.unitHealthMultiplier);
+  1448→    r.unitCrashDamageMultiplier = jnum(o.unitCrashDamageMultiplier, r.unitCrashDamageMultiplier);
+  1449→    r.unitMineSpeedMultiplier = jnum(o.unitMineSpeedMultiplier, r.unitMineSpeedMultiplier);
+  1450→    r.unitFactoryActivationDelay = jnum(o.unitFactoryActivationDelay, r.unitFactoryActivationDelay);
+  1451→    r.ghostBlocks = jbool(o.ghostBlocks, r.ghostBlocks);
+  1452→    r.showOtherTeamPings = jbool(o.showOtherTeamPings, r.showOtherTeamPings);
+  1453→    r.logicUnitControl = jbool(o.logicUnitControl, r.logicUnitControl);
+  1454→    r.logicUnitBuild = jbool(o.logicUnitBuild, r.logicUnitBuild);
+  1455→    r.logicUnitDeconstruct = jbool(o.logicUnitDeconstruct, r.logicUnitDeconstruct);
+  1456→    r.worldProcessorPlayerLink = jbool(o.worldProcessorPlayerLink, r.worldProcessorPlayerLink);
+  1457→    r.allowEditWorldProcessors = jbool(o.allowEditWorldProcessors, r.allowEditWorldProcessors);
+  1458→    r.disableWorldProcessors = jbool(o.disableWorldProcessors, r.disableWorldProcessors);
+  1459→    r.blockHealthMultiplier = jnum(o.blockHealthMultiplier, r.blockHealthMultiplier);
+  1460→    r.blockDamageMultiplier = jnum(o.blockDamageMultiplier, r.blockDamageMultiplier);
+  1461→    r.buildCostMultiplier = jnum(o.buildCostMultiplier, r.buildCostMultiplier);
+  1462→    r.buildSpeedMultiplier = jnum(o.buildSpeedMultiplier, r.buildSpeedMultiplier);
+  1463→    r.deconstructRefundMultiplier = jnum(o.deconstructRefundMultiplier, r.deconstructRefundMultiplier);
+  1464→    r.objectiveTimerMultiplier = jnum(o.objectiveTimerMultiplier, r.objectiveTimerMultiplier);
+  1465→    r.enemyCoreBuildRadius = jnum(o.enemyCoreBuildRadius, r.enemyCoreBuildRadius);
+  1466→    r.polygonCoreProtection = jbool(o.polygonCoreProtection, r.polygonCoreProtection);
+  1467→    r.placeRangeCheck = jbool(o.placeRangeCheck, r.placeRangeCheck);
+  1468→    r.cleanupDeadTeams = jbool(o.cleanupDeadTeams, r.cleanupDeadTeams);
+  1469→    r.onlyDepositCore = jbool(o.onlyDepositCore, r.onlyDepositCore);
+  1470→    r.allowCoreUnloaders = jbool(o.allowCoreUnloaders, r.allowCoreUnloaders);
+  1471→    r.itemDepositCooldown = jnum(o.itemDepositCooldown, r.itemDepositCooldown);
+  1472→    r.coreDestroyClear = jbool(o.coreDestroyClear, r.coreDestroyClear);
+  1473→    r.hideBannedBlocks = jbool(o.hideBannedBlocks, r.hideBannedBlocks);
+  1474→    r.allowEnvironmentDeconstruct = jbool(o.allowEnvironmentDeconstruct, r.allowEnvironmentDeconstruct);
+  1475→    r.instantBuild = jbool(o.instantBuild, r.instantBuild);
+  1476→    r.blockWhitelist = jbool(o.blockWhitelist, r.blockWhitelist);
+  1477→    r.unitWhitelist = jbool(o.unitWhitelist, r.unitWhitelist);
+  1478→    r.dropZoneRadius = jnum(o.dropZoneRadius, r.dropZoneRadius);
+  1479→    r.waveSpacing = jnum(o.waveSpacing, r.waveSpacing);
+  1480→    r.initialWaveSpacing = jnum(o.initialWaveSpacing, r.initialWaveSpacing);
+  1481→    r.winWave = jnum(o.winWave, r.winWave);
+  1482→    r.unitCap = jnum(o.unitCap, r.unitCap);
+  1483→    r.disableUnitCap = jbool(o.disableUnitCap, r.disableUnitCap);
+  1484→    r.dragMultiplier = jnum(o.dragMultiplier, r.dragMultiplier);
+  1485→    r.env = jnum(o.env, r.env);
+  1486→    if (o.attributes !== undefined) r.attributes = Attributes.fromJson(o.attributes);
+  1487→    if (o.sector !== undefined && o.sector !== null) r.sector = jstr(o.sector);
+  1488→    const ambient = jarr(o.ambientMusic);
+  1489→    if (ambient !== null) r.ambientMusic = ambient.map((m) => jstr(m) ?? '');
+  1490→    const dark = jarr(o.darkMusic);
+  1491→    if (dark !== null) r.darkMusic = dark.map((m) => jstr(m) ?? '');
+  1492→    r.alwaysPlayMusic = jbool(o.alwaysPlayMusic, r.alwaysPlayMusic);
+  1493→    r.disableMusic = jbool(o.disableMusic, r.disableMusic);
+  1494→    r.musicVolume = jnum(o.musicVolume, r.musicVolume);
+  1495→    const spawns = jarr(o.spawns);
+  1496→    if (spawns !== null) r.spawns = spawns.map((s) => SpawnGroup.fromJson(s));
+  1497→    const loadout = jarr(o.loadout);
+  1498→    if (loadout !== null) r.loadout = loadout.map((s) => ItemStack.fromJson(s));
+  1499→    const weather = jarr(o.weather);
+  1500→    if (weather !== null) r.weather = weather.map((s) => WeatherEntry.fromJson(s));
+  1501→    if (o.blockLimits !== undefined) r.blockLimits = recordFromJson(o.blockLimits);
+  1502→    if (o.bannedBlocks !== undefined) r.bannedBlocks = setFromJson(o.bannedBlocks);
+  1503→    if (o.bannedUnits !== undefined) r.bannedUnits = setFromJson(o.bannedUnits);
+  1504→    if (o.revealedBlocks !== undefined) r.revealedBlocks = setFromJson(o.revealedBlocks);
+  1505→    if (o.researched !== undefined) r.researched = setFromJson(o.researched);
+  1506→    const objectives = jarr(o.objectives);
+  1507→    if (objectives !== null) r.objectives = objectives.slice();
+  1508→    if (o.objectiveFlags !== undefined) r.objectiveFlags = setFromJson(o.objectiveFlags);
+  1509→    r.fog = jbool(o.fog, r.fog);
+  1510→    r.staticFog = jbool(o.staticFog, r.staticFog);
+  1511→    if (o.staticColor !== undefined) r.staticColor = colorFromJson(o.staticColor, r.staticColor);
+  1512→    if (o.dynamicColor !== undefined) r.dynamicColor = colorFromJson(o.dynamicColor, r.dynamicColor);
+  1513→    r.lighting = jbool(o.lighting, r.lighting);
+  1514→    if (o.ambientLight !== undefined) r.ambientLight = colorFromJson(o.ambientLight, r.ambientLight);
+  1515→    if (o.defaultTeam !== undefined) {
+  1516→      const t = typeof o.defaultTeam === 'number' ? Team.get(o.defaultTeam) : Team.byName(jstr(o.defaultTeam) ?? 'sharded');
+  1517→      if (t !== null && t !== undefined) r.defaultTeam = t;
+  1518→    }
+  1519→    if (o.waveTeam !== undefined) {
+  1520→      const t = typeof o.waveTeam === 'number' ? Team.get(o.waveTeam) : Team.byName(jstr(o.waveTeam) ?? 'crux');
+  1521→      if (t !== null && t !== undefined) r.waveTeam = t;
+  1522→    }
+  1523→    if (o.cloudColor !== undefined) r.cloudColor = colorFromJson(o.cloudColor, r.cloudColor);
+  1524→    if (o.modeName !== undefined && o.modeName !== null) r.modeName = jstr(o.modeName);
+  1525→    if (o.mission !== undefined && o.mission !== null) r.mission = jstr(o.mission);
+  1526→    r.coreIncinerates = jbool(o.coreIncinerates, r.coreIncinerates);
+  1527→    r.borderDarkness = jbool(o.borderDarkness, r.borderDarkness);
+  1528→    r.limitMapArea = jbool(o.limitMapArea, r.limitMapArea);
+  1529→    r.limitX = jnum(o.limitX, r.limitX);
+  1530→    r.limitY = jnum(o.limitY, r.limitY);
+  1531→    r.limitWidth = jnum(o.limitWidth, r.limitWidth);
+  1532→    r.limitHeight = jnum(o.limitHeight, r.limitHeight);
+  1533→    r.disableOutsideArea = jbool(o.disableOutsideArea, r.disableOutsideArea);
+  1534→    if (o.tags !== undefined) {
+  1535→      const tags: Record<string, string> = {};
+  1536→      const to = jobj(o.tags);
+  1537→      if (to !== null) for (const k of Object.keys(to)) tags[k] = jstr(to[k]) ?? '';
+  1538→      r.tags = tags;
+  1539→    }
+  1540→    if (o.customBackgroundCallback !== undefined && o.customBackgroundCallback !== null) {
+  1541→      r.customBackgroundCallback = jstr(o.customBackgroundCallback);
+  1542→    }
+  1543→    if (o.backgroundTexture !== undefined && o.backgroundTexture !== null) {
+  1544→      r.backgroundTexture = jstr(o.backgroundTexture);
+  1545→    }
+  1546→    r.backgroundSpeed = jnum(o.backgroundSpeed, r.backgroundSpeed);
+  1547→    r.backgroundScl = jnum(o.backgroundScl, r.backgroundScl);
+  1548→    r.backgroundOffsetX = jnum(o.backgroundOffsetX, r.backgroundOffsetX);
+  1549→    r.backgroundOffsetY = jnum(o.backgroundOffsetY, r.backgroundOffsetY);
+  1550→    if (o.planetBackground !== undefined && o.planetBackground !== null) r.planetBackground = o.planetBackground;
+  1551→    const planet = jstr(o.planet);
+  1552→    if (planet !== null) r.planet = planet;
+  1553→    r.allowLogicData = jbool(o.allowLogicData, r.allowLogicData);
+  1554→
+  1555→    return r;
+  1556→  }
+  1557→}
+  1558→
+  1559→// ===========================================================================
+  1560→// GameStats (mindustry.game.GameStats)
+  1561→// ===========================================================================
+  1562→
+  1563→/** Statistics for this save/game. Displayed after game over. */
+  1564→export class GameStats {
+  1565→  /** Enemy (red team) units destroyed. */
+  1566→  public enemyUnitsDestroyed = 0;
+  1567→  /** Total waves lasted. */
+  1568→  public wavesLasted = 0;
+  1569→  /** Friendly buildings fully built. */
+  1570→  public buildingsBuilt = 0;
+  1571→  /** Friendly buildings fully deconstruction. */
+  1572→  public buildingsDeconstructed = 0;
+  1573→  /** Friendly buildings destroyed. */
+  1574→  public buildingsDestroyed = 0;
+  1575→  /** Total units created by any means. */
+  1576→  public unitsCreated = 0;
+  1577→  /** Record of blocks that have been placed by count. Used for objectives only. */
+  1578→  public placedBlockCount: Record<string, number> = {};
+  1579→  /** Record of enemy blocks that have been destroyed (from any source) by count. */
+  1580→  public destroyedBlockCount: Record<string, number> = {};
+  1581→  /** Record of items that have entered the core through transport blocks. Used for tutorial objectives only. */
+  1582→  public coreItemCount: Record<string, number> = {};
+  1583→
+  1584→  getPlaced(block: string): number {
+  1585→    return this.placedBlockCount[block] ?? 0;
+  1586→  }
+  1587→
+  1588→  getDestroyed(block: string): number {
+  1589→    return this.destroyedBlockCount[block] ?? 0;
+  1590→  }
+  1591→
+  1592→  toJson(): string {
+  1593→    const d = new GameStats();
+  1594→    const w: string[] = [];
+  1595→    const num = (name: string, v: number, dv: number): void => {
+  1596→      if (v !== dv) w.push(`${quoteArcName(name)}:${arcNumber(v)}`);
+  1597→    };
+  1598→    num('enemyUnitsDestroyed', this.enemyUnitsDestroyed, d.enemyUnitsDestroyed);
+  1599→    num('wavesLasted', this.wavesLasted, d.wavesLasted);
+  1600→    num('buildingsBuilt', this.buildingsBuilt, d.buildingsBuilt);
+  1601→    num('buildingsDeconstructed', this.buildingsDeconstructed, d.buildingsDeconstructed);
+  1602→    num('buildingsDestroyed', this.buildingsDestroyed, d.buildingsDestroyed);
+  1603→    num('unitsCreated', this.unitsCreated, d.unitsCreated);
+  1604→    if (!deepEqual(this.placedBlockCount, d.placedBlockCount)) {
+  1605→      w.push(`${quoteArcName('placedBlockCount')}:${recordToJson(this.placedBlockCount)}`);
+  1606→    }
+  1607→    if (!deepEqual(this.destroyedBlockCount, d.destroyedBlockCount)) {
+  1608→      w.push(`${quoteArcName('destroyedBlockCount')}:${recordToJson(this.destroyedBlockCount)}`);
+  1609→    }
+  1610→    if (!deepEqual(this.coreItemCount, d.coreItemCount)) {
+  1611→      w.push(`${quoteArcName('coreItemCount')}:${recordToJson(this.coreItemCount)}`);
+  1612→    }
+  1613→    return `{${w.join(',')}}`;
+  1614→  }
+  1615→
+  1616→  static fromJson(json: string | JsonValue): GameStats {
+  1617→    const data: JsonValue = typeof json === 'string' ? parseArcJson(json) : json;
+  1618→    const o = jobj(data);
+  1619→    const r = new GameStats();
+  1620→    if (o === null) return r;
+  1621→    r.enemyUnitsDestroyed = jnum(o.enemyUnitsDestroyed, 0);
+  1622→    r.wavesLasted = jnum(o.wavesLasted, 0);
+  1623→    r.buildingsBuilt = jnum(o.buildingsBuilt, 0);
+  1624→    r.buildingsDeconstructed = jnum(o.buildingsDeconstructed, 0);
+  1625→    r.buildingsDestroyed = jnum(o.buildingsDestroyed, 0);
+  1626→    r.unitsCreated = jnum(o.unitsCreated, 0);
+  1627→    if (o.placedBlockCount !== undefined) r.placedBlockCount = recordFromJson(o.placedBlockCount);
+  1628→    if (o.destroyedBlockCount !== undefined) r.destroyedBlockCount = recordFromJson(o.destroyedBlockCount);
+  1629→    if (o.coreItemCount !== undefined) r.coreItemCount = recordFromJson(o.coreItemCount);
+  1630→    return r;
+  1631→  }
+  1632→}
+  1633→
+  1634→// ===========================================================================
+  1635→// GameState (mindustry.core.GameState)
+  1636→// ===========================================================================
+  1637→
+  1638→/** Current game state (GameState.State). */
+  1639→export enum State {
+  1640→  paused,
+  1641→  playing,
+  1642→  menu,
+  1643→}
+  1644→
+  1645→/** Minimal stand-in for mindustry.maps.Map until the maps wave owns the real class. */
+  1646→export interface GameMapInfo {
+  1647→  name: string;
+  1648→  tags: Record<string, string>;
+  1649→  width?: number;
+  1650→  height?: number;
+  1651→  /** number of spawn points (Gamemode validators) */
+  1652→  spawns?: number;
+  1653→  /** number of teams present (Gamemode validators) */
+  1654→  teams?: number;
+  1655→}
+  1656→
+  1657→/** Map with no data (Vars.emptyMap). */
+  1658→export const emptyMap: GameMapInfo = { name: '', tags: {} };
+  1659→
+  1660→export class GameState {
+  1661→  /** Current wave number, can be anything in non-wave modes. */
+  1662→  public wave = 1;
+  1663→  /** Wave countdown in ticks. */
+  1664→  public wavetime = 0;
+  1665→  /** Logic tick. */
+  1666→  public tick = 0;
+  1667→  /** Continuously ticks up every non-paused update. */
+  1668→  public updateId = 0;
+  1669→  /** Whether the game is in game over state. */
+  1670→  public gameOver = false;
+  1671→  /** For the campaign, this is whether the map is in a "after game over" state. In this state, the game is always paused. */
+  1672→  public afterGameOver = false;
+  1673→  /** Whether the player's team won the match. */
+  1674→  public won = false;
+  1675→  /** Server ticks/second. Only valid in multiplayer. */
+  1676→  public serverTps = -1;
+  1677→  /** Map that is currently being played on. */
+  1678→  public map: GameMapInfo = emptyMap;
+  1679→  /** The current game rules. */
+  1680→  public rules = new GameRules();
+  1681→  /** Statistics for this save/game. Displayed after game over. */
+  1682→  public stats = new GameStats();
+  1683→  /** Global attributes of the environment, calculated by weather. */
+  1684→  public envAttrs = new Attributes();
+  1685→  /** Team data. Gets reset every new game. */
+  1686→  public teams = new Teams();
+  1687→  /** Number of enemies in the game; only used clientside in servers. */
+  1688→  public enemies = 0;
+  1689→  /** Map being playtested (not edited!) */
+  1690→  public playtestingMap: GameMapInfo | null = null;
+  1691→
+  1692→  /**
+  1693→   * Web-port hook standing in for `spawner.spawnEnemies()` — the WaveSpawner
+  1694→   * module (entities wave) assigns this; `runWave()` calls it.
+  1695→   */
+  1696→  public waveRunner: (() => void) | null = null;
+  1697→
+  1698→  /**
+  1699→   * Web-port hook for the campaign difficulty multiplier that Java reads from
+  1700→   * `state.getPlanet().campaignRules.difficulty.waveTimeMultiplier`.
+  1701→   */
+  1702→  public campaignWaveTimeMultiplier = 1;
+  1703→
+  1704→  private st: State = State.menu;
+  1705→
+  1706→  constructor() {
+  1707→    setTeamsInstance(this.teams);
+  1708→  }
+  1709→
+  1710→  public boss(): unknown | null {
+  1711→    return this.teams.bosses[0] ?? null;
+  1712→  }
+  1713→
+  1714→  public set(astate: State): void {
+  1715→    //nothing to change.
+  1716→    if (this.st === astate) return;
+  1717→    Events.fire(new StateChangeEvent(this.st, astate));
+  1718→    this.st = astate;
+  1719→  }
+  1720→
+  1721→  public hasSpawns(): boolean {
+  1722→    return (
+  1723→      this.rules.waves && ((this.rules.waveTeam.cores().length > 0 && this.rules.attackMode) || this.rules.spawns.length > 0)
+  1724→    );
+  1725→  }
+  1726→
+  1727→  /** Note that being in a campaign does not necessarily mean having a sector. */
+  1728→  get isCampaign(): boolean {
+  1729→    return this.rules.sector != null;
+  1730→  }
+  1731→
+  1732→  public hasSector(): boolean {
+  1733→    return this.rules.sector != null;
+  1734→  }
+  1735→
+  1736→  public getSector(): string | null {
+  1737→    return this.rules.sector;
+  1738→  }
+  1739→
+  1740→  /** Java: sector != null ? sector.planet : rules.planet (sector is "planet-id" here). */
+  1741→  public getPlanet(): string {
+  1742→    if (this.rules.sector !== null) {
+  1743→      const idx = this.rules.sector.lastIndexOf('-');
+  1744→      return idx === -1 ? this.rules.planet : this.rules.sector.substring(0, idx);
+  1745→    }
+  1746→    return this.rules.planet;
+  1747→  }
+  1748→
+  1749→  get isEditor(): boolean {
+  1750→    return this.rules.editor;
+  1751→  }
+  1752→
+  1753→  get isPaused(): boolean {
+  1754→    return this.st === State.paused;
+  1755→  }
+  1756→
+  1757→  /** @return whether there is an unpaused game in progress. */
+  1758→  get isPlaying(): boolean {
+  1759→    return this.st === State.playing;
+  1760→  }
+  1761→
+  1762→  /** @return whether the current state is *not* the menu. */
+  1763→  get isGame(): boolean {
+  1764→    return this.st !== State.menu;
+  1765→  }
+  1766→
+  1767→  get isMenu(): boolean {
+  1768→    return this.st === State.menu;
+  1769→  }
+  1770→
+  1771→  public is(astate: State): boolean {
+  1772→    return this.st === astate;
+  1773→  }
+  1774→
+  1775→  public getState(): State {
+  1776→    return this.st;
+  1777→  }
+  1778→
+  1779→  /** Convenience delegation (Java code reads rules.defaultTeam). */
+  1780→  get defaultTeam(): Team {
+  1781→    return this.rules.defaultTeam;
+  1782→  }
+  1783→
+  1784→  /** Web-port helper: whether in-game rules editing is available. Java shows the customize button when rules.allowEditRules && (net.server() || !net.active()); there is no direct Java method. */
+  1785→  public canEditMode(): boolean {
+  1786→    return this.rules.allowEditRules && this.isGame;
+  1787→  }
+  1788→
+  1789→  /** @return whether the wave timer is paused due to enemies (Logic.isWaitingWave). */
+  1790→  public isWaitingWave(): boolean {
+  1791→    return (
+  1792→      (this.rules.waitEnemies || (this.wave >= this.rules.winWave && this.rules.winWave > 0)) && this.enemies > 0
+  1793→    );
+  1794→  }
+  1795→
+  1796→  /**
+  1797→   * Wave-timer update, ported from Logic.update()'s wave section (GameState
+  1798→   * itself has no update() in Java; the Logic module owns the frame loop).
+  1799→   * The `tick`/`updateId` counters are advanced by the Logic port.
+  1800→   */
+  1801→  public update(): void {
+  1802→    if (this.rules.waves && this.rules.waveTimer && !this.gameOver) {
+  1803→      if (!this.isWaitingWave()) {
+  1804→        this.wavetime = Math.max(this.wavetime - Time.delta, 0);
+  1805→      }
+  1806→    }
+  1807→    // Java also gates this on !net.client(); the web port is singleplayer here.
+  1808→    if (this.wavetime <= 0 && this.rules.waves) {
+  1809→      this.runWave();
+  1810→    }
+  1811→  }
+  1812→
+  1813→  /** Logic.runWave: spawn enemies, advance the wave, reset the timer, fire WaveEvent. */
+  1814→  public runWave(): void {
+  1815→    if (this.waveRunner !== null) this.waveRunner();
+  1816→    this.wave++;
+  1817→    this.wavetime = this.rules.waveSpacing * (this.isCampaign ? this.campaignWaveTimeMultiplier : 1);
+  1818→    Events.fire(new WaveEvent());
+  1819→  }
+  1820→
+  1821→  public skipWave(): void {
+  1822→    this.runWave();
+  1823→  }
+  1824→
+  1825→  /**
+  1826→   * Resets all state for a new game / return to menu. Java (Logic.reset)
+  1827→   * replaces the GameState object; this port resets in place so module-level
+  1828→   * `state` imports stay valid, firing the same events in the same order.
+  1829→   */
+  1830→  public reset(): void {
+  1831→    Events.fire(new ResetEvent());
+  1832→    const prev = this.st;
+  1833→    this.wave = 1;
+  1834→    this.wavetime = 0;
+  1835→    this.tick = 0;
+  1836→    this.updateId = 0;
+  1837→    this.gameOver = false;
+  1838→    this.afterGameOver = false;
+  1839→    this.won = false;
+  1840→    this.serverTps = -1;
+  1841→    this.enemies = 0;
+  1842→    this.map = emptyMap;
+  1843→    this.playtestingMap = null;
+  1844→    this.rules = new GameRules();
+  1845→    this.stats = new GameStats();
+  1846→    this.envAttrs = new Attributes();
+  1847→    this.teams = new Teams();
+  1848→    setTeamsInstance(this.teams);
+  1849→    this.st = State.menu;
+  1850→    Events.fire(new StateChangeEvent(prev, State.menu));
+  1851→  }
+  1852→}
+  1853→
+  1854→/** The global GameState singleton (Vars.state). */
+  1855→export const state: GameState = new GameState();
+  1856→
+  1857→// wire the teams module to this singleton (avoids a runtime import cycle)
+  1858→bindGameState(state);
+  1859→

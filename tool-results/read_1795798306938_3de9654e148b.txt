@@ -1,0 +1,1600 @@
+     1→/**
+     2→ * Block — port of mindustry.world.Block (v159.7) plus the world/meta enums
+     3→ * it references: Category (mindustry.type.Category), BuildVisibility,
+     4→ * BlockFlag, BlockGroup, Env, BlockStatus, CacheLayer, BuildingCacheLayer,
+     5→ * TargetPriority, Stat/StatCat, Attribute, and the consumers
+     6→ * (world/consumers/{Consume, ConsumeItems, ConsumePower, ConsumeLiquid(Base)}).
+     7→ *
+     8→ * Java field defaults are reproduced 1:1 (read from Block.java). Systems not
+     9→ * yet ported are represented by no-op hooks / null defaults and marked TODO:
+    10→ * - Sounds/Effects are string names (audio/entities waves),
+    11→ * - TextureRegions are region-name strings; `region()` returns `this.name`
+    12→ *   and `icon()` returns `block-${name}-full` (the composed full icon; see
+    13→ *   Block.createIcons), renderer wave fills in variants/team regions,
+    14→ * - setStats()/setBars()/config UI tables are omitted (UI wave),
+    15→ * - `environmentBuildable()` currently returns true (planets wave).
+    16→ */
+    17→import { Rect } from '@/game/arc/util/math';
+    18→import { Color } from '@/game/arc/graphics/color';
+    19→import { ContentType, UnlockableContent, content } from '@/game/mindustry/core/content';
+    20→import { state, Attributes, Env } from '@/game/mindustry/core/state';
+    21→import { Team } from '@/game/mindustry/core/teams';
+    22→import { Vars } from '@/game/mindustry/core/vars';
+    23→import { Edges } from './tile';
+    24→import { world } from './world';
+    25→import { Building } from './building';
+    26→import type { Tile } from './tile';
+    27→import type { Item, Liquid } from '../type/types';
+    28→import { ItemStack } from '../type/types';
+    29→
+    30→const tilesize = Vars.tilesize;
+    31→
+    32→// ===========================================================================
+    33→// mindustry.type.Category — order matters (place menu + save data)
+    34→// ===========================================================================
+    35→
+    36→export enum Category {
+    37→  /** Offensive turrets. */
+    38→  turret,
+    39→  /** Blocks that produce raw resources, such as drills. */
+    40→  production,
+    41→  /** Blocks that move items around. */
+    42→  distribution,
+    43→  /** Blocks that move liquids around. */
+    44→  liquid,
+    45→  /** Blocks that generate or transport power. */
+    46→  power,
+    47→  /** Walls and other defensive structures. */
+    48→  defense,
+    49→  /** Blocks that craft things. */
+    50→  crafting,
+    51→  /** Blocks that create units. */
+    52→  units,
+    53→  /** Things for storage or passive effects. */
+    54→  effect,
+    55→  /** Blocks related to logic. */
+    56→  logic,
+    57→}
+    58→
+    59→export const CategoryAll: Category[] = Object.values(Category).filter((v): v is Category => typeof v === 'number');
+    60→
+    61→// ===========================================================================
+    62→// mindustry.world.meta.BuildVisibility (class with static instances)
+    63→// ===========================================================================
+    64→
+    65→export class BuildVisibility {
+    66→  public static readonly hidden = new BuildVisibility(() => false);
+    67→  public static readonly shown = new BuildVisibility(() => true);
+    68→  public static readonly debugOnly = new BuildVisibility(() => false);
+    69→  public static readonly editorOnly = new BuildVisibility(() => state.rules.editor);
+    70→  public static readonly coreZoneOnly = new BuildVisibility(() => content.getByName(ContentType.block, 'core-zone') != null || !state.isGame);
+    71→  public static readonly worldProcessorOnly = new BuildVisibility(() => state.rules.editor || state.rules.allowEditWorldProcessors);
+    72→  public static readonly sandboxOnly = new BuildVisibility(() => state.rules.infiniteResources);
+    73→  public static readonly campaignOnly = new BuildVisibility(() => state.isCampaign || !state.isGame);
+    74→  public static readonly legacyLaunchPadOnly = new BuildVisibility(() => {
+    75→    // Java: (state == null || state.isCampaign() && planet.campaignRules.legacyLaunchPads) && Blocks.advancedLaunchPad != null && unlocked
+    76→    const pad = content.getByName(ContentType.block, 'advanced-launch-pad');
+    77→    return state.isCampaign && pad !== null && (pad as UnlockableContent).unlocked;
+    78→  });
+    79→  public static readonly notLegacyLaunchPadOnly = new BuildVisibility(
+    80→    () => !state.isGame || state.rules.infiniteResources || (state.isCampaign)
+    81→  );
+    82→  public static readonly lightingOnly = new BuildVisibility(
+    83→    () => state.rules.lighting || state.isCampaign || !state.isGame || state.rules.infiniteResources
+    84→  );
+    85→  public static readonly fogOnly = new BuildVisibility(
+    86→    () => state.rules.fog || state.rules.editor || !state.isGame
+    87→  );
+    88→
+    89→  public static readonly all: BuildVisibility[] = [
+    90→    BuildVisibility.hidden, BuildVisibility.shown, BuildVisibility.debugOnly, BuildVisibility.editorOnly,
+    91→    BuildVisibility.coreZoneOnly, BuildVisibility.worldProcessorOnly, BuildVisibility.sandboxOnly,
+    92→    BuildVisibility.campaignOnly, BuildVisibility.legacyLaunchPadOnly, BuildVisibility.notLegacyLaunchPadOnly,
+    93→    BuildVisibility.lightingOnly, BuildVisibility.fogOnly,
+    94→  ];
+    95→
+    96→  constructor(private readonly visible: () => boolean) {}
+    97→
+    98→  visibleNow(): boolean {
+    99→    return this.visible();
+   100→  }
+   101→}
+   102→
+   103→// ===========================================================================
+   104→// mindustry.world.meta.BlockFlag
+   105→// ===========================================================================
+   106→
+   107→/** Stores special flags of blocks for easy querying. */
+   108→export enum BlockFlag {
+   109→  /** Enemy core; primary target for all units. */
+   110→  core,
+   111→  /** Vault/container/etc */
+   112→  storage,
+   113→  /** Something that generates power. */
+   114→  generator,
+   115→  /** Any turret. */
+   116→  turret,
+   117→  /** A block that transforms resources. */
+   118→  factory,
+   119→  /** Repair point. */
+   120→  repair,
+   121→  /** Block that stores power for resupply. */
+   122→  battery,
+   123→  /** Any reactor block. */
+   124→  reactor,
+   125→  /** Blocks that extinguish fires. */
+   126→  extinguisher,
+   127→  /** Is a drill. */
+   128→  drill,
+   129→  /** Force projector block. */
+   130→  shield,
+   131→
+   132→  // special, internal identifiers
+   133→  launchPad,
+   134→  unitCargoUnloadPoint,
+   135→  unitAssembler,
+   136→  hasFogRadius,
+   137→  steamVent,
+   138→  blockRepair,
+   139→  synced,
+   140→}
+   141→
+   142→export const BlockFlagAll: BlockFlag[] = Object.values(BlockFlag).filter((v): v is BlockFlag => typeof v === 'number');
+   143→
+   144→/** Values for logic only. Filters out some internal flags. */
+   145→export const BlockFlagAllLogic: BlockFlag[] = [
+   146→  BlockFlag.core, BlockFlag.storage, BlockFlag.generator, BlockFlag.turret, BlockFlag.factory,
+   147→  BlockFlag.repair, BlockFlag.battery, BlockFlag.reactor, BlockFlag.drill, BlockFlag.shield,
+   148→];
+   149→
+   150→// ===========================================================================
+   151→// mindustry.world.meta.BlockGroup
+   152→// ===========================================================================
+   153→
+   154→export enum BlockGroup {
+   155→  none,
+   156→  walls,
+   157→  projectors,
+   158→  turrets,
+   159→  transportation,
+   160→  power,
+   161→  liquids,
+   162→  drills,
+   163→  units,
+   164→  logic,
+   165→  payloads,
+   166→  heat,
+   167→}
+   168→
+   169→/** if true, any block in this group replaces any other block in the group. */
+   170→export const BlockGroupAnyReplace: Set<BlockGroup> = new Set([
+   171→  BlockGroup.walls, BlockGroup.projectors, BlockGroup.turrets, BlockGroup.transportation,
+   172→  BlockGroup.liquids, BlockGroup.logic, BlockGroup.payloads, BlockGroup.heat,
+   173→]);
+   174→
+   175→// ===========================================================================
+   176→// mindustry.world.meta.Env — owned by core/state.ts (bit flags); re-exported
+   177→// here for block-code convenience.
+   178→// ===========================================================================
+   179→
+   180→export { Env };
+   181→
+   182→// ===========================================================================
+   183→// mindustry.world.meta.BlockStatus
+   184→// ===========================================================================
+   185→
+   186→export enum BlockStatus {
+   187→  active,
+   188→  noOutput,
+   189→  noInput,
+   190→  logicDisable,
+   191→  inactiveUnitFactory,
+   192→  inactive,
+   193→}
+   194→
+   195→/** BlockStatus colors (Java constructor args). */
+   196→export const BlockStatusColors: Record<BlockStatus, Color> = {
+   197→  [BlockStatus.active]: new Color().setHex('5ce677'),
+   198→  [BlockStatus.noOutput]: Color.orange.cpy(),
+   199→  [BlockStatus.noInput]: new Color().setHex('f25555'), // Pal.remove
+   200→  [BlockStatus.logicDisable]: new Color().setHex('8a73c6'),
+   201→  [BlockStatus.inactiveUnitFactory]: Color.lightGray.cpy(),
+   202→  [BlockStatus.inactive]: Color.lightGray.cpy(),
+   203→};
+   204→
+   205→// ===========================================================================
+   206→// mindustry.graphics.CacheLayer / BuildingCacheLayer (enums)
+   207→// ===========================================================================
+   208→
+   209→export enum CacheLayer {
+   210→  water, mud, cryofluid, tar, slag, arkycite,
+   211→  space, normal, walls,
+   212→}
+   213→
+   214→export enum BuildingCacheLayer {
+   215→  under,
+   216→  normal,
+   217→}
+   218→
+   219→// ===========================================================================
+   220→// mindustry.entities.TargetPriority
+   221→// ===========================================================================
+   222→
+   223→/** Higher priority blocks will always get targeted over those of lower priority, regardless of distance. */
+   224→export const TargetPriority = {
+   225→  /** nobody cares about walls */
+   226→  wall: -3,
+   227→  /** anything that has underBullets gets this priority */
+   228→  under: -2,
+   229→  /** transport infrastructure isn't as important as factories */
+   230→  transport: -1,
+   231→  /** most blocks */
+   232→  base: 0,
+   233→  /** turrets deal damage so they are more important */
+   234→  turret: 1,
+   235→  /** core is always the most important thing to destroy */
+   236→  core: 2,
+   237→} as const;
+   238→
+   239→// ===========================================================================
+   240→// mindustry.world.meta.Stat / StatCat (names used in block stat display)
+   241→// ===========================================================================
+   242→
+   243→/** A specific category for a stat. */
+   244→export class StatCat {
+   245→  public static readonly all: StatCat[] = [];
+   246→
+   247→  public static readonly general = new StatCat('general');
+   248→  public static readonly power = new StatCat('power');
+   249→  public static readonly liquids = new StatCat('liquids');
+   250→  public static readonly items = new StatCat('items');
+   251→  public static readonly crafting = new StatCat('crafting');
+   252→  public static readonly function = new StatCat('function');
+   253→  public static readonly optional = new StatCat('optional');
+   254→
+   255→  public readonly id: number;
+   256→
+   257→  constructor(public readonly name: string) {
+   258→    this.id = StatCat.all.length;
+   259→    StatCat.all.push(this);
+   260→  }
+   261→
+   262→  compareTo(o: StatCat): number {
+   263→    return this.id - o.id;
+   264→  }
+   265→
+   266→  toString(): string {
+   267→    return this.name;
+   268→  }
+   269→}
+   270→
+   271→/** Describes one type of stat for content. */
+   272→export class Stat {
+   273→  public static readonly all: Stat[] = [];
+   274→
+   275→  public static readonly health = new Stat('health');
+   276→  public static readonly armor = new Stat('armor');
+   277→  public static readonly size = new Stat('size');
+   278→  public static readonly displaySize = new Stat('displaySize');
+   279→  public static readonly buildTime = new Stat('buildTime');
+   280→  public static readonly buildCost = new Stat('buildCost');
+   281→  public static readonly memoryCapacity = new Stat('memoryCapacity');
+   282→  public static readonly explosiveness = new Stat('explosiveness');
+   283→  public static readonly flammability = new Stat('flammability');
+   284→  public static readonly radioactivity = new Stat('radioactivity');
+   285→  public static readonly charge = new Stat('charge');
+   286→  public static readonly heatCapacity = new Stat('heatCapacity');
+   287→  public static readonly viscosity = new Stat('viscosity');
+   288→  public static readonly temperature = new Stat('temperature');
+   289→  public static readonly flying = new Stat('flying');
+   290→  public static readonly speed = new Stat('speed');
+   291→  public static readonly buildSpeed = new Stat('buildSpeed');
+   292→  public static readonly mineSpeed = new Stat('mineSpeed');
+   293→  public static readonly mineTier = new Stat('mineTier');
+   294→  public static readonly payloadCapacity = new Stat('payloadCapacity');
+   295→  public static readonly baseDeflectChance = new Stat('baseDeflectChance');
+   296→  public static readonly lightningChance = new Stat('lightningChance');
+   297→  public static readonly lightningDamage = new Stat('lightningDamage');
+   298→  public static readonly abilities = new Stat('abilities');
+   299→  public static readonly canBoost = new Stat('canBoost');
+   300→  public static readonly boostingSpeed = new Stat('boostingspeed');
+   301→  public static readonly maxUnits = new Stat('maxUnits');
+   302→
+   303→  public static readonly damageMultiplier = new Stat('damageMultiplier');
+   304→  public static readonly healthMultiplier = new Stat('healthMultiplier');
+   305→  public static readonly speedMultiplier = new Stat('speedMultiplier');
+   306→  public static readonly reloadMultiplier = new Stat('reloadMultiplier');
+   307→  public static readonly buildSpeedMultiplier = new Stat('buildSpeedMultiplier');
+   308→  public static readonly reactive = new Stat('reactive');
+   309→  public static readonly healing = new Stat('healing');
+   310→  public static readonly immunities = new Stat('immunities');
+   311→
+   312→  public static readonly itemCapacity = new Stat('itemCapacity', StatCat.items);
+   313→  public static readonly itemsMoved = new Stat('itemsMoved', StatCat.items);
+   314→  public static readonly launchTime = new Stat('launchTime', StatCat.items);
+   315→  public static readonly maxConsecutive = new Stat('maxConsecutive', StatCat.items);
+   316→
+   317→  public static readonly liquidCapacity = new Stat('liquidCapacity', StatCat.liquids);
+   318→
+   319→  public static readonly powerCapacity = new Stat('powerCapacity', StatCat.power);
+   320→  public static readonly powerUse = new Stat('powerUse', StatCat.power);
+   321→  public static readonly powerDamage = new Stat('powerDamage', StatCat.power);
+   322→  public static readonly powerRange = new Stat('powerRange', StatCat.power);
+   323→  public static readonly powerConnections = new Stat('powerConnections', StatCat.power);
+   324→  public static readonly basePowerGeneration = new Stat('basePowerGeneration', StatCat.power);
+   325→  public static readonly warmupTime = new Stat('warmupTime', StatCat.power);
+   326→
+   327→  public static readonly tiles = new Stat('tiles', StatCat.crafting);
+   328→  public static readonly input = new Stat('input', StatCat.crafting);
+   329→  public static readonly output = new Stat('output', StatCat.crafting);
+   330→  public static readonly productionTime = new Stat('productionTime', StatCat.crafting);
+   331→  public static readonly maxEfficiency = new Stat('maxEfficiency', StatCat.crafting);
+   332→  public static readonly drillTier = new Stat('drillTier', StatCat.crafting);
+   333→  public static readonly drillSpeed = new Stat('drillSpeed', StatCat.crafting);
+   334→  public static readonly linkRange = new Stat('linkRange', StatCat.crafting);
+   335→  public static readonly instructions = new Stat('instructions', StatCat.crafting);
+   336→
+   337→  public static readonly weapons = new Stat('weapons', StatCat.function);
+   338→  public static readonly bullet = new Stat('bullet', StatCat.function);
+   339→
+   340→  public static readonly speedIncrease = new Stat('speedIncrease', StatCat.function);
+   341→  public static readonly repairTime = new Stat('repairTime', StatCat.function);
+   342→  public static readonly repairSpeed = new Stat('repairSpeed', StatCat.function);
+   343→  public static readonly range = new Stat('range', StatCat.function);
+   344→  public static readonly shootRange = new Stat('shootRange', StatCat.function);
+   345→  public static readonly inaccuracy = new Stat('inaccuracy', StatCat.function);
+   346→  public static readonly shots = new Stat('shots', StatCat.function);
+   347→  public static readonly reload = new Stat('reload', StatCat.function);
+   348→  public static readonly crushDamage = new Stat('crushDamage', StatCat.function);
+   349→  public static readonly legSplashDamage = new Stat('legSplashDamage', StatCat.function);
+   350→  public static readonly targetsAir = new Stat('targetsAir', StatCat.function);
+   351→  public static readonly targetsGround = new Stat('targetsGround', StatCat.function);
+   352→  public static readonly damage = new Stat('damage', StatCat.function);
+   353→  public static readonly frequency = new Stat('frequency', StatCat.function);
+   354→  public static readonly ammo = new Stat('ammo', StatCat.function);
+   355→  public static readonly ammoCapacity = new Stat('ammoCapacity', StatCat.function);
+   356→  public static readonly ammoUse = new Stat('ammoUse', StatCat.function);
+   357→  public static readonly shieldHealth = new Stat('shieldHealth', StatCat.function);
+   358→  public static readonly cooldownTime = new Stat('cooldownTime', StatCat.function);
+   359→  public static readonly regenerationRate = new Stat('regenerationRate', StatCat.function);
+   360→  public static readonly activationTime = new Stat('activationTime', StatCat.function);
+   361→  public static readonly moduleTier = new Stat('moduletier', StatCat.function);
+   362→  public static readonly unitType = new Stat('unittype', StatCat.function);
+   363→  public static readonly receiveRate = new Stat('receiveRate', StatCat.function);
+   364→
+   365→  public static readonly booster = new Stat('booster', StatCat.optional);
+   366→  public static readonly boostEffect = new Stat('boostEffect', StatCat.optional);
+   367→  public static readonly affinities = new Stat('affinities', StatCat.optional);
+   368→  public static readonly opposites = new Stat('opposites', StatCat.optional);
+   369→
+   370→  public readonly id: number;
+   371→
+   372→  constructor(public readonly name: string, public readonly category: StatCat = StatCat.general) {
+   373→    this.id = Stat.all.length;
+   374→    Stat.all.push(this);
+   375→  }
+   376→
+   377→  compareTo(o: Stat): number {
+   378→    return this.category.compareTo(o.category) * 100 + (this.id - o.id);
+   379→  }
+   380→
+   381→  toString(): string {
+   382→    return this.name;
+   383→  }
+   384→}
+   385→
+   386→// ===========================================================================
+   387→// mindustry.world.meta.Attribute — attribute KEYS are plain strings in this
+   388→// port ('heat', 'light', ...; see core/state.ts AttributeNames), matching the
+   389→// JSON-serializable Attributes container used by Rules. Vanilla keys:
+   390→// ===========================================================================
+   391→
+   392→export const Attribute = {
+   393→  heat: 'heat',
+   394→  spores: 'spores',
+   395→  water: 'water',
+   396→  oil: 'oil',
+   397→  light: 'light',
+   398→  sand: 'sand',
+   399→  steam: 'steam',
+   400→} as const;
+   401→
+   402→export type AttributeKey = string;
+   403→
+   404→// ===========================================================================
+   405→// world/consumers — Consume system
+   406→// ===========================================================================
+   407→
+   408→/** An abstract class that defines a type of resource that a block can consume. */
+   409→export abstract class Consume {
+   410→  /** If true, this consumer will not influence consumer validity. */
+   411→  public optional = false;
+   412→  /** If true, this consumer will be displayed as a boost input. */
+   413→  public booster = false;
+   414→  /** If false, this consumer will still be checked, but it will need to be updated manually. */
+   415→  public update = true;
+   416→  /** Multiplier for costs. Does not work for power consumers. */
+   417→  public multiplier: (b: Building) => number = () => 1;
+   418→
+   419→  /** Apply extra filters to a block. */
+   420→  apply(block: Block): void {}
+   421→
+   422→  optional2(optional: boolean, boost: boolean): this {
+   423→    this.optional = optional;
+   424→    this.booster = boost;
+   425→    return this;
+   426→  }
+   427→
+   428→  /** Java: optional(true, true). (Renamed because `optional` is a field.) */
+   429→  boost(): this {
+   430→    return this.optional2(true, true);
+   431→  }
+   432→
+   433→  setUpdate(update: boolean): this {
+   434→    this.update = update;
+   435→    return this;
+   436→  }
+   437→
+   438→  /** @return if true, this consumer will be ignored in the consumer list. */
+   439→  ignore(): boolean {
+   440→    return false;
+   441→  }
+   442→
+   443→  /** Called when a consumption is triggered manually. */
+   444→  trigger(build: Building): void {}
+   445→
+   446→  /**
+   447→   * Per-frame consumer update (Java: `update(Building)` — renamed: `update` is
+   448→   * the boolean field).
+   449→   */
+   450→  updateConsumer(build: Building): void {}
+   451→
+   452→  /** [0, 1] efficiency multiplier based on input. 0 if invalid; fraction if partially met. */
+   453→  efficiency(build: Building): number {
+   454→    return 1;
+   455→  }
+   456→
+   457→  /** multiplier for efficiency - can be above 1. Does not influence base efficiency. */
+   458→  efficiencyMultiplier(build: Building): number {
+   459→    return 1;
+   460→  }
+   461→}
+   462→
+   463→export class ConsumeItems extends Consume {
+   464→  constructor(public items: ItemStack[]) {
+   465→    super();
+   466→  }
+   467→
+   468→  apply(block: Block): void {
+   469→    block.hasItems = true;
+   470→    block.acceptsItems = true;
+   471→    for (const stack of this.items) {
+   472→      block.itemFilter[stack.item.id] = true;
+   473→    }
+   474→  }
+   475→
+   476→  trigger(build: Building): void {
+   477→    for (const stack of this.items) {
+   478→      build.items!.remove(stack.item, Math.round(stack.amount * this.multiplier(build)));
+   479→    }
+   480→  }
+   481→
+   482→  efficiency(build: Building): number {
+   483→    return build.consumeTriggerValid() || build.items!.hasStacksScaled(this.items, this.multiplier(build)) ? 1 : 0;
+   484→  }
+   485→}
+   486→
+   487→/** Consumer class for blocks which consume power while connected to a power graph. */
+   488→export class ConsumePower extends Consume {
+   489→  /** The maximum amount of power which can be processed per tick. */
+   490→  public usage: number;
+   491→  /** The maximum power capacity in power units. */
+   492→  public capacity: number;
+   493→  /** True if the module can store power. */
+   494→  public buffered: boolean;
+   495→
+   496→  constructor(usage: number, capacity: number, buffered: boolean) {
+   497→    super();
+   498→    this.usage = usage;
+   499→    this.capacity = capacity;
+   500→    this.buffered = buffered;
+   501→  }
+   502→
+   503→  apply(block: Block): void {
+   504→    block.hasPower = true;
+   505→    block.consPower = this;
+   506→  }
+   507→
+   508→  ignore(): boolean {
+   509→    return this.buffered;
+   510→  }
+   511→
+   512→  efficiency(build: Building): number {
+   513→    return build.power!.status;
+   514→  }
+   515→
+   516→  /**
+   517→   * Retrieves the amount of power which is requested for the given block.
+   518→   * @return The amount of power which is requested per tick.
+   519→   */
+   520→  requestedPower(entity: Building): number {
+   521→    return this.buffered
+   522→      ? (1 - entity.power!.status) * this.capacity
+   523→      : this.usage * (entity.shouldConsume() ? 1 : 0);
+   524→  }
+   525→}
+   526→
+   527→export abstract class ConsumeLiquidBase extends Consume {
+   528→  /** amount used per frame */
+   529→  public amount: number;
+   530→
+   531→  constructor(amount: number) {
+   532→    super();
+   533→    this.amount = amount;
+   534→  }
+   535→
+   536→  apply(block: Block): void {
+   537→    block.hasLiquids = true;
+   538→  }
+   539→
+   540→  abstract consumes(liquid: Liquid): boolean;
+   541→}
+   542→
+   543→export class ConsumeLiquid extends ConsumeLiquidBase {
+   544→  constructor(public liquid: Liquid, amount: number) {
+   545→    super(amount);
+   546→  }
+   547→
+   548→  apply(block: Block): void {
+   549→    super.apply(block);
+   550→    block.liquidFilter[this.liquid.id] = true;
+   551→  }
+   552→
+   553→  updateConsumer(build: Building): void {
+   554→    build.liquids!.remove(this.liquid, this.amount * build.edelta() * this.multiplier(build));
+   555→  }
+   556→
+   557→  efficiency(build: Building): number {
+   558→    const ed = build.edelta() * build.efficiencyScale();
+   559→    if (ed <= 0.00000001) return 0;
+   560→    // there can be more liquid than necessary, so cap at 1
+   561→    return Math.min(build.liquids!.get(this.liquid) / (this.amount * ed * this.multiplier(build)), 1);
+   562→  }
+   563→
+   564→  consumes(liquid: Liquid): boolean {
+   565→    return liquid === this.liquid;
+   566→  }
+   567→}
+   568→
+   569→// ===========================================================================
+   570→// Block
+   571→// ===========================================================================
+   572→
+   573→export class Block extends UnlockableContent {
+   574→  // ------------- modules -------------
+   575→  /** If true, buildings have an ItemModule. */
+   576→  hasItems = false;
+   577→  /** If true, buildings have a LiquidModule. */
+   578→  hasLiquids = false;
+   579→  /** If true, buildings have a PowerModule. */
+   580→  hasPower = false;
+   581→  /** Flag for determining whether this block outputs liquid somewhere; used for connections. */
+   582→  outputsLiquid = false;
+   583→  /** Used by certain power blocks (nodes) to flag as non-consuming of power. True by default, even if this block has no power. */
+   584→  consumesPower = true;
+   585→  /** If true, this block is a generator that can produce power. */
+   586→  outputsPower = false;
+   587→  /** If false, power nodes cannot connect to this block. */
+   588→  connectedPower = true;
+   589→  /** If true, this block can conduct power like a cable. */
+   590→  conductivePower = false;
+   591→  /** If true, this block can output payloads; affects blending. */
+   592→  outputsPayload = false;
+   593→  /** If true, this block can input payloads; affects unit payload enter behavior. */
+   594→  acceptsUnitPayloads = false;
+   595→  /** If true, payloads will attempt to move into this block. */
+   596→  acceptsPayload = false;
+   597→  /** Visual flag used for blending of certain transportation blocks. */
+   598→  acceptsItems = false;
+   599→  /** If true, this block won't be affected by the onlyDepositCore rule. */
+   600→  alwaysAllowDeposit = false;
+   601→  /** Cooldown, in seconds, applied to player item depositing. -1 = none. */
+   602→  depositCooldown = -1;
+   603→  /** If true, all item capacities of this block are separate instead of pooled as one number. */
+   604→  separateItemCapacity = false;
+   605→  /** maximum items this block can carry (usually per-type of item). */
+   606→  itemCapacity = 10;
+   607→  /** maximum total liquids this block can carry if hasLiquids = true. -1 = auto. */
+   608→  liquidCapacity = -1;
+   609→  /** higher numbers increase liquid output speed. */
+   610→  liquidPressure = 1;
+   611→  /** If true, this block outputs to its facing direction, when applicable. */
+   612→  outputFacing = true;
+   613→  /** if true, this block does not accept input from the sides (armored conveyors). */
+   614→  noSideBlend = false;
+   615→  /** whether to display flow rate. */
+   616→  displayFlow = true;
+   617→  /** whether this block is visible in the editor. */
+   618→  inEditor = true;
+   619→  /** if true, buildEditorConfig is called for configuring this block in the editor. */
+   620→  editorConfigurable = false;
+   621→  /** the last configuration value applied to this block. */
+   622→  lastConfig: unknown = null;
+   623→  /** whether to save the last config and apply it to newly placed blocks. */
+   624→  saveConfig = false;
+   625→  /** whether to allow copying the config through middle click. */
+   626→  copyConfig = true;
+   627→  /** if true, double-tapping this configurable block clears configuration. */
+   628→  clearOnDoubleTap = false;
+   629→
+   630→  // ------------- state flags -------------
+   631→  /** whether this block has a tile entity that updates. */
+   632→  update = false;
+   633→  /** whether this block has health and can be destroyed. note that setting this to false does nothing if update = true! */
+   634→  destructible = false;
+   635→  /** whether unloaders work on this block. */
+   636→  unloadable = true;
+   637→  /** if true, this block acts a duct and will connect to armored ducts from the side. */
+   638→  isDuct = false;
+   639→  /** whether units can resupply by taking items from this block. */
+   640→  allowResupply = false;
+   641→  /** whether this is solid. */
+   642→  solid = false;
+   643→  /** whether this block CAN be solid. */
+   644→  solidifes = false;
+   645→  /** if true, this counts as a non-solid block to this team. */
+   646→  teamPassable = false;
+   647→  /** if true, this block cannot be hit by bullets unless explicitly targeted. */
+   648→  underBullets = false;
+   649→
+   650→  // ------------- rotation -------------
+   651→  /** whether this is rotatable. */
+   652→  rotate = false;
+   653→  /** if rotate is true and this is false, the region won't rotate when drawing. */
+   654→  rotateDraw = true;
+   655→  /** if rotate is true and this is false, the region won't rotate when drawing in the editor. */
+   656→  rotateDrawEditor = true;
+   657→  /** visual rotation offset used in broken plan rendering. */
+   658→  visualRotationOffset = 0;
+   659→  /** if rotate = false and this is true, rotation will be locked at 0 when placing (default). */
+   660→  lockRotation = true;
+   661→  /** if true, this block won't face the line drag direction. */
+   662→  ignoreLineRotation = false;
+   663→  /** if true, schematic flips with this block are inverted. */
+   664→  invertFlip = false;
+   665→  /** number of different variant regions to use. */
+   666→  variants = 0;
+   667→  /** whether to draw a rotation arrow. */
+   668→  drawArrow = true;
+   669→  /** whether to draw the team corner by default. */
+   670→  drawTeamOverlay = true;
+   671→  /** for static blocks only: if true, tile data() is saved in world data. */
+   672→  saveData = false;
+   673→  /** whether you can break this with rightclick. */
+   674→  breakable = false;
+   675→  /** if true, this block will be broken by certain units stepping/moving over it. */
+   676→  unitMoveBreakable = false;
+   677→  /** whether to add this block to broken blocks. */
+   678→  rebuildable = true;
+   679→  /** if true, this logic-related block can only be used with privileged processors. */
+   680→  privileged = false;
+   681→  /** whether this block can only be placed on water. */
+   682→  requiresWater = false;
+   683→  /** whether this block can be placed on any liquids, anywhere. */
+   684→  placeableLiquid = false;
+   685→  /** whether this block can be placed directly by the player via PlacementFragment. */
+   686→  placeablePlayer = true;
+   687→  /** whether this floor can be placed on. (floors) */
+   688→  placeableOn = true;
+   689→  /** whether this block has insulating properties. */
+   690→  insulated = false;
+   691→  /** whether the sprite is a full square. */
+   692→  squareSprite = true;
+   693→  /** whether this block absorbs laser attacks. */
+   694→  absorbLasers = false;
+   695→  /** if false, the status is never drawn. */
+   696→  enableDrawStatus = true;
+   697→  /** whether to draw disabled status. */
+   698→  drawDisabled = true;
+   699→  /** whether to automatically reset enabled status after a logic block has not interacted for a while. */
+   700→  autoResetEnabled = true;
+   701→  /** if true, the block stops updating when disabled. */
+   702→  noUpdateDisabled = false;
+   703→  /** if true, this block updates when it's a payload in a unit. */
+   704→  updateInUnits = true;
+   705→  /** if true, this block updates in payloads in units regardless of the experimental game rule. */
+   706→  alwaysUpdateInUnits = false;
+   707→  /** if true, this block can be picked up in payloads. */
+   708→  canPickup = true;
+   709→  /** if false, only incinerable liquids are dropped when deconstructing. */
+   710→  deconstructDropAllLiquid = false;
+   711→  /** Whether to use this block's color in the minimap. Only used for overlays. */
+   712→  useColor = true;
+   713→
+   714→  // ------------- drops / attributes -------------
+   715→  /** item that drops from this block, used for drills. */
+   716→  itemDrop: Item | null = null;
+   717→  /** if true, this block cannot be mined by players. */
+   718→  playerUnmineable = false;
+   719→  /** Array of affinities to certain things (name-keyed, like Rules attributes). */
+   720→  attributes = new Attributes();
+   721→
+   722→  // ------------- combat -------------
+   723→  /** Health per square tile that this block occupies; multiplied by size * size. Overridden if health is > 0. If <0, the default is 40. */
+   724→  scaledHealth = -1;
+   725→  /** building health; -1 to use scaledHealth. */
+   726→  health = -1;
+   727→  /** damage absorption, similar to unit armor. */
+   728→  armor = 0;
+   729→  /** base block explosiveness. */
+   730→  baseExplosiveness = 0;
+   731→  /** scaling of explosiveness based on items/liquids. */
+   732→  explosivenessScale = 1;
+   733→  /** scaling of explosion flammability based on items/liquids. */
+   734→  flammabilityScale = 1;
+   735→  /** base value for screen shake upon destruction. */
+   736→  baseShake = 3;
+   737→  /** bullet that this block spawns when destroyed. (bullets wave) */
+   738→  destroyBullet: unknown = null;
+   739→  /** if true, destroyBullet is spawned on the block's team instead of Derelict. */
+   740→  destroyBulletSameTeam = false;
+   741→  /** liquid used for lighting. */
+   742→  lightLiquid: Liquid | null = null;
+   743→  /** whether cracks are drawn when this block is damaged. */
+   744→  drawCracks = true;
+   745→  /** whether rubble is created when this block is destroyed. */
+   746→  createRubble = true;
+   747→
+   748→  // ------------- geometry -------------
+   749→  /** whether this block can be placed on edges of liquids. */
+   750→  floating = false;
+   751→  /** multiblock size. */
+   752→  size = 1;
+   753→  /** multiblock offset. */
+   754→  offset = 0;
+   755→  /** offset for iteration (internal use only). */
+   756→  sizeOffset = 0;
+   757→  /** Clipping size of this block. Should be as large as the block will draw. */
+   758→  clipSize = -1;
+   759→  /** Clipping size for lights only. */
+   760→  lightClipSize = 0;
+   761→  /** When placeRangeCheck is enabled, this is the range checked for enemy blocks. */
+   762→  placeOverlapRange = 50;
+   763→  /** Multiplier of damage dealt to this block by tanks. */
+   764→  crushDamageMultiplier = 1;
+   765→  /** If true, this block is instantly destroyed by tanks with crushFragile set to true. */
+   766→  crushFragile = false;
+   767→  /** Max number of timers used. */
+   768→  timers = 0;
+   769→  /** Cache layer. Only used for 'cached' rendering of blocks (not buildings). */
+   770→  cacheLayer: CacheLayer = CacheLayer.normal;
+   771→  /** If true, draw() will be called on the building. */
+   772→  drawDynamic = true;
+   773→  /** If enabled, drawCached() will be called on the building. */
+   774→  drawCached = false;
+   775→  buildingCacheLayer: BuildingCacheLayer = BuildingCacheLayer.normal;
+   776→  /** Special flag; if false, floor will be drawn under this block even if it is cached. */
+   777→  fillsTile = true;
+   778→  /** If true, this block can be covered by darkness / fog even if synthetic. */
+   779→  forceDark = false;
+   780→  /** whether this block can be replaced in all cases. */
+   781→  alwaysReplace = false;
+   782→  /** if false, this block can never be replaced. */
+   783→  replaceable = true;
+   784→  /** The block group. Unless canReplace is overridden, blocks in the same group can replace each other. */
+   785→  group: BlockGroup = BlockGroup.none;
+   786→  /** List of block flags. Used for AI indexing. */
+   787→  flags: Set<BlockFlag> = new Set();
+   788→  /** Targeting priority of this block, as seen by enemies. */
+   789→  priority: number = TargetPriority.base;
+   790→  /** How much this block affects the unit cap by (needs unitModifier flag). */
+   791→  unitCapModifier = 0;
+   792→
+   793→  // ------------- configuration -------------
+   794→  /** Whether the block can be tapped and selected to configure. */
+   795→  configurable = false;
+   796→  /** Sound name played when this block is configured. */
+   797→  configureSound: string | null = 'click';
+   798→  /** If true, this block does not have pointConfig with a transform called on map resize. */
+   799→  ignoreResizeConfig = false;
+   800→  /** If true, this building can be selected like a unit when commanding. */
+   801→  commandable = false;
+   802→  /** If true, the building inventory can be shown with the config. */
+   803→  allowConfigInventory = true;
+   804→  /** Defines how large selection menus, such as that of sorters, should be. */
+   805→  selectionRows = 5;
+   806→  selectionColumns = 4;
+   807→  /** If true, this block can be configured by logic. */
+   808→  logicConfigurable = false;
+   809→  /** If true, configuration is delayed when playing the landing block buildup animation. */
+   810→  delayLandingConfig = false;
+   811→  /** Whether this block consumes touchDown events when tapped. */
+   812→  consumesTap = false;
+   813→  /** Whether to draw the glow of the liquid for this block, if it has one. */
+   814→  drawLiquidLight = true;
+   815→
+   816→  // ------------- environment -------------
+   817→  /** Environmental flags that are *all* required for this block to function. 0 = any environment. */
+   818→  envRequired = 0;
+   819→  /** The environment flags that this block can function in. */
+   820→  envEnabled: number = Env.terrestrial;
+   821→  /** The environment flags that this block *cannot* function in. */
+   822→  envDisabled = 0;
+   823→  /** Whether to periodically sync this block across the network. */
+   824→  sync = false;
+   825→  /** Whether this block uses conveyor-type placement mode. */
+   826→  conveyorPlacement = false;
+   827→  /** If false, diagonal placement (ctrl) for this block is not allowed. */
+   828→  allowDiagonal = true;
+   829→  /** Whether to swap the diagonal placement modes. */
+   830→  swapDiagonalPlacement = false;
+   831→  /** Whether to allow rectangular placement, as opposed to a line. */
+   832→  allowRectanglePlacement = false;
+   833→  /** Build queue priority in schematics. */
+   834→  schematicPriority = 0;
+   835→
+   836→  // ------------- visuals -------------
+   837→  /** The color of this block when displayed on the minimap or map preview. Set automatically for most blocks. */
+   838→  mapColor = new Color(0, 0, 0, 1);
+   839→  /** Whether this block has a minimap color. */
+   840→  hasColor = false;
+   841→  /** Whether units target this block. */
+   842→  targetable = true;
+   843→  /** If true, this block attacks and is considered a turret in the indexer. */
+   844→  attacks = false;
+   845→  /** If true, this block is mending-related and can be suppressed. */
+   846→  suppressable = false;
+   847→  /** Whether the overdrive core has any effect on this block. */
+   848→  canOverdrive = true;
+   849→  /** Outlined icon color. */
+   850→  outlineColor = new Color().setHex('404049');
+   851→  /** Whether any icon region has an outline added. */
+   852→  outlineIcon = false;
+   853→  /** Outline icon radius. */
+   854→  outlineRadius = 4;
+   855→  /** Which of the icon regions gets the outline added. Uses last icon if <= 0. */
+   856→  outlinedIcon = -1;
+   857→  /** Whether this block has a shadow under it. */
+   858→  hasShadow = true;
+   859→  /** If true, a custom shadow (name-shadow) is drawn under this block. */
+   860→  customShadow = false;
+   861→  /** Should the sound made when this block is built change in pitch. */
+   862→  placePitchChange = true;
+   863→  /** Should the sound made when this block is deconstructed change in pitch. */
+   864→  breakPitchChange = true;
+   865→  /** Sound name made when this block is built (null = Sounds.unset; init assigns by size). */
+   866→  placeSound: string | null = null;
+   867→  /** Sound name made when this block is deconstructed. */
+   868→  breakSound: string | null = null;
+   869→  /** Sound name made when this block is destroyed. */
+   870→  destroySound: string | null = null;
+   871→  /** Volume of destruction sound. */
+   872→  destroySoundVolume = 1;
+   873→  /** Range of destroy sound pitch. */
+   874→  destroyPitchMin = 1;
+   875→  destroyPitchMax = 1;
+   876→  /** How reflective this block is. */
+   877→  albedo = 0;
+   878→  /** Environmental passive light color. */
+   879→  lightColor = Color.white.cpy();
+   880→  /** If true, drawLight() will be called for this block. */
+   881→  emitLight = false;
+   882→  /** If true, this block obstructs light emitted by other blocks. */
+   883→  obstructsLight = true;
+   884→  /** Radius of the light emitted by this block. */
+   885→  lightRadius = 60;
+   886→  /** How much fog this block uncovers, in tiles. <= 0 to disable. */
+   887→  fogRadius = -1;
+   888→  /** The sound that this block makes while idle. */
+   889→  ambientSound: string | null = null;
+   890→  /** Idle sound base volume. */
+   891→  ambientSoundVolume = 0.05;
+   892→
+   893→  // ------------- build requirements -------------
+   894→  /** Cost of constructing this block. */
+   895→  requirements: ItemStack[] = [];
+   896→  /** Category in place menu. */
+   897→  category: Category = Category.distribution;
+   898→  /** Time to build this block in ticks. If this value is <0, it is calculated dynamically. */
+   899→  buildTime = -1;
+   900→  /** Whether this block is visible and can currently be built. */
+   901→  buildVisibility: BuildVisibility = BuildVisibility.hidden;
+   902→  /** Multiplier for speed of building this block. */
+   903→  buildCostMultiplier = 1;
+   904→  /** Build completion at which deconstruction finishes. */
+   905→  deconstructThreshold = 0;
+   906→  /** If true, this block deconstructs immediately (no refund). */
+   907→  instantDeconstruct = false;
+   908→  /** If true, this block constructs immediately (no requirements, no configs). */
+   909→  instantBuild = false;
+   910→  /** If true, this block can be placed even in "dark" areas. Only used for editor static walls. */
+   911→  ignoreBuildDarkness = false;
+   912→  /** Effect name for placing the block. (effects wave) */
+   913→  placeEffect: string | null = 'placeBlock';
+   914→  /** Effect name for breaking the block. */
+   915→  breakEffect: string | null = 'breakBlock';
+   916→  /** Effect name for destroying the block. */
+   917→  destroyEffect: string | null = 'dynamicExplosion';
+   918→  /** Multiplier for cost of research in tech tree. */
+   919→  researchCostMultiplier = 1;
+   920→  /** Override for research cost. */
+   921→  researchCost: ItemStack[] | null = null;
+   922→  /** If set, all blocks will be forced to be this team. */
+   923→  forceTeam: Team | null = null;
+   924→  /** Whether this block has instant transfer. */
+   925→  instantTransfer = false;
+   926→  /** Whether you can rotate this block after it is placed. */
+   927→  quickRotate = true;
+   928→  /** If true, this derelict block can be repaired by clicking it. */
+   929→  allowDerelictRepair = true;
+   930→  /** Scroll position for certain blocks. */
+   931→  selectScroll = 0;
+   932→
+   933→  // ------------- java-only reflection metadata -------------
+   934→  /** Main subclass constructor (Java: Class subclass, set by initBuilding). */
+   935→  subclass: (new (...args: never[]) => unknown) | null = null;
+   936→  /** Building factory. Initialized in initBuilding(); set manually if modded. */
+   937→  buildType: (() => Building) | null = null;
+   938→  /** Configuration handlers by type tag ('Item' | 'Liquid' | 'Block' | 'UnitType' | 'void' | ...). */
+   939→  configurations = new Map<string, (build: Building, value: any) => void>();
+   940→  /** Consumption filters. Populated after init(). */
+   941→  itemFilter: boolean[] = [];
+   942→  liquidFilter: boolean[] = [];
+   943→  /** Array of consumers used by this block. Only populated after init(). */
+   944→  consumers: Consume[] = [];
+   945→  optionalConsumers: Consume[] = [];
+   946→  nonOptionalConsumers: Consume[] = [];
+   947→  updateConsumers: Consume[] = [];
+   948→  /** Set to true if this block has any consumers in its array. */
+   949→  hasConsumers = false;
+   950→  /** The single power consumer, if applicable. */
+   951→  consPower: ConsumePower | null = null;
+   952→
+   953→  /** List for building up consumption before init(). */
+   954→  protected consumeBuilder: Consume[] = [];
+   955→
+   956→  /** Region indexes from icons() that are rotated. */
+   957→  regionRotated1 = -1;
+   958→  regionRotated2 = -1;
+   959→
+   960→  /** Dump timer ID (Java: protected final int timerDump = timers++). */
+   961→  public readonly timerDump = this.timers++;
+   962→  /** How often to try dumping items in ticks, e.g. 5 = 12 times/sec. */
+   963→  dumpTime = 5;
+   964→
+   965→  /** UnlockableContent.alwaysUnlocked (content.ts does not declare it yet). */
+   966→  alwaysUnlocked = false;
+   967→
+   968→  constructor(name: string) {
+   969→    super(ContentType.block, name);
+   970→    this.initBuilding();
+   971→  }
+   972→
+   973→  // =========================================================================
+   974→  // rendering hooks (renderer wave — minimal here)
+   975→  // =========================================================================
+   976→
+   977→  /** atlas region name of this block's base sprite. */
+   978→  get region(): string {
+   979→    return this.variants === 0 ? this.name : `${this.name}1`;
+   980→  }
+   981→
+   982→  /** composed full icon region (Block.createIcons adds "block-" + name + "-full"). */
+   983→  icon(): string {
+   984→    return `block-${this.name}-full`;
+   985→  }
+   986→
+   987→  /** UI icon region (UnlockableContent.uiIcon). */
+   988→  get uiIcon(): string {
+   989→    return this.icon();
+   990→  }
+   991→
+   992→  /** team overlay region name. */
+   993→  get teamRegion(): string {
+   994→    return `${this.name}-team`;
+   995→  }
+   996→
+   997→  /** variant region names (populated by load()). */
+   998→  variantRegions(): string[] {
+   999→    if (this.variants === 0) return [this.name];
+  1000→    const out: string[] = [];
+  1001→    for (let i = 0; i < this.variants; i++) out.push(`${this.name}${i + 1}`);
+  1002→    return out;
+  1003→  }
+  1004→
+  1005→  /** Draws the base block. Delegates to the building when present. */
+  1006→  drawBase(tile: Tile): void {
+  1007→    if (tile.build !== null) {
+  1008→      tile.build.draw();
+  1009→    }
+  1010→    // else: static region draw — renderer wave
+  1011→  }
+  1012→
+  1013→  displayShadow(_tile: Tile): boolean {
+  1014→    return this.hasShadow;
+  1015→  }
+  1016→
+  1017→  /** @return a custom minimap color for this or 0 to use default colors. */
+  1018→  minimapColor(_tile: Tile): number {
+  1019→    return 0;
+  1020→  }
+  1021→
+  1022→  getColor(tile: Tile): Color {
+  1023→    const mc = this.minimapColor(tile);
+  1024→    return mc === 0 ? this.mapColor : new Color().setInt(mc);
+  1025→  }
+  1026→
+  1027→  // =========================================================================
+  1028→  // queries
+  1029→  // =========================================================================
+  1030→
+  1031→  percentSolid(x: number, y: number): number {
+  1032→    const tile = world.tile(x, y);
+  1033→    if (tile === null) return 0;
+  1034→    let count = 0;
+  1035→    const tiles: Tile[] = [];
+  1036→    tile.getLinkedTilesAs(this, tiles);
+  1037→    for (const other of tiles) {
+  1038→      if (!((other as unknown as { floor: Block & { isLiquid?: boolean } }).floor.isLiquid === true)) count++;
+  1039→    }
+  1040→    return count / this.size / this.size;
+  1041→  }
+  1042→
+  1043→  outputsItems(): boolean {
+  1044→    return this.hasItems;
+  1045→  }
+  1046→
+  1047→  /** @return whether this block can be placed on the specified tile. */
+  1048→  canPlaceOn(_tile: Tile, _team: Team, _rotation = 0): boolean {
+  1049→    return true;
+  1050→  }
+  1051→
+  1052→  /** @return whether this block can be broken on the specified tile. */
+  1053→  canBreak(_tile: Tile): boolean {
+  1054→    return true;
+  1055→  }
+  1056→
+  1057→  rotatedOutput(_x: number, _y: number): boolean {
+  1058→    return this.rotate;
+  1059→  }
+  1060→
+  1061→  synthetic(): boolean {
+  1062→    return this.update || this.destructible;
+  1063→  }
+  1064→
+  1065→  checkForceDark(_tile: Tile): boolean {
+  1066→    return this.forceDark;
+  1067→  }
+  1068→
+  1069→  /** If true, the 'map edge' darkness will be applied to this block. */
+  1070→  isDarkened(tile: Tile): boolean {
+  1071→    return this.solid && ((!this.synthetic() && this.fillsTile) || this.checkForceDark(tile));
+  1072→  }
+  1073→
+  1074→  /** @return the fraction of this block's tiles that are not liquid floors. */
+  1075→  sumAttribute(attr: string | null, x: number, y: number): number {
+  1076→    if (attr === null) return 0;
+  1077→    const tile = world.tile(x, y);
+  1078→    if (tile === null) return 0;
+  1079→    let sum = 0;
+  1080→    const tiles: Tile[] = [];
+  1081→    tile.getLinkedTilesAs(this, tiles);
+  1082→    for (const other of tiles) {
+  1083→      if (!this.floating && !this.placeableLiquid && (other as unknown as { floor: Block & { isDeep?: () => boolean } }).floor.isDeep?.() === true) continue;
+  1084→      sum += other.floor.attributes.get(attr);
+  1085→    }
+  1086→    return sum;
+  1087→  }
+  1088→
+  1089→  /** (Java Block.isAccessible — item-transfer connectivity.) */
+  1090→  isAccessible(): boolean {
+  1091→    return this.hasItems && this.itemCapacity > 0;
+  1092→  }
+  1093→
+  1094→  canReplace(other: Block): boolean {
+  1095→    if (other.alwaysReplace) return true;
+  1096→    if (other.privileged) return false;
+  1097→    return (
+  1098→      other.replaceable &&
+  1099→      (other !== this || (this.rotate && this.quickRotate)) &&
+  1100→      ((this.group !== BlockGroup.none && other.group === this.group) || other === this) &&
+  1101→      (this.size === other.size || (this.size >= other.size && ((this.subclass !== null && this.subclass === other.subclass) || BlockGroupAnyReplace.has(this.group))))
+  1102→    );
+  1103→  }
+  1104→
+  1105→  configSenseable(): boolean {
+  1106→    return (
+  1107→      this.configurations.has('Item') || this.configurations.has('Liquid') || this.configurations.has('UnlockableContent') ||
+  1108→      this.configurations.has('Block') || this.configurations.has('UnitType')
+  1109→    );
+  1110→  }
+  1111→
+  1112→  nextConfig(): unknown {
+  1113→    if (this.saveConfig && this.lastConfig !== null) {
+  1114→      return this.lastConfig;
+  1115→    }
+  1116→    return null;
+  1117→  }
+  1118→
+  1119→  // =========================================================================
+  1120→  // configuration handlers
+  1121→  // =========================================================================
+  1122→
+  1123→  /** Configure when a null value is passed. */
+  1124→  configClear(cons: (build: Building) => void): void {
+  1125→    this.configurations.set('void', (build) => cons(build));
+  1126→  }
+  1127→
+  1128→  /** Listen for a config by type tag ('Item', 'Liquid', 'Block', 'UnitType', ...). */
+  1129→  config(type: string, handler: (build: Building, value: any) => void): void {
+  1130→    this.configurations.set(type, handler);
+  1131→  }
+  1132→
+  1133→  /** sets `out` to the index-th side outside of this block, using the given rotation. */
+  1134→  nearbySide(x: number, y: number, rotation: number, index: number, out: { x: number; y: number }): void {
+  1135→    const cornerX = x - Math.trunc((this.size - 1) / 2), cornerY = y - Math.trunc((this.size - 1) / 2), s = this.size;
+  1136→    switch (rotation) {
+  1137→      case 0: out.x = cornerX + s; out.y = cornerY + index; break;
+  1138→      case 1: out.x = cornerX + index; out.y = cornerY + s; break;
+  1139→      case 2: out.x = cornerX - 1; out.y = cornerY + index; break;
+  1140→      case 3: out.x = cornerX + index; out.y = cornerY - 1; break;
+  1141→    }
+  1142→  }
+  1143→
+  1144→  getEdges(): { x: number; y: number }[] {
+  1145→    return Edges.getEdges(this.size);
+  1146→  }
+  1147→
+  1148→  getInsideEdges(): { x: number; y: number }[] {
+  1149→    return Edges.getInsideEdges(this.size);
+  1150→  }
+  1151→
+  1152→  /** Iterate through every grid position taken up by this block. */
+  1153→  iterateTaken(x: number, y: number, placer: (x: number, y: number) => void): void {
+  1154→    if (this.isMultiblock()) {
+  1155→      const offsetx = -Math.trunc((this.size - 1) / 2);
+  1156→      const offsety = -Math.trunc((this.size - 1) / 2);
+  1157→
+  1158→      for (let dx = 0; dx < this.size; dx++) {
+  1159→        for (let dy = 0; dy < this.size; dy++) {
+  1160→          placer(dx + offsetx + x, dy + offsety + y);
+  1161→        }
+  1162→      }
+  1163→    } else {
+  1164→      placer(x, y);
+  1165→    }
+  1166→  }
+  1167→
+  1168→  hasBuilding(): boolean {
+  1169→    return this.destructible || this.update;
+  1170→  }
+  1171→
+  1172→  newBuilding(): Building {
+  1173→    return this.buildType!();
+  1174→  }
+  1175→
+  1176→  updateClipRadius(radiusInWorldUnits: number): void {
+  1177→    this.clipSize = Math.max(this.clipSize, this.size * tilesize + radiusInWorldUnits * 2);
+  1178→  }
+  1179→
+  1180→  bounds(x: number, y: number, rect: Rect): Rect {
+  1181→    return rect
+  1182→      .setSize(this.size * tilesize, this.size * tilesize)
+  1183→      .setPosition(x * tilesize + this.offset, y * tilesize + this.offset);
+  1184→  }
+  1185→
+  1186→  isMultiblock(): boolean {
+  1187→    return this.size > 1;
+  1188→  }
+  1189→
+  1190→  isVisible(): boolean {
+  1191→    return !this.isHidden() && (state.rules.editor || (!state.rules.hideBannedBlocks || !this.isBanned()));
+  1192→  }
+  1193→
+  1194→  isPlaceable(): boolean {
+  1195→    return this.isVisible() && (!this.isBanned() || state.rules.editor) && this.supportsEnv(state.rules.env);
+  1196→  }
+  1197→
+  1198→  isBanned(): boolean {
+  1199→    return state.rules.isBannedBlock(this.name);
+  1200→  }
+  1201→
+  1202→  isOverPlacementLimit(team: Team): boolean {
+  1203→    if (!state.rules.editor && !team.isAI()) {
+  1204→      const limit = state.rules.blockLimits[this.name] ?? 0;
+  1205→      return limit > 0 && team.data().getBuildings(this).length >= limit;
+  1206→    }
+  1207→    return false;
+  1208→  }
+  1209→
+  1210→  /** @return whether this block supports a specific environment. */
+  1211→  supportsEnv(env: number): boolean {
+  1212→    return (this.envEnabled & env) !== 0 && (this.envDisabled & env) === 0 && (this.envRequired === 0 || (this.envRequired & env) === this.envRequired);
+  1213→  }
+  1214→
+  1215→  // TODO(planets wave): isOnPlanet(state.getPlanet())
+  1216→  environmentBuildable(): boolean {
+  1217→    return true;
+  1218→  }
+  1219→
+  1220→  /** Called when this block is set on the specified tile. */
+  1221→  blockChanged(_tile: Tile): void {}
+  1222→
+  1223→  placeBegan(_tile: Tile, _previous: Block): void {}
+  1224→
+  1225→  placeEnded(_tile: Tile, _rotation: number, _config: unknown): void {}
+  1226→
+  1227→  beforePlaceBegan(_tile: Tile, _previous: Block): void {}
+  1228→
+  1229→  isFloor(): boolean {
+  1230→    // TODO(environment wave): instanceof Floor
+  1231→    return false;
+  1232→  }
+  1233→
+  1234→  isOverlay(): boolean {
+  1235→    // TODO(environment wave): instanceof OverlayFloor
+  1236→    return false;
+  1237→  }
+  1238→
+  1239→  asFloor(): Block {
+  1240→    return this;
+  1241→  }
+  1242→
+  1243→  isAir(): boolean {
+  1244→    return this.id === 0;
+  1245→  }
+  1246→
+  1247→  canBeBuilt(): boolean {
+  1248→    return this.buildVisibility !== BuildVisibility.hidden && this.buildVisibility !== BuildVisibility.debugOnly;
+  1249→  }
+  1250→
+  1251→  isStatic(): boolean {
+  1252→    return this.cacheLayer === CacheLayer.walls;
+  1253→  }
+  1254→
+  1255→  findConsumer(filter: (c: Consume) => boolean): Consume | undefined {
+  1256→    return this.consumers.length === 0 ? this.consumeBuilder.find(filter) : this.consumers.find(filter);
+  1257→  }
+  1258→
+  1259→  hasConsumer(cons: Consume): boolean {
+  1260→    return this.consumeBuilder.includes(cons);
+  1261→  }
+  1262→
+  1263→  removeConsumer(cons: Consume): void {
+  1264→    if (this.consumers.length > 0) {
+  1265→      throw new Error('You can only remove consumers before init(). After init(), all consumers have already been initialized.');
+  1266→    }
+  1267→    const idx = this.consumeBuilder.indexOf(cons);
+  1268→    if (idx !== -1) this.consumeBuilder.splice(idx, 1);
+  1269→  }
+  1270→
+  1271→  removeConsumers(pred: (c: Consume) => boolean): void {
+  1272→    this.consumeBuilder = this.consumeBuilder.filter((c) => !pred(c));
+  1273→    // the power was removed, unassign it
+  1274→    if (!this.consumeBuilder.some((c) => c instanceof ConsumePower)) {
+  1275→      this.consPower = null;
+  1276→    }
+  1277→  }
+  1278→
+  1279→  // =========================================================================
+  1280→  // consume builders
+  1281→  // =========================================================================
+  1282→
+  1283→  consumeLiquid(liquid: Liquid, amount: number): ConsumeLiquid {
+  1284→    return this.consume(new ConsumeLiquid(liquid, amount));
+  1285→  }
+  1286→
+  1287→  /**
+  1288→   * Creates a consumer which directly uses power without buffering it.
+  1289→   * @param powerPerTick The amount of power which is required each tick for 100% efficiency.
+  1290→   */
+  1291→  consumePower(powerPerTick: number): ConsumePower {
+  1292→    return this.consume(new ConsumePower(powerPerTick, 0.0, false));
+  1293→  }
+  1294→
+  1295→  /** Creates a consumer which stores power. @param powerCapacity maximum capacity in power units. */
+  1296→  consumePowerBuffered(powerCapacity: number): ConsumePower {
+  1297→    return this.consume(new ConsumePower(0, powerCapacity, true));
+  1298→  }
+  1299→
+  1300→  consumeItem(item: Item): ConsumeItems;
+  1301→  consumeItem(item: Item, amount: number): ConsumeItems;
+  1302→  consumeItem(item: Item, amount?: number): ConsumeItems {
+  1303→    return this.consumeItems([new ItemStack(item, amount ?? 1)]);
+  1304→  }
+  1305→
+  1306→  consumeItems(items: ItemStack[]): ConsumeItems {
+  1307→    return this.consume(new ConsumeItems(items));
+  1308→  }
+  1309→
+  1310→  consume<T extends Consume>(consume: T): T {
+  1311→    if (consume instanceof ConsumePower) {
+  1312→      // there can only be one power consumer
+  1313→      this.consumeBuilder = this.consumeBuilder.filter((b) => !(b instanceof ConsumePower));
+  1314→      this.consPower = consume;
+  1315→    }
+  1316→    this.consumeBuilder.push(consume);
+  1317→    return consume;
+  1318→  }
+  1319→
+  1320→  // =========================================================================
+  1321→  // requirements
+  1322→  // =========================================================================
+  1323→
+  1324→  /**
+  1325→   * Sets up requirements (Java `requirements(...)` / `setupRequirements(...)`;
+  1326→   * the TS port keeps only the `setupRequirements` name since `requirements`
+  1327→   * is the ItemStack[] field).
+  1328→   */
+  1329→  setupRequirements(cat: Category, stacks: ItemStack[], unlocked?: boolean): void;
+  1330→  setupRequirements(cat: Category, visible: BuildVisibility, stacks: ItemStack[]): void;
+  1331→  setupRequirements(cat: Category, b: ItemStack[] | BuildVisibility, c?: ItemStack[] | boolean): void {
+  1332→    if (Array.isArray(b)) {
+  1333→      // setupRequirements(cat, stacks[, unlocked]) — Java requirements(cat, stacks[, unlocked])
+  1334→      this.category = cat;
+  1335→      this.requirements = b;
+  1336→      this.buildVisibility = BuildVisibility.shown;
+  1337→      this.alwaysUnlocked = (c as boolean | undefined) ?? false;
+  1338→    } else {
+  1339→      // setupRequirements(cat, visible, stacks)
+  1340→      this.category = cat;
+  1341→      this.buildVisibility = b;
+  1342→      this.requirements = c as ItemStack[];
+  1343→    }
+  1344→
+  1345→    this.requirements.sort((a, b2) => a.item.id - b2.item.id);
+  1346→  }
+  1347→
+  1348→  // =========================================================================
+  1349→  // init
+  1350→  // =========================================================================
+  1351→
+  1352→  protected initBuilding(): void {
+  1353→    // Java reflects over inner classes to find the Building subclass; the TS
+  1354→    // port instead uses explicit `buildType` assignment in block subclasses
+  1355→    // (content/blocks wave). Blocks without one get a plain Building.
+  1356→    this.subclass = null;
+  1357→
+  1358→    if (this.buildType === null) {
+  1359→      // assign default value (Java: Building::create)
+  1360→      this.buildType = () => new Building();
+  1361→    }
+  1362→  }
+  1363→
+  1364→  get contentType(): ContentType {
+  1365→    return ContentType.block;
+  1366→  }
+  1367→
+  1368→  logicVisible(): boolean {
+  1369→    return this.buildVisibility !== BuildVisibility.hidden;
+  1370→  }
+  1371→
+  1372→  /** Called after all blocks are created. */
+  1373→  init(): void {
+  1374→    // sound defaults (audio wave: names only)
+  1375→    if (this.destroySound === null) {
+  1376→      this.destroySound = this.size >= 3 ? 'blockExplode3' : this.size >= 2 ? 'blockExplode2' : 'blockExplode1';
+  1377→    }
+  1378→    if (this.placeSound === null) {
+  1379→      this.placeSound = this.size >= 3 ? 'blockPlace3' : this.size >= 2 ? 'blockPlace2' : 'blockPlace1';
+  1380→    }
+  1381→    if (this.breakSound === null) {
+  1382→      this.breakSound = this.size >= 3 ? 'blockBreak3' : this.size >= 2 ? 'blockBreak2' : 'blockBreak1';
+  1383→    }
+  1384→
+  1385→    // disable standard shadow
+  1386→    if (this.customShadow) {
+  1387→      this.hasShadow = false;
+  1388→    }
+  1389→
+  1390→    if (this.underBullets) {
+  1391→      this.priority = TargetPriority.under;
+  1392→    }
+  1393→
+  1394→    if (this.fogRadius > 0) {
+  1395→      this.flags.add(BlockFlag.hasFogRadius);
+  1396→    }
+  1397→
+  1398→    if (this.sync) {
+  1399→      this.flags.add(BlockFlag.synced);
+  1400→    }
+  1401→
+  1402→    // initialize default health based on size
+  1403→    if (this.health === -1) {
+  1404→      let round = false;
+  1405→      if (this.scaledHealth < 0) {
+  1406→        this.scaledHealth = 40;
+  1407→
+  1408→        let scaling = 1;
+  1409→        for (const stack of this.requirements) {
+  1410→          scaling += stack.item.healthScaling;
+  1411→        }
+  1412→
+  1413→        this.scaledHealth *= scaling;
+  1414→        round = true;
+  1415→      }
+  1416→
+  1417→      this.health = round
+  1418→        ? roundStep(this.size * this.size * this.scaledHealth, 5)
+  1419→        : Math.trunc(this.size * this.size * this.scaledHealth);
+  1420→    }
+  1421→
+  1422→    this.clipSize = Math.max(this.clipSize, this.size * tilesize);
+  1423→
+  1424→    this.lightClipSize = Math.max(this.lightClipSize, this.clipSize);
+  1425→
+  1426→    if (this.hasLiquids && this.drawLiquidLight) {
+  1427→      this.emitLight = true;
+  1428→      this.lightClipSize = Math.max(this.lightClipSize, this.size * 30 * 2);
+  1429→    }
+  1430→
+  1431→    // some blocks don't have hasLiquids, but have liquid consumers/liquid capacity
+  1432→    if (this.liquidCapacity < 0) {
+  1433→      let consumeAmount = 1;
+  1434→      for (const cons of this.consumeBuilder) {
+  1435→        if (cons instanceof ConsumeLiquidBase) {
+  1436→          consumeAmount = Math.max(consumeAmount, cons.amount * 60);
+  1437→        }
+  1438→      }
+  1439→      this.liquidCapacity = Math.round(10 * consumeAmount);
+  1440→    }
+  1441→
+  1442→    if (this.emitLight) {
+  1443→      this.lightClipSize = Math.max(this.lightClipSize, this.lightRadius * 2);
+  1444→    }
+  1445→
+  1446→    if (this.group === BlockGroup.transportation || this.category === Category.distribution) {
+  1447→      this.acceptsItems = true;
+  1448→    }
+  1449→
+  1450→    this.offset = ((this.size + 1) % 2) * (tilesize / 2);
+  1451→    this.sizeOffset = -Math.trunc((this.size - 1) / 2);
+  1452→
+  1453→    if (this.requirements.length > 0 && this.buildTime < 0) {
+  1454→      this.buildTime = 0;
+  1455→      for (const stack of this.requirements) {
+  1456→        this.buildTime += stack.amount * stack.item.cost;
+  1457→      }
+  1458→    }
+  1459→
+  1460→    if (this.buildTime < 0) {
+  1461→      this.buildTime = 20;
+  1462→    }
+  1463→
+  1464→    this.buildTime *= this.buildCostMultiplier;
+  1465→
+  1466→    this.consumers = this.consumeBuilder.slice();
+  1467→    this.optionalConsumers = this.consumeBuilder.filter((c) => c.optional && !c.ignore());
+  1468→    this.nonOptionalConsumers = this.consumeBuilder.filter((c) => !c.optional && !c.ignore());
+  1469→    this.updateConsumers = this.consumeBuilder.filter((c) => c.update && !c.ignore());
+  1470→    this.hasConsumers = this.consumers.length > 0;
+  1471→    this.itemFilter = new Array<boolean>(content.count(ContentType.item)).fill(false);
+  1472→    this.liquidFilter = new Array<boolean>(content.count(ContentType.liquid)).fill(false);
+  1473→
+  1474→    for (const cons of this.consumers) {
+  1475→      cons.apply(this);
+  1476→    }
+  1477→
+  1478→    // setBars() / setStats() — UI wave
+  1479→
+  1480→    if (!this.logicConfigurable) {
+  1481→      if (this.configurations.has('UnlockableContent')) {
+  1482→        this.logicConfigurable = true;
+  1483→      }
+  1484→    }
+  1485→
+  1486→    if (!this.outputsPower && this.consPower !== null && this.consPower.buffered) {
+  1487→      console.warn(`[power] Consumer using buffered power: ${this.name}. Disabling buffered power.`);
+  1488→      this.consPower.buffered = false;
+  1489→    }
+  1490→  }
+  1491→
+  1492→  reinitializeConsumers(): void {
+  1493→    this.consumers = this.consumeBuilder.slice();
+  1494→    this.consPower = (this.consumers.find((c) => c instanceof ConsumePower) as ConsumePower) ?? null;
+  1495→    this.optionalConsumers = this.consumeBuilder.filter((c) => c.optional && !c.ignore());
+  1496→    this.nonOptionalConsumers = this.consumeBuilder.filter((c) => !c.optional && !c.ignore());
+  1497→    this.updateConsumers = this.consumeBuilder.filter((c) => c.update && !c.ignore());
+  1498→    this.hasConsumers = this.consumers.length > 0;
+  1499→    this.itemFilter = new Array<boolean>(content.count(ContentType.item)).fill(false);
+  1500→    this.liquidFilter = new Array<boolean>(content.count(ContentType.liquid)).fill(false);
+  1501→    if (this.outputsPower) this.hasPower = true;
+  1502→
+  1503→    for (const cons of this.consumers) {
+  1504→      cons.apply(this);
+  1505→    }
+  1506→  }
+  1507→
+  1508→  checkContentArrayCapacity(items: number, liquids: number): void {
+  1509→    if (this.liquidFilter.length !== liquids) this.liquidFilter = new Array<boolean>(liquids).fill(false);
+  1510→    if (this.itemFilter.length !== items) this.itemFilter = new Array<boolean>(items).fill(false);
+  1511→  }
+  1512→
+  1513→  /** Called when the block's regions load. */
+  1514→  load(): void {
+  1515→    // region/teamRegions/variantRegions are computed from `name` on demand.
+  1516→  }
+  1517→
+  1518→  isHidden(): boolean {
+  1519→    return !this.buildVisibility.visibleNow() && !state.rules.revealedBlocks.has(this.name);
+  1520→  }
+  1521→
+  1522→  consumesItem(item: Item): boolean {
+  1523→    return this.itemFilter[item.id] === true;
+  1524→  }
+  1525→
+  1526→  consumesLiquid(liquid: Liquid): boolean {
+  1527→    return this.liquidFilter[liquid.id] === true;
+  1528→  }
+  1529→
+  1530→  planRotation(rot: number): number {
+  1531→    return !this.rotate && this.lockRotation ? 0 : rot;
+  1532→  }
+  1533→
+  1534→  researchRequirements(): ItemStack[] {
+  1535→    if (this.researchCost !== null) return this.researchCost;
+  1536→    if (this.researchCostMultiplier <= 0) return ItemStack.empty;
+  1537→    const out: ItemStack[] = [];
+  1538→    for (const req of this.requirements) {
+  1539→      const quantity = roundStep(
+  1540→        60 * this.researchCostMultiplier + Math.pow(req.amount, 1.11) * 20 * this.researchCostMultiplier,
+  1541→        10
+  1542→      );
+  1543→      out.push(new ItemStack(req.item, roundQuantity(quantity)));
+  1544→    }
+  1545→    return out;
+  1546→  }
+  1547→
+  1548→  getDependencies(cons: (c: unknown) => void): void {
+  1549→    // just requires items
+  1550→    for (const stack of this.requirements) {
+  1551→      cons(stack.item);
+  1552→    }
+  1553→
+  1554→    // also requires inputs
+  1555→    for (const c of this.consumeBuilder) {
+  1556→      if (c.optional) continue;
+  1557→
+  1558→      if (c instanceof ConsumeItems) {
+  1559→        for (const stack of c.items) {
+  1560→          cons(stack.item);
+  1561→        }
+  1562→      }
+  1563→    }
+  1564→  }
+  1565→
+  1566→  toString(): string {
+  1567→    return this.name;
+  1568→  }
+  1569→}
+  1570→
+  1571→// ===========================================================================
+  1572→// helpers
+  1573→// ===========================================================================
+  1574→
+  1575→/** Java Mathf.round(x, step) — nearest multiple of `step`. */
+  1576→function roundStep(x: number, step: number): number {
+  1577→  return Math.round(x / step) * step;
+  1578→}
+  1579→
+  1580→/** UI.roundAmount (approximate — rounds to a "nice" number). */
+  1581→function roundQuantity(quantity: number): number {
+  1582→  if (quantity <= 10) return Math.max(1, Math.round(quantity));
+  1583→  const tens = Math.pow(10, Math.floor(Math.log10(quantity)) - 1);
+  1584→  return Math.round(quantity / tens) * tens;
+  1585→}
+  1586→
+  1587→/**
+  1588→ * Creates the special `air` block (Blocks.air). id is assigned at
+  1589→ * registration (content.handle) — blocks.ts registers it first.
+  1590→ */
+  1591→export function createAirBlock(): Block {
+  1592→  return new (class AirBlock extends Block {
+  1593→    constructor() {
+  1594→      super('air');
+  1595→      this.solid = false;
+  1596→      this.inEditor = false;
+  1597→    }
+  1598→  })();
+  1599→}
+  1600→

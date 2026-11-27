@@ -1,0 +1,1060 @@
+     1→/**
+     2→ * Tile / Tiles — port of mindustry.world.Tile + Tiles (v159.7), plus the
+     3→ * PackedTileData bit-packing (@Struct in Tile.java) and the small
+     4→ * arc.math.geom / mindustry.world helpers the tile system needs
+     5→ * (Point2, Geometry d4/d8 + circle, Edges) which are not yet in the shared
+     6→ * arc layer.
+     7→ *
+     8→ * Deviations from Java (documented):
+     9→ * - Java `Tile` holds direct `Block`/`Floor` references; here the IDs
+    10→ *   (`floorID`/`overlayID`/`blockID`) are stored and the block getters lazily
+    11→ *   resolve them through `content.get(ContentType.block, id)`. This requires
+    12→ *   `Blocks.air` (id 0) to be registered first — content/blocks.ts does this.
+    13→ * - Java byte fields (`data`, `floorData`, `overlayData`) are numbers 0..255.
+    14→ * - Renderer/pathfinder/net hooks (`recache`, `removeFloorIndex`, `*Net`
+    15→ *   remote variants) are no-ops / omitted; those systems arrive later.
+    16→ * - `PackedTileData` packs 56 bits (int extraData + 3 bytes) into a Java
+    17→ *   long; ported with bigint to keep every bit pattern exact (JS numbers
+    18→ *   only carry 53 mantissa bits).
+    19→ * - Floor-specific fields (`liquidDrop`, `isDeep`, `wallOre`, ...) are read
+    20→ *   through the structural `FloorBlock` type; they are optional until the
+    21→ *   environment-blocks wave defines `Floor`.
+    22→ */
+    23→import { Mathf, Rect } from '@/game/arc/util/math';
+    24→import { ContentType, content } from '@/game/mindustry/core/content';
+    25→import { Team } from '@/game/mindustry/core/teams';
+    26→import { Events, TileChangeEvent, TilePreChangeEvent, TileFloorChangeEvent, TileOverlayChangeEvent } from '@/game/mindustry/core/events';
+    27→import { state } from '@/game/mindustry/core/state';
+    28→import { Vars } from '@/game/mindustry/core/vars';
+    29→import { world } from './world';
+    30→import type { Block } from './block';
+    31→import type { Building } from './building';
+    32→import type { Item, Liquid } from '../type/types';
+    33→
+    34→/** Tiles are 8x8 world units. */
+    35→const tilesize = Vars.tilesize;
+    36→
+    37→// ---------------------------------------------------------------------------
+    38→// arc.math.geom.Point2 (port — pack layout: x in the HIGH 16 bits, y in the LOW)
+    39→// ---------------------------------------------------------------------------
+    40→
+    41→export class Point2 {
+    42→  constructor(public x = 0, public y = 0) {}
+    43→
+    44→  /** Point2.pack: ((short)x << 16) | ((short)y & 0xFFFF), as a 32-bit int. */
+    45→  static pack(x: number, y: number): number {
+    46→    return (((x & 0xffff) << 16) | (y & 0xffff)) | 0;
+    47→  }
+    48→
+    49→  static unpack(pos: number): Point2 {
+    50→    return new Point2(Point2.x(pos), Point2.y(pos));
+    51→  }
+    52→
+    53→  /** signed high 16 bits (Java: (short)(pos >>> 16)). */
+    54→  static x(pos: number): number {
+    55→    return pos >> 16;
+    56→  }
+    57→
+    58→  /** signed low 16 bits (Java: (short)(pos & 0xFFFF)). */
+    59→  static y(pos: number): number {
+    60→    return ((pos & 0xffff) << 16) >> 16;
+    61→  }
+    62→
+    63→  pack(): number {
+    64→    return Point2.pack(this.x, this.y);
+    65→  }
+    66→
+    67→  set(x: number, y: number): this {
+    68→    this.x = x;
+    69→    this.y = y;
+    70→    return this;
+    71→  }
+    72→
+    73→  setp(o: Point2): this {
+    74→    return this.set(o.x, o.y);
+    75→  }
+    76→
+    77→  cpy(): Point2 {
+    78→    return new Point2(this.x, this.y);
+    79→  }
+    80→
+    81→  equals(o: Point2): boolean {
+    82→    return this.x === o.x && this.y === o.y;
+    83→  }
+    84→}
+    85→
+    86→// ---------------------------------------------------------------------------
+    87→// arc.math.geom.Geometry (subset)
+    88→// ---------------------------------------------------------------------------
+    89→
+    90→export const Geometry = {
+    91→  /** cardinal directions, starting right, counter-clockwise */
+    92→  d4: [new Point2(1, 0), new Point2(0, 1), new Point2(-1, 0), new Point2(0, -1)],
+    93→  d4c: [new Point2(1, 0), new Point2(0, 1), new Point2(-1, 0), new Point2(0, -1), new Point2(0, 0)],
+    94→  d4x: [1, 0, -1, 0],
+    95→  d4y: [0, 1, 0, -1],
+    96→  d8: [
+    97→    new Point2(1, 0), new Point2(1, 1), new Point2(0, 1), new Point2(-1, 1),
+    98→    new Point2(-1, 0), new Point2(-1, -1), new Point2(0, -1), new Point2(1, -1),
+    99→  ],
+   100→  d8edge: [new Point2(1, 1), new Point2(-1, 1), new Point2(-1, -1), new Point2(1, -1)],
+   101→
+   102→  d4i(i: number): Point2 {
+   103→    return this.d4[Mathf.mod(i, 4)];
+   104→  },
+   105→  d4xi(i: number): number {
+   106→    return this.d4x[Mathf.mod(i, 4)];
+   107→  },
+   108→  d4yi(i: number): number {
+   109→    return this.d4y[Mathf.mod(i, 4)];
+   110→  },
+   111→  d8i(i: number): Point2 {
+   112→    return this.d8[Mathf.mod(i, 8)];
+   113→  },
+   114→  d8edgei(i: number): Point2 {
+   115→    return this.d8edge[Mathf.mod(i, 4)];
+   116→  },
+   117→
+   118→  /** circle over the map, clipped to [0,width)x[0,height). */
+   119→  circle(x: number, y: number, width: number, height: number, radius: number, cons: (x: number, y: number) => void): void {
+   120→    for (let dx = Math.max(x - radius, 0); dx <= Math.min(x + radius, width - 1); dx++) {
+   121→      for (let dy = Math.max(y - radius, 0); dy <= Math.min(y + radius, height - 1); dy++) {
+   122→        if (Mathf.dst2(dx, dy, x, y) <= radius * radius) cons(dx, dy);
+   123→      }
+   124→    }
+   125→  },
+   126→
+   127→  /** unclipped circle. */
+   128→  circleUnclipped(x: number, y: number, radius: number, cons: (x: number, y: number) => void): void {
+   129→    for (let dx = -radius; dx <= radius; dx++) {
+   130→      for (let dy = -radius; dy <= radius; dy++) {
+   131→        if (dx * dx + dy * dy <= radius * radius) cons(dx + x, dy + y);
+   132→      }
+   133→    }
+   134→  },
+   135→};
+   136→
+   137→// ---------------------------------------------------------------------------
+   138→// mindustry.world.Edges (port)
+   139→// ---------------------------------------------------------------------------
+   140→
+   141→const maxBlockSize = Vars.maxBlockSize;
+   142→
+   143→function buildEdgeTables(): { edges: Point2[][]; edgeInside: Point2[][] } {
+   144→  const edges: Point2[][] = new Array(maxBlockSize);
+   145→  const edgeInside: Point2[][] = new Array(maxBlockSize);
+   146→  for (let i = 0; i < maxBlockSize; i++) {
+   147→    const bot = -Math.trunc(i / 2) - 1;
+   148→    const top = Math.trunc(i / 2 + 0.5) + 1;
+   149→    const table: Point2[] = new Array((i + 1) * 4);
+   150→
+   151→    let idx = 0;
+   152→    for (let j = 0; j < i + 1; j++) {
+   153→      // bottom / top / left / right
+   154→      table[idx++] = new Point2(bot + 1 + j, bot);
+   155→      table[idx++] = new Point2(bot + 1 + j, top);
+   156→      table[idx++] = new Point2(bot, bot + j + 1);
+   157→      table[idx++] = new Point2(top, bot + j + 1);
+   158→    }
+   159→
+   160→    // Java: Arrays.sort by Mathf.angle(x, y) (degrees)
+   161→    table.sort((e1, e2) => Mathf.angleDeg(e1.x, e1.y) - Mathf.angleDeg(e2.x, e2.y));
+   162→    edges[i] = table;
+   163→
+   164→    const inside: Point2[] = new Array(table.length);
+   165→    for (let j = 0; j < table.length; j++) {
+   166→      const point = table[j];
+   167→      inside[j] = new Point2(
+   168→        Mathf.clamp(point.x, -Math.trunc(i / 2), Math.trunc(i / 2 + 0.5)),
+   169→        Mathf.clamp(point.y, -Math.trunc(i / 2), Math.trunc(i / 2 + 0.5))
+   170→      );
+   171→    }
+   172→    edgeInside[i] = inside;
+   173→  }
+   174→  return { edges, edgeInside };
+   175→}
+   176→
+   177→const edgeTables = buildEdgeTables();
+   178→
+   179→export const Edges = {
+   180→  /** Ring of tiles just outside a block of `size` (center-relative coords). */
+   181→  getEdges(size: number): Point2[] {
+   182→    if (size < 1 || size > maxBlockSize) throw new Error(`Block size must be between 1 and ${maxBlockSize}`);
+   183→    return edgeTables.edges[size - 1];
+   184→  },
+   185→
+   186→  /** Tiles just inside a block of `size`. */
+   187→  getInsideEdges(size: number): Point2[] {
+   188→    if (size < 1 || size > maxBlockSize) throw new Error(`Block size must be between 1 and ${maxBlockSize}`);
+   189→    return edgeTables.edgeInside[size - 1];
+   190→  },
+   191→
+   192→  /** Tile of `block` at (tilex,tiley) that faces `other`. */
+   193→  getFacingEdge(block: Block, tilex: number, tiley: number, other: { x: number; y: number }): { x: number; y: number } {
+   194→    if (!block.isMultiblock()) return world.tile(tilex, tiley) ?? { x: tilex, y: tiley };
+   195→    const size = block.size;
+   196→    return {
+   197→      x: tilex + Mathf.clamp(other.x - tilex, -Math.trunc((size - 1) / 2), Math.trunc(size / 2)),
+   198→      y: tiley + Mathf.clamp(other.y - tiley, -Math.trunc((size - 1) / 2), Math.trunc(size / 2)),
+   199→    };
+   200→  },
+   201→};
+   202→
+   203→// ---------------------------------------------------------------------------
+   204→// PackedTileData (@Struct port) — bit layout from the StructProcessor:
+   205→//   extraData   int  : bits [0..32)
+   206→//   data        byte : bits [32..40)
+   207→//   floorData   byte : bits [40..48)
+   208→//   overlayData byte : bits [48..56)
+   209→// (56 bits -> Java long; ported as bigint for exactness.)
+   210→// ---------------------------------------------------------------------------
+   211→
+   212→export const TilePacking = {
+   213→  /** PackedTileData.get(extraData, data, floorData, overlayData) */
+   214→  pack(extraData: number, data: number, floorData: number, overlayData: number): bigint {
+   215→    return (
+   216→      (BigInt(extraData >>> 0) & 0xffffffffn) |
+   217→      ((BigInt(data & 0xff) << 32n) & 0xff00000000n) |
+   218→      ((BigInt(floorData & 0xff) << 40n) & 0xff0000000000n) |
+   219→      ((BigInt(overlayData & 0xff) << 48n) & 0xff000000000000n)
+   220→    );
+   221→  },
+   222→  /** (int)((packed >>> 0) & 0xFFFFFFFF) — signed 32-bit. */
+   223→  extraData(packed: bigint): number {
+   224→    return Number(BigInt.asIntN(32, packed & 0xffffffffn));
+   225→  },
+   226→  /** (byte) — kept unsigned 0..255 (port byte convention). */
+   227→  data(packed: bigint): number {
+   228→    return Number((packed >> 32n) & 0xffn);
+   229→  },
+   230→  floorData(packed: bigint): number {
+   231→    return Number((packed >> 40n) & 0xffn);
+   232→  },
+   233→  overlayData(packed: bigint): number {
+   234→    return Number((packed >> 48n) & 0xffn);
+   235→  },
+   236→  /** setters return the new packed value (Java struct semantics). */
+   237→  setExtraData(packed: bigint, value: number): bigint {
+   238→    return (packed & ~0xffffffffn) | (BigInt(value >>> 0) & 0xffffffffn);
+   239→  },
+   240→  setData(packed: bigint, value: number): bigint {
+   241→    return (packed & ~0xff00000000n) | (BigInt(value & 0xff) << 32n);
+   242→  },
+   243→  setFloorData(packed: bigint, value: number): bigint {
+   244→    return (packed & ~0xff0000000000n) | (BigInt(value & 0xff) << 40n);
+   245→  },
+   246→  setOverlayData(packed: bigint, value: number): bigint {
+   247→    return (packed & ~0xff000000000000n) | (BigInt(value & 0xff) << 48n);
+   248→  },
+   249→};
+   250→
+   251→/**
+   252→ * Structural stand-in for `mindustry.world.blocks.environment.Floor` fields
+   253→ * that Tile reads but that are only fully defined by the environment-blocks
+   254→ * wave. All Floor-only members are optional so plain `Block`s (air) work
+   255→ * before then.
+   256→ */
+   257→export type FloorBlock = Block & {
+   258→  liquidDrop?: Liquid | null;
+   259→  isLiquid?: boolean;
+   260→  wallOre?: boolean;
+   261→  isDeep?: () => boolean;
+   262→  damages?: () => boolean;
+   263→  floorChanged?: (tile: Tile) => void;
+   264→};
+   265→
+   266→function asFloor(b: Block): FloorBlock {
+   267→  return b as FloorBlock;
+   268→}
+   269→
+   270→/** content lookup helper — block id 0 is `air`. */
+   271→function blockByID(id: number): Block {
+   272→  const block = content.get<Block>(ContentType.block, id);
+   273→  if (block === undefined) {
+   274→    throw new Error(`Tile: no block registered with id ${id} (content not initialized?)`);
+   275→  }
+   276→  return block;
+   277→}
+   278→
+   279→// ---------------------------------------------------------------------------
+   280→// Tile
+   281→// ---------------------------------------------------------------------------
+   282→
+   283→/** Reused event instances (Java pattern — do not cache). */
+   284→const tileChangeEvent = new TileChangeEvent();
+   285→const tilePreChangeEvent = new TilePreChangeEvent();
+   286→const tileFloorChangeEvent = new TileFloorChangeEvent();
+   287→const tileOverlayChangeEvent = new TileOverlayChangeEvent();
+   288→
+   289→export class Tile {
+   290→  /** Extra data for specific blocks. Only saved if Block#saveData is true. Bytes 0..255. */
+   291→  data = 0;
+   292→  floorData = 0;
+   293→  overlayData = 0;
+   294→  /** Even more data for blocks. Use with caution (32-bit). */
+   295→  extraData = 0;
+   296→  /** Tile entity, usually null. */
+   297→  build: Building | null = null;
+   298→  /** grid coords (Java shorts). */
+   299→  x: number;
+   300→  y: number;
+   301→  /** block ids; 0 = air (resolved lazily through content). */
+   302→  floorID = 0;
+   303→  overlayID = 0;
+   304→  blockID = 0;
+   305→  /** true while this tile is mid-change (setBlock). */
+   306→  changing = false;
+   307→
+   308→  constructor(x: number, y: number);
+   309→  constructor(x: number, y: number, floor: Block, overlay: Block, wall: Block);
+   310→  constructor(x: number, y: number, floorID: number, overlayID: number, wallID: number);
+   311→  constructor(x: number, y: number, floor?: Block | number, overlay?: Block | number, wall?: Block | number) {
+   312→    this.x = x & 0xffff;
+   313→    this.y = y & 0xffff;
+   314→    if (floor !== undefined && overlay !== undefined && wall !== undefined) {
+   315→      if (typeof floor === 'number') {
+   316→        this.floorID = floor;
+   317→        this.overlayID = overlay as number;
+   318→        this.blockID = wall as number;
+   319→      } else {
+   320→        this.floorID = floor.id;
+   321→        this.overlayID = (overlay as Block).id;
+   322→        this.blockID = (wall as Block).id;
+   323→      }
+   324→
+   325→      // update entity and create it if needed
+   326→      this.changeBuild(Team.derelict, () => this.block.newBuilding(), 0);
+   327→      this.changed();
+   328→    }
+   329→    // else: Java sets block = floor = overlay = Blocks.air -> all ids 0
+   330→  }
+   331→
+   332→  // ---------------------------------------------------------------------
+   333→  // accessors (Java block()/floor()/overlay() -> getters; ids are fields)
+   334→  // ---------------------------------------------------------------------
+   335→
+   336→  /** @return this tile's position as a packed Point2. */
+   337→  pos(): number {
+   338→    return Point2.pack(this.x, this.y);
+   339→  }
+   340→
+   341→  /** @return position in the width*height tile array. */
+   342→  array(): number {
+   343→    return this.x + this.y * world.tiles.width;
+   344→  }
+   345→
+   346→  get floor(): Block {
+   347→    return blockByID(this.floorID);
+   348→  }
+   349→
+   350→  get block(): Block {
+   351→    return blockByID(this.blockID);
+   352→  }
+   353→
+   354→  get overlay(): Block {
+   355→    return blockByID(this.overlayID);
+   356→  }
+   357→
+   358→  worldx(): number {
+   359→    return this.x * tilesize;
+   360→  }
+   361→
+   362→  worldy(): number {
+   363→    return this.y * tilesize;
+   364→  }
+   365→
+   366→  /** center of the block occupying this tile (block.offset applied). */
+   367→  drawx(): number {
+   368→    return this.block.offset + this.worldx();
+   369→  }
+   370→
+   371→  drawy(): number {
+   372→    return this.block.offset + this.worldy();
+   373→  }
+   374→
+   375→  isDarkened(): boolean {
+   376→    return this.block.isDarkened(this);
+   377→  }
+   378→
+   379→  /** team of the build on this tile, or derelict. */
+   380→  team(): Team {
+   381→    return this.build === null ? Team.derelict : this.build.team;
+   382→  }
+   383→
+   384→  getTeam(): Team {
+   385→    return this.team();
+   386→  }
+   387→
+   388→  getTeamID(): number {
+   389→    return this.team().id;
+   390→  }
+   391→
+   392→  /** Do not call unless you know what you are doing! This does not update the indexer! */
+   393→  setTeam(team: Team): void {
+   394→    if (this.build !== null) {
+   395→      this.build.team = team;
+   396→    }
+   397→  }
+   398→
+   399→  isCenter(): boolean {
+   400→    return this.build === null || this.build.tile === this;
+   401→  }
+   402→
+   403→  centerX(): number {
+   404→    return this.build === null ? this.x : this.build.tile!.x;
+   405→  }
+   406→
+   407→  centerY(): number {
+   408→    return this.build === null ? this.y : this.build.tile!.y;
+   409→  }
+   410→
+   411→  // ---------------------------------------------------------------------
+   412→  // mutation
+   413→  // ---------------------------------------------------------------------
+   414→
+   415→  setBlock(type: Block): void;
+   416→  setBlock(type: Block, team: Team): void;
+   417→  setBlock(type: Block, team: Team, rotation: number): void;
+   418→  setBlock(type: Block, team: Team, rotation: number, entityprov: () => Building): void;
+   419→  setBlock(type: Block, team?: Team, rotation?: number, entityprov?: () => Building): void {
+   420→    const teamArg = team ?? Team.derelict;
+   421→    const rot = rotation ?? 0;
+   422→    const prov = entityprov ?? (() => type.newBuilding());
+   423→    this.changing = true;
+   424→
+   425→    if (type.isStatic() || this.block.isStatic()) {
+   426→      this.recache();
+   427→      this.recacheWall();
+   428→    }
+   429→
+   430→    const useTeam = type.forceTeam ?? teamArg;
+   431→
+   432→    this.preChanged();
+   433→
+   434→    this.blockID = type.id;
+   435→    this.changeBuild(useTeam, prov, Mathf.mod(rot, 4));
+   436→
+   437→    if (this.build !== null) {
+   438→      this.build.team = useTeam;
+   439→    }
+   440→
+   441→    // set up multiblock
+   442→    if (this.block.isMultiblock()) {
+   443→      const offset = -Math.trunc((this.block.size - 1) / 2);
+   444→      const entity = this.build;
+   445→      const block = this.block;
+   446→
+   447→      // two passes: first one clears, second one sets
+   448→      for (let pass = 0; pass < 2; pass++) {
+   449→        for (let dx = 0; dx < block.size; dx++) {
+   450→          for (let dy = 0; dy < block.size; dy++) {
+   451→            const worldx = dx + offset + this.x;
+   452→            const worldy = dy + offset + this.y;
+   453→            if (!(worldx === this.x && worldy === this.y)) {
+   454→              const other = world.tile(worldx, worldy);
+   455→
+   456→              if (other !== null) {
+   457→                if (pass === 0) {
+   458→                  // first pass: delete existing blocks - this should
+   459→                  // automatically trigger removal if overlap exists
+   460→                  other.setBlock(airBlock());
+   461→                } else {
+   462→                  // second pass: assign entity + type so they act as proxies
+   463→                  other.build = entity;
+   464→                  other.blockID = block.id;
+   465→                }
+   466→              }
+   467→            }
+   468→          }
+   469→        }
+   470→      }
+   471→
+   472→      this.build = entity;
+   473→      this.blockID = block.id;
+   474→    }
+   475→
+   476→    this.changed();
+   477→    this.changing = false;
+   478→
+   479→    this.block.blockChanged(this);
+   480→  }
+   481→
+   482→  setFloor(type: Block): void {
+   483→    if (this.floorID === type.id) return;
+   484→
+   485→    const prevID = this.floorID;
+   486→    this.floorID = type.id;
+   487→
+   488→    // renderer.blocks.removeFloorIndex(this) — renderer wave (no-op)
+   489→
+   490→    this.recache();
+   491→    if (this.build !== null) {
+   492→      this.build.onProximityUpdate();
+   493→    }
+   494→    // pathfinder.updateTile(this) — pathfinder wave (no-op)
+   495→
+   496→    if (!world.isGenerating()) {
+   497→      tileFloorChangeEvent.set(this, asFloor(blockByID(prevID)), type);
+   498→      Events.fire(tileFloorChangeEvent);
+   499→    }
+   500→
+   501→    if (this.floorID !== prevID) {
+   502→      asFloor(this.floor).floorChanged?.(this);
+   503→    }
+   504→  }
+   505→
+   506→  isEditorTile(): boolean {
+   507→    return false;
+   508→  }
+   509→
+   510→  /** Sets the block to air. */
+   511→  setAir(): void {
+   512→    this.setBlock(airBlock());
+   513→  }
+   514→
+   515→  circle(radius: number, cons: (x: number, y: number) => void): void {
+   516→    Geometry.circle(this.x, this.y, world.width(), world.height(), radius, cons);
+   517→  }
+   518→
+   519→  circleTiles(radius: number, cons: (tile: Tile) => void): void {
+   520→    this.circle(radius, (x, y) => cons(world.rawTile(x, y)));
+   521→  }
+   522→
+   523→  getFloorColor(): number {
+   524→    return this.floor.mapColor.packRgba();
+   525→  }
+   526→
+   527→  /** renderer hooks — no-op until the renderer wave. */
+   528→  recacheWall(): void {
+   529→    /* renderer.blocks.recacheWall(this) — renderer wave */
+   530→  }
+   531→
+   532→  recache(): void {
+   533→    /* renderer.blocks.floor.recacheTile / minimap / invalidateTile — renderer wave */
+   534→  }
+   535→
+   536→  /** remove()-s this tile, clearing multiblock references. */
+   537→  remove(): void {
+   538→    this.setBlock(airBlock());
+   539→  }
+   540→
+   541→  setOverlay(block: Block): void {
+   542→    if (this.overlayID === block.id) return;
+   543→
+   544→    const prevID = this.overlayID;
+   545→    this.overlayID = block.id;
+   546→
+   547→    this.recache();
+   548→
+   549→    if (!world.isGenerating()) {
+   550→      tileOverlayChangeEvent.set(this, asFloor(blockByID(prevID)), block);
+   551→      Events.fire(tileOverlayChangeEvent);
+   552→    }
+   553→
+   554→    if (!world.isGenerating() && this.build !== null) {
+   555→      this.build.onProximityUpdate();
+   556→    }
+   557→  }
+   558→
+   559→  /** Sets the overlay without a recache. */
+   560→  setOverlayQuiet(block: Block): void {
+   561→    this.overlayID = block.id;
+   562→  }
+   563→
+   564→  clearOverlay(): void {
+   565→    this.setOverlay(airBlock());
+   566→  }
+   567→
+   568→  // ---------------------------------------------------------------------
+   569→  // queries
+   570→  // ---------------------------------------------------------------------
+   571→
+   572→  passable(): boolean {
+   573→    const floor = asFloor(this.floor);
+   574→    const block = this.block;
+   575→    return !((floor.solid === true && (this.blockID === 0 || block.solidifes)) || (block.solid && (!block.destructible && !block.update)));
+   576→  }
+   577→
+   578→  /** Whether this block was placed by a player/unit. */
+   579→  synthetic(): boolean {
+   580→    return this.block.update || this.block.destructible;
+   581→  }
+   582→
+   583→  solid(): boolean {
+   584→    return this.block.solid || asFloor(this.floor).solid === true || (this.build !== null && this.build.checkSolid());
+   585→  }
+   586→
+   587→  breakable(): boolean {
+   588→    const block = this.block;
+   589→    return block.destructible || block.breakable || block.update;
+   590→  }
+   591→
+   592→  /** @return whether the floor on this tile deals damage or can be drowned on. */
+   593→  dangerous(): boolean {
+   594→    const floor = asFloor(this.floor);
+   595→    return !this.block.solid && (floor.isDeep?.() === true || floor.damages?.() === true);
+   596→  }
+   597→
+   598→  /**
+   599→   * Iterates through all tiles linked to this multiblock (or just itself).
+   600→   * The result contains all linked tiles, including this tile itself.
+   601→   */
+   602→  getLinkedTiles(cons: (tile: Tile) => void): void {
+   603→    const block = this.block;
+   604→    if (block.isMultiblock()) {
+   605→      const size = block.size, o = block.sizeOffset;
+   606→      for (let dx = 0; dx < size; dx++) {
+   607→        for (let dy = 0; dy < size; dy++) {
+   608→          const other = world.tile(this.x + dx + o, this.y + dy + o);
+   609→          if (other !== null) cons(other);
+   610→        }
+   611→      }
+   612→    } else {
+   613→      cons(this);
+   614→    }
+   615→  }
+   616→
+   617→  getLinkedTilesArray(out: Tile[]): Tile[] {
+   618→    out.length = 0;
+   619→    this.getLinkedTiles((t) => out.push(t));
+   620→    return out;
+   621→  }
+   622→
+   623→  getLinkedTilesAs(block: Block, out: Tile[]): Tile[] {
+   624→    out.length = 0;
+   625→    this.getLinkedTilesAsCons(block, (t) => out.push(t));
+   626→    return out;
+   627→  }
+   628→
+   629→  getLinkedTilesAsCons(block: Block, cons: (tile: Tile) => void): void {
+   630→    if (block.isMultiblock()) {
+   631→      const size = block.size, o = block.sizeOffset;
+   632→      for (let dx = 0; dx < size; dx++) {
+   633→        for (let dy = 0; dy < size; dy++) {
+   634→          const other = world.tile(this.x + dx + o, this.y + dy + o);
+   635→          if (other !== null) cons(other);
+   636→        }
+   637→      }
+   638→    } else {
+   639→      cons(this);
+   640→    }
+   641→  }
+   642→
+   643→  getHitbox(rect: Rect): Rect {
+   644→    const s = this.block.size * tilesize;
+   645→    return rect.set(this.drawx() - s / 2, this.drawy() - s / 2, s, s);
+   646→  }
+   647→
+   648→  getBounds(rect: Rect): Rect {
+   649→    return rect.set(this.x * tilesize - tilesize / 2, this.y * tilesize - tilesize / 2, tilesize, tilesize);
+   650→  }
+   651→
+   652→  nearbyPoint(relative: Point2): Tile | null {
+   653→    return world.tile(this.x + relative.x, this.y + relative.y);
+   654→  }
+   655→
+   656→  nearby(dx: number, dy: number): Tile | null {
+   657→    return world.tile(this.x + dx, this.y + dy);
+   658→  }
+   659→
+   660→  nearbyRot(rotation: number): Tile | null {
+   661→    switch (rotation) {
+   662→      case 0: return world.tile(this.x + 1, this.y);
+   663→      case 1: return world.tile(this.x, this.y + 1);
+   664→      case 2: return world.tile(this.x - 1, this.y);
+   665→      case 3: return world.tile(this.x, this.y - 1);
+   666→      default: return null;
+   667→    }
+   668→  }
+   669→
+   670→  nearbyBuild(rotation: number): Building | null {
+   671→    switch (rotation) {
+   672→      case 0: return world.build(this.x + 1, this.y);
+   673→      case 1: return world.build(this.x, this.y + 1);
+   674→      case 2: return world.build(this.x - 1, this.y);
+   675→      case 3: return world.build(this.x, this.y - 1);
+   676→      default: return null;
+   677→    }
+   678→  }
+   679→
+   680→  interactable(team: Team): boolean {
+   681→    return state.teams.canInteract(team, this.team());
+   682→  }
+   683→
+   684→  /** @return the ore item on the overlay, else the floor's drop. */
+   685→  drop(): Item | null {
+   686→    const overlay = asFloor(this.overlay);
+   687→    const floor = asFloor(this.floor);
+   688→    return this.overlayID === 0 || overlay.itemDrop == null ? (floor.itemDrop ?? null) : overlay.itemDrop;
+   689→  }
+   690→
+   691→  wallDrop(): Item | null {
+   692→    if (!this.block.solid) return null;
+   693→    if (this.block.itemDrop != null) return this.block.itemDrop;
+   694→    const overlay = asFloor(this.overlay);
+   695→    if (overlay.wallOre === true && !this.synthetic()) return overlay.itemDrop ?? null;
+   696→    return null;
+   697→  }
+   698→
+   699→  shouldSaveData(): boolean {
+   700→    return asFloor(this.floor).saveData === true || asFloor(this.overlay).saveData === true || this.block.saveData === true;
+   701→  }
+   702→
+   703→  staticDarkness(): number {
+   704→    return this.block.solid && this.block.fillsTile && !this.synthetic() ? this.data : 0;
+   705→  }
+   706→
+   707→  /** @return whether this tile is solid for legged units. */
+   708→  legSolid(): boolean {
+   709→    return this.staticDarkness() >= 2 || (asFloor(this.floor).solid === true && this.blockID === 0);
+   710→  }
+   711→
+   712→  /** @return true if these tiles are right next to each other. */
+   713→  adjacentTo(tile: Tile): boolean {
+   714→    return this.relativeTo(tile) !== -1;
+   715→  }
+   716→
+   717→  relativeTo(tile: Tile): number;
+   718→  relativeTo(cx: number, cy: number): number;
+   719→  relativeTo(tileOrCx: Tile | number, cy?: number): number {
+   720→    if (typeof tileOrCx === 'number') return Tile.relativeToCoords(this.x, this.y, tileOrCx, cy!);
+   721→    return Tile.relativeToCoords(this.x, this.y, tileOrCx.x, tileOrCx.y);
+   722→  }
+   723→
+   724→  /** Return relative rotation to a coordinate. Returns -1 if not near this tile. */
+   725→  static relativeToCoords(x: number, y: number, cx: number, cy: number): number {
+   726→    if (x === cx && y === cy - 1) return 1;
+   727→    if (x === cx && y === cy + 1) return 3;
+   728→    if (x === cx - 1 && y === cy) return 0;
+   729→    if (x === cx + 1 && y === cy) return 2;
+   730→    return -1;
+   731→  }
+   732→
+   733→  /** Float variant (used for buildings/multiblocks). */
+   734→  static relativeToFloat(x: number, y: number, cx: number, cy: number): number {
+   735→    if (Math.abs(x - cx) > Math.abs(y - cy)) {
+   736→      if (x <= cx - 1) return 0;
+   737→      if (x >= cx + 1) return 2;
+   738→    } else {
+   739→      if (y <= cy - 1) return 1;
+   740→      if (y >= cy + 1) return 3;
+   741→    }
+   742→    return -1;
+   743→  }
+   744→
+   745→  absoluteRelativeTo(cx: number, cy: number): number {
+   746→    const size = this.block.size;
+   747→    if (size % 2 === 1) {
+   748→      if (Math.abs(this.x - cx) > Math.abs(this.y - cy)) {
+   749→        if (this.x <= cx - 1) return 0;
+   750→        if (this.x >= cx + 1) return 2;
+   751→      } else {
+   752→        if (this.y <= cy - 1) return 1;
+   753→        if (this.y >= cy + 1) return 3;
+   754→      }
+   755→    } else {
+   756→      if (Math.abs(this.x - cx + 0.5) > Math.abs(this.y - cy + 0.5)) {
+   757→        if (this.x + 0.5 <= cx - 1) return 0;
+   758→        if (this.x + 0.5 >= cx + 1) return 2;
+   759→      } else {
+   760→        if (this.y + 0.5 <= cy - 1) return 1;
+   761→        if (this.y + 0.5 >= cy + 1) return 3;
+   762→      }
+   763→    }
+   764→    return -1;
+   765→  }
+   766→
+   767→  /** Flammability of this tile, used for fire calculations. */
+   768→  getFlammability(): number {
+   769→    const floor = asFloor(this.floor);
+   770→    if (this.blockID === 0) {
+   771→      if (floor.liquidDrop != null) return floor.liquidDrop.flammability;
+   772→      return 0;
+   773→    } else if (this.build !== null) {
+   774→      const block = this.block;
+   775→      let result = 0;
+   776→
+   777→      if (block.hasItems && this.build.items !== null && this.build.items.total > 0) {
+   778→        result +=
+   779→          (this.build.items.sum((item, amount) => item.flammability * amount) /
+   780→            Math.max(block.itemCapacity, 1)) * Mathf.clamp(block.itemCapacity / 2.4, 1, 3);
+   781→      }
+   782→
+   783→      if (block.hasLiquids && this.build.liquids !== null) {
+   784→        result +=
+   785→          (this.build.liquids.sum((liquid, amount) => (liquid.flammability * amount) / 1.6) /
+   786→            Math.max(block.liquidCapacity, 1)) * Mathf.clamp(block.liquidCapacity / 30, 1, 2);
+   787→      }
+   788→
+   789→      return result;
+   790→    }
+   791→    return 0;
+   792→  }
+   793→
+   794→  inMapArea(): boolean {
+   795→    const r = state.rules;
+   796→    if (!r.limitMapArea) return true;
+   797→    return new Rect(r.limitX, r.limitY, r.limitWidth, r.limitHeight).contains(this.x, this.y);
+   798→  }
+   799→
+   800→  /** @return all extra tile data, packed into a single long. */
+   801→  getPackedData(): bigint {
+   802→    return TilePacking.pack(this.extraData, this.data, this.floorData, this.overlayData);
+   803→  }
+   804→
+   805→  setPackedData(packed: bigint): void {
+   806→    this.extraData = TilePacking.extraData(packed);
+   807→    this.data = TilePacking.data(packed);
+   808→    this.floorData = TilePacking.floorData(packed);
+   809→    this.overlayData = TilePacking.overlayData(packed);
+   810→  }
+   811→
+   812→  toString(): string {
+   813→    return `${this.floor.name}:${this.block.name}:${this.overlay.name}[${this.x},${this.y}] entity=${this.build === null ? 'null' : 'Building'}:${this.team()}`;
+   814→  }
+   815→
+   816→  // ---------------------------------------------------------------------
+   817→  // internals (protected in Java)
+   818→  // ---------------------------------------------------------------------
+   819→
+   820→  protected preChanged(): void {
+   821→    this.firePreChanged();
+   822→
+   823→    if (this.build !== null) {
+   824→      // only call removed() for the center block - this only gets called once.
+   825→      this.build.onRemoved();
+   826→      this.build.removeFromProximity();
+   827→
+   828→      // remove this tile's dangling entities
+   829→      if (this.build.block!.isMultiblock()) {
+   830→        const cx = this.build.tileX;
+   831→        const cy = this.build.tileY;
+   832→        const size = this.build.block!.size;
+   833→        const offsetx = -Math.trunc((size - 1) / 2);
+   834→        const offsety = -Math.trunc((size - 1) / 2);
+   835→        for (let dx = 0; dx < size; dx++) {
+   836→          for (let dy = 0; dy < size; dy++) {
+   837→            const other = world.tile(cx + dx + offsetx, cy + dy + offsety);
+   838→            if (other !== null) {
+   839→              // reset entity and block *manually* - thus, preChanged() will not
+   840→              // be called anywhere else, for multiblocks
+   841→              if (other !== this) {
+   842→                // do not remove own entity so it can be processed in changed()
+   843→                other.firePreChanged();
+   844→
+   845→                other.build = null;
+   846→                other.blockID = 0;
+   847→
+   848→                // manually call changed event
+   849→                other.fireChanged();
+   850→              }
+   851→            }
+   852→          }
+   853→        }
+   854→      }
+   855→    }
+   856→  }
+   857→
+   858→  protected changeBuild(team: Team, entityprov: () => Building, rotation: number): void {
+   859→    if (this.build !== null) {
+   860→      const size = this.build.block!.size;
+   861→      this.build.remove();
+   862→      this.build = null;
+   863→
+   864→      // update edge entities
+   865→      const tileSet = new Set<Building>();
+   866→      for (const edge of Edges.getEdges(size)) {
+   867→        const other = world.build(this.x + edge.x, this.y + edge.y);
+   868→        if (other !== null) {
+   869→          tileSet.add(other);
+   870→        }
+   871→      }
+   872→
+   873→      // update proximity, since the multiblock was just removed
+   874→      for (const t of tileSet) {
+   875→        t.updateProximity();
+   876→      }
+   877→    }
+   878→
+   879→    if (this.block.hasBuilding()) {
+   880→      this.build = entityprov().init(this, team, this.block.update && !state.isEditor, rotation);
+   881→    }
+   882→  }
+   883→
+   884→  protected changed(): void {
+   885→    if (!world.isGenerating()) {
+   886→      if (this.build !== null) {
+   887→        this.build.updateProximity();
+   888→      } else {
+   889→        // since the entity won't update proximity for us, update proximity for
+   890→        // all nearby tiles manually
+   891→        for (const p of Geometry.d4) {
+   892→          const tile = world.build(this.x + p.x, this.y + p.y);
+   893→          if (tile !== null && !tile.tile!.changing) {
+   894→            tile.onProximityUpdate();
+   895→          }
+   896→        }
+   897→      }
+   898→    }
+   899→
+   900→    this.fireChanged();
+   901→
+   902→    // recache when static block is added
+   903→    if (this.block.isStatic()) {
+   904→      this.recache();
+   905→    }
+   906→  }
+   907→
+   908→  protected fireChanged(): void {
+   909→    if (!world.isGenerating()) {
+   910→      tileChangeEvent.set(this);
+   911→      Events.fire(tileChangeEvent);
+   912→    }
+   913→  }
+   914→
+   915→  protected firePreChanged(): void {
+   916→    if (!world.isGenerating()) {
+   917→      tilePreChangeEvent.set(this);
+   918→      Events.fire(tilePreChangeEvent);
+   919→    }
+   920→  }
+   921→}
+   922→
+   923→/**
+   924→ * The air block (id 0). `Blocks.air` is defined by content/blocks.ts; resolve
+   925→ * lazily so this module does not depend on the content wave at import time.
+   926→ */
+   927→export function airBlock(): Block {
+   928→  const air = content.getByName<Block>(ContentType.block, 'air');
+   929→  if (air !== null) return air;
+   930→  const byID = content.get<Block>(ContentType.block, 0);
+   931→  if (byID !== undefined) return byID;
+   932→  throw new Error('Tile: no air block registered (content/blocks.ts must register "air" first)');
+   933→}
+   934→
+   935→/** Vars.emptyTile — a tile at (32707, 32707) used for payload buildings. */
+   936→export const emptyTile = new Tile(32707, 32707);
+   937→
+   938→// ---------------------------------------------------------------------------
+   939→// Tiles
+   940→// ---------------------------------------------------------------------------
+   941→
+   942→/** A tile container. */
+   943→export class Tiles implements Iterable<Tile> {
+   944→  readonly width: number;
+   945→  readonly height: number;
+   946→  readonly array: (Tile | null)[];
+   947→
+   948→  /** generator scratch state (World generators / MapIO). Java: long[]; these are opaque state slots. */
+   949→  tmpFloorState: Float64Array | null = null;
+   950→  tmpBlockState: Float64Array | null = null;
+   951→
+   952→  constructor(width: number, height: number) {
+   953→    this.array = new Array<Tile | null>(width * height).fill(null);
+   954→    this.width = width;
+   955→    this.height = height;
+   956→  }
+   957→
+   958→  getTmpFloorState(pos: number): number {
+   959→    return this.tmpFloorState === null ? 0 : this.tmpFloorState[pos];
+   960→  }
+   961→
+   962→  setTmpFloorState(pos: number, value: number): void {
+   963→    if (this.tmpFloorState === null || this.tmpFloorState.length !== this.array.length) {
+   964→      this.tmpFloorState = new Float64Array(this.array.length);
+   965→    }
+   966→    this.tmpFloorState[pos] = value;
+   967→  }
+   968→
+   969→  getTmpBlockState(pos: number): number {
+   970→    return this.tmpBlockState === null ? 0 : this.tmpBlockState[pos];
+   971→  }
+   972→
+   973→  setTmpBlockState(pos: number, value: number): void {
+   974→    if (this.tmpBlockState === null || this.tmpBlockState.length !== this.array.length) {
+   975→      this.tmpBlockState = new Float64Array(this.array.length);
+   976→    }
+   977→    this.tmpBlockState[pos] = value;
+   978→  }
+   979→
+   980→  each(cons: (x: number, y: number) => void): void {
+   981→    for (let x = 0; x < this.width; x++) {
+   982→      for (let y = 0; y < this.height; y++) {
+   983→        cons(x, y);
+   984→      }
+   985→    }
+   986→  }
+   987→
+   988→  /** fills this tile set with empty air tiles. */
+   989→  fill(): void {
+   990→    for (let i = 0; i < this.array.length; i++) {
+   991→      this.array[i] = new Tile(i % this.width, Math.trunc(i / this.width));
+   992→    }
+   993→  }
+   994→
+   995→  /** set a tile at a position; does not range-check. use with caution. */
+   996→  set(x: number, y: number, tile: Tile): void {
+   997→    this.array[y * this.width + x] = tile;
+   998→  }
+   999→
+  1000→  /** set a tile at a raw array position; used for fast iteration / 1-D loops. */
+  1001→  seti(i: number, tile: Tile): void {
+  1002→    this.array[i] = tile;
+  1003→  }
+  1004→
+  1005→  /** @return whether these coordinates are in bounds. */
+  1006→  in(x: number, y: number): boolean {
+  1007→    return x >= 0 && x < this.width && y >= 0 && y < this.height;
+  1008→  }
+  1009→
+  1010→  /** @return a tile at coordinates, or null if out of bounds. */
+  1011→  get(x: number, y: number): Tile | null {
+  1012→    return x < 0 || x >= this.width || y < 0 || y >= this.height ? null : this.array[y * this.width + x];
+  1013→  }
+  1014→
+  1015→  /** @return a tile at coordinates; throws if out of bounds. */
+  1016→  getn(x: number, y: number): Tile {
+  1017→    if (x < 0 || x >= this.width || y < 0 || y >= this.height) {
+  1018→      throw new Error(`${x}, ${y} out of bounds: width=${this.width}, height=${this.height}`);
+  1019→    }
+  1020→    return this.array[y * this.width + x]!;
+  1021→  }
+  1022→
+  1023→  /** @return a tile at coordinates, clamped. */
+  1024→  getc(x: number, y: number): Tile {
+  1025→    x = Mathf.clamp(x, 0, this.width - 1);
+  1026→    y = Mathf.clamp(y, 0, this.height - 1);
+  1027→    return this.array[y * this.width + x]!;
+  1028→  }
+  1029→
+  1030→  /** @return a tile at an iteration index [0, width*height). */
+  1031→  geti(idx: number): Tile {
+  1032→    return this.array[idx]!;
+  1033→  }
+  1034→
+  1035→  /** @return a tile at a packed Point2 position (not equivalent to geti). */
+  1036→  getp(pos: number): Tile | null {
+  1037→    return this.get(Point2.x(pos), Point2.y(pos));
+  1038→  }
+  1039→
+  1040→  eachTile(cons: (tile: Tile) => void): void {
+  1041→    for (const tile of this.array) {
+  1042→      if (tile !== null) cons(tile);
+  1043→    }
+  1044→  }
+  1045→
+  1046→  [Symbol.iterator](): Iterator<Tile> {
+  1047→    let index = 0;
+  1048→    const array = this.array;
+  1049→    return {
+  1050→      next(): IteratorResult<Tile> {
+  1051→        while (index < array.length) {
+  1052→          const tile = array[index++];
+  1053→          if (tile !== null) return { value: tile, done: false };
+  1054→        }
+  1055→        return { value: undefined as unknown as Tile, done: true };
+  1056→      },
+  1057→    };
+  1058→  }
+  1059→}
+  1060→

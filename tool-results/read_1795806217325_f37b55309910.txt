@@ -1,0 +1,838 @@
+     1→/**
+     2→ * HUD fragments — ports of mindustry.ui.fragments.*:
+     3→ *
+     4→ *   HudFragment         — paused banner, wave status table (wavepane + skip
+     5→ *                         button + wave/enemy/timer text), core items display,
+     6→ *                         minimap + menu/pause button (top right), toasts.
+     7→ *   PlacementFragment   — bottom-right block inventory: hover info box
+     8→ *                         (buttonEdge2), category grid (2 cols of icon
+     9→ *                         buttons) + scrollable block grid with tooltips;
+    10→ *                         click → control.pickBlock, right click → cancel.
+    11→ *   ChatFragment        — minimal chat (Enter/T opens, log with fading
+    12→ *                         messages, local echo in singleplayer).
+    13→ *
+    14→ * The minimap is this wave's OWN fallback (W4-R owns graphics/minimap.ts;
+    15→ * when it lands it can replace MinimapElement).
+    16→ */
+    17→import { Core } from '@/game/core';
+    18→import { Group } from '@/game/arc/scene/element';
+    19→import { Table } from '@/game/arc/scene/table';
+    20→import {
+    21→  Label, Image, ImageButton, ScrollPane, ButtonGroup, TextField, ImageButtonStyle,
+    22→} from '@/game/arc/scene/widgets';
+    23→
+    24→import type { Drawable } from '@/game/arc/scene/drawable';
+    25→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    26→import { Color } from '@/game/arc/graphics/color';
+    27→import { Pixmap } from '@/game/arc/graphics/pixmap';
+    28→import { Texture } from '@/game/arc/graphics/texture';
+    29→import { TextureRegion } from '@/game/arc/graphics/region';
+    30→import { Draw, Fill } from '@/game/arc/graphics/batch';
+    31→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    32→import { Align } from '@/game/arc/graphics/font';
+    33→import { KeyCode } from '@/game/arc/input/input';
+    34→import { Time } from '@/game/arc/util/time';
+    35→import { settings as sharedSettings } from '@/game/arc/settings';
+    36→import type { Settings } from '@/game/arc/settings';
+    37→import { getSound } from '@/game/arc/audio/audio';
+    38→import { state } from '@/game/mindustry/core/state';
+    39→import { Events, WaveEvent, ResetEvent, StateChangeEvent } from '@/game/mindustry/core/events';
+    40→import { Vars } from '@/game/mindustry/core/vars';
+    41→import { content, ContentType } from '@/game/mindustry/core/content';
+    42→import { Category, CategoryAll, BuildVisibility } from '@/game/mindustry/world/block';
+    43→import type { Block } from '@/game/mindustry/world/block';
+    44→import type { Item } from '@/game/mindustry/type/types';
+    45→import { world } from '@/game/mindustry/world/world';
+    46→import { Team } from '@/game/mindustry/core/teams';
+    47→import { colorFor } from '@/game/mindustry/io/mapio';
+    48→import { control } from '@/game/mindustry/core/game';
+    49→import { UI, labelStyle } from './ui';
+    50→import { Styles, Pal } from './styles';
+    51→import { Icon, formatIcons } from './icons';
+    52→import { showGameOver } from './dialogs';
+    53→
+    54→function appSettings(): Settings {
+    55→  return (Core.settings as Settings | null) ?? sharedSettings;
+    56→}
+    57→
+    58→function bundleGet(key: string, def?: string): string {
+    59→  const b = Core.bundle;
+    60→  if (b == null) return def ?? key;
+    61→  if (b.has(key)) return b.get(key);
+    62→  return def ?? key;
+    63→}
+    64→
+    65→function bundleFormat(key: string, args: (string | number)[]): string {
+    66→  const b = Core.bundle;
+    67→  if (b == null) return key;
+    68→  if (!b.has(key)) return key;
+    69→  return b.get(key, args);
+    70→}
+    71→
+    72→/** Dynamic wrapping label (arc Table.labelWrap(Prov)). */
+    73→function labelWrapProv(table: Table, prov: () => string): ReturnType<Table['label']> {
+    74→  const cell = table.label(prov);
+    75→  const el = cell.get();
+    76→  if (el instanceof Label) el.setWrap(true);
+    77→  return cell;
+    78→}
+    79→
+    80→/** arc Table.fill(cons). */
+    81→function fillTable(parent: Group, cons?: (t: Table) => void): Table {
+    82→  const table = new Table();
+    83→  table.setFillParent(true);
+    84→  parent.addChild(table);
+    85→  cons?.(table);
+    86→  return table;
+    87→}
+    88→
+    89→/** iconMed (Vars.iconMed = 30). */
+    90→const iconMed = 30;
+    91→/** dsize (HudFragment.dsize = 65). */
+    92→const dsize = 65;
+    93→const pauseHeight = 36;
+    94→
+    95→// ---------------------------------------------------------------------------
+    96→// Minimap (fallback for W4-R graphics/minimap.ts)
+    97→// ---------------------------------------------------------------------------
+    98→
+    99→/**
+   100→ * Minimap element: renders the world to a Pixmap with MapIO.colorFor (same
+   101→ * color mapping as map previews), uploads it as a texture and draws it.
+   102→ * Clicking toggles a zoomed overlay view.
+   103→ */
+   104→export class MinimapElement extends Table {
+   105→  private region: TextureRegion | null = null;
+   106→  private lastRebuild = -10000;
+   107→  enlarged = false;
+   108→
+   109→  constructor(private readonly baseSize = 148) {
+   110→    super();
+   111→    this.touchable = 'enabled';
+   112→    this.clicked(() => {
+   113→      this.enlarged = !this.enlarged;
+   114→      this.invalidateHierarchy();
+   115→    });
+   116→    this.setSize(baseSize, baseSize);
+   117→  }
+   118→
+   119→  getPrefWidth(): number {
+   120→    return this.enlarged ? this.zoomedSize() : this.baseSize;
+   121→  }
+   122→
+   123→  getPrefHeight(): number {
+   124→    return this.getPrefWidth();
+   125→  }
+   126→
+   127→  private zoomedSize(): number {
+   128→    return Math.max(240, Math.min(Core.graphics?.width ?? 600, Core.graphics?.height ?? 600) * 0.55);
+   129→  }
+   130→
+   131→  private rebuild(): void {
+   132→    if (world.width() === 0 || world.height() === 0) return;
+   133→    const w = world.width();
+   134→    const h = world.height();
+   135→    const scale = Math.min(1, 256 / Math.max(w, h));
+   136→    const pw = Math.max(1, Math.floor(w * scale));
+   137→    const ph = Math.max(1, Math.floor(h * scale));
+   138→    const pixmap = new Pixmap(pw, ph);
+   139→    const stepX = w / pw;
+   140→    const stepY = h / ph;
+   141→    for (let y = 0; y < ph; y++) {
+   142→      for (let x = 0; x < pw; x++) {
+   143→        const tile = world.rawTile(
+   144→          Math.min(w - 1, Math.floor(x * stepX)),
+   145→          Math.min(h - 1, Math.floor(y * stepY)));
+   146→        pixmap.set(x, y, colorFor(tile.block, tile.floor, tile.overlay, Team.get(tile.getTeamID())));
+   147→      }
+   148→    }
+   149→
+   150→    const gl = Draw.batch?.gl;
+   151→    if (gl == null) return;
+   152→    const data = pixmap.toImageData();
+   153→    const canvas = typeof OffscreenCanvas !== 'undefined'
+   154→      ? new OffscreenCanvas(data.width, data.height)
+   155→      : document.createElement('canvas');
+   156→    (canvas as unknown as HTMLCanvasElement).width = data.width;
+   157→    (canvas as unknown as HTMLCanvasElement).height = data.height;
+   158→    const ctx = (canvas as unknown as HTMLCanvasElement).getContext('2d');
+   159→    if (ctx == null) return;
+   160→    ctx.putImageData(data, 0, 0);
+   161→    const texture = Texture.fromImage(gl.raw, canvas as unknown as TexImageSource);
+   162→    this.region?.texture?.dispose?.();
+   163→    const region = new TextureRegion();
+   164→    region.texture = texture;
+   165→    region.u = 0; region.v = 0; region.u2 = 1; region.v2 = 1;
+   166→    region.width = texture.width;
+   167→    region.height = texture.height;
+   168→    this.region = region;
+   169→  }
+   170→
+   171→  draw(batch: SpriteBatch): void {
+   172→    if (Time.globalTime - this.lastRebuild > 60) {
+   173→      this.lastRebuild = Time.globalTime;
+   174→      try {
+   175→        this.rebuild();
+   176→      } catch { /* world not ready */ }
+   177→    }
+   178→
+   179→    const sizeNow = this.enlarged ? this.zoomedSize() : this.baseSize;
+   180→
+   181→    // frame background
+   182→    Draw.color(0, 0, 0, 0.6);
+   183→    Fill.crect(this.x, this.y, sizeNow, sizeNow);
+   184→
+   185→    if (this.region != null) {
+   186→      Draw.color(1, 1, 1, 1);
+   187→      Draw.rect(this.region, this.x + sizeNow / 2, this.y + sizeNow / 2, sizeNow - 4, sizeNow - 4);
+   188→    }
+   189→
+   190→    // border (Pal.accent frame)
+   191→    Draw.color(Pal.accent.r, Pal.accent.g, Pal.accent.b, 0.8);
+   192→    Fill.crect(this.x, this.y, sizeNow, 2);
+   193→    Fill.crect(this.x, this.y + sizeNow - 2, sizeNow, 2);
+   194→    Fill.crect(this.x, this.y, 2, sizeNow);
+   195→    Fill.crect(this.x + sizeNow - 2, this.y, 2, sizeNow);
+   196→    Draw.color(1, 1, 1, 1);
+   197→    void batch;
+   198→  }
+   199→}
+   200→
+   201→// ---------------------------------------------------------------------------
+   202→// CoreItemsDisplay (top bar of the player's core items)
+   203→// ---------------------------------------------------------------------------
+   204→
+   205→interface CoreItemsLike {
+   206→  items?: { items?: number[] } | null;
+   207→}
+   208→
+   209→class CoreItemsDisplay extends Table {
+   210→  private readonly itemTable = new Table();
+   211→  lastSignature = '';
+   212→
+   213→  constructor() {
+   214→    super();
+   215→    this.top();
+   216→    this.add(this.itemTable);
+   217→  }
+   218→
+   219→  private playerCore(): CoreItemsLike | null {
+   220→    const teamData = state.rules.defaultTeam != null ? state.teams.get(state.rules.defaultTeam) : null;
+   221→    if (teamData == null || teamData.cores.length === 0) return null;
+   222→    return teamData.cores[0] as unknown as CoreItemsLike;
+   223→  }
+   224→
+   225→  rebuild(): void {
+   226→    this.itemTable.clearChildren();
+   227→    const core = this.playerCore();
+   228→    const counts = core?.items?.items;
+   229→    if (counts == null) {
+   230→      this.lastSignature = '';
+   231→      return;
+   232→    }
+   233→
+   234→    const items = content.byType(ContentType.item) as Item[];
+   235→    let i = 0;
+   236→    const sigParts: string[] = [];
+   237→    for (const item of items) {
+   238→      const amount = counts[item.id] ?? 0;
+   239→      if (amount <= 0) continue;
+   240→      sigParts.push(`${item.id}:${amount}`);
+   241→      this.itemTable.add(new Image(item.icon())).size(iconMed / 1.6);
+   242→      labelStyle(this.itemTable.label(() => UI.formatAmount(this.currentAmount(item))).padLeft(2).padRight(8), Styles.outlineLabel);
+   243→      if (++i % 8 === 0) this.itemTable.row();
+   244→    }
+   245→    this.lastSignature = sigParts.join('|');
+   246→  }
+   247→
+   248→  private currentAmount(item: Item): number {
+   249→    return this.playerCore()?.items?.items?.[item.id] ?? 0;
+   250→  }
+   251→
+   252→  updateDisplay(): void {
+   253→    const counts = this.playerCore()?.items?.items;
+   254→    if (counts == null) {
+   255→      if (this.lastSignature !== '') this.rebuild();
+   256→      return;
+   257→    }
+   258→    const items = content.byType(ContentType.item) as Item[];
+   259→    const sig = items.filter((it) => (counts[it.id] ?? 0) > 0).map((it) => `${it.id}:${counts[it.id]}`).join('|');
+   260→    if (sig !== this.lastSignature) this.rebuild();
+   261→  }
+   262→}
+   263→
+   264→// ---------------------------------------------------------------------------
+   265→// HudFragment
+   266→// ---------------------------------------------------------------------------
+   267→
+   268→class HudFragment {
+   269→  shown = true;
+   270→  private readonly coreItems = new CoreItemsDisplay();
+   271→  private readonly blockfrag = new PlacementFragment();
+   272→
+   273→  build(parent: Group): void {
+   274→    // game over detection → GameOverDialog (Logic.gameOver subset)
+   275→    const checkGameOver = (): void => {
+   276→      if (state.gameOver && !state.afterGameOver) {
+   277→        showGameOver(null);
+   278→      }
+   279→    };
+   280→    Events.on(StateChangeEvent, checkGameOver);
+   281→    Events.on(WaveEvent, checkGameOver);
+   282→    Events.on(ResetEvent, () => {
+   283→      this.coreItems.lastSignature = '';
+   284→      this.blockfrag.rebuild();
+   285→    });
+   286→
+   287→    // paused banner (top, below the wave table offset)
+   288→    fillTable(parent, (t) => {
+   289→      const sidePad = dsize * 5 + 4;
+   290→      t.name = 'paused';
+   291→      t.top().setVisible(() => state.isPaused && this.shown);
+   292→      t.touchable = 'disabled';
+   293→      t.table(Styles.black6, (top) => {
+   294→        labelStyle(top.label(() => bundleGet('paused')).pad(8), Styles.outlineLabel);
+   295→        top.spacerX(sidePad);
+   296→      }).height(pauseHeight).growX().padLeft(sidePad);
+   297→    });
+   298→
+   299→    // top-left: wave status + skip wave button
+   300→    fillTable(parent, (cont) => {
+   301→      cont.name = 'overlaymarker';
+   302→      cont.top().left();
+   303→
+   304→      const wavesMain = new Table();
+   305→      const stackCell = cont.stack(wavesMain);
+   306→      stackCell.name('waves/editor');
+   307→
+   308→      wavesMain.setVisible(() => this.shown && !state.isEditor);
+   309→      wavesMain.top().left().name = 'waves';
+   310→
+   311→      wavesMain.table((s) => {
+   312→        // wave info pane
+   313→        s.add(this.makeStatusTable()).grow().name('status');
+   314→
+   315→        const rightStyle = new ImageButtonStyle();
+   316→        rightStyle.over = Styles.buttonRightOver;
+   317→        rightStyle.down = Styles.buttonRightDown;
+   318→        rightStyle.up = Styles.buttonRight;
+   319→        rightStyle.disabled = Styles.buttonRightDisabled;
+   320→
+   321→        // skip wave button (Java: Icon.play + buttonRight*)
+   322→        const skip = new ImageButton(Icon.play ?? null, rightStyle);
+   323→        skip.clicked(() => {
+   324→          state.skipWave();
+   325→          getSound('wave').play(0.9);
+   326→        });
+   327→        skip.update(() => skip.setDisabled(!this.canSkipWave()));
+   328→        skip.resizeImage(30);
+   329→        skip.name = 'skip';
+   330→        s.add(skip).growY().fillX().right().width(40);
+   331→      }).width(dsize * 5 + 4).name('statustable');
+   332→    });
+   333→
+   334→    // core items (top center)
+   335→    fillTable(parent, (t) => {
+   336→      t.top();
+   337→      t.name = 'coreinfo';
+   338→      t.setVisible(() => this.shown && appSettings().getBool('coreitems', true) && !Vars.mobile);
+   339→      t.update(() => this.coreItems.updateDisplay());
+   340→      t.add(this.coreItems).fillX();
+   341→    });
+   342→
+   343→    // minimap + menu/pause buttons (top right)
+   344→    fillTable(parent, (t) => {
+   345→      t.name = 'minimap/position';
+   346→      t.setVisible(() => appSettings().getBool('minimap', true) && this.shown);
+   347→      t.top().right();
+   348→
+   349→      const minimap = new MinimapElement(148);
+   350→      t.add(minimap).size(148).pad(6);
+   351→      t.row();
+   352→
+   353→      // menu/pause button (task spec; desktop Mindustry pauses with Esc)
+   354→      const pauseBtn = new ImageButton(Icon.pause ?? null, Styles.clearNonei);
+   355→      pauseBtn.clicked(() => {
+   356→        UI.paused.show();
+   357→      });
+   358→      pauseBtn.update(() => {
+   359→        const st = pauseBtn.getStyle();
+   360→        if (st != null) st.imageUp = state.isPaused ? Icon.play : Icon.pause;
+   361→      });
+   362→      pauseBtn.resizeImage(30);
+   363→      pauseBtn.name = 'menu';
+   364→      t.add(pauseBtn).size(56).padTop(2);
+   365→      t.row();
+   366→
+   367→      // ESC opens the pause menu (desktop Mindustry binding); dialogs consume
+   368→      // escape first via closeOnBack, so this only fires in raw gameplay.
+   369→      t.update(() => {
+   370→        const input = Core.input;
+   371→        if (input == null) return;
+   372→        if (input.keyTap(KeyCode.escape) && !this.shown) return;
+   373→        if (input.keyTap(KeyCode.escape)
+   374→          && !(Core.scene?.hasDialog() ?? false)
+   375→          && !(Core.scene?.hasField() ?? false)
+   376→          && state.isPlaying) {
+   377→          UI.paused.show();
+   378→        }
+   379→      });
+   380→    });
+   381→
+   382→    // saving indicator (shown by the saves wave)
+   383→    fillTable(parent, (t) => {
+   384→      t.name = 'saving';
+   385→      t.bottom().setVisible(() => false);
+   386→      labelStyle(t.add(bundleGet('saving')), Styles.outlineLabel);
+   387→    });
+   388→
+   389→    // bottom-right block inventory
+   390→    this.blockfrag.build(parent);
+   391→  }
+   392→
+   393→  private canSkipWave(): boolean {
+   394→    return state.rules.waves && state.rules.waveSending && state.enemies === 0;
+   395→  }
+   396→
+   397→  /** HudFragment.makeStatusTable — the wave pane (Tex.wavepane). */
+   398→  private makeStatusTable(): Table {
+   399→    const table = new Table(Styles.wavepane);
+   400→    table.touchable = 'enabled';
+   401→    table.name = 'waves';
+   402→    table.marginTop(0).marginBottom(4).marginLeft(4);
+   403→
+   404→    const wavef = (v: number): string => bundleFormat('wave', [v]);
+   405→    const wavefc = (v: number, cap: number): string => bundleFormat('wave.cap', [v, cap]);
+   406→    const enemyf = (v: number): string => bundleFormat('wave.enemy', [v]);
+   407→    const enemiesf = (v: number): string => bundleFormat('wave.enemies', [v]);
+   408→    const waitingf = (ticks: number): string => {
+   409→      const total = Math.max(0, Math.floor(ticks / 60));
+   410→      const m = Math.floor(total / 60);
+   411→      const s = total % 60;
+   412→      return bundleFormat('wave.waiting', [m > 0 ? `${m}:${String(s).padStart(2, '0')}` : String(s)]);
+   413→    };
+   414→
+   415→    labelStyle(labelWrapProv(table, () => {
+   416→      const parts: string[] = [];
+   417→
+   418→      if (!state.rules.waves && state.rules.attackMode) {
+   419→        const cores = state.rules.waveTeam.cores().length;
+   420→        return cores > 1 ? bundleFormat('wave.enemycores', [cores]) : bundleFormat('wave.enemycore', [Math.max(1, cores)]);
+   421→      }
+   422→      if (!state.rules.waves) {
+   423→        return '';
+   424→      }
+   425→
+   426→      if (state.rules.winWave > 1 && state.rules.winWave >= state.wave) {
+   427→        parts.push(wavefc(state.wave, state.rules.winWave));
+   428→      } else {
+   429→        parts.push(wavef(state.wave));
+   430→      }
+   431→      parts.push('\n');
+   432→
+   433→      if (state.enemies > 0) {
+   434→        parts.push(state.enemies === 1 ? enemyf(state.enemies) : enemiesf(state.enemies));
+   435→        parts.push('\n');
+   436→      }
+   437→
+   438→      if (state.rules.waveTimer) {
+   439→        parts.push(state.isWaitingWave() ? bundleGet('wave.waveInProgress') : waitingf(state.wavetime));
+   440→      } else if (state.enemies === 0) {
+   441→        parts.push(bundleGet('waiting'));
+   442→      }
+   443→
+   444→      return parts.join('');
+   445→    }).growX().pad(8), Styles.outlineLabel);
+   446→
+   447→    return table;
+   448→  }
+   449→
+   450→  /** HudFragment.showToast — slide-in toast at the top. */
+   451→  showToast(text: string): void {
+   452→    this.showToastIcon(Icon.ok ?? null, text);
+   453→  }
+   454→
+   455→  showToastIcon(icon: Drawable | null, text: string): void {
+   456→    if (state.isMenu) return;
+   457→    getSound('uiNotify').play(0.6);
+   458→
+   459→    const table = new Table(Styles.button);
+   460→    table.margin(12);
+   461→    if (icon != null) table.add(new Image(icon)).pad(3).size(40);
+   462→    const cell = table.add(text).wrap().width(280);
+   463→    (cell.get() as Label).setAlignment(Align.center, Align.center);
+   464→    table.pack();
+   465→
+   466→    const container = new Table();
+   467→    container.setFillParent(true);
+   468→    container.top();
+   469→    container.touchable = 'disabled';
+   470→    let life = 4;
+   471→    container.update(() => {
+   472→      life -= Time.delta / 60;
+   473→      if (life <= 0 || state.isMenu || !this.shown) container.remove();
+   474→      else if (life < 1) container.color.a = life;
+   475→    });
+   476→    container.add(table).padTop(10);
+   477→    Core.scene?.add(container);
+   478→  }
+   479→}
+   480→
+   481→// ---------------------------------------------------------------------------
+   482→// PlacementFragment (bottom block inventory)
+   483→// ---------------------------------------------------------------------------
+   484→
+   485→class PlacementFragment {
+   486→  currentCategory: Category = Category.distribution;
+   487→
+   488→  private readonly selectedBlocks = new Map<Category, Block | null>();
+   489→  private blockTable = new Table();
+   490→  private toggler: Table | null = null;
+   491→  private topTable = new Table();
+   492→  private readonly categoryEmpty: boolean[] = new Array(CategoryAll.length).fill(false);
+   493→  private menuHoverBlock: Block | null = null;
+   494→  private lastTopState: Block | null | undefined = undefined;
+   495→
+   496→  build(parent: Group): void {
+   497→    fillTable(parent, (full) => {
+   498→      this.toggler = full;
+   499→      full.bottom().right().setVisible(() => hudfrag.shown);
+   500→
+   501→      full.table((frame) => {
+   502→        // hover/selected info box
+   503→        const topCell = frame.table(Styles.buttonEdge2, (top) => {
+   504→          this.topTable = top;
+   505→          top.add(new Table()).growX().update(() => this.rebuildTopTable());
+   506→        }).colspan(3).fillX();
+   507→        topCell.get().touchable = 'enabled';
+   508→        frame.row();
+   509→
+   510→        frame.add(new Image(Styles.whiteui)).color(Pal.gray).colspan(3).height(4).growX();
+   511→        frame.row();
+   512→
+   513→        const blockCatTable = new Table();
+   514→
+   515→        // blocks pane (left)
+   516→        const blocksCell = blockCatTable.table(Styles.pane2, (blocksSelect) => {
+   517→          blocksSelect.margin(4).marginTop(0);
+   518→          const pane = new ScrollPane((() => {
+   519→            this.blockTable = new Table();
+   520→            return this.blockTable;
+   521→          })(), Styles.smallPane);
+   522→          pane.setFadeScrollBars(false);
+   523→          blocksSelect.add(pane).height(194).grow();
+   524→        }).fillY().bottom();
+   525→        blocksCell.get().touchable = 'enabled';
+   526→
+   527→        // categories (right, 2-column grid)
+   528→        const catsCell = blockCatTable.table((categories) => {
+   529→          categories.bottom();
+   530→          categories.add(new Image(Styles.black6)).colspan(2).growX().growY().padTop(-3);
+   531→          categories.row();
+   532→          categories.defaults().size(50);
+   533→
+   534→          const group = new ButtonGroup<ImageButton>();
+   535→
+   536→          for (const cat of CategoryAll) {
+   537→            this.categoryEmpty[cat] = this.getUnlockedByCategory(cat).length === 0;
+   538→          }
+   539→
+   540→          let needsAssign = this.categoryEmpty[this.currentCategory];
+   541→          let f = 0;
+   542→          for (const cat of CategoryAll) {
+   543→            if (f++ % 2 === 0) categories.row();
+   544→
+   545→            if (this.categoryEmpty[cat]) {
+   546→              categories.add(new Image(Styles.black6));
+   547→              continue;
+   548→            }
+   549→
+   550→            if (needsAssign) {
+   551→              this.currentCategory = cat;
+   552→              needsAssign = false;
+   553→            }
+   554→
+   555→            const icon = Icon.icons.get(Category[cat]);
+   556→            const btn = new ImageButton(icon ?? null, Styles.clearTogglei);
+   557→            btn.clicked(() => {
+   558→              this.currentCategory = cat;
+   559→              this.rebuildCategory();
+   560→            });
+   561→            btn.update(() => btn.setChecked(this.currentCategory === cat));
+   562→            btn.name = `category-${Category[cat]}`;
+   563→            categories.add(btn);
+   564→            group.add(btn);
+   565→          }
+   566→        }).fillY().bottom();
+   567→        catsCell.get().touchable = 'enabled';
+   568→
+   569→        frame.add(blockCatTable).colspan(3).fill();
+   570→        frame.row();
+   571→
+   572→        this.rebuildCategory();
+   573→      });
+   574→    });
+   575→  }
+   576→
+   577→  /** Java getByCategory: category + isVisible. */
+   578→  private getByCategory(cat: Category): Block[] {
+   579→    const all = content.byType(ContentType.block) as Block[];
+   580→    return all.filter((block) => block.category === cat && block.isVisible());
+   581→  }
+   582→
+   583→  /** Java getUnlockedByCategory — no research system yet: sandbox-like (all buildable). */
+   584→  private getUnlockedByCategory(cat: Category): Block[] {
+   585→    return this.getByCategory(cat).filter((block) => {
+   586→      const vis = block.buildVisibility;
+   587→      if (vis === BuildVisibility.debugOnly || vis === BuildVisibility.hidden) return false;
+   588→      if (vis === BuildVisibility.sandboxOnly && !state.rules.infiniteResources) return false;
+   589→      return true;
+   590→    });
+   591→  }
+   592→
+   593→  private rebuildCategory(): void {
+   594→    this.blockTable.clearChildren();
+   595→    this.blockTable.top().margin(5);
+   596→
+   597→    let index = 0;
+   598→    const rowWidth = 4;
+   599→
+   600→    const blocks = this.getUnlockedByCategory(this.currentCategory);
+   601→    for (const block of blocks) {
+   602→      if (index++ % rowWidth === 0) this.blockTable.row();
+   603→
+   604→      const region = Core.atlas?.opt(block.uiIcon) ?? null;
+   605→      const button = new ImageButton(region != null ? new TextureRegionDrawable(region) : null, Styles.selecti);
+   606→      button.clicked(() => {
+   607→        const current = control.selectedBlock();
+   608→        control.pickBlock(current === block ? null : block);
+   609→        this.selectedBlocks.set(this.currentCategory, current === block ? null : block);
+   610→      });
+   611→      button.clicked(KeyCode.mouseRight, () => {
+   612→        control.cancelPlace();
+   613→        this.selectedBlocks.set(this.currentCategory, null);
+   614→      });
+   615→      button.resizeImage(iconMed);
+   616→      button.tooltipText = block.localizedName;
+   617→      button.hovered(() => { this.menuHoverBlock = block; });
+   618→      button.exited(() => {
+   619→        if (this.menuHoverBlock === block) this.menuHoverBlock = null;
+   620→      });
+   621→      button.update(() => button.setChecked(control.selectedBlock() === block));
+   622→      button.name = `block-${block.name}`;
+   623→      this.blockTable.add(button).size(46);
+   624→    }
+   625→
+   626→    // pad out to an even table (Java)
+   627→    if (index < rowWidth) {
+   628→      for (let i = 0; i < rowWidth - index; i++) {
+   629→        this.blockTable.add().size(46);
+   630→      }
+   631→    }
+   632→    this.blockTable.act(0);
+   633→  }
+   634→
+   635→  private rebuildTopTable(): void {
+   636→    const displayBlock = this.menuHoverBlock ?? control.selectedBlock();
+   637→    if (displayBlock === this.lastTopState) return;
+   638→    this.lastTopState = displayBlock;
+   639→
+   640→    this.topTable.clearChildren();
+   641→    this.topTable.top().left().margin(5);
+   642→
+   643→    if (displayBlock == null) return;
+   644→
+   645→    const header = this.topTable.table().growX().left().get();
+   646→    header.left();
+   647→    header.add(new Image(displayBlock.uiIcon, 'fit')).size(8 * 4);
+   648→    labelStyle(labelWrapProv(header, () => displayBlock.localizedName).left().width(190).padLeft(5), Styles.defaultLabel);
+   649→    header.add().growX();
+   650→
+   651→    this.topTable.row();
+   652→
+   653→    // requirements list
+   654→    const req = this.topTable.table().growX().left().margin(3).get();
+   655→    req.top().left();
+   656→
+   657→    for (const stack of displayBlock.requirements) {
+   658→      const item = stack.item;
+   659→      const line = req.table().left().get();
+   660→      line.left();
+   661→      line.add(new Image(item.icon())).size(8 * 2);
+   662→      const nameCell = line.add(item.localizedName).maxWidth(140).fillX().color(Color.lightGray.cpy()).padLeft(2).left();
+   663→      (nameCell.get() as Label).setEllipsis(true);
+   664→      line.labelWrap(() => {
+   665→        const stackAmount = Math.round(stack.amount * state.rules.buildCostMultiplier);
+   666→        if (state.rules.infiniteResources) return `[lightgray]*/${stackAmount}[]`;
+   667→        const amount = this.coreItemCount(item);
+   668→        const color = amount < stackAmount / 2 ? '[scarlet]' : amount < stackAmount ? '[accent]' : '[white]';
+   669→        return `${color}${UI.formatAmount(amount)}[white]/${stackAmount}`;
+   670→      }).padLeft(5);
+   671→      req.row();
+   672→    }
+   673→  }
+   674→
+   675→  private coreItemCount(item: Item): number {
+   676→    const teamData = state.rules.defaultTeam != null ? state.teams.get(state.rules.defaultTeam) : null;
+   677→    if (teamData == null || teamData.cores.length === 0) return 0;
+   678→    const core = teamData.cores[0] as unknown as CoreItemsLike;
+   679→    return core.items?.items?.[item.id] ?? 0;
+   680→  }
+   681→
+   682→  /** PlacementFragment.rebuild — called on world load/reset. */
+   683→  rebuild(): void {
+   684→    this.rebuildCategory();
+   685→    this.lastTopState = undefined;
+   686→  }
+   687→}
+   688→
+   689→// ---------------------------------------------------------------------------
+   690→// ChatFragment
+   691→// ---------------------------------------------------------------------------
+   692→
+   693→const messagesShown = 10;
+   694→
+   695→class ChatFragmentImpl extends Table {
+   696→  private readonly messages: string[] = [];
+   697→  private fadetime = 0;
+   698→  private shownFlag = false;
+   699→  private readonly chatfield: TextField;
+   700→  private readonly fieldlabel = new Label('>');
+   701→  private readonly logTable = new Table();
+   702→  private readonly history: string[] = [''];
+   703→  private historyPos = 0;
+   704→
+   705→  constructor() {
+   706→    super();
+   707→    this.setFillParent(true);
+   708→
+   709→    this.setVisible(() => state.isGame && hudfrag.shown);
+   710→
+   711→    this.chatfield = new TextField('', Styles.defaultField);
+   712→    this.chatfield.getStyle().background = null;
+   713→    this.chatfield.setMaxLength(Vars.maxTextLength);
+   714→
+   715→    this.bottom().left().marginBottom(4).marginLeft(8);
+   716→    this.add(this.fieldlabel).padBottom(6).get().setVisible(() => this.shownFlag);
+   717→    this.add(this.chatfield).padBottom(4).padLeft(4).growX().padRight(8).height(28)
+   718→      .get().setVisible(() => this.shownFlag);
+   719→
+   720→    // message log above the input
+   721→    const logWrap = new Table();
+   722→    logWrap.setFillParent(true);
+   723→    logWrap.touchable = 'disabled';
+   724→    logWrap.bottom().left().marginBottom(40).marginLeft(8);
+   725→    logWrap.add(this.logTable).left();
+   726→    this.addChild(logWrap);
+   727→
+   728→    // single update loop (Element.update replaces the previous one)
+   729→    this.update(() => {
+   730→      // chat fade timer
+   731→      if (this.fadetime > 0 && !this.shownFlag) {
+   732→        this.fadetime -= Time.delta / 180;
+   733→      }
+   734→
+   735→      // Enter/T toggles chat (Binding.chat = enter; T is the classic key)
+   736→      const input = Core.input;
+   737→      if (input == null) return;
+   738→      if (!this.shownFlag
+   739→        && (input.keyTap(KeyCode.t) || input.keyTap(KeyCode.enter))
+   740→        && !(Core.scene?.hasField() ?? false) && !(Core.scene?.hasDialog() ?? false)) {
+   741→        this.toggle();
+   742→      }
+   743→    });
+   744→  }
+   745→
+   746→  build(parent: Group): void {
+   747→    parent.addChild(this);
+   748→  }
+   749→
+   750→  toggle(): void {
+   751→    if (!this.shownFlag) {
+   752→      Core.scene?.setKeyboardFocus(this.chatfield);
+   753→      this.shownFlag = true;
+   754→    } else {
+   755→      Core.scene?.setKeyboardFocus(null);
+   756→      this.shownFlag = false;
+   757→      this.sendMessage();
+   758→    }
+   759→  }
+   760→
+   761→  hide(): void {
+   762→    Core.scene?.setKeyboardFocus(null);
+   763→    this.shownFlag = false;
+   764→    this.clearChatInput();
+   765→  }
+   766→
+   767→  shown(): boolean {
+   768→    return this.shownFlag;
+   769→  }
+   770→
+   771→  clearMessages(): void {
+   772→    this.messages.length = 0;
+   773→    this.history.length = 0;
+   774→    this.history.push('');
+   775→    this.historyPos = 0;
+   776→    this.fadetime = 0;
+   777→    this.rebuildLog();
+   778→  }
+   779→
+   780→  addMessage(message: string): void {
+   781→    if (message == null) return;
+   782→    this.messages.unshift(formatIcons(message));
+   783→    this.fadetime = Math.min(this.fadetime + 1, messagesShown) + 1;
+   784→    this.rebuildLog();
+   785→  }
+   786→
+   787→  private sendMessage(): void {
+   788→    const message = this.chatfield.getText().trim();
+   789→    this.clearChatInput();
+   790→
+   791→    if (message.length === 0) return;
+   792→    this.history.splice(1, 0, message);
+   793→    if (this.history.length > 20) this.history.pop();
+   794→
+   795→    // singleplayer echo (the net wave fires ClientChatEvent + remote sync)
+   796→    this.addMessage(`[accent]${Vars.player.name}:[white] ${message}`);
+   797→  }
+   798→
+   799→  private clearChatInput(): void {
+   800→    this.historyPos = 0;
+   801→    this.history[0] = '';
+   802→    this.chatfield.setText('');
+   803→  }
+   804→
+   805→  private rebuildLog(): void {
+   806→    this.logTable.clearChildren();
+   807→    const opacity = appSettings().getInt('chatopacity', 100) / 100;
+   808→
+   809→    let shown = 0;
+   810→    for (let i = 0; i < this.messages.length && shown < messagesShown; i++, shown++) {
+   811→      const index = i;
+   812→      const message = this.messages[index];
+   813→      const row = this.logTable.table(Styles.black3, (t) => {
+   814→        t.margin(2);
+   815→        labelStyle(t.add(message).left().maxWidth(700).wrap(), Styles.outlineLabel);
+   816→      }).left().padTop(2).get();
+   817→      row.touchable = 'disabled';
+   818→      row.color.a = 0.8 * opacity;
+   819→      row.update(() => {
+   820→        if (this.shownFlag) {
+   821→          row.color.a = 0.9 * opacity;
+   822→        } else {
+   823→          const remaining = this.fadetime - index;
+   824→          row.color.a = remaining > 1 ? 0.8 * opacity : Math.max(0, remaining) * 0.8 * opacity;
+   825→        }
+   826→      });
+   827→      this.logTable.row();
+   828→    }
+   829→  }
+   830→}
+   831→
+   832→// ---------------------------------------------------------------------------
+   833→// singletons
+   834→// ---------------------------------------------------------------------------
+   835→
+   836→export const hudfrag = new HudFragment();
+   837→export const chatfrag = new ChatFragmentImpl();
+   838→

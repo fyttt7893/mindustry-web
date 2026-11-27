@@ -1,0 +1,254 @@
+/**
+ * Game start/stop flow — the web-port composition of mindustry.core.Control
+ * (control.playMap / control.saves.loadSector subset) and Logic.reset.
+ *
+ * `startGame(map, opts)`:
+ *   1. resets state,
+ *   2. loads the world either from a map file (MapIO.loadMap → SaveIO.load,
+ *      identical reader path) or through the bound world generator
+ *      (W4-G `generateWorld`; falls back to a shuffled built-in map),
+ *   3. applies the rules, sets the map info + wave timer,
+ *   4. switches state to playing, hides the menu UI, shows the HUD and calls
+ *      `control.begin()` (W4-S InputHandler contract),
+ *   5. switches the music to a random game track (SoundControl-lite).
+ *
+ * Sibling contracts defined here (import exactly, do not redefine):
+ *   - `control` (W4-S): pickBlock/isPlacing/cancelPlace/begin — call
+ *     `bindControl()` from input/inputhandler.ts; a no-op fallback is
+ *     installed until then so the UI compiles + runs standalone.
+ *   - `generateWorld` (W4-G): call `bindWorldGenerator()`.
+ */
+import { Core } from '@/game/core';
+import { state, State, GameRules, Gamemode, apply as applyGamemode } from '@/game/mindustry/core/state';
+import { Events, ResetEvent, WorldLoadEvent } from '@/game/mindustry/core/events';
+import { world } from '@/game/mindustry/world/world';
+import { MapIO } from '@/game/mindustry/io/mapio';
+import { maps } from '@/game/mindustry/maps/maps';
+import type { GameMap } from '@/game/mindustry/maps/maps';
+import { getMusic, Musics, initAudioManifest, type Music } from '@/game/arc/audio/audio';
+import { UI } from '@/game/mindustry/ui/ui';
+import type { Block } from '@/game/mindustry/world/block';
+
+// ---------------------------------------------------------------------------
+// Control contract (W4-S input/inputhandler.ts)
+// ---------------------------------------------------------------------------
+
+/** The `control` API the UI uses (mindustry.core.Control subset). */
+export interface ControlApi {
+  /** Selects a block for placement (InputHandler.block = block). */
+  pickBlock(block: Block | null): void;
+  /** The block currently selected for placement (null = none). */
+  selectedBlock(): Block | null;
+  isPlacing(): boolean;
+  cancelPlace(): void;
+  /** Called after a world is loaded (input reset, camera positioning). */
+  begin(): void;
+}
+
+/** No-op fallback control (real one is installed by W4-S via bindControl). */
+const fallbackControl: ControlApi = {
+  pickBlock(_block: Block | null): void { /* W4-S binds the real handler */ },
+  selectedBlock(): Block | null { return null; },
+  isPlacing(): boolean { return false; },
+  cancelPlace(): void { /* noop */ },
+  begin(): void { /* noop */ },
+};
+
+let controlImpl: ControlApi = fallbackControl;
+
+/**
+ * The control singleton used by the UI (mindustry.control). Delegates to the
+ * implementation installed by W4-S (bindControl); no-op until then.
+ */
+export const control: ControlApi = {
+  pickBlock(block: Block | null): void { controlImpl.pickBlock(block); },
+  selectedBlock(): Block | null { return controlImpl.selectedBlock(); },
+  isPlacing(): boolean { return controlImpl.isPlacing(); },
+  cancelPlace(): void { controlImpl.cancelPlace(); },
+  begin(): void { controlImpl.begin(); },
+};
+
+/** W4-S entry point: installs the real control implementation. */
+export function bindControl(impl: ControlApi): void {
+  controlImpl = impl;
+}
+
+// ---------------------------------------------------------------------------
+// World generator contract (W4-G gen/generators.ts)
+// ---------------------------------------------------------------------------
+
+export interface GenerateWorldOptions {
+  width: number;
+  height: number;
+  seed: number;
+  planet?: string;
+}
+
+export type GenerateWorldFn = (opts: GenerateWorldOptions) => Promise<void>;
+
+let generateWorldImpl: GenerateWorldFn | null = null;
+
+/** W4-G entry point: installs generateWorld(opts). */
+export function bindWorldGenerator(fn: GenerateWorldFn): void {
+  generateWorldImpl = fn;
+}
+
+// ---------------------------------------------------------------------------
+// Music (SoundControl-lite)
+// ---------------------------------------------------------------------------
+
+const GAME_TRACKS = ['game1', 'game2', 'game3', 'game4', 'game5', 'game6', 'game7', 'game8', 'game9'];
+let currentTrack: string | null = null;
+
+function playMusic(name: string): void {
+  if (currentTrack === name) return;
+  for (const key of Object.keys(Musics)) {
+    if (key !== name) Musics[key]?.stop();
+  }
+  currentTrack = name;
+
+  const attempt = (track: Music): void => {
+    track.load()
+      .then(() => {
+        if (currentTrack === name) track.play();
+      })
+      .catch(() => { /* music unavailable — stay silent */ });
+  };
+
+  const track = getMusic(name);
+  if (Musics[name] === track) {
+    attempt(track);
+  } else {
+    // getMusic returned a silent placeholder — the sound manifest is still
+    // loading. Wait for it, then play the real track it registered.
+    void initAudioManifest()
+      .catch(() => { /* already logged by the audio module */ })
+      .then(() => {
+        if (currentTrack !== name) return;
+        const real = Musics[name];
+        if (real == null) return;
+        for (const key of Object.keys(Musics)) {
+          if (key !== name) Musics[key]?.stop();
+        }
+        attempt(real);
+      });
+  }
+}
+
+/** Menu music loop (music/menu.ogg). */
+export function playMenuMusic(): void {
+  playMusic('menu');
+}
+
+/** Random game track (SoundControl.playRandomGameMusic-lite). */
+export function playGameMusic(): void {
+  const name = GAME_TRACKS[Math.floor(Math.random() * GAME_TRACKS.length)];
+  playMusic(name);
+}
+
+// ---------------------------------------------------------------------------
+// Start / quit
+// ---------------------------------------------------------------------------
+
+export interface StartGameOptions {
+  /** Rules override (already gamemode-applied + map-overlaid by the caller). */
+  rules?: GameRules;
+  /** Seed for generated maps. */
+  seed?: number;
+  /** Generated map size (used when map is null). */
+  width?: number;
+  height?: number;
+  /** Gamemode used when picking a random fallback map. */
+  mode?: Gamemode;
+  /** Playtesting an editor map (skips save registration). */
+  playtesting?: boolean;
+}
+
+/** Loads a map (or generated/random map) and enters the game. */
+export async function startGame(map: GameMap | null, opts: StartGameOptions = {}): Promise<void> {
+  const scene = Core.scene;
+
+  state.reset();
+
+  let loadedMap: GameMap | null = map;
+
+  if (loadedMap !== null && loadedMap.fi !== null) {
+    // map file: identical reader path as saves (MapIO.loadMap → SaveIO.load)
+    await MapIO.loadMap(loadedMap.fi, world.context);
+  } else {
+    // generated map (W4-G) or shuffled built-in fallback
+    let generated = false;
+    if (generateWorldImpl != null) {
+      await generateWorldImpl({
+        width: opts.width ?? 250,
+        height: opts.height ?? 250,
+        seed: opts.seed ?? Math.floor(Math.random() * 100000),
+      });
+      generated = true;
+    }
+    if (!generated) {
+      const fallback = maps.getNextMap(opts.mode ?? Gamemode.survival, null);
+      if (fallback != null && fallback.fi != null) {
+        loadedMap = fallback;
+        await MapIO.loadMap(fallback.fi, world.context);
+      } else {
+        throw new Error('game: no maps available and no world generator bound (W4-G)');
+      }
+    }
+  }
+
+  // rules: caller-provided > map-applied-gamemode defaults
+  const rules = opts.rules ?? (loadedMap !== null
+    ? loadedMap.applyRules(opts.mode ?? Gamemode.survival)
+    : applyGamemode(opts.mode ?? Gamemode.survival, new GameRules()));
+
+  state.rules = rules;
+  state.map = loadedMap !== null
+    ? { name: loadedMap.name(), tags: Object.fromEntries(loadedMap.tags), width: loadedMap.width, height: loadedMap.height, spawns: loadedMap.spawns, teams: loadedMap.teams.size }
+    : { name: 'Generated Map', tags: {} };
+  state.wave = 1;
+  state.wavetime = rules.waveTimer ? rules.waveSpacing : 0;
+  state.gameOver = false;
+  state.won = false;
+
+  Events.fire(new WorldLoadEvent());
+
+  // switch UI
+  if (scene != null) UI.hideAll(scene);
+  state.set(State.playing);
+  UI.showHUD();
+  controlImpl.begin();
+
+  playGameMusic();
+}
+
+/** Load an existing save file into the world and resume. */
+export async function loadSave(fi: import('@/game/arc/files/fi').Fi): Promise<void> {
+  const scene = Core.scene;
+  const { SaveIO } = await import('@/game/mindustry/io/saveio');
+
+  state.reset();
+  await SaveIO.load(fi, world.context);
+  state.rules.editor = false;
+  state.set(State.playing);
+  if (scene != null) UI.hideAll(scene);
+  UI.showHUD();
+  controlImpl.begin();
+  playGameMusic();
+}
+
+/** Logic.reset + return to menu (PausedDialog.runExitSave). */
+export async function quitToMenu(): Promise<void> {
+  const scene = Core.scene;
+  if (scene != null) UI.hideAll(scene);
+  UI.hideHUD();
+  state.reset(); // fires ResetEvent + StateChangeEvent(menu)
+  playMenuMusic();
+}
+
+// stop menu music switching helper for tests
+export function currentMusic(): string | null {
+  return currentTrack;
+}
+
+void ResetEvent;

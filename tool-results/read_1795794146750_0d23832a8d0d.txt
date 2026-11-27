@@ -1,0 +1,1339 @@
+     1→/**
+     2→ * Scene2D core — port of arc.scene.Element, arc.scene.Group and the
+     3→ * scene event system (arc/scene/event/*).
+     4→ *
+     5→ * Source: /home/z/mindustry-ref/arc/arc-core/src/arc/scene/{Element,Group}.java
+     6→ *
+     7→ * Coordinate system: Y-DOWN, origin at the TOP-LEFT (native web canvas),
+     8→ * unlike upstream arc which is y-up. All layout math is identical except the
+     9→ * vertical axis direction: "top" alignment = small y, "bottom" = y + height.
+    10→ *
+    11→ * Actions (arc.scene.actions) are intentionally NOT ported; fade tweens used
+    12→ * by Dialog are implemented inline in dialog.ts.
+    13→ */
+    14→import { Color } from '../graphics/color';
+    15→import { Vec2, Rect } from '../util/math';
+    16→import { Core } from '../../core';
+    17→import { ScissorStack } from '../graphics/batch';
+    18→import type { SpriteBatch } from '../graphics/batch';
+    19→import { KeyCode } from '../input/input';
+    20→import type { Scene } from './scene';
+    21→
+    22→/** arc.util.Align bits */
+    23→export const Align = {
+    24→  center: 0,
+    25→  top: 1,
+    26→  bottom: 2,
+    27→  left: 4,
+    28→  right: 8,
+    29→  topLeft: 5,
+    30→  topRight: 9,
+    31→  bottomLeft: 6,
+    32→  bottomRight: 10,
+    33→} as const;
+    34→export type AlignBits = number;
+    35→
+    36→/** arc.scene.event.Touchable */
+    37→export type Touchable = 'enabled' | 'disabled' | 'childrenOnly';
+    38→export const Touchable = {
+    39→  enabled: 'enabled' as Touchable,
+    40→  disabled: 'disabled' as Touchable,
+    41→  childrenOnly: 'childrenOnly' as Touchable,
+    42→};
+    43→
+    44→/** Base of all scene events (arc.scene.event.SceneEvent). */
+    45→export class SceneEvent {
+    46→  type = '';
+    47→  targetActor: Element | null = null;
+    48→  listenerActor: Element | null = null;
+    49→  capture = false;
+    50→  bubbles = true;
+    51→  handled = false;
+    52→  stopped = false;
+    53→  cancelled = false;
+    54→  handle(): void { this.handled = true; }
+    55→  cancel(): void { this.cancelled = true; this.stopped = true; this.handled = true; }
+    56→  stop(): void { this.stopped = true; }
+    57→}
+    58→
+    59→export type InputEventType =
+    60→  | 'touchDown' | 'touchUp' | 'touchDragged' | 'mouseMoved'
+    61→  | 'enter' | 'exit' | 'scrolled'
+    62→  | 'keyDown' | 'keyUp' | 'keyTyped';
+    63→
+    64→/** arc.scene.event.InputEvent — x/y are listener-local coords, stageX/stageY are scene coords. */
+    65→export class InputEvent extends SceneEvent {
+    66→  declare type: InputEventType | string;
+    67→  stageX = 0;
+    68→  stageY = 0;
+    69→  /** coords relative to the element currently handling the event */
+    70→  x = 0;
+    71→  y = 0;
+    72→  pointer = -1;
+    73→  scrollAmountX = 0;
+    74→  scrollAmountY = 0;
+    75→  keyCode: KeyCode | null = null;
+    76→  /** alias of keyCode for mouse events (arc reuses keyCode for the button) */
+    77→  button: KeyCode | null = null;
+    78→  character = '';
+    79→  relatedActor: Element | null = null;
+    80→  /** true when produced by Scene.cancelTouchFocus (stageX/Y at MIN_VALUE) */
+    81→  touchFocusCancel = false;
+    82→
+    83→  isTouchFocusCancel(): boolean { return this.touchFocusCancel; }
+    84→
+    85→  toCoordinates(actor: Element, out: Vec2): Vec2 {
+    86→    out.set(this.stageX, this.stageY);
+    87→    actor.stageToLocalCoordinates(out);
+    88→    this.x = out.x;
+    89→    this.y = out.y;
+    90→    return out;
+    91→  }
+    92→}
+    93→
+    94→/** arc.scene.event.ChangeListener.ChangeEvent */
+    95→export class ChangeEvent extends SceneEvent { constructor() { super(); this.type = 'change'; } }
+    96→
+    97→/** arc.scene.event.FocusListener.FocusEvent */
+    98→export class FocusEvent extends SceneEvent {
+    99→  focused = false;
+   100→  focusType: 'keyboard' | 'scroll' = 'keyboard';
+   101→  relatedActor: Element | null = null;
+   102→}
+   103→
+   104→/** arc.scene.event.VisibilityEvent */
+   105→export class VisibilityEvent extends SceneEvent {
+   106→  hide: boolean;
+   107→  constructor(hide: boolean) { super(); this.type = 'visibility'; this.hide = hide; }
+   108→}
+   109→
+   110→/** arc.scene.event.SceneResizeEvent */
+   111→export class SceneResizeEvent extends SceneEvent { constructor() { super(); this.type = 'sceneResize'; } }
+   112→
+   113→export interface EventListener {
+   114→  handle(event: SceneEvent): boolean;
+   115→}
+   116→
+   117→/** arc.scene.event.InputListener — subclass and override the callbacks. */
+   118→export class InputListener implements EventListener {
+   119→  private static tmp = new Vec2();
+   120→
+   121→  handle(e: SceneEvent): boolean {
+   122→    if (!(e instanceof InputEvent)) return false;
+   123→    const event = e as InputEvent;
+   124→
+   125→    switch (event.type) {
+   126→      case 'keyDown': return this.keyDown(event, event.keyCode);
+   127→      case 'keyUp': return this.keyUp(event, event.keyCode);
+   128→      case 'keyTyped': return this.keyTyped(event, event.character);
+   129→    }
+   130→
+   131→    if (event.listenerActor) event.toCoordinates(event.listenerActor, InputListener.tmp);
+   132→    else { event.x = event.stageX; event.y = event.stageY; }
+   133→
+   134→    switch (event.type) {
+   135→      case 'touchDown': return this.touchDown(event, event.x, event.y, event.pointer, event.keyCode);
+   136→      case 'touchUp': this.touchUp(event, event.x, event.y, event.pointer, event.keyCode); return true;
+   137→      case 'touchDragged': this.touchDragged(event, event.x, event.y, event.pointer); return true;
+   138→      case 'mouseMoved': return this.mouseMoved(event, event.x, event.y);
+   139→      case 'scrolled': return this.scrolled(event, event.x, event.y, event.scrollAmountX, event.scrollAmountY);
+   140→      case 'enter': this.enter(event, event.x, event.y, event.pointer, event.relatedActor); return false;
+   141→      case 'exit': this.exit(event, event.x, event.y, event.pointer, event.relatedActor); return false;
+   142→    }
+   143→    return false;
+   144→  }
+   145→
+   146→  touchDown(_event: InputEvent, _x: number, _y: number, _pointer: number, _button: KeyCode | null): boolean { return false; }
+   147→  touchUp(_event: InputEvent, _x: number, _y: number, _pointer: number, _button: KeyCode | null): void { /* noop */ }
+   148→  touchDragged(_event: InputEvent, _x: number, _y: number, _pointer: number): void { /* noop */ }
+   149→  mouseMoved(_event: InputEvent, _x: number, _y: number): boolean { return false; }
+   150→  enter(_event: InputEvent, _x: number, _y: number, _pointer: number, _fromActor: Element | null): void { /* noop */ }
+   151→  exit(_event: InputEvent, _x: number, _y: number, _pointer: number, _toActor: Element | null): void { /* noop */ }
+   152→  scrolled(_event: InputEvent, _x: number, _y: number, _amountX: number, _amountY: number): boolean { return false; }
+   153→  keyDown(_event: InputEvent, _keycode: KeyCode | null): boolean { return false; }
+   154→  keyUp(_event: InputEvent, _keycode: KeyCode | null): boolean { return false; }
+   155→  keyTyped(_event: InputEvent, _character: string): boolean { return false; }
+   156→}
+   157→
+   158→/** arc.scene.event.ClickListener */
+   159→export class ClickListener extends InputListener {
+   160→  static visualPressedDuration = 0.1;
+   161→
+   162→  protected tapSquareSize = 14;
+   163→  protected touchDownX = -1;
+   164→  protected touchDownY = -1;
+   165→  protected pressedPointer = -1;
+   166→  protected pressedButton: KeyCode | null = null;
+   167→  protected button: KeyCode | null = KeyCode.mouseLeft;
+   168→  protected pressed = false;
+   169→  protected over = false;
+   170→  protected overAny = false;
+   171→  protected cancelled = false;
+   172→  protected visualPressedTime = 0;
+   173→  protected tapCountInterval = 0.4;
+   174→  protected tapCount = 0;
+   175→  protected lastTapTime = 0;
+   176→
+   177→  touchDown(event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): boolean {
+   178→    if (this.pressed) return false;
+   179→    if (pointer === 0 && this.button != null && button !== this.button) return false;
+   180→    this.pressed = true;
+   181→    this.pressedPointer = pointer;
+   182→    this.pressedButton = button;
+   183→    this.touchDownX = x;
+   184→    this.touchDownY = y;
+   185→    this.visualPressedTime = Date.now() + ClickListener.visualPressedDuration * 1000;
+   186→    return true;
+   187→  }
+   188→
+   189→  touchDragged(event: InputEvent, x: number, y: number, pointer: number): void {
+   190→    if (pointer !== this.pressedPointer || this.cancelled) return;
+   191→    this.pressed = this.isOver(event.listenerActor, x, y);
+   192→    if (this.pressed && pointer === 0 && this.button != null && Core.input && !Core.input.keyDown(this.button)) this.pressed = false;
+   193→    if (!this.pressed) this.invalidateTapSquare();
+   194→  }
+   195→
+   196→  touchUp(event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): void {
+   197→    if (pointer === this.pressedPointer) {
+   198→      if (!this.cancelled) {
+   199→        let touchUpOver = this.isOver(event.listenerActor, x, y);
+   200→        if (touchUpOver && pointer === 0 && this.button != null && button !== this.button) touchUpOver = false;
+   201→        if (touchUpOver) {
+   202→          const time = Date.now() / 1000;
+   203→          if (time - this.lastTapTime > this.tapCountInterval) this.tapCount = 0;
+   204→          this.tapCount++;
+   205→          this.lastTapTime = time;
+   206→          this.clicked(event, x, y);
+   207→        }
+   208→      }
+   209→      this.pressed = false;
+   210→      this.pressedPointer = -1;
+   211→      this.pressedButton = null;
+   212→      this.cancelled = false;
+   213→    }
+   214→  }
+   215→
+   216→  enter(_event: InputEvent, _x: number, _y: number, pointer: number, _fromActor: Element | null): void {
+   217→    if (pointer === -1 && !this.cancelled) this.over = true;
+   218→    if (!this.cancelled) this.overAny = true;
+   219→  }
+   220→
+   221→  exit(_event: InputEvent, _x: number, _y: number, pointer: number, _toActor: Element | null): void {
+   222→    if (pointer === -1 && !this.cancelled) this.over = false;
+   223→    if (!this.cancelled) this.overAny = false;
+   224→  }
+   225→
+   226→  cancel(): void {
+   227→    if (this.pressedPointer === -1) return;
+   228→    this.cancelled = true;
+   229→    this.pressed = false;
+   230→  }
+   231→
+   232→  clicked(_event: InputEvent, _x: number, _y: number): void { /* override */ }
+   233→
+   234→  /** Returns true if the specified position is over the specified element. */
+   235→  isOver(element: Element | null, x: number, y: number): boolean;
+   236→  isOver(): boolean;
+   237→  isOver(element?: Element | null, x?: number, y?: number): boolean {
+   238→    if (element == null) return this.over || this.pressed;
+   239→    const v = element.localToStageCoordinates(new Vec2(x!, y!));
+   240→    const scene = element.getScene();
+   241→    if (!scene) return false;
+   242→    const hit = scene.hit(v.x, v.y, true);
+   243→    return hit != null && hit.isDescendantOf(element);
+   244→  }
+   245→
+   246→  inTapSquare(x: number, y: number): boolean;
+   247→  inTapSquare(): boolean;
+   248→  inTapSquare(x?: number, y?: number): boolean {
+   249→    if (x === undefined || y === undefined) return this.touchDownX !== -1;
+   250→    return (this.touchDownX !== -1 || this.touchDownY !== -1) &&
+   251→      Math.abs(x - this.touchDownX) < this.tapSquareSize && Math.abs(y - this.touchDownY) < this.tapSquareSize;
+   252→  }
+   253→  invalidateTapSquare(): void { this.touchDownX = -1; this.touchDownY = -1; }
+   254→  isPressed(): boolean { return this.pressed; }
+   255→  isVisualPressed(): boolean {
+   256→    if (this.pressed) return true;
+   257→    if (this.visualPressedTime <= 0) return false;
+   258→    if (this.visualPressedTime > Date.now()) return true;
+   259→    this.visualPressedTime = 0;
+   260→    return false;
+   261→  }
+   262→  getTapSquareSize(): number { return this.tapSquareSize; }
+   263→  setTapSquareSize(halfTapSquareSize: number): void { this.tapSquareSize = halfTapSquareSize; }
+   264→  setTapCountInterval(tapCountInterval: number): void { this.tapCountInterval = tapCountInterval; }
+   265→  getTapCount(): number { return this.tapCount; }
+   266→  setTapCount(tapCount: number): void { this.tapCount = tapCount; }
+   267→  getPressedButton(): KeyCode | null { return this.pressedButton; }
+   268→  getPressedPointer(): number { return this.pressedPointer; }
+   269→  getButton(): KeyCode | null { return this.button; }
+   270→  setButton(button: KeyCode | null): void { this.button = button; }
+   271→}
+   272→
+   273→/** arc.scene.event.ChangeListener */
+   274→export abstract class ChangeListener implements EventListener {
+   275→  handle(event: SceneEvent): boolean {
+   276→    if (!(event instanceof ChangeEvent)) return false;
+   277→    this.changed(event as ChangeEvent, event.targetActor!);
+   278→    return false;
+   279→  }
+   280→  abstract changed(event: ChangeEvent, actor: Element): void;
+   281→}
+   282→
+   283→/** arc.scene.event.FocusListener */
+   284→export abstract class FocusListener implements EventListener {
+   285→  handle(event: SceneEvent): boolean {
+   286→    if (!(event instanceof FocusEvent)) return false;
+   287→    const focusEvent = event as FocusEvent;
+   288→    if (focusEvent.focusType === 'keyboard') this.keyboardFocusChanged(focusEvent, event.targetActor!, focusEvent.focused);
+   289→    else this.scrollFocusChanged(focusEvent, event.targetActor!, focusEvent.focused);
+   290→    return false;
+   291→  }
+   292→  keyboardFocusChanged(_event: FocusEvent, _element: Element, _focused: boolean): void { /* override */ }
+   293→  scrollFocusChanged(_event: FocusEvent, _element: Element, _focused: boolean): void { /* override */ }
+   294→}
+   295→
+   296→/** arc.scene.event.VisibilityListener */
+   297→export abstract class VisibilityListener implements EventListener {
+   298→  handle(event: SceneEvent): boolean {
+   299→    if (event instanceof VisibilityEvent) {
+   300→      return (event as VisibilityEvent).hide ? this.hidden() : this.shown();
+   301→    }
+   302→    return false;
+   303→  }
+   304→  shown(): boolean { return false; }
+   305→  hidden(): boolean { return false; }
+   306→}
+   307→
+   308→/** arc.scene.event.ResizeListener */
+   309→export abstract class ResizeListener implements EventListener {
+   310→  handle(event: SceneEvent): boolean {
+   311→    if (event.type === 'sceneResize' || event.type === 'resize') { this.resized(); return false; }
+   312→    return false;
+   313→  }
+   314→  resized(): void { /* override */ }
+   315→}
+   316→
+   317→/** arc.scene.utils.Disableable */
+   318→export interface Disableable {
+   319→  isDisabled(): boolean;
+   320→  setDisabled(disabled: boolean): void;
+   321→}
+   322→
+   323→/** arc.scene.utils.Cullable */
+   324→export interface Cullable {
+   325→  setCullingArea(area: Rect | null): void;
+   326→  getCullingArea(): Rect | null;
+   327→}
+   328→
+   329→/** arc.scene.ui.layout.Table.DrawRect — used by Group.fill */
+   330→export interface DrawRect {
+   331→  draw(batch: SpriteBatch, x: number, y: number, width: number, height: number): void;
+   332→}
+   333→
+   334→/**
+   335→ * Late-bound hooks so element.ts can create Tables without a circular import
+   336→ * (Table lives in table.ts which imports this file). table.ts installs them.
+   337→ */
+   338→export const elementHooks: {
+   339→  createTable: (() => Group) | null;
+   340→} = { createTable: null };
+   341→
+   342→/** arc.scene.Element */
+   343→export class Element {
+   344→  x = 0;
+   345→  y = 0;
+   346→  width = 0;
+   347→  height = 0;
+   348→  color = Color.white.cpy();
+   349→  originX = 0;
+   350→  originY = 0;
+   351→  scaleX = 1;
+   352→  scaleY = 1;
+   353→  rotation = 0;
+   354→  name: string | null = null;
+   355→  fillParent = false;
+   356→  visible = true;
+   357→  userObject: unknown = null;
+   358→  touchable: Touchable = 'enabled';
+   359→  parent: Group | null = null;
+   360→  cullable = true;
+   361→  /** simple visibility provider (arc Boolp visibility) */
+   362→  visibility: (() => boolean) | null = null;
+   363→  translation = new Vec2();
+   364→  /** convenience disabled flag (arc uses Disableable; Mindustry reads this) */
+   365→  disabled = false;
+   366→  /** simple tooltip support — Scene renders a label near the cursor */
+   367→  tooltipText: string | null = null;
+   368→
+   369→  /** alpha multiplied into children draws (arc: protected parentAlpha) */
+   370→  parentAlpha = 1;
+   371→  protected needsLayoutFlag = true;
+   372→  protected layoutEnabledFlag = true;
+   373→  protected updateFn: (() => void) | null = null;
+   374→  /** current stage (arc: protected setScene) */
+   375→  protected stageRef: Scene | null = null;
+   376→  private listeners: EventListener[] = [];
+   377→  private captureListeners: EventListener[] = [];
+   378→
+   379→  constructor() { /* state initialized by field defaults */ }
+   380→
+   381→  /** Draws the element. Does nothing by default. */
+   382→  draw(batch: SpriteBatch): void {
+   383→    void batch;
+   384→    this.validate();
+   385→  }
+   386→
+   387→  act(delta: number): void {
+   388→    void delta;
+   389→    if (this.updateFn != null) this.updateFn();
+   390→  }
+   391→
+   392→  updateVisibility(): void {
+   393→    if (this.visibility != null) this.visible = this.visibility();
+   394→  }
+   395→
+   396→  hasMouse(): boolean {
+   397→    const input = Core.input, scene = Core.scene;
+   398→    if (!input || !scene) return false;
+   399→    const e = scene.hit(input.mouseX, input.mouseY, true);
+   400→    return e === this || (e != null && e.isDescendantOf(this));
+   401→  }
+   402→
+   403→  hasKeyboard(): boolean {
+   404→    const scene = Core.scene;
+   405→    return scene != null && scene.getKeyboardFocus() === this;
+   406→  }
+   407→
+   408→  hasScroll(): boolean {
+   409→    const scene = Core.scene;
+   410→    return scene != null && scene.getScrollFocus() === this;
+   411→  }
+   412→
+   413→  requestKeyboard(): void { Core.scene?.setKeyboardFocus(this); }
+   414→  requestScroll(): void { Core.scene?.setScrollFocus(this); }
+   415→
+   416→  /** Fire an event: capture from root, then target, then bubble to ancestors. Returns cancelled. */
+   417→  fire(event: SceneEvent): boolean {
+   418→    event.targetActor = this;
+   419→
+   420→    const ancestors: Group[] = [];
+   421→    let parent: Group | null = this.parent;
+   422→    while (parent != null) {
+   423→      ancestors.push(parent);
+   424→      parent = parent.parent;
+   425→    }
+   426→
+   427→    for (let i = ancestors.length - 1; i >= 0; i--) {
+   428→      ancestors[i].notify(event, true);
+   429→      if (event.stopped) return event.cancelled;
+   430→    }
+   431→
+   432→    this.notify(event, true);
+   433→    if (event.stopped) return event.cancelled;
+   434→
+   435→    this.notify(event, false);
+   436→    if (!event.bubbles) return event.cancelled;
+   437→    if (event.stopped) return event.cancelled;
+   438→
+   439→    for (let i = 0; i < ancestors.length; i++) {
+   440→      ancestors[i].notify(event, false);
+   441→      if (event.stopped) return event.cancelled;
+   442→    }
+   443→    return event.cancelled;
+   444→  }
+   445→
+   446→  notify(event: SceneEvent, capture: boolean): boolean {
+   447→    if (event.targetActor == null) throw new Error('The event target cannot be null.');
+   448→    const list = capture ? this.captureListeners : this.listeners;
+   449→    if (list.length === 0) return event.cancelled;
+   450→
+   451→    event.listenerActor = this;
+   452→    event.capture = capture;
+   453→
+   454→    // SnapshotSeq semantics: iterate a snapshot so listeners can be removed
+   455→    // (or added) during dispatch; removed listeners are skipped.
+   456→    for (const listener of list.slice()) {
+   457→      if (!list.includes(listener)) continue;
+   458→      if (listener.handle(event)) {
+   459→        event.handle();
+   460→        if (event instanceof InputEvent) {
+   461→          const inputEvent = event as InputEvent;
+   462→          if (inputEvent.type === 'touchDown') {
+   463→            this.getScene()?.addTouchFocus(listener, this, inputEvent.targetActor!, inputEvent.pointer, inputEvent.keyCode);
+   464→          }
+   465→        }
+   466→      }
+   467→    }
+   468→    return event.cancelled;
+   469→  }
+   470→
+   471→  /** Deepest visible+touchable element at local coords, or null. */
+   472→  hit(x: number, y: number, touchable: boolean): Element | null {
+   473→    if (touchable && this.touchable !== 'enabled') return null;
+   474→    return x >= this.translation.x && x < this.width + this.translation.x &&
+   475→      y >= this.translation.y && y < this.height + this.translation.y ? this : null;
+   476→  }
+   477→
+   478→  remove(): boolean {
+   479→    return this.parent != null && this.parent.removeChild(this, true);
+   480→  }
+   481→
+   482→  /** Adds a drag listener receiving positive deltas. */
+   483→  dragged(cons: (deltaX: number, deltaY: number) => void): void {
+   484→    let lastX = 0, lastY = 0;
+   485→    this.addListener(new class extends InputListener {
+   486→      touchDown(_event: InputEvent, x: number, y: number, _pointer: number, _button: KeyCode | null): boolean {
+   487→        lastX = x; lastY = y;
+   488→        return true;
+   489→      }
+   490→      touchDragged(_event: InputEvent, x: number, y: number, _pointer: number): void {
+   491→        cons(x - lastX, y - lastY);
+   492→        lastX = x; lastY = y;
+   493→      }
+   494→    }());
+   495→  }
+   496→
+   497→  scrolled(cons: (amountY: number) => void): void {
+   498→    this.addListener(new class extends InputListener {
+   499→      scrolled(_event: InputEvent, _x: number, _y: number, _amountX: number, amountY: number): boolean {
+   500→        cons(amountY);
+   501→        return true;
+   502→      }
+   503→    }());
+   504→  }
+   505→
+   506→  addListener(listener: EventListener): boolean {
+   507→    if (!this.listeners.includes(listener)) {
+   508→      this.listeners.push(listener);
+   509→      return true;
+   510→    }
+   511→    return false;
+   512→  }
+   513→
+   514→  removeListener(listener: EventListener): boolean {
+   515→    const idx = this.listeners.indexOf(listener);
+   516→    if (idx === -1) return false;
+   517→    this.listeners.splice(idx, 1);
+   518→    return true;
+   519→  }
+   520→
+   521→  getListeners(): EventListener[] { return this.listeners; }
+   522→
+   523→  addCaptureListener(listener: EventListener): boolean {
+   524→    if (!this.captureListeners.includes(listener)) this.captureListeners.push(listener);
+   525→    return true;
+   526→  }
+   527→
+   528→  removeCaptureListener(listener: EventListener): boolean {
+   529→    const idx = this.captureListeners.indexOf(listener);
+   530→    if (idx === -1) return false;
+   531→    this.captureListeners.splice(idx, 1);
+   532→    return true;
+   533→  }
+   534→
+   535→  getCaptureListeners(): EventListener[] { return this.captureListeners; }
+   536→
+   537→  clearListeners(): void {
+   538→    this.listeners.length = 0;
+   539→    this.captureListeners.length = 0;
+   540→  }
+   541→
+   542→  clear(): void {
+   543→    this.clearListeners();
+   544→  }
+   545→
+   546→  getScene(): Scene | null { return this.stageRef; }
+   547→
+   548→  /** Called by the framework when this element or any parent is added to a
+   549→   * stage. Public for framework use (arc: protected). */
+   550→  setScene(stage: Scene | null): void {
+   551→    this.stageRef = stage;
+   552→  }
+   553→
+   554→  isDescendantOf(actor: Element): boolean {
+   555→    if (actor == null) throw new Error('actor cannot be null.');
+   556→    let parent: Element | null = this;
+   557→    for (;;) {
+   558→      if (parent == null) return false;
+   559→      if (parent === actor) return true;
+   560→      parent = parent.parent;
+   561→    }
+   562→  }
+   563→
+   564→  isAscendantOf(actor: Element | null): boolean {
+   565→    if (actor == null) throw new Error('actor cannot be null.');
+   566→    for (;;) {
+   567→      if (actor == null) return false;
+   568→      if (actor === this) return true;
+   569→      actor = actor.parent;
+   570→    }
+   571→  }
+   572→
+   573→  hasParent(): boolean { return this.parent != null; }
+   574→  isTouchable(): boolean { return this.touchable === 'enabled'; }
+   575→
+   576→  /** X position of the specified alignment (left/center/right edge). */
+   577→  getX(alignment: number): number {
+   578→    let x = this.x;
+   579→    if ((alignment & Align.right) !== 0) x += this.width;
+   580→    else if ((alignment & Align.left) === 0) x += this.width / 2;
+   581→    return x;
+   582→  }
+   583→
+   584→  /** Y position of the specified alignment. y-down: top edge is y. */
+   585→  getY(alignment: number): number {
+   586→    let y = this.y;
+   587→    if ((alignment & Align.bottom) !== 0) y += this.height;
+   588→    else if ((alignment & Align.top) === 0) y += this.height / 2;
+   589→    return y;
+   590→  }
+   591→
+   592→  setPosition(x: number, y: number): void;
+   593→  setPosition(x: number, y: number, alignment: number): void;
+   594→  setPosition(x: number, y: number, alignment?: number): void {
+   595→    if (alignment !== undefined) {
+   596→      if ((alignment & Align.right) !== 0) x -= this.width;
+   597→      else if ((alignment & Align.left) === 0) x -= this.width / 2;
+   598→      // y-down: 'top' anchored at y, 'bottom' at y+height
+   599→      if ((alignment & Align.bottom) !== 0) y -= this.height;
+   600→      else if ((alignment & Align.top) === 0) y -= this.height / 2;
+   601→    }
+   602→    this.x = x;
+   603→    this.y = y;
+   604→  }
+   605→
+   606→  moveBy(x: number, y: number): void {
+   607→    if (x !== 0 || y !== 0) {
+   608→      this.x += x;
+   609→      this.y += y;
+   610→    }
+   611→  }
+   612→
+   613→  getWidth(): number { return this.width; }
+   614→
+   615→  setWidth(width: number): void {
+   616→    if (this.width !== width) {
+   617→      this.width = width;
+   618→      this.sizeChanged();
+   619→    }
+   620→  }
+   621→
+   622→  getHeight(): number { return this.height; }
+   623→
+   624→  setHeight(height: number): void {
+   625→    if (this.height !== height) {
+   626→      this.height = height;
+   627→      this.sizeChanged();
+   628→    }
+   629→  }
+   630→
+   631→  /** visual top edge (y-down). */
+   632→  getTop(): number { return this.y; }
+   633→  /** visual bottom edge (y-down). */
+   634→  getBottom(): number { return this.y + this.height; }
+   635→  getRight(): number { return this.x + this.width; }
+   636→
+   637→  protected sizeChanged(): void { this.invalidate(); }
+   638→  protected rotationChanged(): void { /* noop */ }
+   639→
+   640→  setSize(size: number): void;
+   641→  setSize(width: number, height: number): void;
+   642→  setSize(width: number, height?: number): void {
+   643→    const h = height === undefined ? width : height;
+   644→    if (this.width !== width || this.height !== h) {
+   645→      this.width = width;
+   646→      this.height = h;
+   647→      this.sizeChanged();
+   648→    }
+   649→  }
+   650→
+   651→  sizeBy(size: number): void {
+   652→    if (size !== 0) {
+   653→      this.width += size;
+   654→      this.height += size;
+   655→      this.sizeChanged();
+   656→    }
+   657→  }
+   658→
+   659→  sizeBy(width: number, height: number): void {
+   660→    if (width !== 0 || height !== 0) {
+   661→      this.width += width;
+   662→      this.height += height;
+   663→      this.sizeChanged();
+   664→    }
+   665→  }
+   666→
+   667→  setBounds(x: number, y: number, width: number, height: number): void {
+   668→    if (this.x !== x || this.y !== y) {
+   669→      this.x = x;
+   670→      this.y = y;
+   671→    }
+   672→    if (this.width !== width || this.height !== height) {
+   673→      this.width = width;
+   674→      this.height = height;
+   675→      this.sizeChanged();
+   676→    }
+   677→  }
+   678→
+   679→  setOrigin(originX: number, originY: number): void;
+   680→  setOrigin(alignment: number): void;
+   681→  setOrigin(originXOrAlign: number, originY?: number): void {
+   682→    if (originY === undefined) {
+   683→      const alignment = originXOrAlign;
+   684→      if ((alignment & Align.left) !== 0) this.originX = 0;
+   685→      else if ((alignment & Align.right) !== 0) this.originX = this.width;
+   686→      else this.originX = this.width / 2;
+   687→
+   688→      // y-down
+   689→      if ((alignment & Align.top) !== 0) this.originY = 0;
+   690→      else if ((alignment & Align.bottom) !== 0) this.originY = this.height;
+   691→      else this.originY = this.height / 2;
+   692→    } else {
+   693→      this.originX = originXOrAlign;
+   694→      this.originY = originY;
+   695→    }
+   696→  }
+   697→
+   698→  setScale(scaleXY: number): void { this.scaleX = scaleXY; this.scaleY = scaleXY; }
+   699→  setScale(scaleX: number, scaleY: number): void { this.scaleX = scaleX; this.scaleY = scaleY; }
+   700→  scaleBy(scale: number): void { this.scaleX += scale; this.scaleY += scale; }
+   701→  scaleBy(scaleX: number, scaleY: number): void { this.scaleX += scaleX; this.scaleY += scaleY; }
+   702→
+   703→  getRotation(): number { return this.rotation; }
+   704→
+   705→  setRotation(degrees: number): void {
+   706→    if (this.rotation !== degrees) {
+   707→      this.rotation = degrees;
+   708→      this.rotationChanged();
+   709→    }
+   710→  }
+   711→
+   712→  rotateBy(amountInDegrees: number): void {
+   713→    if (amountInDegrees !== 0) {
+   714→      this.rotation += amountInDegrees;
+   715→      this.rotationChanged();
+   716→    }
+   717→  }
+   718→
+   719→  setColor(color: Color): void;
+   720→  setColor(r: number, g: number, b: number, a: number): void;
+   721→  setColor(colorOrR: Color | number, g?: number, b?: number, a?: number): void {
+   722→    if (typeof colorOrR === 'number') this.color.set(colorOrR, g!, b!, a!);
+   723→    else this.color.setc(colorOrR);
+   724→  }
+   725→
+   726→  toFront(): void { this.setZIndex(Number.MAX_SAFE_INTEGER); }
+   727→  toBack(): void { this.setZIndex(0); }
+   728→
+   729→  getZIndex(): number {
+   730→    const parent = this.parent;
+   731→    if (parent == null) return -1;
+   732→    return parent.children.indexOf(this);
+   733→  }
+   734→
+   735→  setZIndex(index: number): void {
+   736→    if (index < 0) throw new Error('ZIndex cannot be < 0.');
+   737→    const parent = this.parent;
+   738→    if (parent == null) return;
+   739→    const children = parent.children;
+   740→    if (children.length === 1) return;
+   741→    index = Math.min(index, children.length - 1);
+   742→    if (children[index] === this) return;
+   743→    const idx = children.indexOf(this);
+   744→    if (idx === -1) return;
+   745→    children.splice(idx, 1);
+   746→    children.splice(index, 0, this);
+   747→  }
+   748→
+   749→  /** Clip to this element's bounds (stage-space scissor). */
+   750→  clipBegin(): boolean { return this.clipBegin(this.x, this.y, this.width, this.height); }
+   751→
+   752→  clipBegin(x: number, y: number, width: number, height: number): boolean {
+   753→    if (width <= 0 || height <= 0) return false;
+   754→    const p = this.localToStageCoordinates(new Vec2(x, y));
+   755→    return ScissorStack.push(p.x, p.y, width, height);
+   756→  }
+   757→
+   758→  clipEnd(): void { ScissorStack.pop(); }
+   759→
+   760→  screenToLocalCoordinates(screenCoords: Vec2): Vec2 {
+   761→    const stage = this.getScene();
+   762→    if (stage == null) return screenCoords;
+   763→    return this.stageToLocalCoordinates(stage.screenToStageCoordinates(screenCoords));
+   764→  }
+   765→
+   766→  stageToLocalCoordinates(stageCoords: Vec2): Vec2 {
+   767→    if (this.parent != null) this.parent.stageToLocalCoordinates(stageCoords);
+   768→    this.parentToLocalCoordinates(stageCoords);
+   769→    return stageCoords;
+   770→  }
+   771→
+   772→  localToStageCoordinates(localCoords: Vec2): Vec2 {
+   773→    return this.localToAscendantCoordinates(null, localCoords);
+   774→  }
+   775→
+   776→  localToParentCoordinates(localCoords: Vec2): Vec2 {
+   777→    const rotation = -this.rotation;
+   778→    const scaleX = this.scaleX, scaleY = this.scaleY;
+   779→    const x = this.x + this.translation.x;
+   780→    const y = this.y + this.translation.y;
+   781→    if (rotation === 0) {
+   782→      if (scaleX === 1 && scaleY === 1) {
+   783→        localCoords.x += x;
+   784→        localCoords.y += y;
+   785→      } else {
+   786→        const originX = this.originX, originY = this.originY;
+   787→        localCoords.x = (localCoords.x - originX) * scaleX + originX + x;
+   788→        localCoords.y = (localCoords.y - originY) * scaleY + originY + y;
+   789→      }
+   790→    } else {
+   791→      const radians = rotation * Math.PI / 180;
+   792→      const cos = Math.cos(radians), sin = Math.sin(radians);
+   793→      const originX = this.originX, originY = this.originY;
+   794→      const tox = (localCoords.x - originX) * scaleX;
+   795→      const toy = (localCoords.y - originY) * scaleY;
+   796→      localCoords.x = (tox * cos + toy * sin) + originX + x;
+   797→      localCoords.y = (tox * -sin + toy * cos) + originY + y;
+   798→    }
+   799→    return localCoords;
+   800→  }
+   801→
+   802→  localToAscendantCoordinates(ascendant: Element | null, localCoords: Vec2): Vec2 {
+   803→    let actor: Element | null = this;
+   804→    while (actor != null) {
+   805→      actor.localToParentCoordinates(localCoords);
+   806→      actor = actor.parent;
+   807→      if (actor === ascendant) break;
+   808→    }
+   809→    return localCoords;
+   810→  }
+   811→
+   812→  parentToLocalCoordinates(parentCoords: Vec2): Vec2 {
+   813→    const rotation = this.rotation;
+   814→    const scaleX = this.scaleX, scaleY = this.scaleY;
+   815→    const childX = this.x + this.translation.x;
+   816→    const childY = this.y + this.translation.y;
+   817→    if (rotation === 0) {
+   818→      if (scaleX === 1 && scaleY === 1) {
+   819→        parentCoords.x -= childX;
+   820→        parentCoords.y -= childY;
+   821→      } else {
+   822→        const originX = this.originX, originY = this.originY;
+   823→        parentCoords.x = (parentCoords.x - childX - originX) / scaleX + originX;
+   824→        parentCoords.y = (parentCoords.y - childY - originY) / scaleY + originY;
+   825→      }
+   826→    } else {
+   827→      const radians = rotation * Math.PI / 180;
+   828→      const cos = Math.cos(radians), sin = Math.sin(radians);
+   829→      const originX = this.originX, originY = this.originY;
+   830→      const tox = parentCoords.x - childX - originX;
+   831→      const toy = parentCoords.y - childY - originY;
+   832→      parentCoords.x = (tox * cos + toy * sin) / scaleX + originX;
+   833→      parentCoords.y = (tox * -sin + toy * cos) / scaleY + originY;
+   834→    }
+   835→    return parentCoords;
+   836→  }
+   837→
+   838→  getMinWidth(): number { return this.getPrefWidth(); }
+   839→  getMinHeight(): number { return this.getPrefHeight(); }
+   840→  getPrefWidth(): number { return 0; }
+   841→  getPrefHeight(): number { return 0; }
+   842→  getMaxWidth(): number { return 0; }
+   843→  getMaxHeight(): number { return 0; }
+   844→
+   845→  setLayoutEnabled(enabled: boolean): void {
+   846→    this.layoutEnabledFlag = enabled;
+   847→    if (enabled) this.invalidateHierarchy();
+   848→  }
+   849→
+   850→  /** Lays the element out if invalidated. Called in draw() and by parents. */
+   851→  validate(): void {
+   852→    if (!this.layoutEnabledFlag) return;
+   853→
+   854→    const parent = this.parent;
+   855→    if (this.fillParent && parent != null) {
+   856→      this.setSize(parent.getWidth(), parent.getHeight());
+   857→    }
+   858→
+   859→    if (!this.needsLayoutFlag) return;
+   860→    this.needsLayoutFlag = false;
+   861→    this.layout();
+   862→  }
+   863→
+   864→  needsLayout(): boolean { return this.needsLayoutFlag; }
+   865→
+   866→  invalidate(): void { this.needsLayoutFlag = true; }
+   867→
+   868→  invalidateHierarchy(): void {
+   869→    if (!this.layoutEnabledFlag) return;
+   870→    this.invalidate();
+   871→    const parent = this.parent;
+   872→    if (parent != null) parent.invalidateHierarchy();
+   873→  }
+   874→
+   875→  pack(): void {
+   876→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   877→    this.validate();
+   878→  }
+   879→
+   880→  setFillParent(fillParent: boolean): void { this.fillParent = fillParent; }
+   881→
+   882→  layout(): void { /* override */ }
+   883→
+   884→  keepInStage(): void {
+   885→    const stage = this.getScene();
+   886→    if (stage == null) return;
+   887→    const parentWidth = stage.getWidth();
+   888→    const parentHeight = stage.getHeight();
+   889→    // y-down variants of the upstream bounds checks
+   890→    if (this.getX(Align.right) > parentWidth) this.setPosition(parentWidth, this.getY(Align.right), Align.right);
+   891→    if (this.getX(Align.left) < 0) this.setPosition(0, this.getY(Align.left), Align.left);
+   892→    if (this.getY(Align.bottom) > parentHeight) this.setPosition(this.getX(Align.bottom), parentHeight, Align.bottom);
+   893→    if (this.getY(Align.top) < 0) this.setPosition(this.getX(Align.top), 0, Align.top);
+   894→  }
+   895→
+   896→  setTranslation(x: number, y: number): void {
+   897→    this.translation.x = x;
+   898→    this.translation.y = y;
+   899→  }
+   900→
+   901→  /** Adds a keydown listener: either a callback of the key, or a specific key + action. */
+   902→  keyDown(key: KeyCode, l: () => void): void;
+   903→  keyDown(cons: (key: KeyCode | null) => void): void;
+   904→  keyDown(keyOrCons: KeyCode | ((key: KeyCode | null) => void), l?: () => void): void {
+   905→    if (typeof keyOrCons === 'function') {
+   906→      const cons = keyOrCons;
+   907→      this.addListener(new class extends InputListener {
+   908→        keyDown(_event: InputEvent, keycode: KeyCode | null): boolean {
+   909→          cons(keycode);
+   910→          return true;
+   911→        }
+   912→      }());
+   913→    } else {
+   914→      const key = keyOrCons;
+   915→      this.keyDown((k) => {
+   916→        if (k === key) l!();
+   917→      });
+   918→    }
+   919→  }
+   920→
+   921→  /** Fakes a click event on all ClickListeners. */
+   922→  fireClick(): void {
+   923→    for (const listener of this.getListeners()) {
+   924→      if (listener instanceof ClickListener) {
+   925→        (listener as ClickListener).clicked(new InputEvent(), -1, -1);
+   926→      }
+   927→    }
+   928→  }
+   929→
+   930→  /** Adds a click listener (left mouse button). */
+   931→  clicked(r: () => void): ClickListener;
+   932→  clicked(button: KeyCode, r: () => void): ClickListener;
+   933→  clicked(buttonOrR: KeyCode | (() => void), r?: () => void): ClickListener {
+   934→    const button = typeof buttonOrR === 'function' ? null : buttonOrR;
+   935→    const run = typeof buttonOrR === 'function' ? buttonOrR : r!;
+   936→    const elem = this;
+   937→    const click = new class extends ClickListener {
+   938→      clicked(_event: InputEvent, _x: number, _y: number): void {
+   939→        if (!isDisabledElem(elem)) run();
+   940→      }
+   941→    }();
+   942→    if (button != null) click.setButton(button);
+   943→    this.addListener(click);
+   944→    return click;
+   945→  }
+   946→
+   947→  /** Adds a touch-down listener. */
+   948→  tapped(r: () => void): InputListener {
+   949→    const result = new class extends InputListener {
+   950→      touchDown(_event: InputEvent, _x: number, _y: number, _pointer: number, _button: KeyCode | null): boolean {
+   951→        r();
+   952→        _event.stop();
+   953→        return true;
+   954→      }
+   955→    }();
+   956→    this.addListener(result);
+   957→    return result;
+   958→  }
+   959→
+   960→  hovered(r: () => void): void {
+   961→    this.addListener(new class extends InputListener {
+   962→      enter(_event: InputEvent, _x: number, _y: number, _pointer: number, _fromActor: Element | null): void { r(); }
+   963→    }());
+   964→  }
+   965→
+   966→  exited(r: () => void): void {
+   967→    this.addListener(new class extends InputListener {
+   968→      exit(_event: InputEvent, _x: number, _y: number, _pointer: number, _toActor: Element | null): void { r(); }
+   969→    }());
+   970→  }
+   971→
+   972→  released(r: () => void): void {
+   973→    this.addListener(new class extends InputListener {
+   974→      touchDown(_event: InputEvent, _x: number, _y: number, _pointer: number, _button: KeyCode | null): boolean { return true; }
+   975→      touchUp(_event: InputEvent, _x: number, _y: number, _pointer: number, _button: KeyCode | null): void { r(); }
+   976→    }());
+   977→  }
+   978→
+   979→  /** Fires a change event on all listeners. */
+   980→  change(): void {
+   981→    this.fire(new ChangeEvent());
+   982→  }
+   983→
+   984→  /** Adds a change listener; skipped when the element is disabled. */
+   985→  changed(r: () => void): void {
+   986→    const elem = this;
+   987→    this.addListener(new class extends ChangeListener {
+   988→      changed(_event: ChangeEvent, _actor: Element): void {
+   989→        if (!isDisabledElem(elem)) r();
+   990→      }
+   991→    }());
+   992→  }
+   993→
+   994→  update(r: () => void): this {
+   995→    this.updateFn = r;
+   996→    return this;
+   997→  }
+   998→
+   999→  /** Sets visibility, optionally via a provider evaluated each frame. */
+  1000→  setVisible(b: boolean | (() => boolean)): this {
+  1001→    if (typeof b === 'boolean') this.visible = b;
+  1002→    else this.visibility = b;
+  1003→    return this;
+  1004→  }
+  1005→
+  1006→  /** arc-visibleBool alias. */
+  1007→  visibleBool(b: boolean | (() => boolean)): this { return this.setVisible(b); }
+  1008→
+  1009→  /** Sets a dynamic touchability provider. */
+  1010→  touchability(p: () => Touchable): void {
+  1011→    // evaluated each act via update
+  1012→    this.update(() => { this.touchable = p(); });
+  1013→  }
+  1014→
+  1015→  tooltip(text: string): this {
+  1016→    this.tooltipText = text;
+  1017→    return this;
+  1018→  }
+  1019→
+  1020→  toString(): string {
+  1021→    return this.name != null ? this.name : this.constructor.name;
+  1022→  }
+  1023→}
+  1024→
+  1025→/** duck-typed Disableable check (arc: elem instanceof Disableable) */
+  1026→export function isDisabledElem(elem: Element): boolean {
+  1027→  const d = elem as unknown as Partial<Disableable>;
+  1028→  return typeof d.isDisabled === 'function' && d.isDisabled();
+  1029→}
+  1030→
+  1031→/** An element that draws a callback rect and fills its parent (Group.fill(rect)). */
+  1032→class FillElement extends Element {
+  1033→  constructor(private rect: DrawRect) {
+  1034→    super();
+  1035→    this.fillParent = true;
+  1036→    this.touchable = 'disabled';
+  1037→  }
+  1038→  draw(batch: SpriteBatch): void {
+  1039→    this.rect.draw(batch, 0, 0, this.width, this.height);
+  1040→  }
+  1041→}
+  1042→
+  1043→/**
+  1044→ * arc.scene.Group — a node with children. Children have a z-order equal to
+  1045→ * insertion order: later children are drawn on top and hit-tested first.
+  1046→ *
+  1047→ * Drawing: when `transform` is true the batch matrix is pushed/translated;
+  1048→ * otherwise (default) each child is temporarily offset by the group's
+  1049→ * position — matching upstream arc — so scissor and coordinate math stay
+  1050→ * consistent while avoiding batch flushes.
+  1051→ */
+  1052→export class Group extends Element implements Cullable {
+  1053→  children: Element[] = [];
+  1054→  protected transform = false;
+  1055→  protected cullingArea: Rect | null = null;
+  1056→
+  1057→  act(delta: number): void {
+  1058→    super.act(delta);
+  1059→    for (const child of this.children.slice()) {
+  1060→      child.updateVisibility();
+  1061→      if (child.visible) child.act(delta);
+  1062→    }
+  1063→  }
+  1064→
+  1065→  draw(batch: SpriteBatch): void {
+  1066→    if (this.transform) {
+  1067→      this.applyTransform(batch);
+  1068→      this.drawChildren(batch);
+  1069→      this.resetTransform(batch);
+  1070→    } else {
+  1071→      this.drawChildren(batch);
+  1072→    }
+  1073→  }
+  1074→
+  1075→  drawChildren(batch: SpriteBatch): void {
+  1076→    this.parentAlpha *= this.color.a;
+  1077→
+  1078→    const cullingArea = this.cullingArea;
+  1079→    if (this.transform) {
+  1080→      for (const child of this.children) {
+  1081→        child.parentAlpha = this.parentAlpha;
+  1082→        if (!child.visible) continue;
+  1083→        const cx = child.x, cy = child.y;
+  1084→        child.x += child.translation.x;
+  1085→        child.y += child.translation.y;
+  1086→        if (!cullingArea || !child.cullable ||
+  1087→          this.overlapsCull(cullingArea, child)) child.draw(batch);
+  1088→        child.x = cx;
+  1089→        child.y = cy;
+  1090→      }
+  1091→    } else {
+  1092→      // No transform: temporarily move children into this group's parent
+  1093→      // coordinate space and pretend this group is at the origin (arc trick —
+  1094→      // keeps localToStage coordinates correct during child.draw()).
+  1095→      const offsetX = this.x, offsetY = this.y;
+  1096→      this.x = 0; this.y = 0;
+  1097→      try {
+  1098→        for (const child of this.children) {
+  1099→          child.parentAlpha = this.parentAlpha;
+  1100→          if (!child.visible) continue;
+  1101→          const cx = child.x, cy = child.y;
+  1102→          if (!cullingArea || !child.cullable || this.overlapsCull(cullingArea, child)) {
+  1103→            child.x = cx + offsetX + child.translation.x;
+  1104→            child.y = cy + offsetY + child.translation.y;
+  1105→            child.draw(batch);
+  1106→            child.x = cx;
+  1107→            child.y = cy;
+  1108→          }
+  1109→        }
+  1110→      } finally {
+  1111→        this.x = offsetX;
+  1112→        this.y = offsetY;
+  1113→      }
+  1114→    }
+  1115→  }
+  1116→
+  1117→  private overlapsCull(area: Rect, child: Element): boolean {
+  1118→    return child.x <= area.x + area.width && child.y <= area.y + area.height &&
+  1119→      child.x + child.width >= area.x && child.y + child.height >= area.y;
+  1120→  }
+  1121→
+  1122→  protected applyTransform(batch: SpriteBatch): void {
+  1123→    batch.pushTransform();
+  1124→    batch.translate(this.x + this.originX, this.y + this.originY);
+  1125→    if (this.rotation !== 0) batch.rotate(this.rotation);
+  1126→    if (this.scaleX !== 1 || this.scaleY !== 1) batch.scale(this.scaleX, this.scaleY);
+  1127→    if (this.originX !== 0 || this.originY !== 0) batch.translate(-this.originX, -this.originY);
+  1128→  }
+  1129→
+  1130→  protected resetTransform(batch: SpriteBatch): void {
+  1131→    batch.popTransform();
+  1132→  }
+  1133→
+  1134→  getCullingArea(): Rect | null { return this.cullingArea; }
+  1135→  setCullingArea(area: Rect | null): void { this.cullingArea = area; }
+  1136→
+  1137→  hit(x: number, y: number, touchable: boolean): Element | null {
+  1138→    if (touchable && this.touchable === 'disabled') return null;
+  1139→    const point = new Vec2();
+  1140→    for (let i = this.children.length - 1; i >= 0; i--) {
+  1141→      const child = this.children[i];
+  1142→      if (!child.visible) continue;
+  1143→      point.set(x, y);
+  1144→      child.parentToLocalCoordinates(point);
+  1145→      const hit = child.hit(point.x, point.y, touchable);
+  1146→      if (hit != null) return hit;
+  1147→    }
+  1148→    return super.hit(x, y, touchable);
+  1149→  }
+  1150→
+  1151→  /** Called when actors are added to or removed from the group. */
+  1152→  protected childrenChanged(): void { /* override */ }
+  1153→
+  1154→  /** Recursively iterates through every descendant. */
+  1155→  forEach(cons: (e: Element) => void): void {
+  1156→    for (const e of this.children) {
+  1157→      cons(e);
+  1158→      if (e instanceof Group) (e as Group).forEach(cons);
+  1159→    }
+  1160→  }
+  1161→
+  1162→  /** Adds an element that draws a rect over the whole group. */
+  1163→  fill(rect: DrawRect): Element {
+  1164→    const e = new FillElement(rect);
+  1165→    this.addChild(e);
+  1166→    return e;
+  1167→  }
+  1168→
+  1169→  /** Adds a fill-parent table built by cons. */
+  1170→  fillTable(cons: (t: Group) => void): void {
+  1171→    if (!elementHooks.createTable) throw new Error('Table not loaded yet');
+  1172→    const table = elementHooks.createTable();
+  1173→    (table as unknown as { fillParent: boolean }).fillParent = true;
+  1174→    this.addChild(table);
+  1175→    cons(table);
+  1176→  }
+  1177→
+  1178→  /** Adds an actor as a child, removing it from its previous parent. */
+  1179→  addChild(actor: Element): void {
+  1180→    if (actor.parent != null) {
+  1181→      if (actor.parent === this) return;
+  1182→      actor.parent.removeChild(actor, false);
+  1183→    }
+  1184→    this.children.push(actor);
+  1185→    actor.parent = this;
+  1186→    actor.setScene(this.getScene());
+  1187→    this.childrenChanged();
+  1188→  }
+  1189→
+  1190→  addChildAt(index: number, actor: Element): void {
+  1191→    if (actor.parent != null) {
+  1192→      if (actor.parent === this) return;
+  1193→      actor.parent.removeChild(actor, false);
+  1194→    }
+  1195→    if (index >= this.children.length) this.children.push(actor);
+  1196→    else this.children.splice(index, 0, actor);
+  1197→    actor.parent = this;
+  1198→    actor.setScene(this.getScene());
+  1199→    this.childrenChanged();
+  1200→  }
+  1201→
+  1202→  addChildBefore(actorBefore: Element, actor: Element): void {
+  1203→    const index = this.children.indexOf(actorBefore);
+  1204→    if (index === -1) { this.addChild(actor); return; }
+  1205→    if (actor.parent != null) {
+  1206→      if (actor.parent === this) return;
+  1207→      actor.parent.removeChild(actor, false);
+  1208→    }
+  1209→    this.children.splice(index, 0, actor);
+  1210→    actor.parent = this;
+  1211→    actor.setScene(this.getScene());
+  1212→    this.childrenChanged();
+  1213→  }
+  1214→
+  1215→  addChildAfter(actorAfter: Element, actor: Element): void {
+  1216→    const index = this.children.indexOf(actorAfter);
+  1217→    if (index === -1 || index === this.children.length - 1) this.addChild(actor);
+  1218→    else {
+  1219→      if (actor.parent != null) {
+  1220→        if (actor.parent === this) return;
+  1221→        actor.parent.removeChild(actor, false);
+  1222→      }
+  1223→      this.children.splice(index + 1, 0, actor);
+  1224→      actor.parent = this;
+  1225→      actor.setScene(this.getScene());
+  1226→    }
+  1227→    this.childrenChanged();
+  1228→  }
+  1229→
+  1230→  removeChild(actor: Element): boolean;
+  1231→  removeChild(actor: Element, unfocus: boolean): boolean;
+  1232→  removeChild(actor: Element, unfocus?: boolean): boolean {
+  1233→    const idx = this.children.indexOf(actor);
+  1234→    if (idx === -1) return false;
+  1235→    this.children.splice(idx, 1);
+  1236→    if (unfocus !== false) {
+  1237→      const stage = this.getScene();
+  1238→      if (stage != null) stage.unfocus(actor);
+  1239→    }
+  1240→    actor.parent = null;
+  1241→    actor.setScene(null);
+  1242→    this.childrenChanged();
+  1243→    return true;
+  1244→  }
+  1245→
+  1246→  clearChildren(): void {
+  1247→    const stage = this.getScene();
+  1248→    for (const child of this.children) {
+  1249→      if (stage != null) stage.unfocus(child);
+  1250→      child.setScene(null);
+  1251→      child.parent = null;
+  1252→    }
+  1253→    this.children.length = 0;
+  1254→    this.childrenChanged();
+  1255→  }
+  1256→
+  1257→  clear(): void {
+  1258→    super.clear();
+  1259→    this.clearChildren();
+  1260→  }
+  1261→
+  1262→  /** First (recursive) descendant with the given name. */
+  1263→  find<T extends Element = Element>(name: string): T | null {
+  1264→    for (const child of this.children) {
+  1265→      if (name === child.name) return child as T;
+  1266→    }
+  1267→    for (const child of this.children) {
+  1268→      if (child instanceof Group) {
+  1269→        const actor = (child as Group).find<T>(name);
+  1270→        if (actor != null) return actor;
+  1271→      }
+  1272→    }
+  1273→    return null;
+  1274→  }
+  1275→
+  1276→  findVisible<T extends Element = Element>(name: string): T | null {
+  1277→    for (const child of this.children) {
+  1278→      if (name === child.name && child.visible) return child as T;
+  1279→    }
+  1280→    for (const child of this.children) {
+  1281→      if (child instanceof Group && child.visible) {
+  1282→        const actor = (child as Group).findVisible<T>(name);
+  1283→        if (actor != null) return actor;
+  1284→      }
+  1285→    }
+  1286→    return null;
+  1287→  }
+  1288→
+  1289→  findBy<T extends Element = Element>(pred: (e: Element) => boolean): T | null {
+  1290→    for (const child of this.children) {
+  1291→      if (pred(child)) return child as T;
+  1292→    }
+  1293→    for (const child of this.children) {
+  1294→      if (child instanceof Group) {
+  1295→        const actor = (child as Group).findBy<T>(pred);
+  1296→        if (actor != null) return actor;
+  1297→      }
+  1298→    }
+  1299→    return null;
+  1300→  }
+  1301→
+  1302→  protected setScene(stage: Scene | null): void {
+  1303→    super.setScene(stage);
+  1304→    for (const child of this.children) child.setScene(stage);
+  1305→  }
+  1306→
+  1307→  swapActor(first: number, second: number): boolean;
+  1308→  swapActor(first: Element, second: Element): boolean;
+  1309→  swapActor(first: number | Element, second: number | Element): boolean {
+  1310→    if (typeof first === 'number' && typeof second === 'number') {
+  1311→      const maxIndex = this.children.length;
+  1312→      if (first < 0 || first >= maxIndex || second < 0 || second >= maxIndex) return false;
+  1313→      const t = this.children[first];
+  1314→      this.children[first] = this.children[second];
+  1315→      this.children[second] = t;
+  1316→      return true;
+  1317→    }
+  1318→    if (typeof first !== 'number' && typeof second !== 'number') {
+  1319→      const fi = this.children.indexOf(first), si = this.children.indexOf(second);
+  1320→      if (fi === -1 || si === -1) return false;
+  1321→      return this.swapActor(fi, si);
+  1322→    }
+  1323→    return false;
+  1324→  }
+  1325→
+  1326→  getChildren(): Element[] { return this.children; }
+  1327→  hasChildren(): boolean { return this.children.length > 0; }
+  1328→  isTransform(): boolean { return this.transform; }
+  1329→  setTransform(transform: boolean): void { this.transform = transform; }
+  1330→
+  1331→  localToDescendantCoordinates(descendant: Element, localCoords: Vec2): Vec2 {
+  1332→    const parent = descendant.parent;
+  1333→    if (parent == null) throw new Error('Child is not a descendant.');
+  1334→    if (parent !== this) this.localToDescendantCoordinates(parent, localCoords);
+  1335→    descendant.parentToLocalCoordinates(localCoords);
+  1336→    return localCoords;
+  1337→  }
+  1338→}
+  1339→
