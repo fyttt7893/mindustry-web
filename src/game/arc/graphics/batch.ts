@@ -1270,10 +1270,11 @@ export const Lines = {
       const diffx = (x2 - x1) / len * hstroke, diffy = (y2 - y1) / len * hstroke;
       if (cap) {
         activeBatch().quadRegion(region,
-          x1 - diffx - diffy, y1 - diffy + diffx, c1,
-          x1 - diffx + diffy, y1 - diffy - diffx, c1,
-          x2 + diffx + diffy, y2 + diffy - diffx, c2,
-          x2 + diffx - diffy, y2 + diffy + diffx, c2,
+          x1 - diffx - diffy, y1 - diffy + diffx,
+          x1 - diffx + diffy, y1 - diffy - diffx,
+          x2 + diffx + diffy, y2 + diffy - diffx,
+          x2 + diffx - diffy, y2 + diffy + diffx,
+          c1, c1, c2, c2,
         );
       } else {
         activeBatch().quadRegion(region,

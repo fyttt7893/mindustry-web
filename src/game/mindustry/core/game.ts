@@ -25,6 +25,7 @@ import { world } from '@/game/mindustry/world/world';
 import { MapIO } from '@/game/mindustry/io/mapio';
 import { maps } from '@/game/mindustry/maps/maps';
 import type { GameMap } from '@/game/mindustry/maps/maps';
+import { worldLoad } from '@/game/mindustry/core/loadrenderer';
 import { getMusic, Musics, initAudioManifest, type Music } from '@/game/arc/audio/audio';
 import { UI } from '@/game/mindustry/ui/ui';
 import type { Block } from '@/game/mindustry/world/block';
@@ -168,73 +169,131 @@ export interface StartGameOptions {
 export async function startGame(map: GameMap | null, opts: StartGameOptions = {}): Promise<void> {
   const scene = Core.scene;
 
-  state.reset();
-
+  // Java: control.playMap → ui.loadAnd("@loading", runnable) — the loading
+  // screen covers the screen while the world loads/generates. The runnable's
+  // body (logic.reset → world.loadMap → rules → logic.play) is split into the
+  // staged progress below; each stage is one virtual "asset" so the chevron
+  // band, the `[[ map ]]` center text and the `NN%` status advance like the
+  // desktop AssetManager-driven screen (mindustry/core/loadrenderer.ts).
+  const mapKey = 'maps/' + (map !== null && map.fi !== null ? map.fi.name() : 'generated.msav');
   let loadedMap: GameMap | null = map;
+  let rules: GameRules;
 
-  if (loadedMap !== null && loadedMap.fi !== null) {
-    // map file: identical reader path as saves (MapIO.loadMap → SaveIO.load)
-    await MapIO.loadMap(loadedMap.fi, world.context);
-  } else {
-    // generated map (W4-G) or shuffled built-in fallback
-    let generated = false;
-    if (generateWorldImpl != null) {
-      await generateWorldImpl({
-        width: opts.width ?? 250,
-        height: opts.height ?? 250,
-        seed: opts.seed ?? Math.floor(Math.random() * 100000),
-      });
-      generated = true;
-    }
-    if (!generated) {
-      const fallback = maps.getNextMap(opts.mode ?? Gamemode.survival, null);
-      if (fallback != null && fallback.fi != null) {
-        loadedMap = fallback;
-        await MapIO.loadMap(fallback.fi, world.context);
-      } else {
-        throw new Error('game: no maps available and no world generator bound (W4-G)');
-      }
-    }
-  }
+  await worldLoad.run([
+    {
+      key: 'system',
+      status: 'Loading...',
+      run: () => {
+        state.reset();
+      },
+    },
+    {
+      key: mapKey,
+      status: map !== null && map.fi !== null ? 'Loading map' : 'Generating world',
+      run: async () => {
+        if (loadedMap !== null && loadedMap.fi !== null) {
+          // map file: identical reader path as saves (MapIO.loadMap → SaveIO.load)
+          await MapIO.loadMap(loadedMap.fi, world.context);
+        } else {
+          // generated map (W4-G) or shuffled built-in fallback
+          let generated = false;
+          if (generateWorldImpl != null) {
+            await generateWorldImpl({
+              width: opts.width ?? 250,
+              height: opts.height ?? 250,
+              seed: opts.seed ?? Math.floor(Math.random() * 100000),
+            });
+            generated = true;
+          }
+          if (!generated) {
+            const fallback = maps.getNextMap(opts.mode ?? Gamemode.survival, null);
+            if (fallback != null && fallback.fi != null) {
+              loadedMap = fallback;
+              await MapIO.loadMap(fallback.fi, world.context);
+            } else {
+              throw new Error('game: no maps available and no world generator bound (W4-G)');
+            }
+          }
+        }
+      },
+    },
+    {
+      key: 'contentcreate',
+      status: 'Preparing world',
+      run: () => {
+        // rules: caller-provided > map-applied-gamemode defaults
+        rules = opts.rules ?? (loadedMap !== null
+          ? loadedMap.applyRules(opts.mode ?? Gamemode.survival)
+          : applyGamemode(opts.mode ?? Gamemode.survival, new GameRules()));
 
-  // rules: caller-provided > map-applied-gamemode defaults
-  const rules = opts.rules ?? (loadedMap !== null
-    ? loadedMap.applyRules(opts.mode ?? Gamemode.survival)
-    : applyGamemode(opts.mode ?? Gamemode.survival, new GameRules()));
+        state.map = loadedMap !== null
+          ? { name: loadedMap.name(), tags: Object.fromEntries(loadedMap.tags), width: loadedMap.width, height: loadedMap.height, spawns: loadedMap.spawns, teams: loadedMap.teams.size }
+          : { name: 'Generated Map', tags: {} };
 
-  state.rules = rules;
-  state.map = loadedMap !== null
-    ? { name: loadedMap.name(), tags: Object.fromEntries(loadedMap.tags), width: loadedMap.width, height: loadedMap.height, spawns: loadedMap.spawns, teams: loadedMap.teams.size }
-    : { name: 'Generated Map', tags: {} };
-  state.wave = 1;
-  state.wavetime = rules.waveTimer ? rules.waveSpacing : 0;
-  state.gameOver = false;
-  state.won = false;
+        Events.fire(new WorldLoadEvent());
 
-  Events.fire(new WorldLoadEvent());
-
-  // switch UI
-  if (scene != null) UI.hideAll(scene);
-  state.set(State.playing);
-  UI.showHUD();
-  controlImpl.begin();
-
-  playGameMusic();
+        // switch UI
+        if (scene != null) UI.hideAll(scene);
+      },
+    },
+    {
+      key: mapKey,
+      status: 'Starting game',
+      run: async () => {
+        // Java Control.playMap tail: state.rules = rules → logic.play() →
+        // Trigger.newGame → state.set(playing). beginRun does exactly this:
+        // wave/gameOver reset, loadout items into cores, 2x waveSpacing grace
+        // timer, PlayEvent, player unit spawn (control.begin) + Trigger.newGame.
+        // (Dynamic import: logic → inputhandler → this module is a static cycle.)
+        const { logic } = await import('@/game/mindustry/game/logic');
+        logic.beginRun(null, rules);
+      },
+    },
+    {
+      key: mapKey,
+      status: 'Ready',
+      run: () => {
+        UI.showHUD();
+        playGameMusic();
+      },
+    },
+  ]);
 }
 
 /** Load an existing save file into the world and resume. */
 export async function loadSave(fi: import('@/game/arc/files/fi').Fi): Promise<void> {
   const scene = Core.scene;
-  const { SaveIO } = await import('@/game/mindustry/io/saveio');
-
-  state.reset();
-  await SaveIO.load(fi, world.context);
-  state.rules.editor = false;
-  state.set(State.playing);
-  if (scene != null) UI.hideAll(scene);
-  UI.showHUD();
-  controlImpl.begin();
-  playGameMusic();
+  // Java: LoadDialog.runLoadSave → ui.loadAnd(...) — same loading screen.
+  const key = 'maps/' + fi.name();
+  await worldLoad.run([
+    {
+      key: 'system',
+      status: 'Loading...',
+      run: () => {
+        state.reset();
+      },
+    },
+    {
+      key,
+      status: 'Loading save',
+      run: async () => {
+        const { SaveIO } = await import('@/game/mindustry/io/saveio');
+        await SaveIO.load(fi, world.context);
+        state.rules.editor = false;
+        state.set(State.playing);
+      },
+    },
+    {
+      key,
+      status: 'Starting game',
+      run: () => {
+        if (scene != null) UI.hideAll(scene);
+        UI.showHUD();
+        controlImpl.begin();
+        playGameMusic();
+      },
+    },
+  ]);
 }
 
 /** Logic.reset + return to menu (PausedDialog.runExitSave). */

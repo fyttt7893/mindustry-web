@@ -46,6 +46,7 @@ import {
   ColoredWallBlock,
   ConsumeCoolantDef,
   ConsumeGeneratorBlock,
+  ConsumeItemExplodeDef,
   ConsumeItemFilterDef,
   ConsumeItemFlammable,
   ConsumeItemRadioactive,
@@ -2734,6 +2735,7 @@ export const Blocks = {
       b.ambientSoundVolume = 0.03;
       b.generateEffect = 'generatespark';
       b.consume(ConsumeItemFlammable());
+      b.consume(new ConsumeItemExplodeDef());
       b.itemDurationMultipliers.set(Items.pyratite, 3);
     });
 
@@ -2759,6 +2761,7 @@ export const Blocks = {
       b.ambientSound = 'loopSmelter';
       b.ambientSoundVolume = 0.06;
       b.consume(ConsumeItemFlammable());
+      b.consume(new ConsumeItemExplodeDef());
       b.itemDurationMultipliers.set(Items.pyratite, 3);
     });
 
@@ -3364,11 +3367,13 @@ export const Blocks = {
       b.ammo(Items.coal, {
         type: 'BulletType', speed: 3.35, damage: 17, ammoMultiplier: 3, lifetime: 18, pierce: true,
         collidesAir: false, status: StatusEffects.burning, statusDuration: 60 * 4,
+        hitSize: 7, hittable: false,
         shootEffect: 'shootSmallFlame', hitEffect: 'hitFlameSmall', despawnEffect: 'none',
       });
       b.ammo(Items.pyratite, {
         type: 'BulletType', speed: 4, damage: 30, ammoMultiplier: 10, lifetime: 18, pierce: true,
         collidesAir: false, status: StatusEffects.burning, statusDuration: 60 * 10,
+        hitSize: 7, hittable: false,
         shootEffect: 'shootPyraFlame', hitEffect: 'hitFlameSmall', despawnEffect: 'none',
       });
       b.recoil = 0;
@@ -3400,7 +3405,8 @@ export const Blocks = {
       b.ammo(Items.pyratite, {
         type: 'ArtilleryBulletType', speed: 3, damage: 25, hitEffect: 'blastExplosion', knockback: 0.8, lifetime: 80,
         width: 13, height: 13, collidesTiles: false, splashDamageRadius: 25 * 0.75, splashDamage: 45,
-        status: StatusEffects.burning, statusDuration: 60 * 12, ammoMultiplier: 4, despawnEffect: 'hitBulletColor',
+        status: StatusEffects.burning, statusDuration: 60 * 12, ammoMultiplier: 4, makeFire: true,
+        despawnEffect: 'hitBulletColor',
       });
       b.targetAir = false;
       b.reload = 60;
@@ -3418,10 +3424,24 @@ export const Blocks = {
 
     this.wave = def(H(new LiquidTurretBlock('wave')), (b) => {
       b.setupRequirements(Category.turret, withStacks(Items.metaglass, 45, Items.lead, 75, Items.copper, 25));
-      b.ammo(Liquids.water, { type: 'LiquidBulletType', speed: 0, damage: 0, knockback: 0.7 });
-      b.ammo(Liquids.slag, { type: 'LiquidBulletType', speed: 0, damage: 4 });
-      b.ammo(Liquids.cryofluid, { type: 'LiquidBulletType', speed: 0, damage: 0 });
-      b.ammo(Liquids.oil, { type: 'LiquidBulletType', speed: 0, damage: 0 });
+      // LiquidBulletType ctor: super(3.5f, 0) + drag 0.01/knockback 0.55/
+      // lifetime 34/statusDuration 60*2 defaults (per-ammo overrides below).
+      b.ammo(Liquids.water, {
+        type: 'LiquidBulletType', speed: 3.5, damage: 0, lifetime: 34, knockback: 0.7, drag: 0.01,
+        statusDuration: 60 * 2, ammoMultiplier: 1,
+      });
+      b.ammo(Liquids.slag, {
+        type: 'LiquidBulletType', speed: 3.5, damage: 4, lifetime: 34, knockback: 0.55, drag: 0.01,
+        statusDuration: 60 * 2, ammoMultiplier: 1,
+      });
+      b.ammo(Liquids.cryofluid, {
+        type: 'LiquidBulletType', speed: 3.5, damage: 0, lifetime: 34, knockback: 0.55, drag: 0.01,
+        statusDuration: 60 * 2, ammoMultiplier: 1,
+      });
+      b.ammo(Liquids.oil, {
+        type: 'LiquidBulletType', speed: 3.5, damage: 0, lifetime: 34, knockback: 0.55, drag: 0.01,
+        statusDuration: 60 * 2, ammoMultiplier: 1,
+      });
       b.size = 2;
       b.recoil = 0;
       b.reload = 3;
@@ -3504,7 +3524,7 @@ export const Blocks = {
       b.ammo(Items.pyratite, {
         type: 'MissileBulletType', speed: 3.7, damage: 12, width: 7, height: 8, homingPower: 0.08,
         splashDamageRadius: 20, splashDamage: 30 * 1.5, ammoMultiplier: 5, hitEffect: 'blastExplosion',
-        status: StatusEffects.burning,
+        status: StatusEffects.burning, makeFire: true,
       });
       b.ammo(Items.surgeAlloy, {
         type: 'MissileBulletType', speed: 3.7, damage: 18, width: 8, height: 8, splashDamageRadius: 25,
@@ -3543,6 +3563,7 @@ export const Blocks = {
       b.ammo(Items.pyratite, {
         type: 'BasicBulletType', speed: 3.2, damage: 25, width: 10, height: 12, status: StatusEffects.burning,
         hitEffect: 'hitBulletColor', ammoMultiplier: 5, splashDamage: 15, splashDamageRadius: 22, lifetime: 60,
+        makeFire: true,
       });
       b.ammo(Items.silicon, {
         type: 'BasicBulletType', speed: 3, damage: 23, width: 8, height: 10, homingPower: 0.2,
@@ -3640,27 +3661,35 @@ export const Blocks = {
       b.ammo(Items.graphite, {
         type: 'ArtilleryBulletType', speed: 3, damage: 40, hitEffect: 'flakExplosion', knockback: 0.8, lifetime: 80,
         width: 12, height: 14, collidesTiles: false, splashDamageRadius: 30 * 0.75, splashDamage: 70,
-        despawnEffect: 'hitBulletColor',
+        lifeScaleRandMin: 0.95, lifeScaleRandMax: 1.08, despawnEffect: 'hitBulletColor',
       });
       b.ammo(Items.silicon, {
         type: 'ArtilleryBulletType', speed: 3, damage: 40, hitEffect: 'flakExplosion', knockback: 0.8, lifetime: 80,
         width: 12, height: 14, collidesTiles: false, splashDamageRadius: 30 * 0.75, splashDamage: 70,
         reloadMultiplier: 1.2, ammoMultiplier: 3, homingPower: 0.08, homingRange: 50, despawnEffect: 'hitBulletColor',
+        lifeScaleRandMin: 0.95, lifeScaleRandMax: 1.08,
       });
       b.ammo(Items.pyratite, {
         type: 'ArtilleryBulletType', speed: 3, damage: 48, hitEffect: 'blastExplosion', knockback: 0.8, lifetime: 80,
         width: 13, height: 15, collidesTiles: false, splashDamageRadius: 30 * 0.75, splashDamage: 90,
-        status: StatusEffects.burning, statusDuration: 60 * 12, ammoMultiplier: 4, despawnEffect: 'hitBulletColor',
+        status: StatusEffects.burning, statusDuration: 60 * 12, ammoMultiplier: 4, makeFire: true,
+        lifeScaleRandMin: 0.95, lifeScaleRandMax: 1.08, despawnEffect: 'hitBulletColor',
       });
       b.ammo(Items.blastCompound, {
         type: 'ArtilleryBulletType', speed: 2, damage: 40, hitEffect: 'blastExplosion', knockback: 0.8, lifetime: 80,
         width: 14, height: 16, collidesTiles: false, ammoMultiplier: 4, splashDamageRadius: 50 * 0.75, splashDamage: 90,
-        status: StatusEffects.blasted, despawnEffect: 'hitBulletColor',
+        status: StatusEffects.blasted, lifeScaleRandMin: 0.95, lifeScaleRandMax: 1.08,
+        despawnEffect: 'hitBulletColor',
       });
       b.ammo(Items.plastanium, {
         type: 'ArtilleryBulletType', speed: 3.4, damage: 40, hitEffect: 'plasticExplosion', knockback: 1, lifetime: 80,
         width: 13, height: 15, collidesTiles: false, splashDamageRadius: 40 * 0.75, splashDamage: 90,
-        fragBullets: 15, fragDamage: 14, despawnEffect: 'hitBulletColor',
+        fragBullets: 15, fragDamage: 14, lifeScaleRandMin: 0.95, lifeScaleRandMax: 1.08,
+        fragBullet: {
+          type: 'BasicBulletType', speed: 2.5, damage: 14, width: 10, height: 12, lifetime: 15,
+          collidesAir: false, despawnEffect: 'none',
+        },
+        despawnEffect: 'hitBulletColor',
       });
       b.targetAir = false;
       b.size = 3;
@@ -3687,7 +3716,11 @@ export const Blocks = {
       b.ammo(Items.metaglass, {
         type: 'FlakBulletType', speed: 4, damage: 6, ammoMultiplier: 2, shootEffect: 'shootSmall', reloadMultiplier: 0.8,
         width: 6, height: 11, hitEffect: 'flakExplosion', splashDamage: 45, splashDamageRadius: 25,
-        fragBullets: 4, fragDamage: 12, collidesGround: true, despawnEffect: 'hitBulletColor',
+        fragBullets: 4, fragDamage: 12, collidesGround: true, explodeRange: 20, despawnEffect: 'hitBulletColor',
+        fragBullet: {
+          type: 'BasicBulletType', speed: 3, damage: 12, width: 5, height: 12, lifetime: 20,
+          despawnEffect: 'none',
+        },
       });
       b.ammo(Items.blastCompound, {
         type: 'FlakBulletType', speed: 4, damage: 8, shootEffect: 'shootBig', ammoMultiplier: 5, splashDamage: 45,
@@ -3696,11 +3729,16 @@ export const Blocks = {
       b.ammo(Items.plastanium, {
         type: 'FlakBulletType', speed: 4, damage: 8, ammoMultiplier: 4, splashDamageRadius: 40, splashDamage: 37.5,
         fragBullets: 6, fragDamage: 12, hitEffect: 'plasticExplosion', shootEffect: 'shootBig', collidesGround: true,
-        despawnEffect: 'hitBulletColor',
+        explodeRange: 20, despawnEffect: 'hitBulletColor',
+        fragBullet: {
+          type: 'BasicBulletType', speed: 2.5, damage: 12, width: 10, height: 12, lifetime: 15,
+          despawnEffect: 'none',
+        },
       });
       b.ammo(Items.surgeAlloy, {
         type: 'FlakBulletType', speed: 4.5, damage: 13, ammoMultiplier: 5, splashDamage: 50 * 1.5, splashDamageRadius: 38,
-        lightning: 2, lightningLength: 7, shootEffect: 'shootBig', collidesGround: true, despawnEffect: 'hitBulletColor',
+        lightning: 2, lightningLength: 7, shootEffect: 'shootBig', collidesGround: true, explodeRange: 20,
+        despawnEffect: 'hitBulletColor',
       });
       b.shootY = 10;
       b.shootPattern = { type: 'ShootBarrel', barrelX: [0, 3, -3], barrelY: [1, 0, 0], barrelRot: [0, 0, 0] };
@@ -4155,6 +4193,7 @@ export const Blocks = {
       b.range = 410;
       b.trackingRange = 410 * 1.4;
       b.shootCone = 100;
+      b.size = 5; // Java: Blocks.java malign size = 5 (L6005)
       b.scaledHealth = 370;
       b.rotateSpeed = 2.6;
       b.recoil = 0.5;

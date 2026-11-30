@@ -27,6 +27,11 @@ export class Texture {
   wrapY: TextureWrapName = 'clampToEdge';
   private gl: WebGL2RenderingContext | null = null;
 
+  /** The context this texture was created on (detects Fast Refresh canvas swaps). */
+  get glContext(): WebGL2RenderingContext | null {
+    return this.gl;
+  }
+
   static fromImage(gl: WebGL2RenderingContext, source: TexImageSource, opts?: Partial<Pick<Texture, 'minFilter' | 'magFilter' | 'wrapX' | 'wrapY'>>): Texture {
     const tex = new Texture();
     tex.gl = gl;

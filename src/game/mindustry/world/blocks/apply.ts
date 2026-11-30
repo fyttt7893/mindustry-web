@@ -23,6 +23,7 @@
  */
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { state } from '@/game/mindustry/core/state';
+import { Color } from '@/game/arc/graphics/color';
 import type { Block } from '../block';
 import { ConsumeLiquidBase, ConsumeItems } from '../block';
 import type { Building } from '../building';
@@ -31,6 +32,10 @@ import type { Item } from '../../type/types';
 import { world } from '../world';
 import { PowerGraph } from '../power';
 import { ConsumeLiquidFilterDef } from '../../content/blocks-def';
+import { onBulletEffect } from '../../entities/bullets';
+import { onWeaponEffect, onWeaponSound, onWeaponShake } from '../../content/units';
+import { Effect, Fx } from '../../entities/effects';
+import { playSound } from './behavior-bridge';
 import type { LiquidTurretStats } from './turrets';
 import { Groups } from '../../entities/groups';
 import type { Unit } from '../../entities/unit';
@@ -56,7 +61,6 @@ import {
   DirectionBridgeBuild,
   DuctBuild,
   DuctRouterBuild,
-  DuctJunctionBuild,
   DirectionalUnloaderBuild,
   ConduitBuild,
   LiquidRouterBuild,
@@ -214,6 +218,47 @@ function gap(name: string, reason: string): void {
   gaps.push({ name, reason });
 }
 
+/** Whether the entity FX/sound hooks are wired (idempotency guard). */
+let entityHooksRegistered = false;
+
+/** Resolves an Fx name to the registered effect (null when unknown). */
+function fxOf(name: string): Effect | null {
+  const fx = (Fx as unknown as Record<string, unknown>)[name];
+  return fx instanceof Effect ? fx : null;
+}
+
+/**
+ * Wire the entity-wave name-string hooks to the real Fx / sound systems
+ * (Java calls Fx.*.at / Sounds.*.at directly; the port routes the same names
+ * through these registries):
+ * - bullets.ts onBulletEffect — bullet hit/despawn/shoot effects
+ * - content/units.ts onWeaponEffect/onWeaponSound/onWeaponShake — weapon
+ *   muzzle flashes, shoot sounds and screen shake
+ * Sounds play through the behavior-bridge positional player registered by
+ * soundctl (pan + falloff relative to the camera); no-ops headless.
+ */
+function registerEntityFxSoundHooks(): void {
+  if (entityHooksRegistered) return;
+  entityHooksRegistered = true;
+
+  onBulletEffect((name, x, y, rotation, color) => {
+    fxOf(name)?.at(x, y, rotation, color ?? Color.white);
+  });
+
+  onWeaponEffect((name, x, y, rotation, color) => {
+    fxOf(name)?.at(x, y, rotation, color ?? Color.white);
+  });
+
+  onWeaponSound((name, x, y, pitch, volume) => {
+    playSound(name, x, y, volume, pitch);
+  });
+
+  onWeaponShake((strength, _x, _y) => {
+    // Java Weapon.bullet: Effect.shake(shake, shake)
+    Effect.shake(strength, strength);
+  });
+}
+
 // ===========================================================================
 // the attachment table
 // ===========================================================================
@@ -225,6 +270,7 @@ export function applyBlockBehaviors(): void {
   gaps.length = 0;
 
   registerEntityBridges();
+  registerEntityFxSoundHooks();
 
   // ---------------------------------------------------------------------
   // distribution — conveyors, routers, junctions, sorters, gates, bridges
@@ -236,10 +282,12 @@ export function applyBlockBehaviors(): void {
     attach('duct', name, () => new DuctBuild(), { update: true, hasItems: true });
   }
   attach('router', 'duct-router', () => new DuctRouterBuild(), { update: true, hasItems: true });
+  // NOTE: Java v159.7 has NO "duct-junction" block (the DuctJunction class
+  // exists but is never registered — see Blocks.java; duct.junctionReplacement
+  // is commented out), so no behavior is attached for it.
   for (const name of ['router', 'distributor']) {
     attach('router', name, () => new RouterBuild(), { update: true, hasItems: true });
   }
-  attach('junction', 'duct-junction', () => new DuctJunctionBuild(), { update: true, hasItems: true });
   attach('junction', 'junction', () => new JunctionBuild(), { update: true, hasItems: true });
   for (const name of ['sorter', 'inverted-sorter']) {
     const b = attach('sorter', name, () => new SorterBuild(), { hasItems: true });

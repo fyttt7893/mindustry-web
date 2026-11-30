@@ -1,0 +1,802 @@
+    30→    30→ *    atlas is a graceful no-op. `block.fullIcon` -> block.icon(),
+    31→    31→ *    `unit.fullIcon` -> unit.icon() (or data.fullIcon when present).
+    32→    32→ *  - startDelay is implemented as a per-state tick delay (no Time.run).
+    33→    33→ *  - followParent: the state tracks `data` (Posc-like: object with numeric
+    34→    34→ *    x/y, not an array) each render; rotWithParent adds parent rotation.
+    35→    35→ *  - Fx.rand / Fx.v module statics are kept (exported) like Java.
+    36→    36→ *  - Effects whose Java versions depend on systems not yet ported fall back to
+    37→    37→ *    `Fx.none`-alike no-op renderers and are marked with a DEVIGATION comment:
+    38→    38→ *    trailFade (Trail), airBubble (renderer.bubbles), payloadDeposit (YeetData),
+    39→    39→ *    legDestroy (LegDestroyData), arcShieldBreak (ShieldArcAbility geometry).
+    40→    40→ *  - Drawf.light is a no-op hook (light renderer arrives with the render wave).
+    41→    41→ *  - Draw.z is a hint only (the batch has no z-sorting yet); layer values are
+    42→    42→ *    still recorded like Java.
+    43→    43→ */
+    44→    44→import { Color } from '@/game/arc/graphics/color';
+    45→    45→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    46→    46→import { Mathf, Rand, Vec2 } from '@/game/arc/util/math';
+    47→    47→import { Time } from '@/game/arc/util/time';
+    48→    48→import { Vars } from '@/game/mindustry/core/vars';
+    49→    49→import { Liquids } from '@/game/mindustry/content/liquids';
+    50→    50→import { registerEffectRunner } from '@/game/mindustry/world/blocks/behavior-bridge';
+    51→    51→
+    52→    52→const tilesize = Vars.tilesize;
+    53→    53→
+    54→    54→// ===========================================================================
+    55→    55→// arc.math.Interp — subset used by Fx renderers
+    56→    56→// ===========================================================================
+    57→    57→
+    58→    58→export type InterpFn = (a: number) => number;
+    59→    59→
+    60→    60→function powIn(power: number): InterpFn { return (a) => Math.pow(a, power); }
+    61→    61→function powOut(power: number): InterpFn {
+    62→    62→  return (a) => Math.pow(a - 1, power) * (power % 2 === 0 ? -1 : 1) + 1;
+    63→    63→}
+    64→    64→
+    65→    65→/** arc.math.Interp (v159.7) — the interpolators referenced by Fx.java. */
+    66→    66→export const Interp = {
+    67→    67→  linear: ((a) => a) as InterpFn,
+    68→    68→  reverse: ((a) => 1 - a) as InterpFn,
+    69→    69→  /** Aka "smoothstep". */
+    70→    70→  smooth: ((a) => a * a * (3 - 2 * a)) as InterpFn,
+    71→    71→  smooth2: ((a) => { a = a * a * (3 - 2 * a); return a * a * (3 - 2 * a); }) as InterpFn,
+    72→    72→  slope: ((a) => 1 - Math.abs(a - 0.5) * 2) as InterpFn,
+    73→    73→  pow2In: powIn(2),
+    74→    74→  pow2Out: powOut(2),
+    75→    75→  pow2InInverse: ((a) => Math.sqrt(a)) as InterpFn,
+    76→    76→  pow3: ((a) => (a <= 0.5 ? Math.pow(a * 2, 3) / 2 : Math.pow((a - 1) * 2, 3) / (3 % 2 === 0 ? -2 : 2) + 1)) as InterpFn,
+    77→    77→  pow3In: powIn(3),
+    78→    78→  pow3Out: powOut(3),
+    79→    79→  pow4Out: powOut(4),
+    80→    80→  pow5In: powIn(5),
+    81→    81→  pow5Out: powOut(5),
+    82→    82→  pow10In: powIn(10),
+    83→    83→  pow10Out: powOut(10),
+    84→    84→};
+    85→    85→
+    86→    86→// ===========================================================================
+    87→    87→// mindustry.graphics.Layer — values referenced by Fx (local copy until the
+    88→    88→// graphics wave owns a full Layer module; values are 1:1 with Layer.java)
+    89→    89→// ===========================================================================
+    90→    90→
+    91→    91→const Layer = {
+    92→    92→  floor: 0,
+    93→    93→  scorch: 10,
+    94→    94→  debris: 20,
+    95→    95→  block: 30,
+    96→    96→  turret: 50,
+    97→    97→  groundUnit: 60,
+    98→    98→  power: 70,
+    99→    99→  darkness: 80,
+   100→   100→  flyingUnitLow: 90,
+   101→   101→  bullet: 100,
+   102→   102→  effect: 110,
+   103→   103→  flyingUnit: 115,
+   104→   104→  overlayUI: 120,
+   105→   105→  buildBeam: 122,
+   106→   106→  shields: 125,
+   107→   107→  weather: 130,
+   108→   108→  light: 140,
+   109→   109→};
+   110→   110→
+   111→   111→// ===========================================================================
+   112→   112→// mindustry.graphics.Pal — 1:1 color values (Pal.java)
+   113→   113→// ===========================================================================
+   114→   114→
+   115→   115→function pal(hex: string): Color { return new Color().setHex(hex); }
+   116→   116→
+   117→   117→/** mindustry.graphics.Pal port. The graphics wave may centralize this later. */
+   118→   118→export const Pal = {
+   119→   119→  water: pal('596ab8'),
+   120→   120→  darkOutline: pal('2d2f39'),
+   121→   121→  thoriumPink: pal('f9a3c7'),
+   122→   122→  coalBlack: pal('272727'),
+   123→   123→
+   124→   124→  items: pal('2ea756'),
+   125→   125→  command: pal('eab678'),
+   126→   126→
+   127→   127→  sap: pal('665c9f'),
+   128→   128→  sapBullet: pal('bf92f9'),
+   129→   129→  sapBulletBack: pal('6d56bf'),
+   130→   130→
+   131→   131→  suppress: new Color().setc(pal('665c9f')).mulFloat(1.6),
+   132→   132→
+   133→   133→  regen: pal('d1efff'),
+   134→   134→
+   135→   135→  reactorPurple: pal('bf92f9'),
+   136→   136→  reactorPurple2: pal('8a73c6'),
+   137→   137→
+   138→   138→  spore: pal('7457ce'),
+   139→   139→
+   140→   140→  shield: pal('ffd37f').aof(0.7),
+   141→   141→
+   142→   142→  bulletYellow: pal('fff8e8'),
+   143→   143→  bulletYellowBack: pal('f9c27a'),
+   144→   144→
+   145→   145→  darkMetal: pal('6e7080'),
+   146→   146→  darkerMetal: pal('565666'),
+   147→   147→  darkestMetal: pal('38393f'),
+   148→   148→
+   149→   149→  missileYellow: pal('ffd2ae'),
+   150→   150→  missileYellowBack: pal('e58956'),
+   151→   151→
+   152→   152→  meltdownHit: pal('ffb98b'),
+   153→   153→
+   154→   154→  plastaniumBack: pal('d8d97f'),
+   155→   155→  plastaniumFront: pal('fffac6'),
+   156→   156→
+   157→   157→  lightFlame: pal('ffdd55'),
+   158→   158→  darkFlame: pal('db401c'),
+   159→   159→
+   160→   160→  lightPyraFlame: pal('ffb855'),
+   161→   161→  darkPyraFlame: pal('db661c'),
+   162→   162→
+   163→   163→  turretHeat: pal('ab3400'),
+   164→   164→
+   165→   165→  lightOrange: pal('f68021'),
+   166→   166→  lightishOrange: pal('f8ad42'),
+   167→   167→  lighterOrange: pal('f6e096'),
+   168→   168→
+   169→   169→  lightishGray: pal('a2a2a2'),
+   170→   170→  darkishGray: new Color(0.3, 0.3, 0.3, 1),
+   171→   171→  darkerGray: new Color(0.2, 0.2, 0.2, 1),
+   172→   172→  darkestGray: new Color(0.1, 0.1, 0.1, 1),
+   173→   173→  darkestestGray: new Color(0.05, 0.05, 0.05, 1),
+   174→   174→  shadow: new Color(0, 0, 0, 0.22),
+   175→   175→  ammo: pal('ff8947'),
+   176→   176→  rubble: pal('1c1817'),
+   177→   177→
+   178→   178→  boostTo: pal('ffad4d'),
+   179→   179→  boostFrom: pal('ff7f57'),
+   180→   180→
+   181→   181→  lancerLaser: pal('a9d8ff'),
+   182→   182→
+   183→   183→  stoneGray: pal('8f8f8f'),
+   184→   184→  engine: pal('ffbb64'),
+   185→   185→
+   186→   186→  yellowBoltFront: pal('ffd27e'),
+   187→   187→  health: pal('ff341c'),
+   188→   188→  heal: pal('98ffa9'),
+   189→   189→  bar: Color.slate,
+   190→   190→  accent: pal('ffd37f'),
+   191→   191→  stat: pal('ffd37f'),
+   192→   192→  negativeStat: pal('e55454'),
+   193→   193→  gray: pal('454545'),
+   194→   194→  metalGrayDark: pal('6e7080'),
+   195→   195→  accentBack: pal('d4816b'),
+   196→   196→  place: pal('6335f8'),
+   197→   197→  remove: pal('e55454'),
+   198→   198→  noplace: pal('ffa697'),
+   199→   199→  removeBack: pal('a73e3e'),
+   200→   200→  placeRotate: null as unknown as Color,
+   201→   201→  breakInvalid: pal('d44b3d'),
+   202→   202→  range: pal('f4ba6e'),
+   203→   203→  power: pal('fbad67'),
+   204→   204→  powerBar: pal('ec7b4c'),
+   205→   205→  powerLight: pal('fbd367'),
+   206→   206→  placing: null as unknown as Color,
+   207→   207→
+   208→   208→  unitFront: pal('ffa665'),
+   209→   209→  unitBack: pal('d06b53'),
+   210→   210→
+   211→   211→  lightTrail: pal('ffe2a9'),
+   212→   212→
+   213→   213→  surge: pal('f3e979'),
+   214→   214→
+   215→   215→  plastanium: pal('a1b46e'),
+   216→   216→
+   217→   217→  redSpark: pal('fbb97f'),
+   218→   218→  orangeSpark: pal('d2b29c'),
+   219→   219→
+   220→   220→  redDust: pal('ffa480'),
+   221→   221→  redderDust: pal('ff7b69'),
+   222→   222→
+   223→   223→  plasticSmoke: pal('f1e479'),
+   224→   224→
+   225→   225→  adminChat: pal('ff4000'),
+   226→   226→
+   227→   227→  neoplasmOutline: pal('2e191d'),
+   228→   228→  neoplasm1: pal('f98f4a'),
+   229→   229→  neoplasmMid: pal('e05438'),
+   230→   230→  neoplasm2: pal('9e172c'),
+   231→   231→  neoplasmAcid: pal('8ead44'),
+   232→   232→  neoplasmAcidGlow: pal('68e43e'),
+   233→   233→
+   234→   234→  logicBlocks: pal('d4816b'),
+   235→   235→  logicControl: pal('6bb2b2'),
+   236→   236→  logicOperations: pal('877bad'),
+   237→   237→  logicIo: pal('a08a8a'),
+   238→   238→  logicUnits: pal('c7b59d'),
+   239→   239→  logicWorld: pal('6b84d4'),
+   240→   240→
+   241→   241→  berylShot: pal('b1dd7e'),
+   242→   242→  tungstenShot: pal('768a9a'),
+   243→   243→
+   244→   244→  plasticBurn: pal('e9ead3'),
+   245→   245→
+   246→   246→  muddy: pal('432722'),
+   247→   247→
+   248→   248→  redLight: pal('feb380'),
+   249→   249→  slagOrange: pal('ffa166'),
+   250→   250→  techBlue: pal('8ca9e8'),
+   251→   251→
+   252→   252→  vent: pal('6b4e4e'),
+   253→   253→  vent2: pal('3b2a2a'),
+   254→   254→
+   255→   255→  copperAmmoFront: pal('eac1a8'),
+   256→   256→  copperAmmoBack: pal('d39169'),
+   257→   257→
+   258→   258→  graphiteAmmoBack: pal('7d89d8'),
+   259→   259→  graphiteAmmoFront: pal('dae1ee'),
+   260→   260→
+   261→   261→  siliconAmmoBack: pal('707594'),
+   262→   262→  siliconAmmoFront: pal('999ba0'),
+   263→   263→
+   264→   264→  glassAmmoBack: pal('b9c9df'),
+   265→   265→  glassAmmoFront: pal('ffffff'),
+   266→   266→
+   267→   267→  scrapAmmoFront: pal('f5e0cc'),
+   268→   268→  scrapAmmoBack: pal('d8887e'),
+   269→   269→
+   270→   270→  surgeAmmoFront: Color.white.cpy(),
+   271→   271→  surgeAmmoBack: null as unknown as Color,
+   272→   272→
+   273→   273→  blastAmmoBack: pal('e9665b'),
+   274→   274→  blastAmmoFront: pal('eeab89'),
+   275→   275→
+   276→   276→  thoriumAmmoBack: pal('f595be'),
+   277→   277→  thoriumAmmoFront: Color.white.cpy(),
+   278→   278→};
+   279→   279→Pal.placeRotate = Pal.accent;
+   280→   280→Pal.placing = Pal.accent;
+   281→   281→Pal.surgeAmmoBack = Pal.surge.cpy();
+   282→   282→
+   283→   283→// ===========================================================================
+   284→   284→// scratch objects + helpers (Java Tmp.*, Angles.trnsx/y, Fx.rand, Fx.v)
+   285→   285→// ===========================================================================
+   286→   286→
+   287→   287→const Tmp = {
+   288→   288→  v1: new Vec2(),
+   289→   289→  v2: new Vec2(),
+   290→   290→  v3: new Vec2(),
+   291→   291→  v4: new Vec2(),
+   292→   292→  c1: new Color(),
+   293→   293→  c2: new Color(),
+   294→   294→};
+   295→   295→
+   296→   296→function trnsx(angle: number, len: number): number { return Math.cos(angle * Math.PI / 180) * len; }
+   297→   297→function trnsy(angle: number, len: number): number { return Math.sin(angle * Math.PI / 180) * len; }
+   298→   298→/** Vec2.trns(angle, len) — set to a rotation vector. */
+   299→   299→function vtrns(v: Vec2, angle: number, len: number): Vec2 {
+   300→   300→  return v.set(trnsx(angle, len), trnsy(angle, len));
+   301→   301→}
+   302→   302→
+   303→   303→/** Fx.rand (Java public static Rand). */
+   304→   304→export const fxRand = new Rand();
+   305→   305→/** Fx.v (Java public static Vec2). */
+   306→   306→export const fxV = new Vec2();
+   307→   307→/** Java `Mathf.signs`. */
+   308→   308→const SIGNS = [-1, 1];
+   309→   309→
+   310→   310→/** Rand.range(amount): symmetric -amount..amount (arc Rand). */
+   311→   311→function randRange(rand: Rand, amount: number): number { return rand.nextFloat() * amount * 2 - amount; }
+   312→   312→/** Rand.random(min, max) int overload. */
+   313→   313→function randInt(rand: Rand, min: number, max: number): number {
+   314→   314→  if (min >= max) return min;
+   315→   315→  return min + rand.nextIntBound(max - min + 1);
+   316→   316→}
+   317→   317→function seedOf(n: number): bigint { return BigInt(Math.trunc(n) | 0); }
+   318→   318→
+   319→   319→// --- Mathf.randomSeed family (deterministic, Java-compatible) ---------------
+   320→   320→
+   321→   321→const seedr = new Rand();
+   322→   322→
+   323→   323→/** Mathf.randomSeed(seed) — float in 0..1. */
+   324→   324→function randomSeed(seed: number): number {
+   325→   325→  seedr.setSeed(seedOf(seed * 99999));
+   326→   326→  return seedr.nextFloat();
+   327→   327→}
+   328→   328→/** Mathf.randomSeed(seed, max) — float in 0..max. */
+   329→   329→function randomSeedMax(seed: number, max: number): number {
+   330→   330→  seedr.setSeed(seedOf(seed * 99999));
+   331→   331→  return seedr.nextFloat() * max;
+   332→   332→}
+   333→   333→/** Mathf.randomSeed(seed, min, max) — float in min..max. */
+   334→   334→function randomSeedMinMax(seed: number, min: number, max: number): number {
+   335→   335→  seedr.setSeed(seedOf(seed));
+   336→   336→  return min + seedr.nextFloat() * (max - min);
+   337→   337→}
+   338→   338→/** Mathf.randomSeedRange(seed, range) — float in -range..range. */
+   339→   339→function randomSeedRange(seed: number, range: number): number {
+   340→   340→  seedr.setSeed(seedOf(seed * 99999));
+   341→   341→  return range * (seedr.nextFloat() - 0.5) * 2;
+   342→   342→}
+   343→   343→/** Mathf.chance. */
+   344→   344→function chance(d: number): boolean { return d >= 1 || Math.random() < d; }
+   345→   345→
+   346→   346→// ===========================================================================
+   347→   347→// Angles.randLenVectors — arc port (uses its own static Rand, like Java)
+   348→   348→// ===========================================================================
+   349→   349→
+   350→   350→const anglesRand = new Rand();
+   351→   351→const anglesV = new Vec2();
+   352→   352→
+   353→   353→function randLenVectors(
+   354→   354→  seed: number, amount: number, length: number, cons: (x: number, y: number) => void,
+   355→   355→): void {
+   356→   356→  anglesRand.setSeed(seedOf(seed));
+   357→   357→  for (let i = 0; i < amount; i++) {
+   358→   358→    vtrns(anglesV, anglesRand.random(360), anglesRand.random(length));
+   359→   359→    cons(anglesV.x, anglesV.y);
+   360→   360→  }
+   361→   361→}
+   362→   362→
+   363→   363→function randLenVectorsMin(
+   364→   364→  seed: number, amount: number, minLength: number, length: number, cons: (x: number, y: number) => void,
+   365→   365→): void {
+   366→   366→  anglesRand.setSeed(seedOf(seed));
+   367→   367→  for (let i = 0; i < amount; i++) {
+   368→   368→    vtrns(anglesV, anglesRand.random(360), minLength + anglesRand.random(length));
+   369→   369→    cons(anglesV.x, anglesV.y);
+   370→   370→  }
+   371→   371→}
+   372→   372→
+   373→   373→function randLenVectorsAngle(
+   374→   374→  seed: number, amount: number, length: number, angle: number, range: number,
+   375→   375→  cons: (x: number, y: number) => void,
+   376→   376→): void {
+   377→   377→  anglesRand.setSeed(seedOf(seed));
+   378→   378→  for (let i = 0; i < amount; i++) {
+   379→   379→    vtrns(anglesV, angle + randRange(anglesRand, range), anglesRand.random(length));
+   380→   380→    cons(anglesV.x, anglesV.y);
+   381→   381→  }
+   382→   382→}
+   383→   383→
+   384→   384→/** randLenVectors(seed, fin, amount, length, ParticleConsumer). */
+   385→   385→function randLenVectorsFin(
+   386→   386→  seed: number, fin: number, amount: number, length: number,
+   387→   387→  cons: (x: number, y: number, in_: number, out: number) => void,
+   388→   388→): void {
+   389→   389→  anglesRand.setSeed(seedOf(seed));
+   390→   390→  for (let i = 0; i < amount; i++) {
+   391→   391→    const l = anglesRand.nextFloat();
+   392→   392→    vtrns(anglesV, anglesRand.random(360), length * l * fin);
+   393→   393→    cons(anglesV.x, anglesV.y, fin * l, (1 - fin) * l);
+   394→   394→  }
+   395→   395→}
+   396→   396→
+   397→   397→// ===========================================================================
+   398→   398→// EffectContainer — port of Effect.EffectContainer + arc Scaled
+   399→   399→// ===========================================================================
+   400→   400→
+   401→   401→/**
+   402→   402→ * State handed to effect renderers. Field-for-field port of Java's
+   403→   403→ * EffectContainer; the Scaled helpers are methods (see file header).
+   404→   404→ */
+   405→   405→export class EffectContainer {
+   406→   406→  x = 0;
+   407→   407→  y = 0;
+   408→   408→  time = 0;
+   409→   409→  lifetime = 1;
+   410→   410→  rotation = 0;
+   411→   411→  color: Color = Color.white;
+   412→   412→  id = 0;
+   413→   413→  data: any = null;
+   414→   414→
+   415→   415→  private innerContainer: EffectContainer | null = null;
+   416→   416→
+   417→   417→  set(id: number, color: Color, life: number, lifetime: number, rotation: number,
+   418→   418→    x: number, y: number, data: any): void {
+   419→   419→    this.x = x;
+   420→   420→    this.y = y;
+   421→   421→    this.color = color;
+   422→   422→    this.time = life;
+   423→   423→    this.lifetime = lifetime;
+   424→   424→    this.id = id;
+   425→   425→    this.rotation = rotation;
+   426→   426→    this.data = data;
+   427→   427→  }
+   428→   428→
+   429→   429→  /** Java `<T> T data()` — data is already untyped here. */
+   430→   430→  dataOf<T>(): T { return this.data as T; }
+   431→   431→
+   432→   432→  inner(): EffectContainer {
+   433→   433→    if (this.innerContainer === null) this.innerContainer = new EffectContainer();
+   434→   434→    return this.innerContainer;
+   435→   435→  }
+   436→   436→
+   437→   437→  /** Runs the callback with a shortened lifetime while time <= lifetime. */
+   438→   438→  scaled(lifetime: number, cons: (e: EffectContainer) => void): void {
+   439→   439→    if (this.time <= lifetime) {
+   440→   440→      this.inner().set(this.id, this.color, this.time, lifetime, this.rotation, this.x, this.y, this.data);
+   441→   441→      cons(this.inner());
+   442→   442→    }
+   443→   443→  }
+   444→   444→
+   445→   445→  // ----- Scaled (arc.math.Scaled) -----
+   446→   446→  fin(): number;
+   447→   447→  fin(interp: InterpFn): number;
+   448→   448→  fin(interp?: InterpFn): number {
+   449→   449→    const base = this.time / this.lifetime;
+   450→   450→    return interp ? interp(base) : base;
+   451→   451→  }
+   452→   452→
+   453→   453→  fout(): number;
+   454→   454→  fout(interp: InterpFn): number;
+   455→   455→  /** 1 to 0, ending at the specified margin. */
+   456→   456→  fout(margin: number): number;
+   457→   457→  fout(a?: InterpFn | number): number {
+   458→   458→    const base = 1 - this.time / this.lifetime;
+   459→   459→    if (typeof a === 'function') return a(base);
+   460→   460→    if (typeof a === 'number') {
+   461→   461→      const f = this.time / this.lifetime;
+   462→   462→      if (f >= 1 - a) return 1 - (f - (1 - a)) / a;
+   463→   463→      return 1;
+   464→   464→    }
+   465→   465→    return base;
+   466→   466→  }
+   467→   467→
+   468→   468→  finpow(): number { return Interp.pow3Out(this.time / this.lifetime); }
+   469→   469→  foutpow(): number { return 1 - Interp.pow3Out(this.time / this.lifetime); }
+   470→   470→  finpowdown(): number { return Interp.pow3In(this.time / this.lifetime); }
+   471→   471→  foutpowdown(): number { return 1 - Interp.pow3In(this.time / this.lifetime); }
+   472→   472→  fslope(): number { return (0.5 - Math.abs(this.time / this.lifetime - 0.5)) * 2; }
+   473→   473→}
+   474→   474→
+   475→   475→// ===========================================================================
+   476→   476→// Effect — port of mindustry.entities.Effect
+   477→   477→// ===========================================================================
+   478→   478→
+   479→   479→/** A live effect instance (Java gen EffectState). */
+   480→   480→interface LiveEffectState {
+   481→   481→  effect: Effect;
+   482→   482→  x: number;
+   483→   483→  y: number;
+   484→   484→  rotation: number;
+   485→   485→  color: Color;
+   486→   486→  data: any;
+   487→   487→  time: number;
+   488→   488→  lifetime: number;
+   489→   489→  id: number;
+   490→   490→  /** startDelay ticks remaining before the effect starts. */
+   491→   491→  delay: number;
+   492→   492→  /** Posc-like parent (data), when effect.followParent. */
+   493→   493→  parent: { x: number; y: number; rotation?: number } | null;
+   494→   494→  rotWithParent: boolean;
+   495→   495→}
+   496→   496→
+   497→   497→/** Maximum live effect states (oldest dropped; contract "EffectCap"). */
+   498→   498→const maxEffectStates = 5000;
+   499→   499→
+   500→   500→export class Effect {
+   501→   501→  /** All registered effects, in registration order (Java Effect.all). */
+   502→   502→  static readonly all: Effect[] = [];
+   503→   503→
+   504→   504→  readonly id: number;
+   505→   505→
+   506→   506→  lifetime = 50;
+   507→   507→  /** Clip size. */
+   508→   508→  clip = 50;
+   509→   509→  /** Time delay before the effect starts. */
+   510→   510→  startDelay = 0;
+   511→   511→  /** Amount added to rotation. */
+   512→   512→  baseRotation = 0;
+   513→   513→  /** If true, parent unit in data is followed. */
+   514→   514→  followParent = true;
+   515→   515→  /** If this and followParent are true, offset/rotate with parent's rotation. */
+   516→   516→  rotWithParent = false;
+   517→   517→  layer = Layer.effect;
+   518→   518→  layerDuration = 0;
+   519→   519→
+   520→   520→  renderer: ((e: EffectContainer) => void) | null = null;
+   521→   521→
+   522→   522→  private initialized = false;
+   523→   523→
+   524→   524→  constructor();
+   525→   525→  constructor(cons: (e: Effect) => void);
+   526→   526→  constructor(life: number, renderer: ((e: EffectContainer) => void) | null);
+   527→   527→  constructor(life: number, clip: number, renderer: ((e: EffectContainer) => void) | null);
+   528→   528→  constructor(
+   529→   529→    a?: number | ((e: Effect) => void),
+   530→   530→    b?: number | ((e: EffectContainer) => void) | null,
+   531→   531→    c?: ((e: EffectContainer) => void) | null,
+   532→   532→  ) {
+   533→   533→    this.id = Effect.all.length;
+   534→   534→    Effect.all.push(this);
+   535→   535→    if (typeof a === 'function') {
+   536→   536→      // custom implementation constructor
+   537→   537→      a(this);
+   538→   538→    } else if (typeof a === 'number' && typeof b === 'number' && c !== undefined) {
+   539→   539→      this.lifetime = a;
+   540→   540→      this.clip = b;
+   541→   541→      this.renderer = c;
+   542→   542→    } else if (typeof a === 'number') {
+   543→   543→      this.lifetime = a;
+   544→   544→      this.renderer = (b as ((e: EffectContainer) => void) | null) ?? null;
+   545→   545→    }
+   546→   546→  }
+   547→   547→
+   548→   548→  // ----- fluent setters (Java) -----
+   549→   549→
+   550→   550→  setStartDelay(d: number): this { this.startDelay = d; return this; }
+   551→   551→  setFollowParent(follow: boolean): this { this.followParent = follow; return this; }
+   552→   552→  setRotWithParent(follow: boolean): this { this.rotWithParent = follow; return this; }
+   553→   553→  setLayer(l: number): this { this.layer = l; return this; }
+   554→   554→  setLayerDuration(l: number, duration: number): this { this.layer = l; this.layerDuration = duration; return this; }
+   555→   555→  setBaseRotation(d: number): this { this.baseRotation = d; return this; }
+   556→   556→
+   557→   557→  // ----- creation (Java at()/create()) -----
+   558→   558→
+   559→   559→  /** Java at(...) overloads (see header for the dropped ambiguous overload). */
+   560→   560→  at(x: number, y: number): void;
+   561→   561→  at(x: number, y: number, rotation: number): void;
+   562→   562→  at(x: number, y: number, rotation: number, color: Color): void;
+   563→   563→  at(x: number, y: number, rotation: number, color: Color, data: any): void;
+   564→   564→  at(x: number, y: number, color: Color): void;
+   565→   565→  at(x: number, y: number, rotation: number, data: any): void;
+   566→   566→  at(
+   567→   567→    x: number, y: number,
+   568→   568→    rotationOrColor?: number | Color,
+   569→   569→    colorOrData?: Color | any,
+   570→   570→    data?: any,
+   571→   571→  ): void {
+   572→   572→    let rotation = 0;
+   573→   573→    let color = Color.white;
+   574→   574→    let d: any = null;
+   575→   575→    if (rotationOrColor !== undefined) {
+   576→   576→      if (rotationOrColor instanceof Color) {
+   577→   577→        color = rotationOrColor;
+   578→   578→        d = colorOrData ?? null;
+   579→   579→      } else {
+   580→   580→        rotation = rotationOrColor;
+   581→   581→        if (colorOrData instanceof Color) {
+   582→   582→          color = colorOrData;
+   583→   583→          d = data ?? null;
+   584→   584→        } else if (colorOrData !== undefined) {
+   585→   585→          // at(x, y, rotation, data)
+   586→   586→          d = colorOrData;
+   587→   587→        }
+   588→   588→      }
+   589→   589→    }
+   590→   590→    this.create(x, y, rotation, color, d);
+   591→   591→  }
+   592→   592→
+   593→   593→  /** Java at(Position ...) — any object with x/y (or getX/getY). */
+   594→   594→  atPos(pos: { x?: number; y?: number; getX?: () => number; getY?: () => number },
+   595→   595→    rotation = 0, color: Color = Color.white, data: any = null): void {
+   596→   596→    const px = typeof pos.getX === 'function' ? pos.getX() : (pos.x ?? 0);
+   597→   597→    const py = typeof pos.getY === 'function' ? pos.getY() : (pos.y ?? 0);
+   598→   598→    this.create(px, py, rotation, color, data);
+   599→   599→  }
+   600→   600→
+   601→   601→  shouldCreate(): boolean {
+   602→   602→    return this !== Fx.none && effectsEnabled;
+   603→   603→  }
+   604→   604→
+   605→   605→  /** Java create(x, y, rotation, color, data). */
+   606→   606→  create(x: number, y: number, rotation = 0, color: Color = Color.white, data: any = null): void {
+   607→   607→    if (!this.shouldCreate()) return;
+   608→   608→
+   609→   609→    if (!this.initialized) {
+   610→   610→      this.initialized = true;
+   611→   611→      this.init();
+   612→   612→    }
+   613→   613→
+   614→   614→    if (this.startDelay <= 0) {
+   615→   615→      this.add(x, y, rotation, color, data);
+   616→   616→    } else {
+   617→   617→      this.add(x, y, rotation, color, data, this.startDelay);
+   618→   618→    }
+   619→   619→  }
+   620→   620→
+   621→   621→  /** Static form required by the W3-P contract. */
+   622→   622→  static create(effect: Effect, x: number, y: number, rotation = 0,
+   623→   623→    color: Color = Color.white, data: any = null): void {
+   624→   624→    effect.create(x, y, rotation, color, data);
+   625→   625→  }
+   626→   626→
+   627→   627→  protected add(x: number, y: number, rotation: number, color: Color, data: any, delay = 0): void {
+   628→   628→    const state: LiveEffectState = {
+   629→   629→      effect: this,
+   630→   630→      x, y,
+   631→   631→      rotation: this.baseRotation + rotation,
+   632→   632→      color: color.cpy(),
+   633→   633→      data,
+   634→   634→      time: 0,
+   635→   635→      lifetime: this.lifetime,
+   636→   636→      id: nextEffectId++,
+   637→   637→      delay,
+   638→   638→      parent: null,
+   639→   639→      rotWithParent: this.rotWithParent,
+   640→   640→    };
+   641→   641→    if (this.followParent && isPoscLike(data)) {
+   642→   642→      state.parent = data;
+   643→   643→    }
+   644→   644→    states.push(state);
+   645→   645→    if (states.length > maxEffectStates) {
+   646→   646→      // drop oldest (contract EffectCap)
+   647→   647→      states.splice(0, states.length - maxEffectStates);
+   648→   648→    }
+   649→   649→  }
+   650→   650→
+   651→   651→  init(): void { /* overridable */ }
+   652→   652→
+   653→   653→  /** Renders through the shared container; returns the (possibly mutated) lifetime. */
+   654→   654→  render(id: number, color: Color, life: number, lifetime: number, rotation: number,
+   655→   655→    x: number, y: number, data: any): number {
+   656→   656→    container.set(id, color, life, lifetime, rotation, x, y, data);
+   657→   657→    Draw.z(this.layer);
+   658→   658→    Draw.reset();
+   659→   659→    this.renderContainer(container);
+   660→   660→    Draw.reset();
+   661→   661→    return container.lifetime;
+   662→   662→  }
+   663→   663→
+   664→   664→  renderContainer(e: EffectContainer): void {
+   665→   665→    if (this.renderer !== null) this.renderer(e);
+   666→   666→  }
+   667→   667→
+   668→   668→  // ----- static registry -----
+   669→   669→
+   670→   670→  static get(id: number): Effect | null {
+   671→   671→    return id >= Effect.all.length || id < 0 ? null : Effect.all[id];
+   672→   672→  }
+   673→   673→
+   674→   674→  /** Number of live effect states (web-port helper for tests/monitoring). */
+   675→   675→  static count(): number { return states.length; }
+   676→   676→
+   677→   677→  /** Java static clear for this effect's live states. */
+   678→   678→  remove(): void {
+   679→   679→    for (let i = states.length - 1; i >= 0; i--) {
+   680→   680→      if (states[i].effect === this) states.splice(i, 1);
+   681→   681→    }
+   682→   682→  }
+   683→   683→
+   684→   684→  // ----- lifecycle -----
+   685→   685→
+   686→   686→  /** Advances all live effects by Time.delta (1 == one tick @60tps). */
+   687→   687→  static update(): void {
+   688→   688→    if (states.length === 0) return;
+   689→   689→    const delta = Time.delta;
+   690→   690→    for (let i = states.length - 1; i >= 0; i--) {
+   691→   691→      const s = states[i];
+   692→   692→      if (s.delay > 0) {
+   693→   693→        s.delay -= delta;
+   694→   694→        continue;
+   695→   695→      }
+   696→   696→      s.time += delta;
+   697→   697→      if (s.time >= s.lifetime) {
+   698→   698→        states.splice(i, 1);
+   699→   699→      }
+   700→   700→    }
+   701→   701→  }
+   702→   702→
+   703→   703→  /**
+   704→   704→   * Draws all live effects. NO-OP while `Draw.batch` is null (headless).
+   705→   705→   * The optional batch argument is ignored — Draw.batch is the source of
+   706→   706→   * truth (kept in the signature for the W3-P contract).
+   707→   707→   */
+   708→   708→  static render(_batch?: unknown): void {
+   709→   709→    if (Draw.batch === null || states.length === 0) return;
+   710→   710→    for (const s of states) {
+   711→   711→      if (s.delay > 0) continue;
+   712→   712→      if (s.parent !== null) {
+   713→   713→        s.x = s.parent.x;
+   714→   714→        s.y = s.parent.y;
+   715→   715→        if (s.rotWithParent && typeof s.parent.rotation === 'number') {
+   716→   716→          s.rotation = s.parent.rotation;
+   717→   717→        }
+   718→   718→      }
+   719→   719→      s.lifetime = s.effect.render(s.id, s.color, s.time, s.lifetime, s.rotation, s.x, s.y, s.data);
+   720→   720→    }
+   721→   721→  }
+   722→   722→
+   723→   723→  /** Clears all live effect states. */
+   724→   724→  static clear(): void {
+   725→   725→    states.length = 0;
+   726→   726→  }
+   727→   727→
+   728→   728→  /** Java static none (alias of Fx.none, assigned after Fx is declared). */
+   729→   729→  static none: Effect = null as unknown as Effect;
+   730→   730→
+   731→   731→  /**
+   732→   732→   * Registered by the renderer wave; receives (intensity, duration).
+   733→   733→   * Distance falloff to the camera is applied by the handler once a camera
+   734→   734→   * exists (Java Effect.shake uses Core.camera.position).
+   735→   735→   */
+   736→   736→  static shakeHandler: ((intensity: number, duration: number, x?: number, y?: number) => void) | null = null;
+   737→   737→
+   738→   738→  static shake(intensity: number, duration: number, x?: number, y?: number): void {
+   739→   739→    if (Effect.shakeHandler === null) return;
+   740→   740→    Effect.shakeHandler(intensity, duration, x, y);
+   741→   741→  }
+   742→   742→}
+   743→   743→
+   744→   744→/** Whether effects are created at all (Java renderer.enableEffects / headless). */
+   745→   745→export let effectsEnabled = true;
+   746→   746→export function setEffectsEnabled(v: boolean): void { effectsEnabled = v; }
+   747→   747→
+   748→   748→const states: LiveEffectState[] = [];
+   749→   749→let nextEffectId = 1;
+   750→   750→const container = new EffectContainer();
+   751→   751→
+   752→   752→function isPoscLike(data: any): boolean {
+   753→   753→  return (
+   754→   754→    typeof data === 'object' && data !== null && !Array.isArray(data) &&
+   755→   755→    typeof data.x === 'number' && typeof data.y === 'number'
+   756→   756→  );
+   757→   757→}
+   758→   758→
+   759→   759→// ===========================================================================
+   760→   760→// Drawf — minimal port of mindustry.graphics.Drawf
+   761→   761→// ===========================================================================
+   762→   762→
+   763→   763→export const Drawf = {
+   764→   764→  /** Drawf.tri — filled triangle pointing at `rotation`. */
+   765→   765→  tri(x: number, y: number, width: number, length: number, rotation: number): void {
+   766→   766→    const fx = trnsx(rotation, length);
+   767→   767→    const fy = trnsy(rotation, length);
+   768→   768→    const rx = trnsx(rotation - 90, width / 2);
+   769→   769→    const ry = trnsy(rotation - 90, width / 2);
+   770→   770→    Fill.tri(x + rx, y + ry, x + fx, y + fy, x - rx, y - ry);
+   771→   771→  },
+   772→   772→
+   773→   773→  /** Drawf.light — no-op hook until the light renderer exists. */
+   774→   774→  light(_x: number, _y: number, _radius: number, _color: Color, _opacity: number): void { /* no-op */ },
+   775→   775→
+   776→   776→  /** Drawf.light(x1, y1, x2, y2, stroke, tint, alpha) — no-op hook. */
+   777→   777→  lightLine(
+   778→   778→    _x: number, _y: number, _x2: number, _y2: number,
+   779→   779→    _stroke: number, _tint: Color, _alpha: number,
+   780→   780→  ): void { /* no-op */ },
+   781→   781→
+   782→   782→  /** Drawf.shadow — soft dark circle (alpha 0.4 * alpha, like Java). */
+   783→   783→  shadow(x: number, y: number, rad: number, alpha = 1): void {
+   784→   784→    Draw.color(0, 0, 0, 0.4 * alpha);
+   785→   785→    Fill.circle(x, y, rad);
+   786→   786→    Draw.color();
+   787→   787→  },
+   788→   788→
+   789→   789→  /** Drawf.squareShadow. */
+   790→   790→  squareShadow(x: number, y: number, rad: number, alpha = 1): void {
+   791→   791→    Draw.color(0, 0, 0, 0.4 * alpha);
+   792→   792→    Fill.rect(x, y, rad * Draw.xscl, rad * Draw.yscl);
+   793→   793→    Draw.color();
+   794→   794→  },
+   795→   795→
+   796→   796→  /** Drawf.square — rotated filled square outline helper (used by later waves). */
+   797→   797→  square(x: number, y: number, size: number, rotation = 0, color: Color = Color.white): void {
+   798→   798→    Draw.color(color);
+   799→   799→    Fill.squareRot(x, y, size, rotation);
+   800→   800→    Draw.color();
+   801→   801→  },
+   802→   802→};
+   803→   803→
+   804→   804→// ===========================================================================
+   805→   805→// Fx — port of mindustry.content.Fx (simple Draw-based effects)
+   806→   806→// ===========================================================================
+   807→   807→
+   808→   808→/** helper: block fullIcon region name. */
+   809→   809→function blockIcon(block: { icon?: () => string; fullIcon?: string }): string {
+   810→   810→  return block.fullIcon ?? block.icon?.() ?? '';
+   811→   811→}
+   812→   812→/** helper: unlockable-content fullIcon region name. */
+   813→   813→function contentIcon(c: { fullIcon?: string; icon?: () => string }): string {
+   814→   814→  return c.fullIcon ?? (typeof c.icon === 'function' ? c.icon() : '') ?? '';
+   815→   815→}
+   816→   816→/** helper: liquid color with fallback (Liquids.load() may not have run). */
+   817→   817→function liquidColor(l: { color?: Color } | null | undefined, fallback: Color): Color {
+   818→   818→  return l && l.color ? l.color : fallback;
+   819→   819→}
+   820→   820→/** helper: position x/y (Java Position). */
+   821→   821→function posX(p: any): number { return typeof p?.getX === 'function' ? p.getX() : (p?.x ?? 0); }
+   822→   822→function posY(p: any): number { return typeof p?.getY === 'function' ? p.getY() : (p?.y ?? 0); }
+   823→   823→/** helper: unit hitSize (field or method). */
+   824→   824→function hitSizeOf(u: any): number {
+   825→   825→  if (u == null) return 8;
+   826→   826→  if (typeof u.hitSize === 'function') return u.hitSize();
+   827→   827→  return typeof u.hitSize === 'number' ? u.hitSize : 8;
+   828→   828→}
+   829→   829→
+
+[showing lines 30-829 of 2002; use offset=830 with limit to continue reading]

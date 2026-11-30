@@ -1,0 +1,730 @@
+     1→/**
+     2→ * dialogs-info.ts — DatabaseDialog + ContentInfoDialog ports (v159.7).
+     3→ *
+     4→ * Java reference:
+     5→ *   mindustry/ui/dialogs/DatabaseDialog.java    — "@database": search field +
+     6→ *                                                content sections + icon grid
+     7→ *   mindustry/ui/dialogs/ContentInfoDialog.java — "@info.title": per-content
+     8→ *                                                detail view (uiIcon + name +
+     9→ *                                                description + stat rows)
+    10→ *
+    11→ * Web-port layout (task spec): one full-screen dialog — LEFT category tab
+    12→ * list, MIDDLE scrollable icon grid (grouped by Java's database-tag
+    13→ * sub-headers), RIGHT detail panel filled ContentInfoDialog-style.
+    14→ *
+    15→ * Documented deviations from Java:
+    16→ * - Java tabs the dialog by PLANET (Planets.sun = "all content") and stacks
+    17→ *   every category in one scroll pane; the web port has no campaign/planet
+    18→ *   state, so the categories are tabs on the left instead.
+    19→ * - Java gates the grid on unlocked(content) = (!isCampaign && !isMenu) ||
+    20→ *   content.unlocked() — in the main menu only researched content is
+    21→ *   clickable. The web port has no campaign/unlock persistence, so the menu
+    22→ *   database behaves like a Java non-campaign custom game: everything is
+    23→ *   browsable (lock icons appear automatically once state.isCampaign).
+    24→ * - Stats render from plain [label, value] rows instead of the full
+    25→ *   Stats/StatValue framework; labels/numbers/units follow the Java
+    26→ *   setStats() implementations per content type (Block/UnitType/Item/
+    27→ *   Liquid/StatusEffect).
+    28→ * - hideDatabase (UnlockableContent) is not modeled by the TS content
+    29→ *   classes (no vanilla content sets it); read defensively anyway.
+    30→ * - ContentInfoDialog's mod-patch notice / credit / console-only button /
+    31→ *   displayExtra() have no equivalents and are omitted.
+    32→ */
+    33→import { Core } from '@/game/core';
+    34→import { Table } from '@/game/arc/scene/table';
+    35→import { BaseDialog } from '@/game/arc/scene/dialog';
+    36→import { Label, Image, TextField, ScrollPane, TextButton } from '@/game/arc/scene/widgets';
+    37→import type { TextButtonStyle } from '@/game/arc/scene/widgets';
+    38→import { ClickListener } from '@/game/arc/scene/element';
+    39→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    40→import type { Drawable } from '@/game/arc/scene/drawable';
+    41→import { Color } from '@/game/arc/graphics/color';
+    42→import { content, ContentType, UnlockableContent } from '@/game/mindustry/core/content';
+    43→import { Item, Liquid, StatusEffect, SectorPreset, Planet, Weather } from '@/game/mindustry/type/types';
+    44→import type { ItemStack } from '@/game/mindustry/type/types';
+    45→import { Block, Category, BuildVisibility, ConsumeItems, ConsumePower, ConsumeLiquid } from '@/game/mindustry/world/block';
+    46→import { UnitType } from '@/game/mindustry/content/units';
+    47→import { state } from '@/game/mindustry/core/state';
+    48→import { Vars } from '@/game/mindustry/core/vars';
+    49→import { Styles, Pal } from './styles';
+    50→import { Icon, Iconc, getUnicodeStr } from './icons';
+    51→import { bundleGet } from './dialogs';
+    52→
+    53→const tilesize = Vars.tilesize;
+    54→
+    55→// ---------------------------------------------------------------------------
+    56→// localized text helpers (Java UnlockableContent bundle keys)
+    57→// ---------------------------------------------------------------------------
+    58→
+    59→/** ContentType → bundle prefix for localized names/descriptions. */
+    60→const TYPE_KEYS: Partial<Record<ContentType, string>> = {
+    61→  [ContentType.item]: 'item',
+    62→  [ContentType.block]: 'block',
+    63→  [ContentType.unit]: 'unit',
+    64→  [ContentType.liquid]: 'liquid',
+    65→  [ContentType.status]: 'status',
+    66→  [ContentType.sector]: 'sector',
+    67→};
+    68→
+    69→/** UnlockableContent.localizedName — '<type>.<name>.name' (Java ctor). */
+    70→export function contentName(c: UnlockableContent): string {
+    71→  const t = TYPE_KEYS[c.contentType];
+    72→  if (t == null) return c.name;
+    73→  return bundleGet(`${t}.${c.name}.name`, c.name);
+    74→}
+    75→
+    76→/** UnlockableContent.description — '<type>.<name>.description' (getOrNull). */
+    77→function contentDescription(c: UnlockableContent): string | null {
+    78→  const t = TYPE_KEYS[c.contentType];
+    79→  if (t == null) return null;
+    80→  const key = `${t}.${c.name}.description`;
+    81→  if (Core.bundle != null && Core.bundle.has(key)) return Core.bundle.get(key);
+    82→  return null;
+    83→}
+    84→
+    85→/** UnlockableContent.details — '<type>.<name>.details' (getOrNull). */
+    86→function contentDetails(c: UnlockableContent): string | null {
+    87→  const t = TYPE_KEYS[c.contentType];
+    88→  if (t == null) return null;
+    89→  const key = `${t}.${c.name}.details`;
+    90→  if (Core.bundle != null && Core.bundle.has(key)) return Core.bundle.get(key);
+    91→  return null;
+    92→}
+    93→
+    94→/**
+    95→ * UnlockableContent.uiIcon as a Drawable.
+    96→ * Java loadIcon(): uiIcon = atlas('<type>-<name>-ui', fallback fullIcon);
+    97→ * SectorPreset.loadIcon() overrides it to plain 'sector-<name>'.
+    98→ */
+    99→export function contentIcon(c: UnlockableContent): Drawable | null {
+   100→  const atlas = Core.atlas;
+   101→  if (atlas == null) return null;
+   102→  if (c instanceof SectorPreset) {
+   103→    const region = atlas.opt(c.icon());
+   104→    return region != null ? new TextureRegionDrawable(region) : null;
+   105→  }
+   106→  const t = TYPE_KEYS[c.contentType];
+   107→  const names = t != null ? [`${t}-${c.name}-ui`, c.icon()] : [c.icon()];
+   108→  for (const name of names) {
+   109→    const region = atlas.opt(name);
+   110→    if (region != null) return new TextureRegionDrawable(region);
+   111→  }
+   112→  const err = atlas.opt('error');
+   113→  return err != null ? new TextureRegionDrawable(err) : null;
+   114→}
+   115→
+   116→/** UnlockableContent.alwaysUnlocked (declared per-subclass in the port). */
+   117→function alwaysUnlocked(c: UnlockableContent): boolean {
+   118→  return (c as unknown as { alwaysUnlocked?: boolean }).alwaysUnlocked === true;
+   119→}
+   120→
+   121→/** UnlockableContent.hideDatabase (not modeled in TS; no vanilla content sets it). */
+   122→function hideDatabase(c: UnlockableContent): boolean {
+   123→  return (c as unknown as { hideDatabase?: boolean }).hideDatabase === true;
+   124→}
+   125→
+   126→/**
+   127→ * DatabaseDialog.unlocked() gating. Deviation: the menu database behaves
+   128→ * like a Java non-campaign game (see header) — everything browsable.
+   129→ */
+   130→function unlockedForDatabase(c: UnlockableContent): boolean {
+   131→  return !state.isCampaign || c.unlocked || alwaysUnlocked(c);
+   132→}
+   133→
+   134→// ---------------------------------------------------------------------------
+   135→// number formatting (arc Strings + StatValues)
+   136→// ---------------------------------------------------------------------------
+   137→
+   138→/** arc Strings.autoFixed — minimal decimals, at most `max` places. */
+   139→function autoFixed(value: number, max: number): string {
+   140→  const p = Math.pow(10, max);
+   141→  const v = Math.floor(value * p + 0.001) / p;
+   142→  const precision =
+   143→    Math.abs(Math.floor(v) - v) < 0.0001 ? 0 :
+   144→      Math.abs(Math.floor(v * 10) - v * 10) < 0.0001 ? 1 :
+   145→        Math.abs(Math.floor(v * 100) - v * 100) < 0.0001 ? 2 :
+   146→          Math.abs(Math.floor(v * 1000) - v * 1000) < 0.0001 ? 3 : 4;
+   147→  return fixedStr(v, Math.min(max, precision));
+   148→}
+   149→
+   150→/** arc Strings.fixed — fixed decimal places (truncating, no rounding). */
+   151→function fixedStr(d: number, decimalPlaces: number): string {
+   152→  const negative = d < 0;
+   153→  const abs = Math.abs(d);
+   154→  const dec = String(Math.trunc(abs * Math.pow(10, decimalPlaces) + 0.0001));
+   155→  if (decimalPlaces === 0) return (negative ? '-' : '') + dec;
+   156→  const decimalPosition = dec.length - decimalPlaces;
+   157→  let result = negative ? '-' : '';
+   158→  if (decimalPosition > 0) {
+   159→    result += `${dec.substring(0, decimalPosition)}.${dec.substring(decimalPosition)}`;
+   160→  } else {
+   161→    result += '0.';
+   162→    for (let i = decimalPosition; i < 0; i++) result += '0';
+   163→    result += dec;
+   164→  }
+   165→  return result;
+   166→}
+   167→
+   168→/** StatValues.fixValue — the number format of Stats.add(stat, value). */
+   169→function num(v: number): string {
+   170→  return autoFixed(v, 3);
+   171→}
+   172→
+   173→/** Stats.addPercent — integer percent of a 0..1 value. */
+   174→function percent(v: number): string {
+   175→  return `${Math.trunc(v * 100)}%`;
+   176→}
+   177→
+   178→/** StatValues.multStat — colored multiplier ("[stat]1.5x" / "[negstat]0.5x"). */
+   179→function multStat(v: number): string {
+   180→  return `${v >= 1 ? '[stat]' : '[negstat]'}${autoFixed(v, 2)}x[]`;
+   181→}
+   182→
+   183→/** StatValues.bool — "@on"/"@off". */
+   184→function boolText(v: boolean): string {
+   185→  return bundleGet(v ? 'on' : 'off', v ? 'On' : 'Off');
+   186→}
+   187→
+   188→/** Stat.localized() — Core.bundle.get("stat." + name.toLowerCase()). */
+   189→function statLabel(name: string): string {
+   190→  return bundleGet(`stat.${name.toLowerCase()}`, name);
+   191→}
+   192→
+   193→/** StatUnit icon prefixes + no-space flags (StatUnit.java). */
+   194→const UNIT_META: Record<string, { space?: boolean; icon?: string }> = {
+   195→  powerSecond: { icon: `[accent]${Iconc.power}[]` },
+   196→  liquidSecond: { icon: `[sky]${Iconc.liquid}[]` },
+   197→  liquidUnits: { icon: `[sky]${Iconc.liquid}[]` },
+   198→  powerUnits: { icon: `[accent]${Iconc.power}[]` },
+   199→  perSecond: { space: false },
+   200→  perMinute: { space: false },
+   201→  perShot: { space: false },
+   202→  timesSpeed: { space: false },
+   203→  multiplier: { space: false },
+   204→  percent: { space: false },
+   205→};
+   206→
+   207→/** StatUnit suffix: (space ? " " : "") + icon + localized text. */
+   208→function unitSuffix(name: string): string {
+   209→  // Java StatUnit.localized(): "unit." + name.toLowerCase() ("none" → "")
+   210→  const localized = bundleGet(`unit.${name.toLowerCase()}`, '');
+   211→  if (localized.length === 0) return '';
+   212→  const meta = UNIT_META[name] ?? {};
+   213→  return `${meta.space ?? true ? ' ' : ''}${meta.icon ?? ''}${localized}`;
+   214→}
+   215→
+   216→/** StatValues.number with a unit: icon + " " + value + suffix. */
+   217→function unitValue(value: number, unit: string, decimals = 3): string {
+   218→  const meta = UNIT_META[unit] ?? {};
+   219→  const n = meta.icon != null ? `${meta.icon} ${autoFixed(value, decimals)}` : autoFixed(value, decimals);
+   220→  return n + unitSuffix(unit);
+   221→}
+   222→
+   223→// ---------------------------------------------------------------------------
+   224→// stat values
+   225→// ---------------------------------------------------------------------------
+   226→
+   227→/** Java Block: health defaults to scaledHealth*size*size when unset (-1). */
+   228→function blockHealth(b: Block): number {
+   229→  if (b.health > 0) return b.health;
+   230→  return (b.scaledHealth > 0 ? b.scaledHealth : 40) * b.size * b.size;
+   231→}
+   232→
+   233→/** StatValues.items — "icon + name + amount" per stack. */
+   234→function requirementString(stacks: ItemStack[]): string {
+   235→  return stacks.map((s) => `${getUnicodeStr(s.item.name)}${contentName(s.item)} [lightgray]${s.amount}[]`).join('  ');
+   236→}
+   237→
+   238→/** Ability.localized() — "ability." + class name minus "Ability", lowercased. */
+   239→function abilityName(a: { constructor: { name: string } }): string {
+   240→  const derived = a.constructor.name.replace(/Ability$/, '').toLowerCase();
+   241→  return bundleGet(`ability.${derived}`, derived);
+   242→}
+   243→
+   244→/**
+   245→ * The stat rows shown in the detail panel (ContentInfoDialog), following the
+   246→ * Java setStats() implementation of each content type.
+   247→ */
+   248→export function contentStats(c: UnlockableContent): [string, string][] {
+   249→  const rows: [string, string][] = [];
+   250→  if (c instanceof Block) {
+   251→    blockStats(c, rows);
+   252→  } else if (c instanceof UnitType) {
+   253→    unitStats(c, rows);
+   254→  } else if (c instanceof Item) {
+   255→    itemStats(c, rows);
+   256→  } else if (c instanceof Liquid) {
+   257→    liquidStats(c, rows);
+   258→  } else if (c instanceof StatusEffect) {
+   259→    statusStats(c, rows);
+   260→  }
+   261→  return rows;
+   262→}
+   263→
+   264→/** Java Block.setStats(). */
+   265→function blockStats(b: Block, rows: [string, string][]): void {
+   266→  rows.push([statLabel('size'), `${b.size}x${b.size}`]);
+   267→
+   268→  if (b.synthetic()) {
+   269→    rows.push([statLabel('health'), num(blockHealth(b))]);
+   270→    if (b.armor > 0) rows.push([statLabel('armor'), num(b.armor)]);
+   271→  }
+   272→
+   273→  // canBeBuilt(): buildVisibility != hidden && != debugOnly
+   274→  const buildable = b.buildVisibility !== BuildVisibility.hidden
+   275→    && b.buildVisibility !== BuildVisibility.debugOnly;
+   276→  if (buildable && b.requirements.length > 0) {
+   277→    rows.push([statLabel('buildTime'), unitValue(b.buildTime / 60, 'seconds', 2)]);
+   278→    rows.push([statLabel('buildCost'), requirementString(b.requirements)]);
+   279→  }
+   280→
+   281→  if (b.instantTransfer) {
+   282→    rows.push([statLabel('maxConsecutive'), '2']);
+   283→  }
+   284→
+   285→  // consumers display their own stats (Java: for(var c : consumers) c.display(stats));
+   286→  // populated by Block.init() (applyBlockBehaviors at boot)
+   287→  for (const cons of b.consumers) {
+   288→    if (cons instanceof ConsumePower) {
+   289→      if (cons.buffered) {
+   290→        rows.push([statLabel('powerCapacity'), num(cons.capacity)]);
+   291→      } else if (cons.usage > 0) {
+   292→        rows.push([statLabel('powerUse'), unitValue(cons.usage * 60, 'powerSecond', 2)]);
+   293→      }
+   294→    } else if (cons instanceof ConsumeItems) {
+   295→      rows.push([statLabel(cons.booster ? 'booster' : 'input'), requirementString(cons.items)]);
+   296→    } else if (cons instanceof ConsumeLiquid) {
+   297→      const label = statLabel(cons.booster ? 'booster' : 'input');
+   298→      const value = `${getUnicodeStr(cons.liquid.name)}${contentName(cons.liquid)} [lightgray]${autoFixed(cons.amount * 60, 2)}/sec[]`;
+   299→      rows.push([label, value]);
+   300→    }
+   301→  }
+   302→
+   303→  if (b.hasLiquids) {
+   304→    rows.push([statLabel('liquidCapacity'), unitValue(b.liquidCapacity, 'liquidUnits', 2)]);
+   305→  }
+   306→  if (b.hasItems && b.itemCapacity > 0) {
+   307→    rows.push([statLabel('itemCapacity'), unitValue(b.itemCapacity, 'items', 2)]);
+   308→  }
+   309→}
+   310→
+   311→/** Java UnitType.setStats(). */
+   312→function unitStats(u: UnitType, rows: [string, string][]): void {
+   313→  rows.push([statLabel('health'), num(u.health)]);
+   314→  rows.push([statLabel('armor'), num(u.armor)]);
+   315→  rows.push([statLabel('speed'), unitValue((u.speed * 60) / tilesize, 'tilesSecond', 2)]);
+   316→  const side = autoFixed(u.hitSize / tilesize, 3); // StatValues.squared
+   317→  rows.push([statLabel('size'), `${side}x${side}${unitSuffix('blocks')}`]);
+   318→  rows.push([statLabel('itemCapacity'), unitValue(u.itemCapacity, 'items', 2)]);
+   319→  rows.push([statLabel('range'), `${autoFixed(u.maxRange / tilesize, 1)}${unitSuffix('blocks')}`]);
+   320→
+   321→  if (u.crushDamage > 0) {
+   322→    rows.push([statLabel('crushDamage'), unitValue(u.crushDamage * 60 * 5, 'perSecond', 2)]);
+   323→  }
+   324→
+   325→  rows.push([statLabel('targetsAir'), boolText(u.targetAir)]);
+   326→  rows.push([statLabel('targetsGround'), boolText(u.targetGround)]);
+   327→
+   328→  if (u.abilities.length > 0) {
+   329→    rows.push([statLabel('abilities'), u.abilities.map((a) => `[lightgray]${abilityName(a)}[]`).join(', ')]);
+   330→  }
+   331→
+   332→  rows.push([statLabel('flying'), boolText(u.flying)]);
+   333→
+   334→  if (!u.flying && u.canBoost) {
+   335→    rows.push([statLabel('boostingSpeed'), unitValue((u.boostMultiplier * u.speed * 60) / tilesize, 'tilesSecond', 2)]);
+   336→  }
+   337→
+   338→  if (u.mineTier >= 1) {
+   339→    rows.push([statLabel('mineSpeed'), percent(u.mineSpeed)]);
+   340→    rows.push([statLabel('mineTier'), String(u.mineTier)]);
+   341→  }
+   342→  if (u.buildSpeed > 0) {
+   343→    rows.push([statLabel('buildSpeed'), percent(u.buildSpeed)]);
+   344→  }
+   345→
+   346→  // weapons: simplified StatValues.weapons — damage + shots/sec per weapon
+   347→  const weapons = u.weapons.filter((w) => w.display);
+   348→  if (weapons.length > 0) {
+   349→    const parts = weapons.map((w) => {
+   350→      const shots = w.reload > 0 ? (60 * w.shoot.shots) / w.reload : Number.POSITIVE_INFINITY;
+   351→      const rate = Number.isFinite(shots) ? `${autoFixed(shots, 2)}${unitSuffix('perSecond')}` : '∞';
+   352→      return `${w.name.length > 0 ? `${w.name}: ` : ''}${num(w.bullet.damage)}${w.mirror ? ' [lightgray]x2[]' : ''} @ ${rate}`;
+   353→    });
+   354→    rows.push([statLabel('weapons'), parts.join(', ')]);
+   355→  }
+   356→
+   357→  if (u.immunities.size > 0) {
+   358→    const names = [...u.immunities].map((s) => `${getUnicodeStr(s.name)}${contentName(s)}`);
+   359→    rows.push([statLabel('immunities'), names.sort().join(', ')]);
+   360→  }
+   361→}
+   362→
+   363→/** Java Item.setStats(). */
+   364→function itemStats(i: Item, rows: [string, string][]): void {
+   365→  rows.push([statLabel('explosiveness'), percent(i.explosiveness)]);
+   366→  rows.push([statLabel('flammability'), percent(i.flammability)]);
+   367→  rows.push([statLabel('radioactivity'), percent(i.radioactivity)]);
+   368→  rows.push([statLabel('charge'), percent(i.charge)]);
+   369→}
+   370→
+   371→/** Java Liquid.setStats(). */
+   372→function liquidStats(l: Liquid, rows: [string, string][]): void {
+   373→  rows.push([statLabel('explosiveness'), percent(l.explosiveness)]);
+   374→  rows.push([statLabel('flammability'), percent(l.flammability)]);
+   375→  rows.push([statLabel('temperature'), percent(l.temperature)]);
+   376→  rows.push([statLabel('heatCapacity'), percent(l.heatCapacity)]);
+   377→  rows.push([statLabel('viscosity'), percent(l.viscosity)]);
+   378→}
+   379→
+   380→/** Java StatusEffect.setStats(). */
+   381→function statusStats(s: StatusEffect, rows: [string, string][]): void {
+   382→  if (s.damageMultiplier !== 1) rows.push([statLabel('damageMultiplier'), multStat(s.damageMultiplier)]);
+   383→  if (s.healthMultiplier !== 1) rows.push([statLabel('healthMultiplier'), multStat(s.healthMultiplier)]);
+   384→  if (s.speedMultiplier !== 1) rows.push([statLabel('speedMultiplier'), multStat(s.speedMultiplier)]);
+   385→  if (s.reloadMultiplier !== 1) rows.push([statLabel('reloadMultiplier'), multStat(s.reloadMultiplier)]);
+   386→  if (s.buildSpeedMultiplier !== 1) rows.push([statLabel('buildSpeedMultiplier'), multStat(s.buildSpeedMultiplier)]);
+   387→  if (s.damage > 0) rows.push([statLabel('damage'), unitValue(s.damage * 60, 'perSecond', 2)]);
+   388→  if (s.damage < 0) rows.push([statLabel('healing'), unitValue(-s.damage * 60, 'perSecond', 2)]);
+   389→
+   390→  if (s.intervalDamageTime > 0 && s.intervalDamage > 0) {
+   391→    rows.push([statLabel('damage'), num(s.intervalDamage)]);
+   392→    rows.push([statLabel('frequency'), unitValue(60 / s.intervalDamageTime, 'perSecond', 2)]);
+   393→  }
+   394→
+   395→  if (s.opposites.size > 0) {
+   396→    const names = [...s.opposites].map((o) => `${getUnicodeStr(o.name)}${contentName(o)}`);
+   397→    rows.push([statLabel('opposites'), names.sort().join(', ')]);
+   398→  }
+   399→  if (s.affinities.size > 0) {
+   400→    const names = [...s.affinities].map((a) => `${getUnicodeStr(a.name)}${contentName(a)}`);
+   401→    rows.push([statLabel('affinities'), names.sort().join(', ')]);
+   402→  }
+   403→}
+   404→
+   405→// ---------------------------------------------------------------------------
+   406→// visibility
+   407→// ---------------------------------------------------------------------------
+   408→
+   409→/**
+   410→ * UnlockableContent.isHidden() per type (Java overrides):
+   411→ * - Item/Liquid/Weather → `hidden` field
+   412→ * - UnitType → `hidden` field
+   413→ * - StatusEffect → localizedName missing || !show
+   414→ * - Block → !buildVisibility.visibleNow() (build1..16, air, legacy,
+   415→ *   debug/sandbox-only blocks are hidden on the menu)
+   416→ * - SectorPreset → description == null (no bundle entry)
+   417→ * - Planet → always true (planets are not viewable content)
+   418→ */
+   419→export function isHiddenContent(c: UnlockableContent): boolean {
+   420→  if (c instanceof Block) return c.isHidden();
+   421→  if (c instanceof UnitType) return c.hidden;
+   422→  if (c instanceof StatusEffect) return contentName(c) === c.name || !c.show;
+   423→  if (c instanceof SectorPreset) return contentDescription(c) == null;
+   424→  if (c instanceof Planet) return true;
+   425→  if (c instanceof Item || c instanceof Liquid || c instanceof Weather) {
+   426→    return (c as unknown as { hidden?: boolean }).hidden === true;
+   427→  }
+   428→  return false;
+   429→}
+   430→
+   431→/** DatabaseDialog grid filter — !isHidden() && !hideDatabase && search. */
+   432→function visibleInDatabase(c: UnlockableContent, search: string): boolean {
+   433→  if (isHiddenContent(c) || hideDatabase(c)) return false;
+   434→  if (search.length === 0) return true;
+   435→  // Java: u.localizedName.toLowerCase(Locale.ROOT).contains(text)
+   436→  return contentName(c).toLowerCase().includes(search);
+   437→}
+   438→
+   439→// ---------------------------------------------------------------------------
+   440→// DatabaseDialog
+   441→// ---------------------------------------------------------------------------
+   442→
+   443→interface DbCategory {
+   444→  type: ContentType;
+   445→  /** bundle key of the tab label ("@database-category.<type>") */
+   446→  labelKey: string;
+   447→  labelFallback: string;
+   448→}
+   449→
+   450→/**
+   451→ * The database categories (left tab list). Java orders categories by
+   452→ * ContentType registration (item, block, liquid, status, unit, ...); the
+   453→ * same order is used here. weather/planet are always hidden; team content
+   454→ * does not exist in the port; sector presets are included.
+   455→ */
+   456→export const DATABASE_CATEGORIES: DbCategory[] = [
+   457→  { type: ContentType.item, labelKey: 'database-category.item', labelFallback: 'Items' },
+   458→  { type: ContentType.block, labelKey: 'database-category.block', labelFallback: 'Blocks' },
+   459→  { type: ContentType.liquid, labelKey: 'database-category.liquid', labelFallback: 'Fluids' },
+   460→  { type: ContentType.status, labelKey: 'database-category.status', labelFallback: 'Status Effects' },
+   461→  { type: ContentType.unit, labelKey: 'database-category.unit', labelFallback: 'Units' },
+   462→  { type: ContentType.sector, labelKey: 'database-category.sector', labelFallback: 'Sectors' },
+   463→];
+   464→
+   465→/**
+   466→ * The database tag of a content item (Java UnlockableContent.databaseTag,
+   467→ * set by Block.postInit → Category name and UnitType.postInit → air/naval/
+   468→ * ground). Everything else is "default" (no sub-header shown).
+   469→ */
+   470→function databaseTag(c: UnlockableContent): string {
+   471→  if (c instanceof Block) return Category[c.category];
+   472→  if (c instanceof UnitType) return c.flying ? 'unit-air' : c.naval ? 'unit-naval' : 'unit-ground';
+   473→  return 'default';
+   474→}
+   475→
+   476→class DatabaseDialogImpl extends BaseDialog {
+   477→  private tab: ContentType = ContentType.item;
+   478→  private readonly grid = new Table();
+   479→  private readonly detail = new Table();
+   480→  private search = '';
+   481→
+   482→  constructor() {
+   483→    super(bundleGet('database', 'Database'));
+   484→    this.addCloseButton();
+   485→
+   486→    // search row (DatabaseDialog: s.image(Icon.zoom) + field, "@players.search")
+   487→    const search = new Table();
+   488→    search.add(new Image(Icon.zoom ?? null)).padRight(8);
+   489→    const field = new TextField('');
+   490→    field.changed(() => {
+   491→      this.search = field.getText().trim().toLowerCase();
+   492→      this.rebuildGrid();
+   493→    });
+   494→    field.setMaxLength(50);
+   495→    field.setMessageText(bundleGet('players.search', 'search'));
+   496→    search.add(field).growX();
+   497→    field.name = 'search';
+   498→
+   499→    this.cont.top();
+   500→    this.cont.add(search).fillX().padBottom(4);
+   501→    this.cont.row();
+   502→
+   503→    // three-pane body: tabs | grid | detail
+   504→    this.cont.table((body) => {
+   505→      body.top();
+   506→
+   507→      // left: category tabs (checked = active, updated per-frame)
+   508→      body.table(Styles.button, (tabs) => {
+   509→        tabs.defaults().width(170).height(48).pad(3);
+   510→        for (const cat of DATABASE_CATEGORIES) {
+   511→          const btn = new TextButton(bundleGet(cat.labelKey, cat.labelFallback), Styles.flatToggleMenut as TextButtonStyle);
+   512→          btn.clicked(() => {
+   513→            this.tab = cat.type;
+   514→            this.rebuildGrid();
+   515→          });
+   516→          btn.update(() => btn.setChecked(this.tab === cat.type));
+   517→          btn.name = `tab-${ContentType[cat.type]}`;
+   518→          tabs.add(btn).row();
+   519→        }
+   520→        tabs.add().growY(); // tabs pinned to the top
+   521→      }).top().growY();
+   522→
+   523→      // middle: scrollable icon grid (Java cont.pane(all).scrollX(false))
+   524→      const gridPane = new ScrollPane(this.grid);
+   525→      gridPane.setFadeScrollBars(false);
+   526→      gridPane.setScrollingDisabledX(true);
+   527→      gridPane.name = 'grid-pane';
+   528→      body.add(gridPane).grow().padLeft(10).padRight(10);
+   529→
+   530→      // right: detail panel (ContentInfoDialog.show(content))
+   531→      const detailPane = new ScrollPane(this.detail);
+   532→      detailPane.setFadeScrollBars(false);
+   533→      detailPane.name = 'detail-pane';
+   534→      body.add(detailPane).growY().width(330).padRight(6);
+   535→    }).grow();
+   536→
+   537→    // Java DatabaseDialog: shown(() -> rebuild()) + onResize(this::rebuild)
+   538→    this.shown(() => this.rebuildGrid());
+   539→    this.resized(() => this.rebuildGrid());
+   540→
+   541→    this.rebuildGrid();
+   542→  }
+   543→
+   544→  /**
+   545→   * DatabaseDialog.rebuild() — the icon grid of the active category, grouped
+   546→   * by database tag (Java's "database-tag.<name>" sub-headers).
+   547→   */
+   548→  private rebuildGrid(): void {
+   549→    this.grid.clearChildren();
+   550→    this.grid.margin(10).marginTop(0).marginRight(20);
+   551→    this.grid.left().top();
+   552→
+   553→    const list = this.listContent();
+   554→
+   555→    // Java: cols = clamp((graphics.width - 30) / (32 + 12), 1, 22)
+   556→    const graphics = Core.graphics;
+   557→    const cols = graphics != null
+   558→      ? Math.max(1, Math.min(22, Math.floor((graphics.width - 30) / 44)))
+   559→      : 8;
+   560→
+   561→    // group by database tag, preserving first-appearance order (Java OrderedMap)
+   562→    const groups = new Map<string, UnlockableContent[]>();
+   563→    for (const c of list) {
+   564→      const tag = databaseTag(c);
+   565→      const arr = groups.get(tag);
+   566→      if (arr != null) arr.push(c);
+   567→      else groups.set(tag, [c]);
+   568→    }
+   569→
+   570→    let hasResult = false;
+   571→
+   572→    for (const [tag, group] of groups) {
+   573→      if (group.length === 0) continue;
+   574→      hasResult = true;
+   575→
+   576→      // tag sub-header (Java: "@database-tag.<tag>" + gray divider)
+   577→      if (tag !== 'default') {
+   578→        this.grid.table((sub) => {
+   579→          sub.left();
+   580→          sub.add(bundleGet(`database-tag.${tag}`, tag)).left().color(Pal.gray);
+   581→          sub.image(Styles.whiteui).growX().pad(5).height(3).color(Pal.gray);
+   582→          sub.name = `db-tag-${tag}`;
+   583→        }).pad(4, 8, 4, 8).fillX();
+   584→        this.grid.row();
+   585→      }
+   586→
+   587→      this.grid.table((listTable) => {
+   588→        listTable.left();
+   589→        this.addIconRow(listTable, group, cols);
+   590→      }).fillX().left().padBottom(10);
+   591→      this.grid.row();
+   592→    }
+   593→
+   594→    if (!hasResult) {
+   595→      this.grid.row();
+   596→      this.grid.add(bundleGet('none.found', '<none found>'));
+   597→    }
+   598→  }
+   599→
+   600→  /** One icon grid row group (Java DatabaseDialog.rebuild inner list table). */
+   601→  private addIconRow(listTable: Table, group: UnlockableContent[], cols: number): void {
+   602→    let count = 0;
+   603→    for (const c of group) {
+   604→      // Java: unlocked ? Image(uiIcon, lightGray) : Image(Icon.lock, Pal.gray)
+   605→      const unlocked = unlockedForDatabase(c);
+   606→      const image = unlocked ? new Image(contentIcon(c), 'fit') : new Image(Icon.lock ?? null);
+   607→      image.setColor(unlocked ? Color.lightGray.cpy() : Pal.gray.cpy());
+   608→      image.name = `db-cell-${c.name}`;
+   609→      listTable.add(image).size(32).pad(3);
+   610→
+   611→      if (unlocked) {
+   612→        image.clicked(() => this.showInfo(c));
+   613→        image.tooltipText = contentName(c);
+   614→
+   615→        // Java: hover lerp lightGray → white (desktop, ~0.4 * Time.delta)
+   616→        const listener = new ClickListener();
+   617→        image.addListener(listener);
+   618→        image.update(() => image.color.lerp(listener.isOver() ? Color.white : Color.lightGray, 0.4));
+   619→      }
+   620→
+   621→      if (++count % cols === 0) listTable.row();
+   622→    }
+   623→
+   624→    // Java filler quirk: `for(k = 0; k < cols - count; k++)` only completes
+   625→    // the row when the group did not reach the second row (cols - count <= 0
+   626→    // afterwards), so partial rows past the first get no fillers there either.
+   627→    for (let k = 0; k < cols - count; k++) {
+   628→      const filler = new Image();
+   629→      filler.setColor(Color.clear);
+   630→      listTable.add(filler).size(32).pad(3);
+   631→    }
+   632→  }
+   633→
+   634→  /** Visible content of the active category, filtered by the search text. */
+   635→  private listContent(): UnlockableContent[] {
+   636→    const raw = content.byType(this.tab) as UnlockableContent[];
+   637→    return raw.filter((c) => visibleInDatabase(c, this.search));
+   638→  }
+   639→
+   640→  /**
+   641→   * ContentInfoDialog.show(content) — fills the right detail panel: big icon +
+   642→   * localized name, description ("@category.purpose"), stat rows
+   643→   * ("@category.general"), details ("@unlock.incampaign" when locked).
+   644→   */
+   645→  showInfo(c: UnlockableContent): void {
+   646→    this.detail.clearChildren();
+   647→    this.detail.name = 'detail-content';
+   648→    const table = this.detail;
+   649→    table.margin(10);
+   650→
+   651→    // checkStats() then title: uiIcon (iconXLarge) + [accent] localizedName
+   652→    const stats = contentStats(c);
+   653→
+   654→    table.table((title) => {
+   655→      title.add(new Image(contentIcon(c), 'fit')).size(48).padRight(5);
+   656→      const label = new Label(`[accent]${contentName(c)}[]`, Styles.outlineLabel);
+   657→      label.setWrap(true);
+   658→      label.name = 'detail-title';
+   659→      title.add(label).growX();
+   660→    }).fillX();
+   661→    table.row();
+   662→
+   663→    const desc = contentDescription(c);
+   664→    if (desc != null && desc.length > 0) {
+   665→      if (stats.length > 0) {
+   666→        table.add(bundleGet('category.purpose', 'Purpose')).color(Pal.accent).fillX().padTop(10);
+   667→        table.row();
+   668→      }
+   669→      const descLabel = new Label(`[lightgray]${desc}[]`, Styles.outlineLabel);
+   670→      descLabel.setWrap(true);
+   671→      descLabel.name = 'detail-description';
+   672→      table.add(descLabel).wrap().fillX().padLeft(stats.length > 0 ? 10 : 0).width(290).padTop(stats.length > 0 ? 0 : 10).left();
+   673→      table.row();
+   674→
+   675→      // Java: if(!content.stats.useCategories && any) "@category.general"
+   676→      if (stats.length > 0) {
+   677→        table.add(bundleGet('category.general', 'General')).fillX().color(Pal.accent);
+   678→        table.row();
+   679→      }
+   680→    }
+   681→
+   682→    for (const [label, value] of stats) {
+   683→      table.table((inset) => {
+   684→        inset.left();
+   685→        inset.name = 'stat-row';
+   686→        inset.add(`[lightgray]${label}:[] `).left().top();
+   687→        const v = new Label(value, Styles.outlineLabel);
+   688→        v.setWrap(true);
+   689→        inset.add(v).left().top().growX();
+   690→      }).fillX().padLeft(10);
+   691→      table.row();
+   692→    }
+   693→
+   694→    const details = contentDetails(c);
+   695→    if (details != null && details.length > 0) {
+   696→      // Java: unlocked() || !hideDetails ? details : lock + "@unlock.incampaign"
+   697→      const unlocked = c.unlocked || alwaysUnlocked(c);
+   698→      const text = unlocked
+   699→        ? `[gray]${details}[]`
+   700→        : `[gray]${Iconc.lock} ${bundleGet('unlock.incampaign', '< Unlock in campaign for details >')}[]`;
+   701→      const detailsLabel = new Label(text, Styles.outlineLabel);
+   702→      detailsLabel.setWrap(true);
+   703→      detailsLabel.name = 'detail-details';
+   704→      table.add(detailsLabel).pad(6).padTop(20).width(290).wrap().fillX();
+   705→      table.row();
+   706→    }
+   707→  }
+   708→}
+   709→
+   710→let databaseInstance: DatabaseDialogImpl | null = null;
+   711→
+   712→/** The singleton DatabaseDialog (ui.database). */
+   713→export function databaseDialog(): DatabaseDialogImpl {
+   714→  if (databaseInstance == null) databaseInstance = new DatabaseDialogImpl();
+   715→  return databaseInstance;
+   716→}
+   717→
+   718→/**
+   719→ * Opens the Core Database (Java ui.database.show()).
+   720→ *
+   721→ * Wiring note: the main menu's Database submenu button (mainmenu.ts,
+   722→ * `new MenuButton(UI.get('database'), Icon.book, ...)`) must call this —
+   723→ * one line: `() => showDatabase()`.
+   724→ */
+   725→export function showDatabase(): DatabaseDialogImpl {
+   726→  const dialog = databaseDialog();
+   727→  dialog.show();
+   728→  return dialog;
+   729→}
+   730→

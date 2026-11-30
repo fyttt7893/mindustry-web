@@ -1,11 +1,12 @@
 /**
  * minimap.ts — port of mindustry.graphics.MinimapRenderer.
  *
- * Java reference (v159.7 @ c9686eb5):
+ * Java reference (v159.7 @ c9686eb5, AUTHORITATIVE):
  *   mindustry/core/src/mindustry/graphics/MinimapRenderer.java
  *   mindustry/core/src/mindustry/io/MapIO.java (colorFor)
+ *   mindustry/core/src/mindustry/ui/Minimap.java (HUD element: zoom + click)
  *
- * Differences from the Java pixel layout (DOCUMENTED):
+ * ── Pixel layout (DOCUMENTED deviation) ────────────────────────────────────
  *  - Java writes its pixmap y-flipped (`pixmap.set(tile.x, pixmap.height - 1
  *    - tile.y, color)`) because arc uploads textures unflipped and draws the
  *    minimap in a y-up world projection. This port's batch is y-down-native
@@ -15,20 +16,47 @@
  *    a y-DIRECT pixmap (row 0 = map bottom row) — callers that expect the
  *    Java layout must flip.
  *
+ * ── Colors (the W2-c black-screen fix) ─────────────────────────────────────
+ *  - All block colors go through the verified mapio.ts helpers (`colorFor`,
+ *    `packedMapColor`). This port's Block instances do NOT carry loaded
+ *    mapColors (Java fills them from sprites/block_colors.png via
+ *    ContentLoader.loadColors, which has no web port) — reading
+ *    `block.mapColor` directly yields black, which is exactly what blacked
+ *    out the minimap before this fix. The same table-backed helpers render
+ *    the map previews (verified on 114 real maps).
+ *  - `blockMinimapColor()` below mirrors mapio's `previewMinimapColor()`
+ *    (Cliff / ColoredFloor / ColoredWall minimapColor overrides that this
+ *    port's block classes don't implement).
+ *  - Dark multiplies are RGB-only (arc `Color.mul(float)` never touches
+ *    alpha); the liquid edge uses arc `mul(0.84, 0.84, 0.9, 1)`.
+ *
  * Ported 1:1 otherwise:
  *  - batched tile updates flushed every 2 ticks (updateInterval), applied with
  *    1×1 texSubImage2D per tile (Java Pixmaps.drawPixel).
- *  - colorFor: block.minimapColor → floor color fallback → MapIO.colorFor
+ *  - colorFor: block.minimapColor → floor fallback → MapIO.colorFor
  *    (synthetic blocks = team color; ore overlay colors; solid walls) →
- *    darkness multiply → under-wall 0.7 darkening → liquid top edge 0.84 tint.
+ *    darkness multiply → under-wall 0.7 darkening → liquid top edge tint.
  *  - zoom (baseSize 16, clamped to map/32) + camera-centered getRegion().
+ *  - drawEntities: units as team-colored square markers at the Java scale
+ *    (Scl.scl(1f) * tilesize * 3 world px, mapped through the view transform —
+ *    Java draws team-mixed unit ICONS, which read as ~3px blobs at default
+ *    zoom), camera bounds rect in fullView. Cores are NOT drawn here (Java
+ *    relies on the team-colored texture pixels, which this port produces the
+ *    same way via colorFor → synthetic → team color).
+ *  - input hooks for the UI layer (ui/hud.ts Minimap owns the actual camera
+ *    pan): zoomBy/setZoom/getZoom, getRegion, getFullRegion,
+ *    clickWorldPosition.
  *
- * `draw()` is a UI-SPACE call (y-down top-left screen coordinates, like the
- * scene): call it from the HUD fragment, not from inside renderer.draw's
+ * Not ported (documented): fog of war shading, net player labels/pings,
+ * drawSpawns, attack indicators, objective markers, ui.editor guards (no
+ * editor UI in this port).
+ *
+ * `drawEntities` is a UI-SPACE call (y-down top-left screen coordinates, like
+ * the scene): call it from the HUD fragment, not from inside renderer.draw's
  * world pass.
  */
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
-import { Core } from '@/game/core';
+import { Pal } from '../ui/styles';
 import { Pixmap } from '@/game/arc/graphics/pixmap';
 import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
@@ -38,35 +66,68 @@ import { Mathf } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { world } from '../world/world';
 import type { Block } from '../world/block';
-import type { Tile } from '../world/tile';
+import type { Tile, FloorBlock } from '../world/tile';
 import { Groups } from '../entities/groups';
 import type { Unit } from '../entities/unit';
 import { state } from '../core/state';
 import { Events, WorldLoadEvent, TileChangeEvent, TilePreChangeEvent, BuildTeamChangeEvent } from '../core/events';
 import { Vars } from '../core/vars';
-import { CameraLike } from './blockrenderer';
+import type { CameraLike } from './blockrenderer';
+import { colorFor as mapIOColorFor, packedMapColor } from '../io/mapio';
 
 /** Java MinimapRenderer constants. */
 const baseSize = 16;
 const updateInterval = 2;
 
+/** Java Tmp.c1 (reused scratch). */
 const tmpColor = new Color();
+/** 1×1 px RGBA upload scratch (Java Pixmaps.drawPixel). */
 const px = new Uint8Array(4);
 
-/** Java MapIO.colorFor — 0xRRGGBBAA packed. */
-function mapIOColorFor(wall: Block, floor: Block, overlay: Block, teamColor: Color): number {
-  if (wall.synthetic()) {
-    return teamColor.packRgba();
+// ---------------------------------------------------------------------------
+// color helpers (arc semantics; see module header)
+// ---------------------------------------------------------------------------
+
+/** arc Color.mul(float): multiplies RGB only (alpha untouched) + clamp. */
+function mulRgb(c: Color, v: number): void {
+  c.r = Math.min(1, c.r * v);
+  c.g = Math.min(1, c.g * v);
+  c.b = Math.min(1, c.b * v);
+}
+
+/** arc Color.mul(r, g, b, a) on the liquid-edge values. */
+function mulLiquidEdge(c: Color): void {
+  c.r = Math.min(1, c.r * 0.84);
+  c.g = Math.min(1, c.g * 0.84);
+  c.b = Math.min(1, c.b * 0.9);
+  // a * 1 = unchanged
+}
+
+/** packed-rgba × scalar (mirror of mapio.mulColorPacked — Cliff override). */
+function mulColorPacked(packed: number, mul: number): number {
+  const r = Math.min(1, (((packed >>> 24) & 0xff) / 255) * mul);
+  const g = Math.min(1, (((packed >>> 16) & 0xff) / 255) * mul);
+  const b = Math.min(1, (((packed >>> 8) & 0xff) / 255) * mul);
+  return ((Math.trunc(r * 255) << 24) | (Math.trunc(g * 255) << 16) | (Math.trunc(b * 255) << 8) | 255) >>> 0;
+}
+
+/**
+ * Block.minimapColor(Tile) with the Java overrides this port's block classes
+ * don't implement — mirrors mapio.ts previewMinimapColor() (kept local so
+ * minimap.ts stays the only file this wave owns):
+ *  - Cliff: floor mapColor brightened by 1.2 (Cliff.java)
+ *  - ColoredFloor / ColoredWall: the color stored in tile extraData
+ */
+function blockMinimapColor(block: Block, tile: Tile): number {
+  const base = block.minimapColor(tile);
+  if (base !== 0) return base;
+  if (block.name === 'cliff') {
+    return mulColorPacked(packedMapColor(tile.floor), 1.2);
   }
-  const overlayFloor = overlay as Block & { wallOre?: boolean };
-  const color = overlayFloor.wallOre === true
-    ? overlay.mapColor
-    : wall.solid
-      ? wall.mapColor
-      : !overlay.useColor
-        ? floor.mapColor
-        : overlay.mapColor;
-  return color.packRgba();
+  if (block.name === 'colored-floor' || block.name === 'colored-wall') {
+    return (tile.extraData | 0xff) >>> 0;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +165,18 @@ class MinimapRendererImpl {
     Events.on(TileChangeEvent, (e) => {
       const tile = e.tile as Tile | null;
       if (tile === null) return;
+      // Java guards with !ui.editor.isShown() — no editor UI in this port.
       this.update(tile);
+
+      // update floor below block (Java TileChangeEvent handler)
+      if (tile.block.solid && tile.y > 0 && tile.isCenter()) {
+        tile.getLinkedTiles((t) => {
+          const low = world.tile(t.x, t.y - 1);
+          if (low !== null && low.block.id === 0) {
+            this.update(low);
+          }
+        });
+      }
     });
     Events.on(TilePreChangeEvent, (e) => {
       // update floor below a *recently removed* block (Java)
@@ -116,7 +188,7 @@ class MinimapRendererImpl {
       }
     });
     Events.on(BuildTeamChangeEvent, (e) => {
-      const build = (e as unknown as { build: { tile: Tile | null } }).build;
+      const build = (e as unknown as { build: { tile: Tile | null } | null }).build;
       if (build != null && build.tile != null) this.update(build.tile);
     });
   }
@@ -140,11 +212,15 @@ class MinimapRendererImpl {
   /** Java reset — (re)create the pixmap + texture at world size. */
   reset(): void {
     this.updates.clear();
+    if (this.texture !== null) {
+      // Java disposes both; the pixmap is GC'd here.
+      this.texture.dispose();
+      this.texture = null;
+    }
     const w = world.width();
     const h = world.height();
     if (w <= 0 || h <= 0) {
       this.pixmap = null;
-      this.texture = null;
       this.region = null;
       this.subRegion = null;
       return;
@@ -173,6 +249,7 @@ class MinimapRendererImpl {
     if (gl === null) return null;
     const raw = gl.raw;
     const tex = new Texture();
+    // Texture.gl is private; poke it so setFilter()/dispose() work later.
     (tex as unknown as { gl: WebGL2RenderingContext | null }).gl = raw;
     tex.glTexture = raw.createTexture();
     tex.width = w;
@@ -205,13 +282,14 @@ class MinimapRendererImpl {
     this.updateCounter %= updateInterval;
 
     for (const pos of this.updates) {
-      const x = pos % this.pixmap.width;
-      const y = (pos - x) / this.pixmap.width;
-      const t = world.tile(x, y);
+      // Java: world.tile(pos) — packed Point2 position (this port packs x in
+      // the HIGH 16 bits, y in the LOW; the old `% width` row-major decode
+      // here silently dropped every queued tile update).
+      const t = world.tile(pos);
       if (t === null) continue;
       const color = this.colorFor(t);
-      this.pixmap.set(x, y, color);
-      this.uploadPixel(x, y, color);
+      this.pixmap.set(t.x, t.y, color);
+      this.uploadPixel(t.x, t.y, color);
     }
     this.updates.clear();
   }
@@ -253,7 +331,7 @@ class MinimapRendererImpl {
         pix.set(x, y, color);
       }
     }
-    if (this.texture !== null && this.gl !== null && this.region !== null) {
+    if (this.texture !== null && this.gl !== null) {
       const data = new Uint8Array(pix.width * pix.height * 4);
       this.packPixels(pix, data);
       const raw = this.gl.raw;
@@ -303,39 +381,41 @@ class MinimapRendererImpl {
   /** Java MinimapRenderer.colorFor — 0xRRGGBBAA packed. */
   colorFor(tile: Tile): number {
     const real = this.realBlock(tile);
-    let bc = real.minimapColor(tile);
+    let bc = blockMinimapColor(real, tile);
     if (bc === 0 && tile.block.id === 0 && tile.overlay.id === 0) {
-      bc = tile.floor.minimapColor(tile);
+      bc = blockMinimapColor(tile.floor, tile);
     }
 
-    tmpColor.set(0, 0, 0, 1);
     if (bc === 0) {
-      tmpColor.rgba8888(mapIOColorFor(real, tile.floor, tile.overlay, tile.build !== null ? tile.build.team.color : Vars.player.team.color));
+      // MapIO.colorFor via the verified mapio helpers (see module header):
+      // synthetic blocks → team color; wall-ore → ore color; solid walls;
+      // otherwise floor / overlay mapColor from the shipped color table.
+      tmpColor.rgba8888(mapIOColorFor(real, tile.floor, tile.overlay, tile.team()));
     } else {
       tmpColor.rgba8888(bc >>> 0);
     }
-    tmpColor.mulFloat(1 - Mathf.clamp(world.getDarkness(tile.x, tile.y) / 4, 0, 1));
+    mulRgb(tmpColor, 1 - Mathf.clamp(world.getDarkness(tile.x, tile.y) / 4, 0, 1));
 
-    if (real.id === 0 && tile.y < world.height() - 1) {
-      const above = world.tile(tile.x, tile.y + 1);
-      if (above !== null && this.realBlock(above).solid) {
-        tmpColor.mulFloat(0.7);
-      }
-    } else if ((tile.floor as Block & { isLiquid?: boolean }).isLiquid === true
-      && (tile.y >= world.height() - 1
-        || !((world.tile(tile.x, tile.y + 1)!.floor as Block & { isLiquid?: boolean }).isLiquid === true))) {
-      // liquid top edge: slightly darker + bluer
-      tmpColor.r *= 0.84; tmpColor.g *= 0.84; tmpColor.b *= 0.9;
+    // Java: if(real == air && y < h-1 && above.solid) mul(0.7)
+    //      else if(floor.isLiquid && (y >= h-1 || !above.floor.isLiquid)) mul(0.84, 0.84, 0.9, 1)
+    // (the else-if must chain off the OUTER condition — a liquid tile below a
+    // non-solid, non-liquid tile is a pool top edge and gets the tint)
+    const above = tile.y < world.height() - 1 ? world.tile(tile.x, tile.y + 1) : null;
+    if (real.id === 0 && above !== null && this.realBlock(above).solid) {
+      mulRgb(tmpColor, 0.7);
+    } else if ((tile.floor as FloorBlock).isLiquid === true
+      && (above === null || !((above.floor as FloorBlock).isLiquid === true))) {
+      mulLiquidEdge(tmpColor);
     }
 
     return tmpColor.packRgba();
   }
 
-  // ── region + drawing ─────────────────────────────────────────────────────
+  // ── region + camera crop ─────────────────────────────────────────────────
 
   /**
    * Java getRegion — camera-centered sub-region of the texture (adapted to the
-   * unflipped pixel layout). Returns null before a world exists.
+   * unflipped pixel layout). Returns null before a world/GL texture exists.
    */
   getRegion(): TextureRegion | null {
     if (this.texture === null || this.subRegion === null) return null;
@@ -361,75 +441,114 @@ class MinimapRendererImpl {
   }
 
   /**
-   * Draw the minimap into a UI-space rect (x, y = top-left, w × h).
-   * fullView = false draws the camera-centered zoom region (HUD); true draws
-   * the whole map (map dialogs). Team cores are drawn as team-colored squares
-   * and units as 2px dots (Java draws unit icons — simplified, see report).
+   * Java drawEntities' `rect` — the world-space rectangle the zoomed minimap
+   * view covers (NOTE: Java computes it with the UNclamped baseSize*zoom
+   * here, unlike getRegion's clamped sz — kept 1:1).
    */
-  draw(x: number, y: number, w: number, h: number, fullView = false): void {
-    if (this.pixmap === null || this.texture === null || Draw.batch === null) return;
+  getRect(): { x: number; y: number; width: number; height: number } {
+    const sz = baseSize * this.zoom;
+    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+    let dx = cam !== null ? cam.position.x / Vars.tilesize : world.width() / 2;
+    let dy = cam !== null ? cam.position.y / Vars.tilesize : world.height() / 2;
+    dx = Mathf.clamp(dx, sz, world.width() - sz);
+    dy = Mathf.clamp(dy, sz, world.height() - sz);
+    return {
+      x: (dx - sz) * Vars.tilesize,
+      y: (dy - sz) * Vars.tilesize,
+      width: sz * 2 * Vars.tilesize,
+      height: sz * 2 * Vars.tilesize,
+    };
+  }
 
-    // background
-    Draw.color(0, 0, 0, 0.35);
-    Fill.crect(x - 4, y - 4, w + 8, h + 8);
+  // ── entity overlays ──────────────────────────────────────────────────────
 
-    Draw.color();
-    if (fullView || this.zoom <= 1.001) {
-      if (this.region !== null) {
-        Draw.rect(this.region, x + w / 2, y + h / 2, w, h);
-      }
-    } else {
-      const region = this.getRegion();
-      if (region !== null) {
-        Draw.rect(region, x + w / 2, y + h / 2, w, h);
-      }
-    }
-
-    // entity markers: world → minimap transform
+  /**
+   * Java drawEntities — team-colored markers over the terrain image.
+   * (x, y) is the top-left of the drawn minimap rect in UI space, w × h its
+   * size; fullView = whole-map view (fullscreen map view), else the camera
+   * crop (HUD minimap).
+   *
+   * Not ported (documented in the module header): fog of war shading, net
+   * player labels/pings, drawSpawns, attack indicators, objective markers;
+   * units are flat squares instead of rotated team-mixed icons.
+   */
+  drawEntities(x: number, y: number, w: number, h: number, fullView: boolean): void {
     const worldW = world.unitWidth();
     const worldH = world.unitHeight();
     if (worldW <= 0 || worldH <= 0) return;
 
-    const mapX = (wx: number): number => x + (wx / worldW) * w;
-    // world y-up → UI y-down
-    const mapY = (wy: number): number => y + h - (wy / worldH) * h;
-
-    // cores (team-colored squares)
-    for (const data of state.teams.getActive()) {
-      for (const core of data.cores) {
-        const cx = (core as unknown as { x: number }).x;
-        const cy = (core as unknown as { y: number }).y;
-        Draw.color(data.team.color);
-        const s = 6;
-        Fill.crect(mapX(cx) - s / 2, mapY(cy) - s / 2, s, s);
-      }
+    // world → minimap transform (Java: trans matrix over `rect`)
+    let rectX = 0;
+    let rectY = 0;
+    let rectW = worldW;
+    let rectH = worldH;
+    if (!fullView) {
+      const r = this.getRect();
+      rectX = r.x;
+      rectY = r.y;
+      rectW = r.width;
+      rectH = r.height;
     }
+    // world y-up → UI y-down; markers clamp into the rect (Java clipBegin)
+    const mapX = (wx: number): number => Mathf.clamp(x + ((wx - rectX) / rectW) * w, x, x + w);
+    const mapY = (wy: number): number => Mathf.clamp(y + h - ((wy - rectY) / rectH) * h, y, y + h);
 
-    // units (team-colored dots)
-    Draw.z(Draw.z() + 0.01);
+    // units — Java: scale = Scl.scl(1f) * tilesize * 3 world px, drawn through
+    // the view transform (units limited to the crop in the HUD view)
+    const unitScale = w / rectW;
     for (const unit of Groups.unit.all as Unit[]) {
       if (!unit.isValid() || !unit.type.drawMinimap) continue;
+      if (!fullView
+        && (unit.x < rectX || unit.x > rectX + rectW || unit.y < rectY || unit.y > rectY + rectH)) continue;
       Draw.color(unit.team.color);
-      const s = unit.isPlayer() ? 4 : 2.5;
+      const s = Vars.tilesize * 3 * unitScale;
       Fill.crect(mapX(unit.x) - s / 2, mapY(unit.y) - s / 2, s, s);
     }
 
-    // camera view rectangle (Java draws bounds in fullView)
+    // camera view rectangle (Java: fullView only, stroke Scl.scl(3f) / scaleFactor, Pal.accent)
     if (fullView) {
       const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
       if (cam !== null) {
-        Lines.stroke(1);
-        Draw.color(1, 0.83, 0.5, 0.9); // Pal.accent-ish
+        const scaleFactor = rectW / w; // Java: 1 / (w / rect.width)
+        Lines.stroke(3 * scaleFactor);
+        Draw.color(Pal.accent);
         Lines.rect(
           mapX(cam.position.x - cam.width / 2),
           mapY(cam.position.y + cam.height / 2),
-          (cam.width / worldW) * w,
-          (cam.height / worldH) * h,
+          (cam.width / rectW) * w,
+          (cam.height / rectH) * h,
         );
       }
     }
 
     Draw.color();
+  }
+
+  // ── widget draw + input hooks ────────────────────────────────────────────
+
+  /**
+   * The FULL-texture region (whole map) — Java MinimapFragment draws
+   * `Draw.wrap(renderer.minimap.getTexture())`; ui/hud.ts uses this for the
+   * fullscreen map view. Null before a world + GL texture exists.
+   */
+  getFullRegion(): TextureRegion | null {
+    return this.region;
+  }
+
+  /**
+   * Java mindustry.ui.Minimap right-click camera pan, adapted to the
+   * unflipped pixel layout: sx/sy are normalized [0..1] coordinates inside
+   * the drawn minimap (y DOWN — screen space). Returns the world position
+   * the camera should pan to, or null when no region exists. The input layer
+   * (inputhandler.ts) owns the actual pan (Java: control.input.panCamera).
+   */
+  clickWorldPosition(sx: number, sy: number): { x: number; y: number } | null {
+    const region = this.getRegion();
+    if (region === null) return null;
+    const wx = Mathf.lerp(region.u, region.u2, Mathf.clamp(sx, 0, 1)) * world.width() * Vars.tilesize;
+    // unflipped layout: v2 = north = top of the drawn rect, v = south = bottom
+    const wy = Mathf.lerp(region.v2, region.v, Mathf.clamp(sy, 0, 1)) * world.height() * Vars.tilesize;
+    return { x: wx, y: wy };
   }
 }
 

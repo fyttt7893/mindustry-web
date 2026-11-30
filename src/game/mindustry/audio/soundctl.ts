@@ -10,7 +10,8 @@
  * - UI sound wiring: Button.clickSound (also wired by UI.load — the
  *   assignment here is idempotent) + the positional sound player used by the
  *   block behaviors (behavior-bridge registerSoundPlayer: pan + volume
- *   falloff relative to the camera);
+ *   falloff relative to the camera), with Java Sounds name resolution
+ *   (none/unset are silent; legacy port shorthands map to the Java fields);
  * - volume settings ('musicvol' / 'sfxvol' / 'ambientvol', 0..100 — the same
  *   keys the settings dialog writes).
  *
@@ -51,6 +52,43 @@ const darkMusicNames = ['game2', 'game5', 'game7', 'game4'];
 /** Music used explicitly after boss spawns. */
 const bossMusicNames = ['boss1', 'boss2', 'game2', 'game5'];
 
+// ---------------------------------------------------------------------------
+// gameplay sound-name resolution (Java Sounds semantics)
+// ---------------------------------------------------------------------------
+
+/**
+ * The asset manifest already maps every Java sound name 1:1 (all 205 files under
+ * assets/sounds/** keep their generated `Sounds` field names, e.g. healWave →
+ * sounds/block/healWave.ogg — including the beams/ block/ charge/ environment/
+ * explosions/ loops/ movement/ shoot/ ui/ subdirectories).
+ *
+ * Two names of the generated Java Sounds class are not file sounds: `none` and
+ * `unset` (silent Sound handles used as defaults — e.g. UnitType.loopSound =
+ * Sounds.none, deathSound = Sounds.unset until UnitType.init resolves it).
+ *
+ * A few port call sites still pass pre-port shorthand names; they are mapped to
+ * the exact Java Sounds field of the equivalent vanilla behavior:
+ *   - 'mend'           → MendProjector.mendSound  = Sounds.healWave
+ *   - 'bigExplosion'   → NuclearReactor.explodeSound = Sounds.explosionReactor
+ *   - 'shieldBreakBig' → ForceProjector.breakSound = Sounds.shieldBreak
+ *   - 'unitSpawn'      → UnitFactory/Reconstructor.createSound = Sounds.unitCreate
+ */
+const soundNameAliases: Record<string, string> = {
+  mend: 'healWave',
+  bigExplosion: 'explosionReactor',
+  shieldBreakBig: 'shieldBreak',
+  unitSpawn: 'unitCreate',
+};
+
+/** Java Sounds.none / Sounds.unset — real but silent Sound handles. */
+const silentSoundNames = new Set(['none', 'unset']);
+
+/** Resolves a gameplay sound name; '' means "silent" (Sounds.none/unset). */
+export function resolveSoundName(name: string): string {
+  if (silentSoundNames.has(name)) return '';
+  return soundNameAliases[name] ?? name;
+}
+
 class SoundControlImpl {
   finTime = 120;
   foutTime = 120;
@@ -83,11 +121,13 @@ class SoundControlImpl {
 
     // positional sound player for block behaviors (Sound.at semantics)
     registerSoundPlayer((name, x, y, volume = 1, pitch = 1) => {
+      const resolved = resolveSoundName(name);
+      if (resolved === '') return; // Sounds.none / Sounds.unset — silent
       const cam = renderer.camera;
       const pan = calcPan(x, cam.position.x, cam.width);
       const vol = calcFalloff(x, y, cam.position.x, cam.position.y, 16000, 0) * volume;
       if (vol <= 0.0001) return;
-      getSound(name).play(vol, pan, pitch);
+      getSound(resolved).play(vol, pan, pitch);
     });
 
     if (this.loaded) return;

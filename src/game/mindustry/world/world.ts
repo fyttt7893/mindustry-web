@@ -20,6 +20,10 @@
  */
 import { Rect } from '@/game/arc/util/math';
 import { Events, TileChangeEvent, TileFloorChangeEvent, WorldLoadEvent, WorldLoadBeginEvent, WorldLoadEndEvent, CoreChangeEvent } from '@/game/mindustry/core/events';
+// World.java L21 imports mindustry.maps.filters.* for FilterContext below; the
+// cycle world <-> generators mirrors the existing world <-> tile / world <->
+// block cycles (all uses are runtime-deferred).
+import { applyMapFilters, type GenerateFilter } from '@/game/mindustry/gen/generators';
 import { state } from '@/game/mindustry/core/state';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
@@ -446,6 +450,16 @@ export class World {
     }
   }
 
+  /**
+   * Java World.filterContext(map) (World.java L336-338): `new FilterContext(map)`.
+   * Takes the already-parsed filter list (Java reads `map.filters()` lazily
+   * inside applyFilters; the port's MapIO.loadMap parses them from the map's
+   * tags via generators.mapFilters — Maps.java L326-363 / Map.java L120-125).
+   */
+  public filterContext(filters: GenerateFilter[]): FilterContext {
+    return new FilterContext(this, filters);
+  }
+
   public getWallDarkness(tile: Tile): number {
     if (tile.isDarkened()) {
       let minDst = darkRadius + 1;
@@ -618,6 +632,36 @@ export class Context implements WorldContext {
   }
 }
 
-// TODO(maps wave): FilterContext — applies GenerateFilters after generation.
+/**
+ * World.FilterContext (World.java L632-664) — the WorldContext that applies the
+ * map's generation filters when a map file finishes loading. `end()` runs the
+ * filters BEFORE the regular endMapLoad() work (proximity updates, darkness,
+ * WorldLoadEvent), so they run while `world.isGenerating() === true` and their
+ * per-tile setFloor/setOverlay calls fire no renderer events (Java
+ * Tile.setOverlay checks isGenerating the same way).
+ *
+ * This is what gives the shipped ore-less built-in maps (no `genfilters` tag,
+ * e.g. Ancient Caldera v4) their copper/lead/coal/titanium/thorium ore veins
+ * and boulder decorations: Maps.readFilters("") builds the default filter
+ * list (Maps.java L326-363) and FilterContext applies it after the tile data
+ * is read. Campaign sectors use the same context (FileMapGenerator.java L71).
+ */
+export class FilterContext extends Context {
+  constructor(outer: World, private readonly filters: GenerateFilter[]) {
+    super(outer);
+  }
+
+  /** Java FilterContext.end (World.java L641-645): applyFilters() then super.end(). */
+  override end(): void {
+    this.applyFilters();
+    super.end();
+  }
+
+  /** Java FilterContext.applyFilters (World.java L647-660) — generators.applyMapFilters. */
+  applyFilters(): void {
+    if (this.filters.length === 0) return;
+    applyMapFilters(this.filters);
+  }
+}
 
 export const world = new World();

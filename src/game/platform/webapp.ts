@@ -175,19 +175,30 @@ export class WebApplication implements Application {
     window.addEventListener('beforeunload', this.onBeforeUnload);
   }
 
-  /** Resizes the canvas drawing buffer to its CSS size × devicePixelRatio. */
+  /**
+   * Resizes the canvas drawing buffer to its CSS size × devicePixelRatio.
+   *
+   * Logical size (graphics + listener.resize) is CSS pixels — the SAME space
+   * WebInput reports mouse coordinates in (clientX/Y − rect). The backing
+   * buffer stays at CSS × DPR for crispness; graphics.applyViewport() uses
+   * canvas.width directly, so GL rendering is unaffected. Mixing the two
+   * spaces (logical = backing px) breaks pointer alignment on any display
+   * with devicePixelRatio ≠ 1 (125%/150% scaling, Retina).
+   */
   applyResize(): void {
     this.installObservers();
     const rect = this.canvas.getBoundingClientRect();
     const dpr = Math.max(1, window.devicePixelRatio || 1);
-    const width = Math.max(1, Math.round((rect.width || this.canvas.clientWidth || 1) * dpr));
-    const height = Math.max(1, Math.round((rect.height || this.canvas.clientHeight || 1) * dpr));
-    if (this.canvas.width !== width || this.canvas.height !== height) {
-      this.canvas.width = width;
-      this.canvas.height = height;
+    const cssWidth = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || 1));
+    const cssHeight = Math.max(1, Math.round(rect.height || this.canvas.clientHeight || 1));
+    const backWidth = Math.max(1, Math.round(cssWidth * dpr));
+    const backHeight = Math.max(1, Math.round(cssHeight * dpr));
+    if (this.canvas.width !== backWidth || this.canvas.height !== backHeight) {
+      this.canvas.width = backWidth;
+      this.canvas.height = backHeight;
     }
-    this.graphics?.setSize(width, height);
-    this.listener?.resize?.(width, height);
+    this.graphics?.setSize(cssWidth, cssHeight);
+    this.listener?.resize?.(cssWidth, cssHeight);
   }
 }
 

@@ -10,8 +10,10 @@
  *
  * Region names use the generated Tex camelCase → atlas kebab-case mapping
  * (buttonDown → "button-down"); arc's `atlas.drawable()` returns a
- * NinePatchDrawable when the region has split data, which is the case for all
- * the button/pane/underline regions (splits [12,12,12,12] etc.).
+ * NinePatchDrawable when the region has split data (splits + optional pads
+ * are read from sprites.aatls: e.g. button [12,12,12,12], button-select
+ * [4,4,4,4], window-empty [4,4,2,2] — all with pads=null, so the drawable
+ * padding falls back to the split sizes like arc's NinePatchDrawable).
  */
 import { Core } from '@/game/core';
 import { Color } from '@/game/arc/graphics/color';
@@ -28,6 +30,8 @@ import { registerMindustryColors, type Font } from '@/game/arc/graphics/font';
 /** Mindustry Pal (subset used by Styles). */
 export const Pal = {
   accent: new Color().setHex('#ffd37f'),
+  /** Java Pal.stat = Color.valueOf("ffd37f"). */
+  stat: new Color().setHex('#ffd37f'),
   darkestGray: new Color().setHex('#1a1a1a'),
   darkestestGray: new Color().setHex('#0d0d0d'),
   health: new Color().setHex('#ff341c'),
@@ -36,7 +40,7 @@ export const Pal = {
   darkishGray: new Color().setHex('#4d4d4d'),
 };
 
-/** arc Core.atlas.drawable(name) — NinePatch when splits exist. */
+/** arc Core.atlas.drawable(name) — NinePatch when splits exist (TextureAtlas.drawable → createPatch). */
 export function atlasDrawable(name: string): Drawable | null {
   const atlas = Core.atlas;
   if (atlas == null) return null;
@@ -44,7 +48,9 @@ export function atlasDrawable(name: string): Drawable | null {
   if (region == null) return null;
   if (region.splits != null) {
     const s = region.splits;
-    return new NinePatchDrawable(new NinePatch(region, s[0], s[1], s[2], s[3]));
+    const patch = new NinePatch(region, s[0], s[1], s[2], s[3]);
+    if (region.pads != null) patch.setPadding(region.pads[0], region.pads[1], region.pads[2], region.pads[3]);
+    return new NinePatchDrawable(patch);
   }
   return new TextureRegionDrawable(region);
 }
@@ -96,6 +102,7 @@ export const Styles = {
   buttonRightDown: null as unknown as Drawable,
   buttonRightOver: null as unknown as Drawable,
   buttonRightDisabled: null as unknown as Drawable,
+  pane: null as unknown as Drawable,
   pane2: null as unknown as Drawable,
   wavepane: null as unknown as Drawable,
   whiteui: null as unknown as Drawable,
@@ -192,6 +199,7 @@ export const Styles = {
     this.buttonRightDown = tex('button-right-down');
     this.buttonRightOver = tex('button-right-over');
     this.buttonRightDisabled = tex('button-right-disabled');
+    this.pane = tex('pane');
     this.pane2 = tex('pane-2');
     this.wavepane = tex('wavepane');
     this.underline = tex('underline');
@@ -267,7 +275,11 @@ export const Styles = {
     });
 
     this.flatBordert = Object.assign(new TextButtonStyle(), {
-      down: this.flatOver, up: tex('pane'), over: this.flatDown,
+      // Java: over = flatDownBase — Tex.flatDownBase is the RAW
+      // atlas drawable of "flat-down-base" (ninepatch padding from its
+      // splits [12,12,12,12]); flatDown (createFlatDown) is the PADDED-TO-
+      // ZERO variant used for down/checked. They are different drawables.
+      down: this.flatOver, up: tex('pane'), over: tex('flat-down-base'),
       font: def, fontColor: Color.white.cpy(), disabledFontColor: Color.gray.cpy(),
     });
 
@@ -286,6 +298,17 @@ export const Styles = {
       up: this.black, over: this.flatOver, disabled: this.black, disabledFontColor: Color.gray.cpy(),
     });
 
+    // flatToggleMenut (Java Styles.java L210-219) — the MAIN-MENU button style
+    // (MenuFragment.buttons uses it for every desktop + submenu button).
+    // Visual contract, verified against the real atlas pixels:
+    //   up      = "clear" region — 4x4, FULLY TRANSPARENT (resting buttons are
+    //             plain icon+text on the black6 column strip, by design);
+    //   over    = flatOver — whiteui tinted #454545, opaque gray hover box;
+    //   down / checked = flatDown — flat-down-base ninepatch (36x27,
+    //             splits [12,12,12,12]): black fill + 4px Pal.accent #ffd37f
+    //             border, padding + minSize zeroed (createFlatDown);
+    //   disabled = black; font = def, white label, gray disabled label.
+    // Java sets NO overFontColor/downFontColor for this style — keep null.
     this.flatToggleMenut = Object.assign(new TextButtonStyle(), {
       font: def, fontColor: Color.white.cpy(), checked: this.flatDown, down: this.flatDown,
       up: tex('clear'), over: this.flatOver, disabled: this.black, disabledFontColor: Color.gray.cpy(),

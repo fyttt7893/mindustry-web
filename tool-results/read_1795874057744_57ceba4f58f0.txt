@@ -1,0 +1,860 @@
+     1→/**
+     2→ * pathfinder.ts — port of mindustry.ai.Pathfinder (v159.7 @ c9686eb5):
+     3→ * flow-field pathfinding over packed tile data with Dijkstra relaxation from
+     4→ * goal tiles (enemy cores / spawn points), per-cost-type tile costs, and unit
+     5→ * pathing queries (getTargetTile / getPathPosition).
+     6→ *
+     7→ * Sources:
+     8→ *   mindustry/core/src/mindustry/ai/Pathfinder.java (PathTileStruct bit
+     9→ *   packing, PathCost cost table, Flowfield, EnemyCoreField, PositionTarget,
+    10→ *   updateFrontier Dijkstra, getTargetTile neighbor selection)
+    11→ *
+    12→ * Web-port notes / deviations (see final report):
+    13→ *  - MAIN THREAD ONLY: no pathfinding worker thread. update() recomputes dirty
+    14→ *    flow fields synchronously, throttled to at most one full refresh per 30
+    15→ *    ticks (Java: dedicated thread with an 8ms/update budget). Full-map
+    16→ *    recompute is O(tiles) — fine for maps up to ~200x200.
+    17→ *  - resolution is always 1 (Java supports >1 for large maps; unused in v7
+    18→ *    core gameplay).
+    19→ *  - Unit avoidance fields (controlPath / avoidanceId) are not ported.
+    20→ *  - EnemyCoreField randomWaveAI targeting (random flags per wave) is not
+    21→ *    ported — fields always target enemy CORES (+ spawn tiles for the default
+    22→ *    team when waves are on, exactly like Java's base branch). Needs the
+    23→ *    building indexer + BlockStatus; can be layered in later.
+    24→ *  - `CoreBlock instanceof` in packTile is approximated with
+    25→ *    `block.flags.has(BlockFlag.core)` (W3-L block classes not present yet).
+    26→ *  - Spawn tiles come from a registered provider (`Pathfinder.bindSpawns`);
+    27→ *    default is none (Java: spawner.getSpawns()).
+    28→ *  - net.client() checks omitted (no net yet).
+    29→ */
+    30→import { Events, ResetEvent, TileChangeEvent, TilePreChangeEvent, WorldLoadEvent } from '@/game/mindustry/core/events';
+    31→import { state } from '@/game/mindustry/core/state';
+    32→import { Team } from '@/game/mindustry/core/teams';
+    33→import { world } from '@/game/mindustry/world/world';
+    34→import { Geometry } from '@/game/mindustry/world/tile';
+    35→import type { Tile } from '@/game/mindustry/world/tile';
+    36→import { BlockFlag } from '@/game/mindustry/world/block';
+    37→import { Vec2 } from '@/game/arc/util/math';
+    38→
+    39→const tilesize = 8;
+    40→
+    41→// ===========================================================================
+    42→// cost / field type indices (Java public static final ints)
+    43→// ===========================================================================
+    44→
+    45→export const costGround = 0;
+    46→export const costLegs = 1;
+    47→export const costNaval = 2;
+    48→export const costNeoplasm = 3;
+    49→export const costNone = 4;
+    50→export const costHover = 5;
+    51→export const maxCosts = 8;
+    52→
+    53→export const fieldCore = 0;
+    54→export const maxFields = 10;
+    55→
+    56→export const impassable = -1;
+    57→
+    58→/** Java Pathfinder.PathCost. */
+    59→export type PathCost = (teamId: number, tile: number) => number;
+    60→
+    61→// ===========================================================================
+    62→// PathTile — bit-packed tile data (Java @Struct PathTileStruct)
+    63→// layout: health(8) | team(8) | 13 single bits
+    64→// ===========================================================================
+    65→
+    66→export const PathTile = {
+    67→  get(
+    68→    health: number, team: number, solid: boolean, liquid: boolean, legSolid: boolean,
+    69→    nearLiquid: boolean, nearGround: boolean, nearSolid: boolean, nearLegSolid: boolean,
+    70→    deep: boolean, damages: boolean, allDeep: boolean, nearDeep: boolean, teamPassable: boolean,
+    71→  ): number {
+    72→    return (
+    73→      (health & 0xff) |
+    74→      ((team & 0xff) << 8) |
+    75→      (solid ? 1 << 16 : 0) |
+    76→      (liquid ? 1 << 17 : 0) |
+    77→      (legSolid ? 1 << 18 : 0) |
+    78→      (nearLiquid ? 1 << 19 : 0) |
+    79→      (nearGround ? 1 << 20 : 0) |
+    80→      (nearSolid ? 1 << 21 : 0) |
+    81→      (nearLegSolid ? 1 << 22 : 0) |
+    82→      (deep ? 1 << 23 : 0) |
+    83→      (damages ? 1 << 24 : 0) |
+    84→      (allDeep ? 1 << 25 : 0) |
+    85→      (nearDeep ? 1 << 26 : 0) |
+    86→      (teamPassable ? 1 << 27 : 0)
+    87→    ) >>> 0;
+    88→  },
+    89→
+    90→  health(tile: number): number { return tile & 0xff; },
+    91→  team(tile: number): number { return (tile >>> 8) & 0xff; },
+    92→  solid(tile: number): boolean { return (tile & (1 << 16)) !== 0; },
+    93→  liquid(tile: number): boolean { return (tile & (1 << 17)) !== 0; },
+    94→  legSolid(tile: number): boolean { return (tile & (1 << 18)) !== 0; },
+    95→  nearLiquid(tile: number): boolean { return (tile & (1 << 19)) !== 0; },
+    96→  nearGround(tile: number): boolean { return (tile & (1 << 20)) !== 0; },
+    97→  nearSolid(tile: number): boolean { return (tile & (1 << 21)) !== 0; },
+    98→  nearLegSolid(tile: number): boolean { return (tile & (1 << 22)) !== 0; },
+    99→  deep(tile: number): boolean { return (tile & (1 << 23)) !== 0; },
+   100→  damages(tile: number): boolean { return (tile & (1 << 24)) !== 0; },
+   101→  allDeep(tile: number): boolean { return (tile & (1 << 25)) !== 0; },
+   102→  nearDeep(tile: number): boolean { return (tile & (1 << 26)) !== 0; },
+   103→  teamPassable(tile: number): boolean { return (tile & (1 << 27)) !== 0; },
+   104→
+   105→  bitMaskNearSolid: 1 << 21,
+   106→  bitMaskNearLegSolid: 1 << 22,
+   107→};
+   108→
+   109→// ===========================================================================
+   110→// costTypes — 1:1 with Pathfinder.java
+   111→// ===========================================================================
+   112→
+   113→/** Java Pathfinder.costTypes, in cost* index order. */
+   114→export const costTypes: PathCost[] = [
+   115→  // ground
+   116→  (team, tile) =>
+   117→    (PathTile.allDeep(tile) || (((PathTile.team(tile) === team && !PathTile.teamPassable(tile)) || PathTile.team(tile) === 0) && PathTile.solid(tile)))
+   118→      ? impassable
+   119→      : 1 +
+   120→      PathTile.health(tile) * 5 +
+   121→      (PathTile.nearSolid(tile) ? 2 : 0) +
+   122→      (PathTile.nearLiquid(tile) ? 6 : 0) +
+   123→      (PathTile.deep(tile) ? 6000 : 0) +
+   124→      (PathTile.damages(tile) ? 30 : 0),
+   125→
+   126→  // legs
+   127→  (_team, tile) =>
+   128→    PathTile.legSolid(tile)
+   129→      ? impassable
+   130→      : 1 +
+   131→      (PathTile.deep(tile) ? 6000 : 0) + // leg units can drown
+   132→      (PathTile.solid(tile) ? 5 : 0),
+   133→
+   134→  // naval
+   135→  (team, tile) =>
+   136→    ((!PathTile.liquid(tile) || (PathTile.solid(tile) && (PathTile.team(tile) === team || PathTile.team(tile) === 0))) ? 7000 : 1 + PathTile.health(tile) * 5) +
+   137→    (PathTile.nearGround(tile) || PathTile.nearSolid(tile) ? 14 : 0) +
+   138→    (PathTile.deep(tile) ? 0 : 1) +
+   139→    (PathTile.damages(tile) ? 35 : 0),
+   140→
+   141→  // neoplasm
+   142→  (_team, tile) =>
+   143→    (PathTile.deep(tile) || (PathTile.team(tile) === 0 && PathTile.solid(tile)))
+   144→      ? impassable
+   145→      : 1 +
+   146→      PathTile.health(tile) * 3 +
+   147→      (PathTile.nearSolid(tile) ? 2 : 0) +
+   148→      (PathTile.nearLiquid(tile) ? 2 : 0),
+   149→
+   150→  // none (flat cost)
+   151→  () => 1,
+   152→
+   153→  // hover
+   154→  (team, tile) =>
+   155→    (((PathTile.team(tile) === team && !PathTile.teamPassable(tile)) || PathTile.team(tile) === 0) && PathTile.solid(tile))
+   156→      ? impassable
+   157→      : 1 +
+   158→      PathTile.health(tile) * 5 +
+   159→      (PathTile.nearSolid(tile) ? 2 : 0),
+   160→];
+   161→
+   162→// ===========================================================================
+   163→// IntQueue — ring-buffer int deque (arc struct IntQueue subset)
+   164→// ===========================================================================
+   165→
+   166→class IntQueue {
+   167→  private data: Int32Array;
+   168→  private head = 0;
+   169→  private count = 0;
+   170→
+   171→  constructor(capacity = 16) {
+   172→    this.data = new Int32Array(Math.max(4, capacity));
+   173→  }
+   174→
+   175→  get size(): number { return this.count; }
+   176→
+   177→  clear(): void {
+   178→    this.head = 0;
+   179→    this.count = 0;
+   180→  }
+   181→
+   182→  private ensure(extra: number): void {
+   183→    if (this.count + extra <= this.data.length) return;
+   184→    const next = new Int32Array(this.data.length * 2);
+   185→    for (let i = 0; i < this.count; i++) next[i] = this.data[(this.head + i) % this.data.length];
+   186→    this.data = next;
+   187→    this.head = 0;
+   188→  }
+   189→
+   190→  addFirst(v: number): void {
+   191→    this.ensure(1);
+   192→    this.head = (this.head - 1 + this.data.length) % this.data.length;
+   193→    this.data[this.head] = v;
+   194→    this.count++;
+   195→  }
+   196→
+   197→  addLast(v: number): void {
+   198→    this.ensure(1);
+   199→    this.data[(this.head + this.count) % this.data.length] = v;
+   200→    this.count++;
+   201→  }
+   202→
+   203→  removeFirst(): number {
+   204→    const v = this.data[this.head];
+   205→    this.head = (this.head + 1) % this.data.length;
+   206→    this.count--;
+   207→    return v;
+   208→  }
+   209→
+   210→  removeLast(): number {
+   211→    this.count--;
+   212→    return this.data[(this.head + this.count) % this.data.length];
+   213→  }
+   214→}
+   215→
+   216→// ===========================================================================
+   217→// Flowfield
+   218→// ===========================================================================
+   219→
+   220→let wwidth = 0;
+   221→let wheight = 0;
+   222→
+   223→/** Base flow field (Java Pathfinder.Flowfield). */
+   224→export class Flowfield {
+   225→  /** Refresh interval in TICKS (Java: milliseconds; <= 0 disables). */
+   226→  refreshRate = 0;
+   227→  /** Team this path is for. */
+   228→  team: Team = Team.derelict;
+   229→  /** Cost function index (Java stores the function itself). */
+   230→  costTypeIndex: number = costGround;
+   231→  /** Whether there are valid weights in the complete array. */
+   232→  hasComplete = false;
+   233→  /** Needs recompute (set when tiles/targets change). */
+   234→  dirty = false;
+   235→
+   236→  /** costs of getting to a specific tile (packed x + y*width). */
+   237→  weights: Int32Array = new Int32Array(0);
+   238→  /** search IDs — the most recent search wins. */
+   239→  searches: Int32Array = new Int32Array(0);
+   240→  /** the last "complete" weights of this tilemap. */
+   241→  completeWeights: Int32Array = new Int32Array(0);
+   242→
+   243→  readonly resolution: number;
+   244→  readonly width: number;
+   245→  readonly height: number;
+   246→
+   247→  /** search frontier (packed positions). */
+   248→  readonly frontier = new IntQueue();
+   249→  /** all target positions; cost 0. */
+   250→  targets: number[] = [];
+   251→  /** current search ID. */
+   252→  search = 1;
+   253→  /** last updated tick (web port; Java: millis). */
+   254→  lastUpdateTick = 0;
+   255→  /** whether this flow field is ready to be used. */
+   256→  initialized = false;
+   257→
+   258→  constructor(resolution = 1) {
+   259→    this.resolution = resolution;
+   260→    this.width = Math.ceil(wwidth / resolution);
+   261→    this.height = Math.ceil(wheight / resolution);
+   262→  }
+   263→
+   264→  get cost(): PathCost { return costTypes[this.costTypeIndex]; }
+   265→
+   266→  setup(): void {
+   267→    const length = this.width * this.height;
+   268→    this.weights = new Int32Array(length);
+   269→    this.searches = new Int32Array(length);
+   270→    this.completeWeights = new Int32Array(length);
+   271→    this.frontier.clear();
+   272→    this.initialized = true;
+   273→  }
+   274→
+   275→  getCost(tiles: Int32Array, pos: number): number {
+   276→    return this.cost(this.team.id, tiles[pos]);
+   277→  }
+   278→
+   279→  hasTargets(): boolean {
+   280→    return this.targets.length > 0;
+   281→  }
+   282→
+   283→  /** @return the next tile to travel to for this flowfield. */
+   284→  getNextTile(from: Tile, diagonals = true): Tile | null {
+   285→    return Pathfinder.getTargetTile(from, this, diagonals);
+   286→  }
+   287→
+   288→  hasCompleteWeights(): boolean {
+   289→    return this.hasComplete && this.completeWeights !== null;
+   290→  }
+   291→
+   292→  updateTargetPositions(): void {
+   293→    this.targets.length = 0;
+   294→    this.getPositions(this.targets);
+   295→  }
+   296→
+   297→  /** @return whether this flow field should be refreshed after tile changes. */
+   298→  needsRefresh(): boolean {
+   299→    return this.refreshRate === 0;
+   300→  }
+   301→
+   302→  passable(pos: number): boolean {
+   303→    const amount = this.cost(this.team.id, Pathfinder.tiles[pos]);
+   304→    // edge case: naval reports costs of 6000+ for non-liquids
+   305→    return amount !== impassable && !(this.costTypeIndex === costNaval && amount >= 6000);
+   306→  }
+   307→
+   308→  /** Gets targets to pathfind towards (Java abstract; base = none). */
+   309→  getPositions(_out: number[]): void { /* overridden */ }
+   310→
+   311→  // ----- web-port helpers (unit steering queries) -----
+   312→
+   313→  /** Cost weight at a tile (-1 impassable). Uses complete weights if present. */
+   314→  getWeight(x: number, y: number): number {
+   315→    const values = this.hasComplete ? this.completeWeights : this.weights;
+   316→    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return impassable;
+   317→    return values[x + y * this.width];
+   318→  }
+   319→
+   320→  /** Normalized direction toward the cheapest neighbor (0,0 when stuck). */
+   321→  getDirection(x: number, y: number, out?: Vec2): Vec2 {
+   322→    const v = out ?? new Vec2();
+   323→    const next = this.nextPos(x, y);
+   324→    if (next === null) return v.set(0, 0);
+   325→    const nx = (next % this.width) + 0.5;
+   326→    const ny = Math.trunc(next / this.width) + 0.5;
+   327→    return v.set(nx - (x + 0.5), ny - (y + 0.5)).nor();
+   328→  }
+   329→
+   330→  /** Packed position of the best neighbor, or null. */
+   331→  nextPos(x: number, y: number): number | null {
+   332→    const values = this.hasComplete ? this.completeWeights : this.weights;
+   333→    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return null;
+   334→    const value = values[x + y * this.width];
+   335→    let best: number | null = null;
+   336→    let bestCost = 0;
+   337→    for (const point of Geometry.d8) {
+   338→      const dx = x + point.x, dy = y + point.y;
+   339→      if (dx < 0 || dy < 0 || dx >= this.width || dy >= this.height) continue;
+   340→      const packed = dx + dy * this.width;
+   341→      const cost = values[packed];
+   342→      if (cost < value && (best === null || cost < bestCost) && this.passable(packed) &&
+   343→        !(point.x !== 0 && point.y !== 0 &&
+   344→          (!this.passable((x + point.x) + y * this.width) || !this.passable(x + (y + point.y) * this.width)))) {
+   345→        best = packed;
+   346→        bestCost = cost;
+   347→      }
+   348→    }
+   349→    return best;
+   350→  }
+   351→}
+   352→
+   353→/** Java Pathfinder.EnemyCoreField — targets enemy cores (+ wave spawns). */
+   354→export class EnemyCoreField extends Flowfield {
+   355→  getPositions(out: number[]): void {
+   356→    // DEVIGATION: randomWaveAI random target flags not ported (see header)
+   357→    state.teams.each((data) => {
+   358→      if (data.team === this.team) return;
+   359→      for (const core of data.cores) {
+   360→        const t = (core as { tile?: Tile | null }).tile;
+   361→        if (t != null) out.push(t.array());
+   362→      }
+   363→    });
+   364→
+   365→    // spawn points are also enemies
+   366→    if (state.rules.waves && this.team === state.rules.defaultTeam) {
+   367→      for (const other of spawnTiles()) {
+   368→        out.push(other.array());
+   369→      }
+   370→    }
+   371→  }
+   372→}
+   373→
+   374→/** Java Pathfinder.PositionTarget — single-position goal. */
+   375→export class PositionTarget extends Flowfield {
+   376→  refreshRateTicks = 900;
+   377→
+   378→  constructor(public position: { x: number; y: number }) {
+   379→    super(1);
+   380→    this.refreshRate = this.refreshRateTicks;
+   381→  }
+   382→
+   383→  getPositions(out: number[]): void {
+   384→    out.push(Math.round(this.position.x / tilesize) + Math.round(this.position.y / tilesize) * wwidth);
+   385→  }
+   386→}
+   387→
+   388→// ===========================================================================
+   389→// Pathfinder
+   390→// ===========================================================================
+   391→
+   392→/** spawn tile provider (Java spawner.getSpawns()). */
+   393→let spawnProvider: (() => Tile[]) | null = null;
+   394→
+   395→function spawnTiles(): Tile[] {
+   396→  return spawnProvider !== null ? spawnProvider() : [];
+   397→}
+   398→
+   399→export const Pathfinder = {
+   400→  /** packed tile data, one int per tile (Java int[] tiles). */
+   401→  tiles: new Int32Array(0),
+   402→
+   403→  impassable,
+   404→
+   405→  /** minimum interval between full refreshes, in ticks. */
+   406→  refreshIntervalTicks: 30,
+   407→
+   408→  /** iteration list of live fields (Java mainList). */
+   409→  fields: [] as Flowfield[],
+   410→
+   411→  /** whether a refresh is queued. */
+   412→  needsRefresh: false as boolean,
+   413→
+   414→  tick: 0,
+   415→  lastRefreshTick: -1000,
+   416→
+   417→  /** team+cost+type -> field cache (Java cache[256][maxCosts][maxFields]). */
+   418→  fieldCache: new Map<number, Flowfield>(),
+   419→
+   420→  // -----------------------------------------------------------------------
+   421→  // setup
+   422→  // -----------------------------------------------------------------------
+   423→
+   424→  clearCache(): void {
+   425→    this.fieldCache.clear();
+   426→    this.fields.length = 0;
+   427→  },
+   428→
+   429→  /** Packs a tile into its internal representation (Java packTile). */
+   430→  packTile(tile: Tile): number {
+   431→    let nearLiquid = false, nearSolid = false, nearLegSolid = false, nearGround = false;
+   432→    const solid = tile.solid();
+   433→    const floor = tile.floor as { isLiquid?: boolean; isDeep?: () => boolean; damages?: () => boolean };
+   434→    const deep = floor.isDeep?.() === true;
+   435→    let allDeep = deep;
+   436→    let nearDeep = deep;
+   437→
+   438→    for (let i = 0; i < 4; i++) {
+   439→      const other = tile.nearby(Geometry.d4x[i], Geometry.d4y[i]);
+   440→      if (other === null) continue;
+   441→      const ofloor = other.floor as { isLiquid?: boolean; isDeep?: () => boolean };
+   442→      const osolid = other.solid();
+   443→      if (ofloor.isLiquid === true && ofloor.isDeep?.() === true) nearLiquid = true;
+   444→      if (osolid && !other.block.teamPassable) nearSolid = true;
+   445→      if (ofloor.isLiquid !== true) nearGround = true;
+   446→      if (ofloor.isDeep?.() === true) {
+   447→        nearDeep = true;
+   448→      } else {
+   449→        allDeep = false;
+   450→      }
+   451→      if (other.legSolid()) nearLegSolid = true;
+   452→
+   453→      // other tile is now near solid
+   454→      if (solid && !tile.block.teamPassable) {
+   455→        const arr = other.array();
+   456→        if (arr < this.tiles.length) {
+   457→          this.tiles[arr] |= PathTile.bitMaskNearSolid;
+   458→        }
+   459→      }
+   460→    }
+   461→
+   462→    // check diagonals for allDeep
+   463→    if (allDeep) {
+   464→      for (let i = 0; i < 4; i++) {
+   465→        const other = tile.nearby(Geometry.d8edge[i].x, Geometry.d8edge[i].y);
+   466→        if (other !== null && (other.floor as { isDeep?: () => boolean }).isDeep?.() !== true) {
+   467→          allDeep = false;
+   468→          break;
+   469→        }
+   470→      }
+   471→    }
+   472→
+   473→    const tid = tile.getTeamID();
+   474→
+   475→    // DEVIGATION: `tile.block() instanceof CoreBlock` -> core BlockFlag
+   476→    const health = tile.build === null || !solid || tile.block.flags.has(BlockFlag.core)
+   477→      ? 0
+   478→      : Math.min(Math.trunc(tile.build.health / 40), 80);
+   479→    const team = tid === 0 && tile.build !== null && state.rules.coreCapture ? 255 : tid;
+   480→
+   481→    return PathTile.get(
+   482→      health, team,
+   483→      solid,
+   484→      floor.isLiquid === true,
+   485→      tile.legSolid(),
+   486→      nearLiquid, nearGround, nearSolid, nearLegSolid,
+   487→      deep,
+   488→      floor.damages?.() === true,
+   489→      allDeep, nearDeep,
+   490→      tile.block.teamPassable,
+   491→    );
+   492→  },
+   493→
+   494→  /** Packed tile data at (x, y). */
+   495→  get(x: number, y: number): number {
+   496→    return this.tiles[x + y * wwidth];
+   497→  },
+   498→
+   499→  /** Repacks every tile (WorldLoadEvent). */
+   500→  repackAll(): void {
+   501→    wwidth = world.width();
+   502→    wheight = world.height();
+   503→    this.tiles = new Int32Array(wwidth * wheight);
+   504→    for (let i = 0; i < this.tiles.length; i++) {
+   505→      const tile = world.tiles.geti(i);
+   506→      this.tiles[i] = tile != null ? this.packTile(tile) : 0;
+   507→    }
+   508→  },
+   509→
+   510→  /**
+   511→   * Update a tile in the internal grid (Java updateTile; main thread).
+   512→   * Causes a refresh on the next throttled update().
+   513→   */
+   514→  updateTile(tile: Tile): void {
+   515→    tile.getLinkedTiles((t) => {
+   516→      const pos = t.array();
+   517→      if (pos < this.tiles.length) {
+   518→        this.tiles[pos] = this.packTile(t);
+   519→      }
+   520→    });
+   521→
+   522→    this.needsRefresh = true;
+   523→  },
+   524→
+   525→  /** Marks everything dirty (world changed). */
+   526→  worldDirty(): void {
+   527→    this.needsRefresh = true;
+   528→  },
+   529→
+   530→  // -----------------------------------------------------------------------
+   531→  // fields
+   532→  // -----------------------------------------------------------------------
+   533→
+   534→  /** Java getField(team, costType, fieldType). */
+   535→  getField(team: Team, costType = costGround, fieldType = fieldCore): Flowfield {
+   536→    const key = ((team.id & 0xff) << 8) | ((costType & 7) << 4) | (fieldType & 0xf);
+   537→    let field = this.fieldCache.get(key);
+   538→    if (field === undefined) {
+   539→      field = fieldType === fieldCore ? new EnemyCoreField() : new EnemyCoreField();
+   540→      field.team = team;
+   541→      field.costTypeIndex = costType;
+   542→      field.targets.length = 0;
+   543→      field.getPositions(field.targets);
+   544→
+   545→      this.fieldCache.set(key, field);
+   546→      this.registerPath(field);
+   547→    }
+   548→    return field;
+   549→  },
+   550→
+   551→  /** Java registerPath: initialize + compute to completion (preloadPath). */
+   552→  registerPath(field: Flowfield): void {
+   553→    field.lastUpdateTick = this.tick;
+   554→    field.setup();
+   555→    if (!this.fields.includes(field)) this.fields.push(field);
+   556→
+   557→    // fill with impassable, add targets, run to completion (main thread)
+   558→    field.weights.fill(impassable);
+   559→    this.updateTargets(field);
+   560→    this.updateFrontier(field);
+   561→    field.hasComplete = true;
+   562→    field.completeWeights.set(field.weights);
+   563→  },
+   564→
+   565→  /** Java updateTargets — (re)seeds the frontier from target positions. */
+   566→  updateTargets(path: Flowfield): void {
+   567→    path.search++;
+   568→
+   569→    if (path.search >= 32767) {
+   570→      path.searches.fill(0);
+   571→      path.search = 1;
+   572→    }
+   573→
+   574→    for (let i = 0; i < path.targets.length; i++) {
+   575→      const pos = path.targets[i];
+   576→      if (pos >= path.weights.length) continue;
+   577→      path.weights[pos] = 0;
+   578→      path.searches[pos] = path.search;
+   579→      path.frontier.addFirst(pos);
+   580→    }
+   581→  },
+   582→
+   583→  /**
+   584→   * Java updateFrontier — Dijkstra relaxation over d4 neighbors until the
+   585→   * frontier empties (main thread: no time budget; the overflow bail is kept).
+   586→   */
+   587→  updateFrontier(path: Flowfield): void {
+   588→    const w = path.width, h = path.height;
+   589→
+   590→    while (path.frontier.size > 0) {
+   591→      const tile = path.frontier.removeLast();
+   592→      const cost = path.weights[tile];
+   593→
+   594→      if (path.frontier.size >= w * h) {
+   595→        path.frontier.clear();
+   596→        return;
+   597→      }
+   598→
+   599→      if (cost !== impassable) {
+   600→        for (let i = 0; i < 4; i++) {
+   601→          const dx = (tile % w) + Geometry.d4x[i];
+   602→          const dy = Math.trunc(tile / w) + Geometry.d4y[i];
+   603→
+   604→          if (dx < 0 || dy < 0 || dx >= w || dy >= h) continue;
+   605→
+   606→          const newPos = dx + dy * w;
+   607→          const otherCost = path.getCost(this.tiles, newPos);
+   608→
+   609→          if ((path.weights[newPos] > cost + otherCost || path.searches[newPos] < path.search) && otherCost !== impassable) {
+   610→            path.frontier.addFirst(newPos);
+   611→            path.weights[newPos] = cost + otherCost;
+   612→            path.searches[newPos] = path.search;
+   613→          }
+   614→        }
+   615→      }
+   616→    }
+   617→  },
+   618→
+   619→  // -----------------------------------------------------------------------
+   620→  // main-thread update (Java thread run loop)
+   621→  // -----------------------------------------------------------------------
+   622→
+   623→  /**
+   624→   * Per-tick update: when dirty and at least `refreshIntervalTicks` since the
+   625→   * last refresh, refresh target positions and recompute every field fully.
+   626→   */
+   627→  update(): void {
+   628→    this.tick++;
+   629→
+   630→    if (!this.needsRefresh) return;
+   631→    if (this.tick - this.lastRefreshTick < this.refreshIntervalTicks) return;
+   632→
+   633→    this.lastRefreshTick = this.tick;
+   634→    this.needsRefresh = false;
+   635→
+   636→    for (const path of this.fields) {
+   637→      if (path.needsRefresh()) {
+   638→        path.updateTargetPositions();
+   639→        path.dirty = true;
+   640→      }
+   641→    }
+   642→
+   643→    for (const path of this.fields) {
+   644→      if (path.dirty) {
+   645→        path.weights.fill(impassable);
+   646→        this.updateTargets(path);
+   647→        this.updateFrontier(path);
+   648→        path.completeWeights.set(path.weights);
+   649→        path.hasComplete = true;
+   650→        path.dirty = false;
+   651→      }
+   652→    }
+   653→  },
+   654→
+   655→  // -----------------------------------------------------------------------
+   656→  // queries
+   657→  // -----------------------------------------------------------------------
+   658→
+   659→  /**
+   660→   * Java getTargetTile(tile, path[, diagonals]); the (team, tile[, costType[,
+   661→   * diagonals]]) form is the W3-P contract convenience (uses the team's cached
+   662→   * core field).
+   663→   */
+   664→  getTargetTile(
+   665→    a: Tile | Team | null, b?: Flowfield | Tile | null, c?: boolean | number, d?: boolean,
+   666→  ): Tile | null {
+   667→    if (a instanceof Team) {
+   668→      const team = a;
+   669→      const tile = b as Tile | null;
+   670→      const costType = typeof c === 'number' ? c : costGround;
+   671→      const diagonals = typeof d === 'boolean' ? d : true;
+   672→      if (tile === null) return null;
+   673→      return this.getTargetTile(tile, this.getField(team, costType, fieldCore), diagonals);
+   674→    }
+   675→
+   676→    const tile = a as Tile | null;
+   677→    const path = b as Flowfield;
+   678→    const diagonals = typeof c === 'boolean' ? c : true;
+   679→    if (tile === null) return null;
+   680→
+   681→    // uninitialized flowfields / no targets: no destination
+   682→    if (!path.initialized || path.targets.length === 0) {
+   683→      return tile;
+   684→    }
+   685→
+   686→    // refresh-rate fields: queue a refresh (Java does this in getTargetTile)
+   687→    if (path.refreshRate > 0 && this.tick - path.lastUpdateTick > path.refreshRate && path.frontier.size === 0) {
+   688→      path.lastUpdateTick = this.tick;
+   689→      path.updateTargetPositions();
+   690→      path.weights.fill(impassable);
+   691→      this.updateTargets(path);
+   692→      this.updateFrontier(path);
+   693→      path.completeWeights.set(path.weights);
+   694→      path.hasComplete = true;
+   695→    }
+   696→
+   697→    // use complete weights if possible
+   698→    const values = path.hasComplete ? path.completeWeights : path.weights;
+   699→    const res = path.resolution;
+   700→    const ww = path.width;
+   701→    const apos = Math.trunc(tile.x / res) + Math.trunc(tile.y / res) * ww;
+   702→    const value = values[apos];
+   703→
+   704→    const points = diagonals ? Geometry.d8 : Geometry.d4;
+   705→
+   706→    let current: Tile | null = null;
+   707→    let tl = 0;
+   708→    for (const point of points) {
+   709→      const dx = tile.x + point.x * res;
+   710→      const dy = tile.y + point.y * res;
+   711→
+   712→      const other = world.tile(dx, dy);
+   713→      if (other === null) continue;
+   714→
+   715→      const packed = Math.trunc(dx / res) + Math.trunc(dy / res) * ww;
+   716→      const cost = values[packed];
+   717→
+   718→      if (cost < value && (current === null || cost < tl) && path.passable(packed) &&
+   719→        !(point.x !== 0 && point.y !== 0 &&
+   720→          (!path.passable(Math.trunc((tile.x + point.x) / res) + Math.trunc(tile.y / res) * ww) ||
+   721→            !path.passable(Math.trunc(tile.x / res) + Math.trunc((tile.y + point.y) / res) * ww)))) {
+   722→        current = other;
+   723→        tl = cost;
+   724→      }
+   725→    }
+   726→
+   727→    if (current === null || tl === impassable ||
+   728→      (path.costTypeIndex === costGround && current.dangerous() && !tile.dangerous())) {
+   729→      return tile;
+   730→    }
+   731→
+   732→    return current;
+   733→  },
+   734→
+   735→  /**
+   736→   * Unit steering query: world-space position of the next path tile for
+   737→   * `team` (Java units path toward `pathfinder.getTargetTile(...)` center).
+   738→   * Returns the unit's own position when no path exists.
+   739→   */
+   740→  getPathPosition(team: Team, x: number, y: number, out?: Vec2): Vec2 {
+   741→    const v = out ?? new Vec2();
+   742→    const tile = world.tile(Math.round(x / tilesize), Math.round(y / tilesize));
+   743→    if (tile === null) return v.set(x, y);
+   744→    const next = this.getTargetTile(team, tile);
+   745→    if (next === null || next === tile) return v.set(x, y);
+   746→    return v.set(next.worldx(), next.worldy());
+   747→  },
+   748→
+   749→  /** Alias kept for the W3-P contract ("pathTarget"). */
+   750→  pathTarget(team: Team, x: number, y: number, out?: Vec2): Vec2 {
+   751→    return this.getPathPosition(team, x, y, out);
+   752→  },
+   753→
+   754→  /** The flow field for a team (default: ground cost, enemy cores). */
+   755→  getFieldFor(team: Team, costType = costGround): Flowfield {
+   756→    return this.getField(team, costType, fieldCore);
+   757→  },
+   758→
+   759→  /**
+   760→   * Generic passability check (contract isPassable(tile, flying)).
+   761→   * Flying units pass everything; ground uses the ground cost with no
+   762→   * own-team match (team -1: natural walls + allDeep are impassable).
+   763→   */
+   764→  isPassable(tile: Tile, flying = false): boolean {
+   765→    if (flying) return true;
+   766→    const packed = this.packTile(tile);
+   767→    return costTypes[costGround](-1, packed) !== impassable;
+   768→  },
+   769→
+   770→  /** Ground tile cost (contract tileCost; team-agnostic like isPassable). */
+   771→  tileCost(tile: Tile): number {
+   772→    const packed = this.packTile(tile);
+   773→    return costTypes[costGround](-1, packed);
+   774→  },
+   775→
+   776→  /** Registers the wave spawner's spawn tiles (Java spawner.getSpawns()). */
+   777→  bindSpawns(provider: (() => Tile[]) | null): void {
+   778→    spawnProvider = provider;
+   779→    this.needsRefresh = true;
+   780→  },
+   781→
+   782→  /** Clears everything (map unload / reset). */
+   783→  clear(): void {
+   784→    this.clearCache();
+   785→    this.tiles = new Int32Array(0);
+   786→    wwidth = 0;
+   787→    wheight = 0;
+   788→    this.needsRefresh = false;
+   789→    this.lastRefreshTick = -1000;
+   790→  },
+   791→
+   792→  /** Packed world size accessors (Java package fields). */
+   793→  get worldWidth(): number { return wwidth; },
+   794→  get worldHeight(): number { return wheight; },
+   795→};
+   796→
+   797→// ===========================================================================
+   798→// event wiring (Java Pathfinder constructor)
+   799→// ===========================================================================
+   800→
+   801→Events.on(WorldLoadEvent, () => {
+   802→  Pathfinder.clearCache();
+   803→  Pathfinder.repackAll();
+   804→
+   805→  // preload the enemy ground flow field when waves are enabled
+   806→  if (state.rules.waves) {
+   807→    Pathfinder.getField(state.rules.waveTeam, costGround, fieldCore);
+   808→
+   809→    // preload naval on naval maps
+   810→    for (const t of spawnTiles()) {
+   811→      if ((t.floor as { isLiquid?: boolean }).isLiquid === true) {
+   812→        Pathfinder.getField(state.rules.waveTeam, costNaval, fieldCore);
+   813→        break;
+   814→      }
+   815→    }
+   816→  }
+   817→});
+   818→
+   819→Events.on(ResetEvent, () => {
+   820→  Pathfinder.clear();
+   821→});
+   822→
+   823→Events.on(TileChangeEvent, (event) => {
+   824→  if (state.isEditor) return;
+   825→  if (event.tile === null) return;
+   826→  Pathfinder.updateTile(event.tile as unknown as Tile);
+   827→});
+   828→
+   829→// remove nearSolid bits from neighbors of a tile that is about to un-solidify
+   830→Events.on(TilePreChangeEvent, (event) => {
+   831→  if (state.isEditor) return;
+   832→
+   833→  const tile = event.tile as unknown as Tile | null;
+   834→  if (tile === null) return;
+   835→
+   836→  if (tile.solid()) {
+   837→    for (let i = 0; i < 4; i++) {
+   838→      const other = tile.nearby(Geometry.d4x[i], Geometry.d4y[i]);
+   839→      if (other !== null) {
+   840→        // other tile needs to update its nearSolid if it is not solid itself
+   841→        // and this tile just got un-solidified
+   842→        if (!other.solid()) {
+   843→          let otherNearSolid = false;
+   844→          for (let j = 0; j < 4; j++) {
+   845→            const othernear = other.nearby(Geometry.d4x[j], Geometry.d4y[j]);
+   846→            if (othernear !== null && othernear.solid()) {
+   847→              otherNearSolid = true;
+   848→              break;
+   849→            }
+   850→          }
+   851→          const arr = other.array();
+   852→          if (!otherNearSolid && arr < Pathfinder.tiles.length) {
+   853→            Pathfinder.tiles[arr] &= ~PathTile.bitMaskNearSolid;
+   854→          }
+   855→        }
+   856→      }
+   857→    }
+   858→  }
+   859→});
+   860→

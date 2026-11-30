@@ -1,0 +1,1032 @@
+     1→/**
+     2→ * Font — port of arc.graphics.g2d.{Font, FontData, Glyph, GlyphLayout} +
+     3→ * GlyphLayout's markup parser, backed by a lazily-rasterized glyph cache
+     4→ * (PixmapPacker pages from pixmap.ts) instead of FreeType.
+     5→ *
+     6→ * Sources:
+     7→ *   /home/z/mindustry-ref/arc/arc-core/src/arc/graphics/g2d/Font.java
+     8→ *   /home/z/mindustry-ref/arc/arc-core/src/arc/graphics/g2d/GlyphLayout.java
+     9→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/ui/Fonts.java  (sizes/
+    10→ *     outline widths / shadow parameters used when constructing fonts)
+    11→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/graphics/Pal.java
+    12→ *     (markup color names via registerMindustryColors)
+    13→ *
+    14→ * ─── Coordinate conventions (y-down, like the rest of this port) ─────────────
+    15→ * Font.draw(str, x, y) places y at the CAP-LINE of the first line: the tops of
+    16→ * capital letters sit at y, the baseline is at y + capHeight, and line i's
+    17→ * cap-line is y + i * lineHeight (lines stack downward). Glyph quads are drawn
+    18→ * at (penX + glyph.xoffset * scaleX, capLineY + glyph.yoffset * scaleY) where
+    19→ * yoffset is negative when a glyph rises above the cap line (accents,
+    20→ * ascenders) — the y-down equivalent of arc's negative yoffset in y-up space.
+    21→ * Arc Label positions text the same way ("y += textHeight" then draw).
+    22→ *
+    23→ * ─── Rasterization ───────────────────────────────────────────────────────────
+    24→ * Each codepoint is rasterized on first use (CJK included, cached forever) into
+    25→ * a shared PixmapPacker page (1024x1024) through a canvas 2D context:
+    26→ *   ctx.font = `${size}px face, fallback1, ...`
+    27→ *   textBaseline = 'alphabetic', white fill; optional baked outline
+    28→ *   (strokeText with lineWidth = 2*outline BEFORE fillText — Mindustry's
+    29→ *   FreeType border equivalent) and optional baked shadow (drawn first,
+    30→ *   offset by shadowOffsetY, in shadowColor — Fonts.java's def font params).
+    31→ * Pages upload to GL textures via initGL(gl) and re-upload when dirty
+    32→ * (whole-page texImage2D with UNPACK_FLIP_Y_WEBGL, matching region.ts UVs).
+    33→ *
+    34→ * ─── Markup ──────────────────────────────────────────────────────────────────
+    35→ * `[name]` (named color from the Colors map), `[#rrggbb(aa)]`, `[]` pop,
+    36→ * `[[` escaped '['. Unknown tags pass through literally. Markup colors REPLACE
+    37→ * the base color for their run (arc semantics); the drawn alpha of a markup run
+    38→ * is the markup alpha multiplied by the base color's alpha (arc: run color
+    39→ * replaces, then the cache tint multiplies — what Mindustry Label renders).
+    40→ * Tags consume no layout width.
+    41→ */
+    42→import { Color, Colors } from './color';
+    43→import { Texture } from './texture';
+    44→import { TextureRegion } from './region';
+    45→import { PixmapPacker, type PackerContext2D } from './pixmap';
+    46→import { Draw, packColor } from './batch';
+    47→import type { GL } from './gl';
+    48→
+    49→// ─────────────────────────────────────────────────────────────────────────────
+    50→// Align — exact port of arc.util.Align.java
+    51→// ─────────────────────────────────────────────────────────────────────────────
+    52→
+    53→/** arc.util.Align bit flags (values ported EXACTLY: center=1, top=2, ...). */
+    54→export const Align = {
+    55→  center: 1,
+    56→  top: 1 << 1,
+    57→  bottom: 1 << 2,
+    58→  left: 1 << 3,
+    59→  right: 1 << 4,
+    60→  topLeft: (1 << 1) | (1 << 3),
+    61→  topRight: (1 << 1) | (1 << 4),
+    62→  bottomLeft: (1 << 2) | (1 << 3),
+    63→  bottomRight: (1 << 2) | (1 << 4),
+    64→} as const;
+    65→export type AlignBits = number;
+    66→
+    67→export const AlignBits = {
+    68→  isLeft(align: number): boolean { return (align & Align.left) !== 0; },
+    69→  isRight(align: number): boolean { return (align & Align.right) !== 0; },
+    70→  isTop(align: number): boolean { return (align & Align.top) !== 0; },
+    71→  isBottom(align: number): boolean { return (align & Align.bottom) !== 0; },
+    72→  isCenterVertical(align: number): boolean { return (align & Align.top) === 0 && (align & Align.bottom) === 0; },
+    73→  isCenterHorizontal(align: number): boolean { return (align & Align.left) === 0 && (align & Align.right) === 0; },
+    74→};
+    75→
+    76→// ─────────────────────────────────────────────────────────────────────────────
+    77→// Glyph / FontData
+    78→// ─────────────────────────────────────────────────────────────────────────────
+    79→
+    80→/** arc Font.Glyph — one rasterized codepoint. */
+    81→export interface Glyph {
+    82→  id: number;
+    83→  /** packer page index (-1 for blank glyphs like space) */
+    84→  page: number;
+    85→  srcX: number;
+    86→  srcY: number;
+    87→  srcW: number;
+    88→  srcH: number;
+    89→  /** ink-left offset from the pen (px, may be negative) */
+    90→  xoffset: number;
+    91→  /** glyph-quad top offset from the line's cap-line (px, usually negative) */
+    92→  yoffset: number;
+    93→  /** pen advance (px) */
+    94→  xadvance: number;
+    95→  width: number;
+    96→  height: number;
+    97→  /** page UVs (region.ts convention: v=1 at image top) */
+    98→  u: number;
+    99→  v: number;
+   100→  u2: number;
+   101→  v2: number;
+   102→  texture: Texture | null;
+   103→  fixedWidth: boolean;
+   104→}
+   105→
+   106→function blankGlyph(id: number, xadvance: number): Glyph {
+   107→  return {
+   108→    id, page: -1, srcX: 0, srcY: 0, srcW: 0, srcH: 0,
+   109→    xoffset: 0, yoffset: 0, xadvance, width: 0, height: 0,
+   110→    u: 0, v: 0, u2: 0, v2: 0, texture: null, fixedWidth: false,
+   111→  };
+   112→}
+   113→
+   114→/** arc Font.FontData — metrics + glyph map. */
+   115→export class FontData {
+   116→  glyphs = new Map<number, Glyph>();
+   117→  /** fallback datas consulted on glyph miss (arc FontData.addFallback) */
+   118→  fallbacks: FontData[] = [];
+   119→  markupEnabled = true;
+   120→  scaleX = 1;
+   121→  scaleY = 1;
+   122→  lineHeight = 20;
+   123→  capHeight = 16;
+   124→  ascent = 16;
+   125→  descent = 4;
+   126→  /** y-down: distance to the next line's cap-line (arc: -lineHeight in y-up) */
+   127→  down = 20;
+   128→  spaceXadvance = 8;
+   129→  xHeight = 8;
+   130→  cursorX = 0;
+   131→  blankLineScale = 1;
+   132→  missingGlyph: Glyph | null = null;
+   133→
+   134→  setScale(scaleX: number, scaleY = scaleX): void {
+   135→    if (scaleX === 0 || scaleY === 0) throw new Error('scaleX/scaleY cannot be 0.');
+   136→    const x = scaleX / this.scaleX;
+   137→    const y = scaleY / this.scaleY;
+   138→    this.lineHeight *= y;
+   139→    this.spaceXadvance *= x;
+   140→    this.xHeight *= y;
+   141→    this.capHeight *= y;
+   142→    this.ascent *= y;
+   143→    this.descent *= y;
+   144→    this.down *= y;
+   145→    this.cursorX *= x;
+   146→    this.scaleX = scaleX;
+   147→    this.scaleY = scaleY;
+   148→  }
+   149→
+   150→  getGlyph(cp: number): Glyph | null {
+   151→    const g = this.glyphs.get(cp);
+   152→    if (g != null) return g;
+   153→    for (const f of this.fallbacks) {
+   154→      const fg = f.glyphs.get(cp);
+   155→      if (fg != null) return fg;
+   156→    }
+   157→    return null;
+   158→  }
+   159→
+   160→  hasGlyph(cp: number): boolean {
+   161→    return this.missingGlyph != null || this.getGlyph(cp) != null;
+   162→  }
+   163→
+   164→  setGlyph(cp: number, glyph: Glyph): void {
+   165→    this.glyphs.set(cp, glyph);
+   166→  }
+   167→
+   168→  addFallback(data: FontData): void {
+   169→    this.fallbacks.push(data);
+   170→  }
+   171→
+   172→  isWhitespace(c: string): boolean {
+   173→    return c === '\n' || c === '\r' || c === '\t' || c === ' ';
+   174→  }
+   175→}
+   176→
+   177→// ─────────────────────────────────────────────────────────────────────────────
+   178→// Font face registry
+   179→// ─────────────────────────────────────────────────────────────────────────────
+   180→
+   181→const fontFaces = new Map<string, FontFace>();
+   182→
+   183→/**
+   184→ * Registers a font face under `name` so `new Font(name, ...)` can rasterize
+   185→ * with it. When document.fonts is available the face is also added there (the
+   186→ * boot loader should `await face.load()` first so metrics are exact).
+   187→ */
+   188→export function registerFontFace(name: string, face: FontFace): void {
+   189→  fontFaces.set(name, face);
+   190→  if (typeof document !== 'undefined' && document.fonts && typeof document.fonts.add === 'function') {
+   191→    try { document.fonts.add(face); } catch { /* duplicate or detached — ignore */ }
+   192→  }
+   193→}
+   194→
+   195→/** Shared measurement context (created lazily; works headless via OffscreenCanvas). */
+   196→let measureCtx: PackerContext2D | null = null;
+   197→function getMeasureContext(): PackerContext2D {
+   198→  if (measureCtx) return measureCtx;
+   199→  if (typeof OffscreenCanvas !== 'undefined') {
+   200→    measureCtx = new OffscreenCanvas(8, 8).getContext('2d')! as OffscreenCanvasRenderingContext2D;
+   201→  } else if (typeof document !== 'undefined') {
+   202→    measureCtx = document.createElement('canvas').getContext('2d')!;
+   203→  } else {
+   204→    throw new Error('Font: no canvas 2D context available (need OffscreenCanvas or document)');
+   205→  }
+   206→  return measureCtx;
+   207→}
+   208→
+   209→export interface FontOptions {
+   210→  /** baked outline width in px (Mindustry outline font: Scl.scl(2)) */
+   211→  outline?: number;
+   212→  outlineColor?: string;
+   213→  /** baked shadow offset in px (Fonts.java def font: 2) */
+   214→  shadowOffset?: number;
+   215→  shadowColor?: string;
+   216→  /** additional CSS font families tried per-glyph (icon font merge, CJK) */
+   217→  fallbackFaces?: string[];
+   218→}
+   219→
+   220→// ─────────────────────────────────────────────────────────────────────────────
+   221→// GlyphLayout
+   222→// ─────────────────────────────────────────────────────────────────────────────
+   223→
+   224→/** One same-color segment of a laid-out line. */
+   225→export interface GlyphRunInfo {
+   226→  /** plain text (markup stripped, '[[' unescaped) */
+   227→  text: string;
+   228→  /** pen origin of the run's first glyph, relative to the line start (incl. align shift) */
+   229→  x: number;
+   230→  /** cap-line offset of the line this run is on (lineIndex * down) */
+   231→  y: number;
+   232→  /** ink width of the run */
+   233→  width: number;
+   234→  color: Color;
+   235→  /** true when the color came from a markup tag (alpha gets multiplied by base) */
+   236→  markup: boolean;
+   237→  lineIndex: number;
+   238→}
+   239→
+   240→/** Simplified GlyphLayout: wrapped lines + colored runs (W1 contract). */
+   241→export class GlyphLayout {
+   242→  width = 0;
+   243→  height = 0;
+   244→  lines: { text: string; width: number }[] = [];
+   245→  runs: GlyphRunInfo[] = [];
+   246→
+   247→  setText(font: Font, text: string, wrapWidth = 0, align: number = Align.left, color: Color = Color.white): this {
+   248→    font.layoutInto(this, text, wrapWidth, align, color);
+   249→    return this;
+   250→  }
+   251→}
+   252→
+   253→/** word token used by the wrap algorithm */
+   254→interface Word {
+   255→  text: string;
+   256→  color: Color;
+   257→  markup: boolean;
+   258→  ink: number; // ink width of the word (arc run-width math)
+   259→  pen: number; // pen advance after this word
+   260→  lineOffset: number; // pen origin of the word's first glyph within the line
+   261→}
+   262→
+   263→// ─────────────────────────────────────────────────────────────────────────────
+   264→// Font
+   265→// ─────────────────────────────────────────────────────────────────────────────
+   266→
+   267→export class Font {
+   268→  data: FontData;
+   269→  /** color applied when draw() gets no color argument */
+   270→  readonly color = new Color(1, 1, 1, 1);
+   271→  /** true when this font bakes an outline/shadow into its glyphs */
+   272→  readonly hasOutline: boolean;
+   273→
+   274→  readonly faceName: string;
+   275→  readonly size: number;
+   276→  protected readonly outline: number;
+   277→  protected readonly outlineColor: string;
+   278→  protected readonly shadowOffset: number;
+   279→  protected readonly shadowColor: string;
+   280→  protected readonly fallbackFaces: string[];
+   281→
+   282→  protected packer = new PixmapPacker(1024, 1024);
+   283→  protected pageTextures: (Texture | null)[] = [];
+   284→  protected glRef: GL | null = null;
+   285→  protected cssFont = '';
+   286→  private layoutScratch = new GlyphLayout();
+   287→  private wrapRegion: TextureRegion | null = null;
+   288→
+   289→  constructor(faceName: string, size: number, opts?: FontOptions) {
+   290→    this.faceName = faceName;
+   291→    this.size = size;
+   292→    this.outline = opts?.outline ?? 0;
+   293→    this.outlineColor = opts?.outlineColor ?? '#3f3f3f';
+   294→    this.shadowOffset = opts?.shadowOffset ?? 0;
+   295→    this.shadowColor = opts?.shadowColor ?? '#3f3f3f';
+   296→    this.fallbackFaces = opts?.fallbackFaces ?? [];
+   297→    this.hasOutline = this.outline > 0;
+   298→    this.data = new FontData();
+   299→    this.buildCssFont();
+   300→    this.measureMetrics();
+   301→    this.precacheCommon();
+   302→  }
+   303→
+   304→  /** Registers a face so fonts can reference it by name (see registerFontFace). */
+   305→  static registerFace(name: string, face: FontFace): void {
+   306→    registerFontFace(name, face);
+   307→  }
+   308→
+   309→  /** Faces registered so far (mostly for diagnostics). */
+   310→  static registeredFaces(): Map<string, FontFace> {
+   311→    return fontFaces;
+   312→  }
+   313→
+   314→  // -- metrics -------------------------------------------------------------
+   315→
+   316→  protected buildCssFont(): void {
+   317→    const families = [this.faceName, ...this.fallbackFaces];
+   318→    const list = families.map((f) => (/^[A-Za-z0-9_-]+$/.test(f) ? f : `"${f}"`)).join(', ');
+   319→    this.cssFont = `${this.size}px ${list}`;
+   320→  }
+   321→
+   322→  /** (Re)measures font metrics with the current css font (call after the face loads). */
+   323→  refreshMetrics(): void {
+   324→    this.measureMetrics();
+   325→    this.data.glyphs.clear();
+   326→    this.precacheCommon();
+   327→  }
+   328→
+   329→  protected measureMetrics(): void {
+   330→    const ctx = getMeasureContext();
+   331→    const prev = ctx.font;
+   332→    ctx.font = this.cssFont;
+   333→    ctx.textAlign = 'left';
+   334→    ctx.textBaseline = 'alphabetic';
+   335→    try {
+   336→      const mH = ctx.measureText('H');
+   337→      const mG = ctx.measureText('Mg');
+   338→      const capH = Math.ceil(mH.actualBoundingBoxAscent || mG.actualBoundingBoxAscent || this.size * 0.7);
+   339→      const fba = (mG as TextMetrics).fontBoundingBoxAscent ?? capH * 1.35;
+   340→      const fbd = (mG as TextMetrics).fontBoundingBoxDescent ?? Math.ceil(mG.actualBoundingBoxDescent || this.size * 0.22);
+   341→      const ascent = Math.max(fba, capH);
+   342→      const descent = Math.max(1, fbd);
+   343→      this.data.capHeight = capH;
+   344→      this.data.ascent = ascent;
+   345→      this.data.descent = descent;
+   346→      this.data.lineHeight = Math.max(capH + 2, Math.ceil(ascent + descent));
+   347→      this.data.down = this.data.lineHeight;
+   348→      this.data.spaceXadvance = Math.max(1, Math.ceil(ctx.measureText(' ').width || this.size * 0.28));
+   349→      this.data.xHeight = Math.ceil(ctx.measureText('x').actualBoundingBoxAscent || this.size * 0.45);
+   350→    } finally {
+   351→      ctx.font = prev;
+   352→    }
+   353→  }
+   354→
+   355→  /** Rasterizes the common ASCII set so early frames don't rasterize mid-draw. */
+   356→  protected precacheCommon(): void {
+   357→    this.ensureGlyphs('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:;!@#%()[]{}-+/\'"');
+   358→  }
+   359→
+   360→  get capHeight(): number { return this.data.capHeight; }
+   361→  get lineHeight(): number { return this.data.lineHeight; }
+   362→  get spaceXadvance(): number { return this.data.spaceXadvance; }
+   363→  getScaleX(): number { return this.data.scaleX; }
+   364→  getScaleY(): number { return this.data.scaleY; }
+   365→
+   366→  /** arc Font.setScale — affects metrics and drawing. */
+   367→  setScale(scale: number): this {
+   368→    this.data.setScale(scale, scale);
+   369→    return this;
+   370→  }
+   371→
+   372→  // -- glyph cache -----------------------------------------------------------
+   373→
+   374→  /** Rasterizes every codepoint of `text` not yet cached (CJK lazy path). */
+   375→  ensureGlyphs(text: string): void {
+   376→    for (const ch of text) {
+   377→      const cp = ch.codePointAt(0)!;
+   378→      if (cp === 10 || cp === 13) continue;
+   379→      if (!this.data.glyphs.has(cp)) this.rasterize(cp);
+   380→    }
+   381→  }
+   382→
+   383→  /** Rasterizes one codepoint into the packer and caches it. */
+   384→  protected rasterize(cp: number): Glyph {
+   385→    const ch = String.fromCodePoint(cp);
+   386→    const ctx = getMeasureContext();
+   387→    const prevFont = ctx.font;
+   388→    ctx.font = this.cssFont;
+   389→    ctx.textAlign = 'left';
+   390→    ctx.textBaseline = 'alphabetic';
+   391→    let glyph: Glyph;
+   392→    try {
+   393→      const m = ctx.measureText(ch);
+   394→
+   395→      if (ch === ' ' || ch === '\t' || ch === '\u00a0') {
+   396→        const advance = ch === '\t'
+   397→          ? Math.ceil(this.data.spaceXadvance * 4)
+   398→          : Math.ceil(m.width || this.data.spaceXadvance);
+   399→        glyph = blankGlyph(cp, advance);
+   400→        glyph.fixedWidth = ch === '\t';
+   401→        this.data.glyphs.set(cp, glyph);
+   402→        return glyph;
+   403→      }
+   404→
+   405→      const bbLeft = (m as TextMetrics).actualBoundingBoxLeft ?? 0;
+   406→      const bbRight = (m as TextMetrics).actualBoundingBoxRight ?? m.width;
+   407→      const bbAscent = (m as TextMetrics).actualBoundingBoxAscent ?? this.data.capHeight;
+   408→      const bbDescent = (m as TextMetrics).actualBoundingBoxDescent ?? 2;
+   409→
+   410→      const outline = this.outline;
+   411→      const shadowExtra = this.shadowOffset > 0 ? Math.ceil(this.shadowOffset) : 0;
+   412→      const boxLeft = Math.floor(-bbLeft) - outline;
+   413→      const boxRight = Math.ceil(bbRight) + outline;
+   414→      const boxTop = Math.floor(-bbAscent) - outline;
+   415→      const boxBottom = Math.ceil(bbDescent) + outline + shadowExtra;
+   416→      let srcW = boxRight - boxLeft;
+   417→      let srcH = boxBottom - boxTop;
+   418→      if (srcW <= 0 || srcH <= 0) {
+   419→        glyph = blankGlyph(cp, Math.ceil(m.width || 1));
+   420→        this.data.glyphs.set(cp, glyph);
+   421→        return glyph;
+   422→      }
+   423→      if (srcW > 1024 || srcH > 1024) {
+   424→        srcW = Math.min(srcW, 1024);
+   425→        srcH = Math.min(srcH, 1024);
+   426→      }
+   427→
+   428→      const region = this.packer.pack(srcW, srcH);
+   429→      this.packer.drawTo(region, (pctx: PackerContext2D, x: number, y: number) => {
+   430→        pctx.save();
+   431→        // pen origin inside the packed box
+   432→        pctx.translate(x - boxLeft, y - boxTop);
+   433→        pctx.font = this.cssFont;
+   434→        pctx.textAlign = 'left';
+   435→        pctx.textBaseline = 'alphabetic';
+   436→        if (this.shadowOffset > 0) {
+   437→          pctx.fillStyle = this.shadowColor;
+   438→          pctx.fillText(ch, 0, this.shadowOffset);
+   439→        }
+   440→        if (this.outline > 0) {
+   441→          pctx.strokeStyle = this.outlineColor;
+   442→          pctx.lineWidth = this.outline * 2;
+   443→          pctx.lineJoin = 'round';
+   444→          pctx.miterLimit = 2;
+   445→          pctx.strokeText(ch, 0, 0);
+   446→        }
+   447→        pctx.fillStyle = '#ffffff';
+   448→        pctx.fillText(ch, 0, 0);
+   449→        pctx.restore();
+   450→      });
+   451→
+   452→      const pageImage = this.packer.pageImages[region.page];
+   453→      const pageW = pageImage ? pageImage.width : this.packer.pageWidth;
+   454→      const pageH = pageImage ? pageImage.height : this.packer.pageHeight;
+   455→
+   456→      glyph = {
+   457→        id: cp,
+   458→        page: region.page,
+   459→        srcX: region.x, srcY: region.y, srcW, srcH,
+   460→        xoffset: boxLeft,
+   461→        yoffset: this.data.capHeight + boxTop,
+   462→        xadvance: Math.ceil(m.width || 1),
+   463→        width: srcW, height: srcH,
+   464→        u: region.x / pageW,
+   465→        u2: (region.x + srcW) / pageW,
+   466→        v: 1 - (region.y + srcH) / pageH,
+   467→        v2: 1 - region.y / pageH,
+   468→        texture: this.pageTextures[region.page] ?? null,
+   469→        fixedWidth: false,
+   470→      };
+   471→      if (this.glRef && this.packer.pageDirty[region.page]) this.uploadPage(region.page);
+   472→    } finally {
+   473→      ctx.font = prevFont;
+   474→    }
+   475→    this.data.glyphs.set(cp, glyph);
+   476→    return glyph;
+   477→  }
+   478→
+   479→  glyphFor(cp: number): Glyph | null {
+   480→    return this.data.getGlyph(cp);
+   481→  }
+   482→
+   483→  // -- GL ----------------------------------------------------------------------
+   484→
+   485→  /** Creates GL textures for the packer pages and uploads dirty pages. */
+   486→  initGL(gl: GL): void {
+   487→    this.glRef = gl;
+   488→    for (let i = 0; i < this.packer.pageCount; i++) {
+   489→      if (!this.pageTextures[i]) {
+   490→        this.pageTextures[i] = Texture.empty(gl.raw, this.packer.pageWidth, this.packer.pageHeight);
+   491→        this.pageTextures[i]!.setFilter('linear', 'linear');
+   492→        this.packer.pageDirty[i] = true;
+   493→      }
+   494→      if (this.packer.pageDirty[i]) this.uploadPage(i);
+   495→    }
+   496→    // patch glyph texture references (glyphs rasterized before initGL)
+   497→    for (const g of this.data.glyphs.values()) {
+   498→      if (g.page >= 0) g.texture = this.pageTextures[g.page] ?? null;
+   499→    }
+   500→  }
+   501→
+   502→  /** Re-uploads page i (whole-page upload keeps the flip-Y convention). */
+   503→  protected uploadPage(page: number): void {
+   504→    const gl = this.glRef;
+   505→    const image = this.packer.pageImages[page];
+   506→    const tex = this.pageTextures[page];
+   507→    if (!gl || !image || !tex || !tex.glTexture) return;
+   508→    const raw = gl.raw;
+   509→    raw.bindTexture(raw.TEXTURE_2D, tex.glTexture);
+   510→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, true);
+   511→    raw.texImage2D(raw.TEXTURE_2D, 0, raw.RGBA, raw.RGBA, raw.UNSIGNED_BYTE, image as unknown as TexImageSource);
+   512→    tex.width = image.width;
+   513→    tex.height = image.height;
+   514→    this.packer.pageDirty[page] = false;
+   515→  }
+   516→
+   517→  /** First page as a region (Mindustry Fonts.getGlyph-style access). */
+   518→  getRegion(): TextureRegion | null {
+   519→    const tex = this.pageTextures[0];
+   520→    if (!tex) return null;
+   521→    if (!this.wrapRegion) this.wrapRegion = new TextureRegion();
+   522→    this.wrapRegion.texture = tex;
+   523→    this.wrapRegion.u = 0; this.wrapRegion.v = 0;
+   524→    this.wrapRegion.u2 = 1; this.wrapRegion.v2 = 1;
+   525→    this.wrapRegion.width = tex.width; this.wrapRegion.height = tex.height;
+   526→    return this.wrapRegion;
+   527→  }
+   528→
+   529→  dispose(): void {
+   530→    for (const t of this.pageTextures) t?.dispose();
+   531→    this.pageTextures = [];
+   532→  }
+   533→
+   534→  // -- measurement ---------------------------------------------------------------
+   535→
+   536→  /**
+   537→   * Ink width / trailing pen of a text fragment (arc getGlyphs + adjustLastGlyph
+   538→   * math with padLeft/Right = 0; the first glyph gets the -xoffset adjustment).
+   539→   */
+   540→  protected runInk(text: string): { ink: number; pen: number } {
+   541→    let pen = 0;
+   542→    let prev: Glyph | null = null;
+   543→    const sx = this.data.scaleX;
+   544→    for (const ch of text) {
+   545→      const cp = ch.codePointAt(0)!;
+   546→      const g = this.data.getGlyph(cp);
+   547→      if (g == null) continue;
+   548→      if (prev == null) {
+   549→        pen = g.fixedWidth ? 0 : -g.xoffset * sx;
+   550→      } else {
+   551→        pen += prev.xadvance * sx;
+   552→      }
+   553→      prev = g;
+   554→    }
+   555→    if (prev == null) return { ink: 0, pen: 0 };
+   556→    const lastWidth = prev.fixedWidth ? prev.xadvance * sx : (prev.width + prev.xoffset) * sx;
+   557→    return { ink: pen + lastWidth, pen: pen + prev.xadvance * sx };
+   558→  }
+   559→
+   560→  /** Plain-text width (markup stripped), max over lines, in current scale. */
+   561→  getWidth(text: string): number {
+   562→    return this.getLayout(text).width;
+   563→  }
+   564→
+   565→  /** Layout height: capHeight + (lineCount-1) * lineHeight (arc formula, y-down). */
+   566→  getHeight(text: string): number {
+   567→    return this.getLayout(text).height;
+   568→  }
+   569→
+   570→  /** Measures and returns a fresh layout. */
+   571→  getLayout(text: string, wrapWidth = 0, align: number = Align.left): GlyphLayout {
+   572→    const layout = new GlyphLayout();
+   573→    this.layoutInto(layout, text, wrapWidth, align, Color.white);
+   574→    return layout;
+   575→  }
+   576→
+   577→  // -- layout (markup parse + word wrap) --------------------------------------
+   578→
+   579→  /** Internal: fills `out` with the laid-out runs/lines of `text`. */
+   580→  layoutInto(out: GlyphLayout, text: string, wrapWidth: number, align: number, baseColor: Color): void {
+   581→    out.lines.length = 0;
+   582→    out.runs.length = 0;
+   583→    if (text.length === 0) {
+   584→      out.width = 0;
+   585→      out.height = this.data.capHeight;
+   586→      return;
+   587→    }
+   588→    this.ensureGlyphs(text);
+   589→
+   590→    const sx = this.data.scaleX;
+   591→    const markup = this.data.markupEnabled;
+   592→    const wrap = wrapWidth > this.data.spaceXadvance * sx * 3;
+   593→
+   594→    // 1. tokenize into per-paragraph colored words
+   595→    const paragraphs: Word[][] = [];
+   596→    let words: Word[] = [];
+   597→    const colorStack: Color[] = [baseColor];
+   598→    let cur = '';
+   599→    let i = 0;
+   600→    const flushWord = (): void => {
+   601→      if (cur.length === 0) return;
+   602→      const color = colorStack[colorStack.length - 1];
+   603→      const { ink, pen } = this.runInk(cur);
+   604→      words.push({ text: cur, color: color.cpy(), markup: colorStack.length > 1, ink, pen, lineOffset: 0 });
+   605→      cur = '';
+   606→    };
+   607→    const parseAt = (idx: number): { push: boolean; color: Color | null; next: number } | null => {
+   608→      const start = idx + 1;
+   609→      if (start >= text.length) return null;
+   610→      const first = text[start];
+   611→      if (first === '[') return null; // escape handled by caller
+   612→      if (first === ']') return { push: false, color: null, next: start + 1 };
+   613→      if (first === '#') {
+   614→        let colorInt = 0;
+   615→        for (let j = start + 1; j < text.length; j++) {
+   616→          const ch = text[j];
+   617→          if (ch === ']') {
+   618→            const digits = j - start - 1;
+   619→            if (digits < 1 || digits > 8 || digits === 7) return null;
+   620→            if (digits <= 6) colorInt = (colorInt << 4) | 0xff;
+   621→            return { push: true, color: new Color().rgba8888(colorInt >>> 0), next: j + 1 };
+   622→          }
+   623→          let v: number;
+   624→          if (ch >= '0' && ch <= '9') v = ch.charCodeAt(0) - 48;
+   625→          else if (ch >= 'a' && ch <= 'f') v = ch.charCodeAt(0) - 87;
+   626→          else if (ch >= 'A' && ch <= 'F') v = ch.charCodeAt(0) - 55;
+   627→          else return null;
+   628→          colorInt = colorInt * 16 + v;
+   629→        }
+   630→        return null;
+   631→      }
+   632→      const close = text.indexOf(']', start);
+   633→      if (close === -1) return null;
+   634→      const name = text.substring(start, close);
+   635→      const named = Colors.get(name) ?? Colors.get(name.toLowerCase());
+   636→      if (named == null) return null;
+   637→      return { push: true, color: named.cpy(), next: close + 1 };
+   638→    };
+   639→    while (i < text.length) {
+   640→      const c = text[i];
+   641→      if (c === '\n') {
+   642→        flushWord();
+   643→        paragraphs.push(words);
+   644→        words = [];
+   645→        i++;
+   646→        continue;
+   647→      }
+   648→      if (markup && c === '[') {
+   649→        const parsed = parseAt(i);
+   650→        if (parsed != null) {
+   651→          flushWord();
+   652→          if (parsed.push) colorStack.push(parsed.color!);
+   653→          else if (colorStack.length > 1) colorStack.pop();
+   654→          i = parsed.next;
+   655→          continue;
+   656→        }
+   657→        if (i + 1 < text.length && text[i + 1] === '[') {
+   658→          cur += '[';
+   659→          i += 2;
+   660→          continue;
+   661→        }
+   662→        cur += '[';
+   663→        i++;
+   664→        continue;
+   665→      }
+   666→      if (c === ' ' || c === '\t') {
+   667→        flushWord();
+   668→        let sp = '';
+   669→        while (i < text.length && (text[i] === ' ' || text[i] === '\t')) { sp += text[i]; i++; }
+   670→        const { ink, pen } = this.runInk(sp);
+   671→        words.push({ text: sp, color: colorStack[colorStack.length - 1].cpy(), markup: colorStack.length > 1, ink, pen, lineOffset: 0 });
+   672→        continue;
+   673→      }
+   674→      cur += c;
+   675→      i++;
+   676→    }
+   677→    flushWord();
+   678→    paragraphs.push(words);
+   679→
+   680→    // 2. wrap words into lines (word wrap at whitespace; hard-break long words)
+   681→    const lineWords: Word[][] = [];
+   682→    for (const para of paragraphs) {
+   683→      let line: Word[] = [];
+   684→      let lineWidth = 0;
+   685→      let started = false;
+   686→      let paraStarted = false;
+   687→      const pushLine = (): void => {
+   688→        // trim trailing space words
+   689→        while (line.length > 0 && line[line.length - 1].text.trim().length === 0) line.pop();
+   690→        lineWords.push(line);
+   691→        line = [];
+   692→        lineWidth = 0;
+   693→        started = false;
+   694→      };
+   695→      const appendWord = (w: Word): void => {
+   696→        if (!started) {
+   697→          w.lineOffset = 0;
+   698→          lineWidth = w.ink;
+   699→          started = true;
+   700→        } else {
+   701→          w.lineOffset = lineWidth;
+   702→          lineWidth += w.ink;
+   703→        }
+   704→        line.push(w);
+   705→      };
+   706→      for (const w of para) {
+   707→        const isSpace = w.text.trim().length === 0;
+   708→        if (wrap && started && !isSpace && lineWidth + w.ink > wrapWidth) {
+   709→          pushLine();
+   710→          // drop leading whitespace on the new line
+   711→          if (isSpace) continue;
+   712→        }
+   713→        if (wrap && !started && isSpace && paraStarted) continue;
+   714→        if (wrap && !started && !isSpace && w.ink > wrapWidth) {
+   715→          // hard-break a single overlong word by glyphs
+   716→          let chunk = '';
+   717→          let chunkInk = 0;
+   718→          for (const ch of w.text) {
+   719→            const cp = ch.codePointAt(0)!;
+   720→            const g = this.data.getGlyph(cp);
+   721→            const adv = g ? g.xadvance * sx : 0;
+   722→            if (chunk.length > 0 && chunkInk + adv > wrapWidth) {
+   723→              const { ink, pen } = this.runInk(chunk);
+   724→              appendWord({ text: chunk, color: w.color, markup: w.markup, ink, pen, lineOffset: 0 });
+   725→              pushLine();
+   726→              chunk = '';
+   727→              chunkInk = 0;
+   728→            }
+   729→            chunk += ch;
+   730→            chunkInk += adv;
+   731→          }
+   732→          if (chunk.length > 0) {
+   733→            const { ink, pen } = this.runInk(chunk);
+   734→            appendWord({ text: chunk, color: w.color, markup: w.markup, ink, pen, lineOffset: 0 });
+   735→          }
+   736→          paraStarted = true;
+   737→          continue;
+   738→        }
+   739→        appendWord(w);
+   740→        paraStarted = true;
+   741→      }
+   742→      pushLine();
+   743→    }
+   744→
+   745→    // 3. emit lines + runs (exact pen walk per line, arc advance math)
+   746→    let maxWidth = 0;
+   747→    for (let li = 0; li < lineWords.length; li++) {
+   748→      const ws = lineWords[li];
+   749→      let lineText = '';
+   750→      let pen = 0;
+   751→      let prev: Glyph | null = null;
+   752→
+   753→      interface RunAcc { text: string; color: Color; markup: boolean; start: number; endPen: number; last: Glyph | null; }
+   754→      let acc: RunAcc | null = null;
+   755→      const accs: RunAcc[] = [];
+   756→      const sameColor = (a: Color, b: Color): boolean =>
+   757→        a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a;
+   758→      for (const w of ws) {
+   759→        lineText += w.text;
+   760→        if (acc && acc.markup === w.markup && sameColor(acc.color, w.color)) {
+   761→          acc.text += w.text;
+   762→        } else {
+   763→          acc = { text: w.text, color: w.color, markup: w.markup, start: w.lineOffset, endPen: pen, last: prev };
+   764→          accs.push(acc);
+   765→        }
+   766→        for (const ch of w.text) {
+   767→          const cp = ch.codePointAt(0)!;
+   768→          const g = this.data.getGlyph(cp);
+   769→          if (g == null) continue;
+   770→          if (prev == null) pen += g.fixedWidth ? 0 : -g.xoffset * sx;
+   771→          else pen += prev.xadvance * sx;
+   772→          prev = g;
+   773→        }
+   774→        if (acc) { acc.endPen = pen; acc.last = prev; }
+   775→      }
+   776→      const lastVisual = prev == null ? 0
+   777→        : prev.fixedWidth ? prev.xadvance * sx : (prev.width + prev.xoffset) * sx;
+   778→      const lineWidth = pen + lastVisual;
+   779→
+   780→      let shift = 0;
+   781→      if ((align & Align.left) === 0 && wrapWidth > 0) {
+   782→        shift = wrapWidth - lineWidth;
+   783→        if ((align & Align.right) === 0) shift /= 2; // center
+   784→      }
+   785→      for (const a of accs) {
+   786→        const aLast = a.last;
+   787→        const aEnd = a.endPen;
+   788→        const aWidth = aLast == null ? 0
+   789→          : aLast.fixedWidth ? (aEnd - a.start + aLast.xadvance * sx)
+   790→            : (aEnd - a.start + (aLast.width + aLast.xoffset) * sx);
+   791→        out.runs.push({
+   792→          text: a.text,
+   793→          x: shift + a.start,
+   794→          y: li * this.data.down,
+   795→          width: aWidth,
+   796→          color: a.color,
+   797→          markup: a.markup,
+   798→          lineIndex: li,
+   799→        });
+   800→      }
+   801→      out.lines.push({ text: lineText, width: lineWidth });
+   802→      maxWidth = Math.max(maxWidth, lineWidth);
+   803→    }
+   804→
+   805→    out.width = maxWidth;
+   806→    out.height = this.data.capHeight + Math.max(0, lineWords.length - 1) * this.data.down;
+   807→  }
+   808→
+   809→  /** Removes markup tags; `[[` becomes `[` (plain measurement / search text). */
+   810→  stripMarkup(text: string): string {
+   811→    if (text.indexOf('[') === -1) return text;
+   812→    const saved = this.data.markupEnabled;
+   813→    this.data.markupEnabled = true;
+   814→    let out = '';
+   815→    let i = 0;
+   816→    const parseAt = (idx: number): number => {
+   817→      // returns chars consumed by the tag, or -1 when not a valid tag
+   818→      const start = idx + 1;
+   819→      if (start >= text.length) return -1;
+   820→      const first = text[start];
+   821→      if (first === '[') return -1;
+   822→      if (first === ']') return 2; // "[]" pop tag consumes both chars
+   823→      if (first === '#') {
+   824→        let digits = 0;
+   825→        for (let j = start + 1; j < text.length; j++) {
+   826→          const ch = text[j];
+   827→          if (ch === ']') {
+   828→            if (digits < 1 || digits > 8 || digits === 7) return -1;
+   829→            return j - idx + 1;
+   830→          }
+   831→          digits++;
+   832→        }
+   833→        return -1;
+   834→      }
+   835→      const close = text.indexOf(']', start);
+   836→      if (close === -1) return -1;
+   837→      const name = text.substring(start, close);
+   838→      if ((Colors.get(name) ?? Colors.get(name.toLowerCase())) == null) return -1;
+   839→      return close - idx + 1;
+   840→    };
+   841→    try {
+   842→      while (i < text.length) {
+   843→        const c = text[i];
+   844→        if (c === '[') {
+   845→          const len = parseAt(i);
+   846→          if (len > 0) { i += len; continue; }
+   847→          if (i + 1 < text.length && text[i + 1] === '[') { out += '['; i += 2; continue; }
+   848→          out += '[';
+   849→          i++;
+   850→          continue;
+   851→        }
+   852→        out += c;
+   853→        i++;
+   854→      }
+   855→    } finally {
+   856→      this.data.markupEnabled = saved;
+   857→    }
+   858→    return out;
+   859→  }
+   860→
+   861→  // -- draw --------------------------------------------------------------------
+   862→
+   863→  /**
+   864→   * Draws text. y = cap-line of the first line (see file docs). Markup colors
+   865→   * replace the base color per run (alpha multiplied by the base alpha).
+   866→   */
+   867→  draw(text: string, x: number, y: number, color?: number | Color, align?: number, wrapWidth?: number): GlyphLayout {
+   868→    const base = color == null ? this.color : (color instanceof Color ? color : new Color().rgba8888(color >>> 0));
+   869→    const halign = align ?? Align.left;
+   870→    const layout = this.layoutScratch;
+   871→    this.layoutInto(layout, text, wrapWidth ?? 0, halign, base);
+   872→    this.drawLayout(layout, x, y, base);
+   873→    return layout;
+   874→  }
+   875→
+   876→  /** Wrapping draw (arc Font.draw(targetWidth, halign, wrap)). */
+   877→  drawWrapped(text: string, x: number, y: number, wrapWidth: number, align: number = Align.left, color?: number | Color): GlyphLayout {
+   878→    return this.draw(text, x, y, color, align, wrapWidth);
+   879→  }
+   880→
+   881→  /** Draws a pre-built layout (arc Font.draw(GlyphLayout, x, y)). */
+   882→  drawLayout(layout: GlyphLayout, x: number, y: number, base: Color): void {
+   883→    const batch = Draw.batch;
+   884→    if (!batch) return;
+   885→    const d = this.data;
+   886→    const sx = d.scaleX, sy = d.scaleY;
+   887→    let prev: Glyph | null = null;
+   888→    let curLine = -1;
+   889→    for (const run of layout.runs) {
+   890→      if (run.lineIndex !== curLine) {
+   891→        prev = null;
+   892→        curLine = run.lineIndex;
+   893→      }
+   894→      const runColor = tmpColor1;
+   895→      if (run.markup) {
+   896→        runColor.setc(run.color);
+   897→        runColor.a = run.color.a * base.a;
+   898→      } else {
+   899→        runColor.setc(base);
+   900→      }
+   901→      const packed = packColor(runColor.r, runColor.g, runColor.b, runColor.a);
+   902→      const lineCapY = y + run.y;
+   903→      let pen = x + run.x;
+   904→      for (const ch of run.text) {
+   905→        const cp = ch.codePointAt(0)!;
+   906→        const g = this.data.getGlyph(cp);
+   907→        if (g == null) continue;
+   908→        if (prev == null) {
+   909→          pen += g.fixedWidth ? 0 : -g.xoffset * sx;
+   910→        } else {
+   911→          pen += prev.xadvance * sx;
+   912→        }
+   913→        if (g.texture != null && g.width > 0 && g.height > 0) {
+   914→          const gx = pen + g.xoffset * sx;
+   915→          const gy = lineCapY + g.yoffset * sy;
+   916→          const gw = g.width * sx;
+   917→          const gh = g.height * sy;
+   918→          batch.quadTex(
+   919→            g.texture,
+   920→            gx, gy, gx, gy + gh, gx + gw, gy + gh, gx + gw, gy,
+   921→            g.u, g.v2, g.u, g.v, g.u2, g.v, g.u2, g.v2,
+   922→            packed, packed, packed, packed,
+   923→          );
+   924→        }
+   925→        prev = g;
+   926→      }
+   927→    }
+   928→  }
+   929→}
+   930→
+   931→const tmpColor1 = new Color();
+   932→
+   933→// ─────────────────────────────────────────────────────────────────────────────
+   934→// Mindustry color registry (arc Colors.reset + UI.java + Pal.java)
+   935→// ─────────────────────────────────────────────────────────────────────────────
+   936→
+   937→function put(name: string, hex: string, alpha = 1): void {
+   938→  const c = new Color().setHex(hex);
+   939→  c.a = alpha;
+   940→  Colors.set(name, c);
+   941→}
+   942→
+   943→/**
+   944→ * Installs the full markup color palette:
+   945→ *  - arc Colors.reset() base set (lower + UPPER case keys, arc values)
+   946→ *  - Mindustry UI.java additions (accent, unlaunched, highlight, stat, negstat)
+   947→ *  - every Pal.* color (markup usage like [accent], [lightgray], [stat]...)
+   948→ * Idempotent.
+   949→ */
+   950→export function registerMindustryColors(): void {
+   951→  // arc base colors (Color.java statics; GREEN/RED overridden for visuals)
+   952→  const base: Record<string, string> = {
+   953→    clear: '#00000000', black: '#000000',
+   954→    white: '#ffffff', lightgray: '#bfbfbf', gray: '#7f7f7f', darkgray: '#3f3f3f',
+   955→    blue: '#4169e1', navy: '#000080', royal: '#4169e1', slate: '#708090', sky: '#87ceeb',
+   956→    cyan: '#00ffff', teal: '#008080',
+   957→    green: '#38d667', acid: '#7fff00', lime: '#32cd32', forest: '#228b22', olive: '#6b8e23',
+   958→    yellow: '#ffff00', gold: '#ffd700', goldenrod: '#daa520', orange: '#ffa500',
+   959→    brown: '#8b4513', tan: '#d2b48c', brick: '#b22222',
+   960→    red: '#e55454', scarlet: '#ff341c', crimson: '#dc143c', coral: '#ff7f50',
+   961→    salmon: '#fa8072', pink: '#ff69b4', magenta: '#ff00ff',
+   962→    purple: '#a020f0', violet: '#ee82ee', maroon: '#b03060',
+   963→  };
+   964→  for (const [name, hex] of Object.entries(base)) {
+   965→    put(name, hex);
+   966→    put(name.toUpperCase(), hex);
+   967→  }
+   968→  // alternate spellings arc registers
+   969→  Colors.set('lightgrey', Colors.get('lightgray')!);
+   970→  Colors.set('grey', Colors.get('gray')!);
+   971→  Colors.set('darkgrey', Colors.get('darkgray')!);
+   972→
+   973→  // Mindustry UI.java
+   974→  put('accent', '#ffd37f');
+   975→  put('unlaunched', '#8982ed');
+   976→  putC('highlight', new Color().setHex('#ffd37f').lerp(Color.white, 0.3));
+   977→  put('stat', '#ffd37f');
+   978→  put('negstat', '#e55454');
+   979→  put('negativeStat', '#e55454');
+   980→
+   981→  // Pal.java — every color field under its Pal name
+   982→  const pal: Record<string, string> = {
+   983→    water: '#596ab8', darkOutline: '#2d2f39', thoriumPink: '#f9a3c7', coalBlack: '#272727',
+   984→    items: '#2ea756', command: '#eab678',
+   985→    sap: '#665c9f', sapBullet: '#bf92f9', sapBulletBack: '#6d56bf',
+   986→    regen: '#d1efff', reactorPurple: '#bf92f9', reactorPurple2: '#8a73c6', spore: '#7457ce',
+   987→    bulletYellow: '#fff8e8', bulletYellowBack: '#f9c27a',
+   988→    darkMetal: '#6e7080', darkerMetal: '#565666', darkestMetal: '#38393f',
+   989→    missileYellow: '#ffd2ae', missileYellowBack: '#e58956', meltdownHit: '#ffb98b',
+   990→    plastaniumBack: '#d8d97f', plastaniumFront: '#fffac6',
+   991→    lightFlame: '#ffdd55', darkFlame: '#db401c', lightPyraFlame: '#ffb855', darkPyraFlame: '#db661c',
+   992→    turretHeat: '#ab3400', lightOrange: '#f68021', lightishOrange: '#f8ad42', lighterOrange: '#f6e096',
+   993→    lightishGray: '#a2a2a2', darkishGray: '#4d4d4d', darkerGray: '#333333', darkestGray: '#1a1a1a',
+   994→    darkestestGray: '#0d0d0d', ammo: '#ff8947', rubble: '#1c1817',
+   995→    boostTo: '#ffad4d', boostFrom: '#ff7f57', lancerLaser: '#a9d8ff',
+   996→    stoneGray: '#8f8f8f', engine: '#ffbb64', yellowBoltFront: '#ffd27e',
+   997→    health: '#ff341c', heal: '#98ffa9', bar: '#708090',
+   998→    accentBack: '#d4816b', place: '#6335f8', remove: '#e55454', noplace: '#ffa697',
+   999→    removeBack: '#a73e3e', placeRotate: '#ffd37f', breakInvalid: '#d44b3d', range: '#f4ba6e',
+  1000→    power: '#fbad67', powerBar: '#ec7b4c', powerLight: '#fbd367', placing: '#ffd37f',
+  1001→    unitFront: '#ffa665', unitBack: '#d06b53', lightTrail: '#ffe2a9', surge: '#f3e979',
+  1002→    plastanium: '#a1b46e', redSpark: '#fbb97f', orangeSpark: '#d2b29c',
+  1003→    redDust: '#ffa480', redderDust: '#ff7b69', plasticSmoke: '#f1e479', adminChat: '#ff4000',
+  1004→    neoplasmOutline: '#2e191d', neoplasm1: '#f98f4a', neoplasmMid: '#e05438', neoplasm2: '#9e172c',
+  1005→    neoplasmAcid: '#8ead44', neoplasmAcidGlow: '#68e43e',
+  1006→    logicBlocks: '#d4816b', logicControl: '#6bb2b2', logicOperations: '#877bad',
+  1007→    logicIo: '#a08a8a', logicUnits: '#c7b59d', logicWorld: '#6b84d4',
+  1008→    berylShot: '#b1dd7e', tungstenShot: '#768a9a', plasticBurn: '#e9ead3', muddy: '#432722',
+  1009→    redLight: '#feb380', slagOrange: '#ffa166', techBlue: '#8ca9e8', vent: '#6b4e4e', vent2: '#3b2a2a',
+  1010→    copperAmmoFront: '#eac1a8', copperAmmoBack: '#d39169',
+  1011→    graphiteAmmoBack: '#7d89d8', graphiteAmmoFront: '#dae1ee',
+  1012→    siliconAmmoBack: '#707594', siliconAmmoFront: '#999ba0',
+  1013→    glassAmmoBack: '#b9c9df', glassAmmoFront: '#ffffff',
+  1014→    scrapAmmoFront: '#f5e0cc', scrapAmmoBack: '#d8887e',
+  1015→    surgeAmmoFront: '#ffffff', surgeAmmoBack: '#f3e979',
+  1016→    blastAmmoBack: '#e9665b', blastAmmoFront: '#eeab89',
+  1017→    thoriumAmmoBack: '#f595be', thoriumAmmoFront: '#ffffff',
+  1018→  };
+  1019→  for (const [name, hex] of Object.entries(pal)) {
+  1020→    put(name, hex);
+  1021→  }
+  1022→  // Pal colors that are derived Color objects in Java
+  1023→  Colors.set('suppress', new Color().setHex('#665c9f').mulFloat(1.6));
+  1024→  put('shadow', '#000000', 0.22);
+  1025→  put('shield', '#ffd37f', 0.7);
+  1026→  put('gray', '#454545'); // Pal.gray overrides arc gray for Mindustry markup
+  1027→}
+  1028→
+  1029→function putC(name: string, c: Color): void {
+  1030→  Colors.set(name, c);
+  1031→}
+  1032→

@@ -1,0 +1,732 @@
+     1→     1→/**
+     2→     2→ * apply.ts — the behavior attachment layer (W3-N).
+     3→     3→ *
+     4→     4→ * `applyBlockBehaviors()` attaches the W3-N behavior classes (world/blocks/*.ts)
+     5→     5→ * to the content entries registered by the content wave (content/blocks.ts, 446
+     6→     6→ * blocks). Attachments are NAME-BASED (`content.getByName(ContentType.block, name)`)
+     7→     7→ * so this module stays decoupled from the Blocks export object layout — the
+     8→     8→ * stat carrier classes only need to expose the original Java field names
+     9→     9→ * (see the *Stats interfaces in each behavior file).
+    10→    10→ *
+    11→    11→ * Call this ONCE after content loads (Items/StatusEffects/Liquids/Bullets/
+    12→    12→ * UnitTypes/Blocks all registered) and BEFORE any world is loaded. The
+    13→    13→ * function is idempotent (re-attaching the same factories is safe).
+    14→    14→ *
+    15→    15→ * After attaching, the content-init phase for blocks runs (`Block.init()` for
+    16→    16→ * every registered block): consumers are applied, item/liquid filters built,
+    17→    17→ * derived stats (health, liquid capacity...) finalized. This mirrors the Java
+    18→    18→ * ContentLoader order (createBaseContent -> init) which no other module
+    19→    19→ * performs for blocks yet.
+    20→    20→ *
+    21→    21→ * Any gameplay-relevant block that gets NO dedicated behavior here is reported
+    22→    22→ * once via console.debug (see `reportGaps()`), with the reason.
+    23→    23→ */
+    24→    24→import { ContentType, content } from '@/game/mindustry/core/content';
+    25→    25→import { state } from '@/game/mindustry/core/state';
+    26→    26→import type { Block } from '../block';
+    27→    27→import { ConsumeLiquidBase, ConsumeItems } from '../block';
+    28→    28→import type { Building } from '../building';
+    29→    29→import { ItemStack } from '../../type/types';
+    30→    30→import type { Item } from '../../type/types';
+    31→    31→import { world } from '../world';
+    32→    32→import { PowerGraph } from '../power';
+    33→    33→import { ConsumeLiquidFilterDef } from '../../content/blocks-def';
+    34→    34→import type { LiquidTurretStats } from './turrets';
+    35→    35→import { Groups } from '../../entities/groups';
+    36→    36→import type { Unit } from '../../entities/unit';
+    37→    37→import type { UnitType } from '../../content/units';
+    38→    38→import {
+    39→    39→  consumeBuilderOf,
+    40→    40→  ensureTimers,
+    41→    41→  registerUnitQuery,
+    42→    42→  registerUnitUpgrader,
+    43→    43→  st,
+    44→    44→} from './behavior-bridge';
+    45→    45→import type { UnitRef } from './behavior-bridge';
+    46→    46→import { registerPowerNodeNames, PowerNodeBuild, PowerNodeStats, BeamNodeBuild, BatteryBuild, GeneratorBuild, ConsumeGeneratorBuild, ThermalGeneratorBuild, SolarGeneratorBuild, PowerSourceBuild, NuclearReactorBuild } from './powerblocks';
+    47→    47→
+    48→    48→import {
+    49→    49→  ConveyorBuild,
+    50→    50→  RouterBuild,
+    51→    51→  JunctionBuild,
+    52→    52→  SorterBuild,
+    53→    53→  OverflowGateBuild,
+    54→    54→  ItemBridgeBuild,
+    55→    55→  BufferedItemBridgeBuild,
+    56→    56→  DirectionBridgeBuild,
+    57→    57→  DuctBuild,
+    58→    58→  DuctRouterBuild,
+    59→    59→  DuctJunctionBuild,
+    60→    60→  DirectionalUnloaderBuild,
+    61→    61→  ConduitBuild,
+    62→    62→  LiquidRouterBuild,
+    63→    63→  LiquidJunctionBuild,
+    64→    64→  ItemSourceBuild,
+    65→    65→  LiquidSourceBuild,
+    66→    66→  ItemVoidBuild,
+    67→    67→  bridgeConfigInt,
+    68→    68→  bridgeConfigPoint,
+    69→    69→  itemSourceConfig,
+    70→    70→  liquidSourceConfig,
+    71→    71→  sorterConfig,
+    72→    72→} from './distribution';
+    73→    73→import {
+    74→    74→  DrillBuild,
+    75→    75→  GenericCrafterBuild,
+    76→    76→  SeparatorBuild,
+    77→    77→  PumpBuild,
+    78→    78→  SolidPumpBuild,
+    79→    79→  WallCrafterBuild,
+    80→    80→} from './production';
+    81→    81→import {
+    82→    82→  ContinuousLiquidTurretBuild,
+    83→    83→  ContinuousTurretBuild,
+    84→    84→  ItemTurretBuild,
+    85→    85→  LaserTurretBuild,
+    86→    86→  LiquidTurretBuild,
+    87→    87→  PowerTurretBuild,
+    88→    88→  TractorBeamTurretBuild,
+    89→    89→  normalizeLiquidAmmoTypes,
+    90→    90→} from './turrets';
+    91→    91→import { DoorBuild, MendProjectorBuild, OverdriveProjectorBuild, RepairTowerBuild, RepairPointBuild, doorConfig } from './defense';
+    92→    92→import { CoreBuild, StorageBuild, UnloaderBuild } from './storage';
+    93→    93→import { UnitFactoryBuild, ReconstructorBuild, ConsumeItemPlans, unitFactoryConfig } from './units';
+    94→    94→import {
+    95→    95→  LogicBuild,
+    96→    96→  LogicDisplayBuild,
+    97→    97→  MemoryBuild,
+    98→    98→  MessageBuild,
+    99→    99→  SwitchBuild,
+   100→   100→  logicConfig,
+   101→   101→  logicLinkConfig,
+   102→   102→  messageConfig,
+   103→   103→  switchConfig,
+   104→   104→} from './logicblocks';
+   105→   105→
+   106→   106→// ===========================================================================
+   107→   107→// attachment helpers
+   108→   108→// ===========================================================================
+   109→   109→
+   110→   110→/** Names that were requested but not registered by the content wave. */
+   111→   111→export const missing: string[] = [];
+   112→   112→
+   113→   113→/** Attached block names, by behavior family (for the report + tests). */
+   114→   114→export const attachedByFamily = new Map<string, string[]>();
+   115→   115→
+   116→   116→let attached = 0;
+   117→   117→
+   118→   118→/** Look up a registered block by name; null (recorded in `missing`) when absent. */
+   119→   119→function blk(name: string): Block | null {
+   120→   120→  const b = content.getByName<Block>(ContentType.block, name);
+   121→   121→  if (b === null) missing.push(name);
+   122→   122→  return b;
+   123→   123→}
+   124→   124→
+   125→   125→/** Record a successful attachment under its family name. */
+   126→   126→function record(family: string, name: string): void {
+   127→   127→  let list = attachedByFamily.get(family);
+   128→   128→  if (list === undefined) {
+   129→   129→    list = [];
+   130→   130→    attachedByFamily.set(family, list);
+   131→   131→  }
+   132→   132→  list.push(name);
+   133→   133→}
+   134→   134→
+   135→   135→/** Attach a building factory + ensure required flags/timers. */
+   136→   136→function attach(
+   137→   137→  family: string,
+   138→   138→  name: string,
+   139→   139→  factory: () => Building,
+   140→   140→  opts: { update?: boolean; hasItems?: boolean; hasLiquids?: boolean; hasPower?: boolean } = {}
+   141→   141→): Block | null {
+   142→   142→  const block = blk(name);
+   143→   143→  if (block === null) return null;
+   144→   144→
+   145→   145→  block.buildType = factory;
+   146→   146→  attached++;
+   147→   147→  record(family, name);
+   148→   148→
+   149→   149→  // the behaviors need these modules/flags; the content wave normally sets
+   150→   150→  // the same values from the Java sources, but enforce them so behavior is
+   151→   151→  // correct even when a stat carrier missed one.
+   152→   152→  if (opts.update) block.update = true;
+   153→   153→  if (opts.hasItems) {
+   154→   154→    block.hasItems = true;
+   155→   155→    if (block.itemCapacity <= 0) block.itemCapacity = 10;
+   156→   156→  }
+   157→   157→  if (opts.hasLiquids) {
+   158→   158→    block.hasLiquids = true;
+   159→   159→    if (block.liquidCapacity < 0) block.liquidCapacity = 10;
+   160→   160→  }
+   161→   161→  if (opts.hasPower) block.hasPower = true;
+   162→   162→  ensureTimers(block);
+   163→   163→  return block;
+   164→   164→}
+   165→   165→
+   166→   166→/**
+   167→   167→ * Java BaseTurret.init(): the coolant consumer is an optional booster whose
+   168→   168→ * per-tick update is disabled — TurretBuild.updateCooling() drives it manually.
+   169→   169→ * The content wave registers the ConsumeCoolantDef without these flags.
+   170→   170→ */
+   171→   171→function optionalizeTurretCoolant(block: Block | null): void {
+   172→   172→  if (block === null) return;
+   173→   173→  for (const c of consumeBuilderOf(block)) {
+   174→   174→    if (c instanceof ConsumeLiquidBase) {
+   175→   175→      c.update = false;
+   176→   176→      c.optional = true;
+   177→   177→      c.booster = true;
+   178→   178→    }
+   179→   179→  }
+   180→   180→}
+   181→   181→
+   182→   182→/** Names known to need behavior but intentionally left on the default Building. */
+   183→   183→const gaps: { name: string; reason: string }[] = [];
+   184→   184→
+   185→   185→/**
+   186→   186→ * Wire the behavior-bridge entity hooks to the real entity groups (W3-M).
+   187→   187→ * The bridges default to inert so the game boots headless; this makes turret
+   188→   188→ * targeting / repair towers / reconstructors work against real units.
+   189→   189→ */
+   190→   190→function registerEntityBridges(): void {
+   191→   191→  registerUnitQuery((team, x, y, range, pred) => {
+   192→   192→    const out: UnitRef[] = [];
+   193→   193→    const r2 = range * range;
+   194→   194→    for (const u of Groups.unit.all) {
+   195→   195→      if (team !== null && u.team !== team) continue;
+   196→   196→      const dx = u.x - x, dy = u.y - y;
+   197→   197→      if (dx * dx + dy * dy > r2) continue;
+   198→   198→      if (pred(u as unknown as UnitRef)) out.push(u as unknown as UnitRef);
+   199→   199→    }
+   200→   200→    return out;
+   201→   201→  });
+   202→   202→
+   203→   203→  registerUnitUpgrader((unit, newTypeName) => {
+   204→   204→    const type = content.getByName(ContentType.unit, newTypeName) as UnitType | null;
+   205→   205→    if (type == null || typeof type.create !== 'function') return null;
+   206→   206→    (unit as unknown as Unit).setType(type);
+   207→   207→    return unit;
+   208→   208→  });
+   209→   209→}
+   210→   210→
+   211→   211→function gap(name: string, reason: string): void {
+   212→   212→  const b = content.getByName<Block>(ContentType.block, name);
+   213→   213→  if (b === null) return; // not registered at all — counted as missing only if requested
+   214→   214→  gaps.push({ name, reason });
+   215→   215→}
+   216→   216→
+   217→   217→// ===========================================================================
+   218→   218→// the attachment table
+   219→   219→// ===========================================================================
+   220→   220→
+   221→   221→export function applyBlockBehaviors(): void {
+   222→   222→  missing.length = 0;
+   223→   223→  attached = 0;
+   224→   224→  attachedByFamily.clear();
+   225→   225→  gaps.length = 0;
+   226→   226→
+   227→   227→  registerEntityBridges();
+   228→   228→
+   229→   229→  // ---------------------------------------------------------------------
+   230→   230→  // distribution — conveyors, routers, junctions, sorters, gates, bridges
+   231→   231→  // ---------------------------------------------------------------------
+   232→   232→  for (const name of ['conveyor', 'titanium-conveyor', 'armored-conveyor']) {
+   233→   233→    attach('conveyor', name, () => new ConveyorBuild(), { update: true, hasItems: true });
+   234→   234→  }
+   235→   235→  for (const name of ['duct', 'armored-duct']) {
+   236→   236→    attach('duct', name, () => new DuctBuild(), { update: true, hasItems: true });
+   237→   237→  }
+   238→   238→  attach('router', 'duct-router', () => new DuctRouterBuild(), { update: true, hasItems: true });
+   239→   239→  for (const name of ['router', 'distributor']) {
+   240→   240→    attach('router', name, () => new RouterBuild(), { update: true, hasItems: true });
+   241→   241→  }
+   242→   242→  attach('junction', 'duct-junction', () => new DuctJunctionBuild(), { update: true, hasItems: true });
+   243→   243→  attach('junction', 'junction', () => new JunctionBuild(), { update: true, hasItems: true });
+   244→   244→  for (const name of ['sorter', 'inverted-sorter']) {
+   245→   245→    const b = attach('sorter', name, () => new SorterBuild(), { hasItems: true });
+   246→   246→    if (b !== null) {
+   247→   247→      b.config('Item', sorterConfig);
+   248→   248→      b.configClear((build) => sorterConfig(build, null));
+   249→   249→      b.saveConfig = true;
+   250→   250→      b.copyConfig = true;
+   251→   251→    }
+   252→   252→  }
+   253→   253→  for (const name of ['overflow-gate', 'underflow-gate', 'overflow-duct', 'underflow-duct']) {
+   254→   254→    attach('overflow-gate', name, () => new OverflowGateBuild(), { hasItems: true });
+   255→   255→  }
+   256→   256→  // bridge-conveyor is a BufferedItemBridge (ItemBridge + ItemBuffer);
+   257→   257→  // phase-conveyor is a plain ItemBridge; duct-bridge is a DirectionBridge
+   258→   258→  // (NO persistence beyond the base — Java DirectionBridgeBuild has no write/read).
+   259→   259→  {
+   260→   260→    const b = attach('item-bridge', 'bridge-conveyor', () => new BufferedItemBridgeBuild(), { update: true, hasItems: true });
+   261→   261→    if (b !== null) {
+   262→   262→      b.config('Point2', bridgeConfigPoint);
+   263→   263→      b.config('Integer', bridgeConfigInt);
+   264→   264→    }
+   265→   265→  }
+   266→   266→  {
+   267→   267→    const b = attach('item-bridge', 'phase-conveyor', () => new ItemBridgeBuild(), { update: true, hasItems: true });
+   268→   268→    if (b !== null) {
+   269→   269→      b.config('Point2', bridgeConfigPoint);
+   270→   270→      b.config('Integer', bridgeConfigInt);
+   271→   271→    }
+   272→   272→  }
+   273→   273→  {
+   274→   274→    const b = attach('item-bridge', 'duct-bridge', () => new DirectionBridgeBuild(), { update: true, hasItems: true });
+   275→   275→    if (b !== null) {
+   276→   276→      b.config('Point2', bridgeConfigPoint);
+   277→   277→      b.config('Integer', bridgeConfigInt);
+   278→   278→    }
+   279→   279→  }
+   280→   280→
+   281→   281→  // ---------------------------------------------------------------------
+   282→   282→  // liquid transport
+   283→   283→  // ---------------------------------------------------------------------
+   284→   284→  for (const name of ['conduit', 'pulse-conduit', 'plated-conduit', 'reinforced-conduit']) {
+   285→   285→    attach('conduit', name, () => new ConduitBuild(), { update: true, hasLiquids: true });
+   286→   286→  }
+   287→   287→  for (const name of ['liquid-router', 'liquid-container', 'liquid-tank', 'reinforced-liquid-router', 'reinforced-liquid-container', 'reinforced-liquid-tank', 'bridge-conduit', 'phase-conduit', 'reinforced-bridge-conduit']) {
+   288→   288→    attach('liquid-router', name, () => new LiquidRouterBuild(), { update: true, hasLiquids: true });
+   289→   289→  }
+   290→   290→  for (const name of ['liquid-junction', 'reinforced-liquid-junction']) {
+   291→   291→    attach('liquid-junction', name, () => new LiquidJunctionBuild(), { hasLiquids: true });
+   292→   292→  }
+   293→   293→  for (const name of ['mechanical-pump', 'rotary-pump', 'impulse-pump', 'reinforced-pump']) {
+   294→   294→    attach('pump', name, () => new PumpBuild(), { update: true, hasLiquids: true });
+   295→   295→  }
+   296→   296→  attach('pump', 'water-extractor', () => new SolidPumpBuild(), { update: true, hasLiquids: true, hasPower: true });
+   297→   297→  attach('pump', 'oil-extractor', () => new SolidPumpBuild(), { update: true, hasLiquids: true, hasItems: true, hasPower: true });
+   298→   298→
+   299→   299→  // ---------------------------------------------------------------------
+   300→   300→  // production — drills
+   301→   301→  // ---------------------------------------------------------------------
+   302→   302→  for (const name of ['mechanical-drill', 'pneumatic-drill', 'laser-drill', 'blast-drill', 'impact-drill', 'eruption-drill']) {
+   303→   303→    attach('drill', name, () => new DrillBuild(), { update: true, hasItems: true, hasLiquids: true });
+   304→   304→  }
+   305→   305→  // beam drills (plasma bores) mine facing walls — approximated by the wall crafter
+   306→   306→  for (const name of ['plasma-bore', 'large-plasma-bore']) {
+   307→   307→    attach('drill', name, () => new WallCrafterBuild(), { update: true, hasItems: true });
+   308→   308→  }
+   309→   309→  for (const name of ['cliff-crusher', 'large-cliff-crusher']) {
+   310→   310→    attach('wall-crafter', name, () => new WallCrafterBuild(), { update: true, hasItems: true });
+   311→   311→  }
+   312→   312→
+   313→   313→  // ---------------------------------------------------------------------
+   314→   314→  // production — crafters (GenericCrafter + AttributeCrafter + HeatCrafter)
+   315→   315→  // ---------------------------------------------------------------------
+   316→   316→  const crafters = [
+   317→   317→    'graphite-press', 'multi-press', 'silicon-smelter', 'kiln', 'plastanium-compressor',
+   318→   318→    'phase-weaver', 'surge-smelter', 'cryofluid-mixer', 'pyratite-mixer', 'blast-mixer',
+   319→   319→    'melter', 'spore-press', 'pulverizer', 'coal-centrifuge', 'silicon-arc-furnace',
+   320→   320→    'electrolyzer', 'slag-centrifuge',
+   321→   321→    // AttributeCrafter
+   322→   322→    'silicon-crucible', 'cultivator', 'vent-condenser',
+   323→   323→    // HeatCrafter (heat input approximated as satisfied — see production.ts)
+   324→   324→    'atmospheric-concentrator', 'carbide-crucible', 'surge-crucible', 'cyanogen-synthesizer', 'phase-synthesizer',
+   325→   325→  ];
+   326→   326→  for (const name of crafters) {
+   327→   327→    attach('crafter', name, () => new GenericCrafterBuild(), { update: true, hasItems: true });
+   328→   328→  }
+   329→   329→  for (const name of ['separator', 'disassembler']) {
+   330→   330→    attach('separator', name, () => new SeparatorBuild(), { update: true, hasItems: true, hasLiquids: true });
+   331→   331→  }
+   332→   332→
+   333→   333→  // ---------------------------------------------------------------------
+   334→   334→  // power
+   335→   335→  // ---------------------------------------------------------------------
+   336→   336→  const nodeNames = ['power-node', 'power-node-large', 'surge-tower', 'beam-link'];
+   337→   337→  registerPowerNodeNames(nodeNames);
+   338→   338→  for (const name of nodeNames) {
+   339→   339→    const b = attach('power-node', name, () => new PowerNodeBuild(), { hasPower: true });
+   340→   340→    if (b !== null) {
+   341→   341→      b.config('Integer', powerNodeLinkConfig);
+   342→   342→      b.config('Point2[]', powerNodeLinksConfig);
+   343→   343→    }
+   344→   344→  }
+   345→   345→  for (const name of ['beam-node', 'beam-tower']) {
+   346→   346→    attach('beam-node', name, () => new BeamNodeBuild(), { update: true, hasPower: true });
+   347→   347→  }
+   348→   348→  for (const name of ['battery', 'battery-large']) {
+   349→   349→    attach('battery', name, () => new BatteryBuild(), { hasPower: true });
+   350→   350→  }
+   351→   351→  for (const name of [
+   352→   352→    'combustion-generator', 'steam-generator', 'rtg-generator', 'differential-generator',
+   353→   353→    'chemical-combustion-chamber', 'pyrolysis-generator',
+   354→   354→  ]) {
+   355→   355→    attach('consume-generator', name, () => new ConsumeGeneratorBuild(), { update: true, hasPower: true, hasItems: true });
+   356→   356→  }
+   357→   357→  for (const name of ['thermal-generator', 'turbine-condenser']) {
+   358→   358→    attach('thermal-generator', name, () => new ThermalGeneratorBuild(), { update: true, hasPower: true });
+   359→   359→  }
+   360→   360→  for (const name of ['solar-panel', 'solar-panel-large']) {
+   361→   361→    attach('solar-generator', name, () => new SolarGeneratorBuild(), { update: true, hasPower: true });
+   362→   362→  }
+   363→   363→  attach('power-source', 'power-source', () => new PowerSourceBuild(), { update: true, hasPower: true });
+   364→   364→  attach('power-void', 'power-void', () => new GeneratorBuild(), { hasPower: true });
+   365→   365→  attach('nuclear-reactor', 'thorium-reactor', () => new NuclearReactorBuild(), { update: true, hasPower: true, hasItems: true, hasLiquids: true });
+   366→   366→
+   367→   367→  // ---------------------------------------------------------------------
+   368→   368→  // turrets
+   369→   369→  // ---------------------------------------------------------------------
+   370→   370→  const itemTurrets = [
+   371→   371→    'duo', 'scatter', 'scorch', 'hail', 'salvo', 'swarmer', 'ripple', 'cyclone',
+   372→   372→    'fuse', 'foreshadow', 'spectre', 'breach', 'diffuse', 'titan', 'disperse',
+   373→   373→    'scathe', 'smite',
+   374→   374→  ];
+   375→   375→  for (const name of itemTurrets) {
+   376→   376→    const b = attach('item-turret', name, () => new ItemTurretBuild(), { update: true, hasItems: true, hasLiquids: true });
+   377→   377→    optionalizeTurretCoolant(b);
+   378→   378→  }
+   379→   379→  for (const name of ['lancer', 'arc', 'afflict', 'malign']) {
+   380→   380→    const b = attach('power-turret', name, () => new PowerTurretBuild(), { update: true, hasPower: true, hasLiquids: true });
+   381→   381→    optionalizeTurretCoolant(b);
+   382→   382→  }
+   383→   383→  {
+   384→   384→    const b = attach('laser-turret', 'meltdown', () => new LaserTurretBuild(), { update: true, hasPower: true, hasLiquids: true });
+   385→   385→    optionalizeTurretCoolant(b);
+   386→   386→  }
+   387→   387→  for (const name of ['wave', 'tsunami']) {
+   388→   388→    const b = attach('liquid-turret', name, () => new LiquidTurretBuild(), { update: true, hasLiquids: true });
+   389→   389→    optionalizeTurretCoolant(b);
+   390→   390→    // Java LiquidTurret.init(): consume any ammo liquid (update disabled)
+   391→   391→    if (b !== null) {
+   392→   392→      const ammo = normalizeLiquidAmmoTypes(st<LiquidTurretStats>(b).ammoTypes);
+   393→   393→      const keys = new Set(ammo.map(([l]) => l));
+   394→   394→      b.consume(new ConsumeLiquidFilterDef((l) => keys.has(l), 1));
+   395→   395→    }
+   396→   396→  }
+   397→   397→  {
+   398→   398→    const b = attach('liquid-turret', 'sublimate', () => new ContinuousLiquidTurretBuild(), { update: true, hasLiquids: true });
+   399→   399→    optionalizeTurretCoolant(b);
+   400→   400→  }
+   401→   401→  {
+   402→   402→    const b = attach('continuous-turret', 'lustre', () => new ContinuousTurretBuild(), { update: true });
+   403→   403→    optionalizeTurretCoolant(b);
+   404→   404→  }
+   405→   405→  {
+   406→   406→    const b = attach('tractor-beam-turret', 'parallax', () => new TractorBeamTurretBuild(), { update: true, hasPower: true });
+   407→   407→    optionalizeTurretCoolant(b);
+   408→   408→  }
+   409→   409→
+   410→   410→  // ---------------------------------------------------------------------
+   411→   411→  // defense — doors, projectors, repair
+   412→   412→  // ---------------------------------------------------------------------
+   413→   413→  for (const name of ['door', 'door-large', 'blast-door']) {
+   414→   414→    const b = attach('door', name, () => new DoorBuild(), {});
+   415→   415→    if (b !== null) {
+   416→   416→      b.config('Boolean', doorConfig);
+   417→   417→    }
+   418→   418→  }
+   419→   419→  for (const name of ['mender', 'mend-projector', 'regen-projector']) {
+   420→   420→    attach('mend-projector', name, () => new MendProjectorBuild(), { update: true, hasItems: true, hasLiquids: true, hasPower: true });
+   421→   421→  }
+   422→   422→  for (const name of ['overdrive-projector', 'overdrive-dome']) {
+   423→   423→    attach('overdrive-projector', name, () => new OverdriveProjectorBuild(), { update: true, hasItems: true, hasLiquids: true, hasPower: true });
+   424→   424→  }
+   425→   425→  attach('repair-tower', 'unit-repair-tower', () => new RepairTowerBuild(), { update: true, hasPower: true });
+   426→   426→  for (const name of ['repair-point', 'repair-turret']) {
+   427→   427→    attach('repair-point', name, () => new RepairPointBuild(), { update: true, hasPower: true, hasLiquids: true });
+   428→   428→  }
+   429→   429→
+   430→   430→  // ---------------------------------------------------------------------
+   431→   431→  // storage
+   432→   432→  // ---------------------------------------------------------------------
+   433→   433→  for (const name of ['core-shard', 'core-foundation', 'core-nucleus', 'core-bastion', 'core-citadel', 'core-acropolis']) {
+   434→   434→    attach('core', name, () => new CoreBuild(), { update: true, hasItems: true });
+   435→   435→  }
+   436→   436→  for (const name of ['container', 'vault', 'reinforced-container', 'reinforced-vault']) {
+   437→   437→    attach('storage', name, () => new StorageBuild(), { hasItems: true });
+   438→   438→  }
+   439→   439→  {
+   440→   440→    const b = attach('unloader', 'unloader', () => new UnloaderBuild(), { update: true, hasItems: true });
+   441→   441→    if (b !== null) {
+   442→   442→      b.config('Item', unloaderConfig);
+   443→   443→      b.configClear((build) => unloaderConfig(build, null));
+   444→   444→    }
+   445→   445→  }
+   446→   446→  attach('unloader', 'duct-unloader', () => new DirectionalUnloaderBuild(), { update: true, hasItems: true });
+   447→   447→
+   448→   448→  // ---------------------------------------------------------------------
+   449→   449→  // units — factories, reconstructors
+   450→   450→  // ---------------------------------------------------------------------
+   451→   451→  const factories = ['ground-factory', 'air-factory', 'naval-factory', 'tank-fabricator', 'ship-fabricator', 'mech-fabricator'];
+   452→   452→  for (const name of factories) {
+   453→   453→    const b = attach('unit-factory', name, () => new UnitFactoryBuild(), { update: true, hasItems: true, hasPower: true });
+   454→   454→    if (b === null) continue;
+   455→   455→    b.config('Integer', unitFactoryConfig);
+   456→   456→    // plan-based item requirements (Java ConsumeItemDynamic) + unitCost multiplier
+   457→   457→    const builder = consumeBuilderOf(b);
+   458→   458→    if (!builder.some((c) => c instanceof ConsumeItems || c instanceof ConsumeItemPlans)) {
+   459→   459→      b.consume(new ConsumeItemPlans((build) => planItems(build)));
+   460→   460→    }
+   461→   461→    for (const c of consumeBuilderOf(b)) {
+   462→   462→      if ('multiplier' in c) c.multiplier = (build) => state.rules.unitCost(build.team);
+   463→   463→    }
+   464→   464→  }
+   465→   465→
+   466→   466→  const reconstructors = [
+   467→   467→    'additive-reconstructor', 'multiplicative-reconstructor', 'exponential-reconstructor', 'tetrative-reconstructor',
+   468→   468→    'tank-refabricator', 'ship-refabricator', 'mech-refabricator', 'prime-refabricator',
+   469→   469→  ];
+   470→   470→  for (const name of reconstructors) {
+   471→   471→    const b = attach('reconstructor', name, () => new ReconstructorBuild(), { update: true, hasItems: true, hasPower: true });
+   472→   472→    if (b === null) continue;
+   473→   473→    const builder = consumeBuilderOf(b);
+   474→   474→    if (!builder.some((c) => c instanceof ConsumeItems || c instanceof ConsumeItemPlans)) {
+   475→   475→      b.consume(new ConsumeItemPlans((build) => reconItems(build)));
+   476→   476→    }
+   477→   477→    for (const c of consumeBuilderOf(b)) {
+   478→   478→      if ('multiplier' in c) c.multiplier = (build) => state.rules.unitCost(build.team);
+   479→   479→    }
+   480→   480→  }
+   481→   481→
+   482→   482→  // ---------------------------------------------------------------------
+   483→   483→  // logic
+   484→   484→  // ---------------------------------------------------------------------
+   485→   485→  for (const name of ['micro-processor', 'logic-processor', 'hyper-processor', 'world-processor']) {
+   486→   486→    const b = attach('processor', name, () => new LogicBuild(), { update: true });
+   487→   487→    if (b !== null) {
+   488→   488→      b.config('String', logicConfig);
+   489→   489→      b.config('Integer', logicLinkConfig);
+   490→   490→    }
+   491→   491→  }
+   492→   492→  for (const name of ['memory-cell', 'memory-bank', 'world-cell']) {
+   493→   493→    attach('memory', name, () => new MemoryBuild(), {});
+   494→   494→  }
+   495→   495→  for (const name of ['message', 'reinforced-message', 'world-message']) {
+   496→   496→    const b = attach('message', name, () => new MessageBuild(), {});
+   497→   497→    if (b !== null) {
+   498→   498→      b.config('String', messageConfig);
+   499→   499→      b.configClear((build) => messageConfig(build, ''));
+   500→   500→    }
+   501→   501→  }
+   502→   502→  for (const name of ['switch', 'world-switch']) {
+   503→   503→    const b = attach('switch', name, () => new SwitchBuild(), {});
+   504→   504→    if (b !== null) {
+   505→   505→      b.config('Boolean', switchConfig);
+   506→   506→      b.saveConfig = true;
+   507→   507→    }
+   508→   508→  }
+   509→   509→  for (const name of ['logic-display', 'large-logic-display', 'tile-logic-display']) {
+   510→   510→    attach('logic-display', name, () => new LogicDisplayBuild(), {});
+   511→   511→  }
+   512→   512→
+   513→   513→  // ---------------------------------------------------------------------
+   514→   514→  // sandbox sources / voids
+   515→   515→  // ---------------------------------------------------------------------
+   516→   516→  {
+   517→   517→    const b = attach('item-source', 'item-source', () => new ItemSourceBuild(), { update: true, hasItems: true });
+   518→   518→    if (b !== null) b.config('Item', itemSourceConfig);
+   519→   519→  }
+   520→   520→  {
+   521→   521→    const b = attach('liquid-source', 'liquid-source', () => new LiquidSourceBuild(), { update: true, hasLiquids: true });
+   522→   522→    if (b !== null) b.config('Liquid', liquidSourceConfig);
+   523→   523→  }
+   524→   524→  attach('item-void', 'item-void', () => new ItemVoidBuild(), { hasItems: true });
+   525→   525→  // liquid-void: accepts and deletes any liquid (distribution.ts LiquidBlockBuild variant)
+   526→   526→  attach('liquid-void', 'liquid-void', () => new LiquidVoidBehavior(), { update: true, hasLiquids: true });
+   527→   527→
+   528→   528→  // ---------------------------------------------------------------------
+   529→   529→  // known gaps — honest reporting (default Building stays attached)
+   530→   530→  // ---------------------------------------------------------------------
+   531→   531→  gap('plastanium-conveyor', 'StackConveyor (multi-item stack transport) not ported');
+   532→   532→  gap('surge-conveyor', 'StackConveyor not ported');
+   533→   533→  gap('surge-router', 'StackRouter not ported');
+   534→   534→  gap('mass-driver', 'MassDriver (item ballistics) not ported');
+   535→   535→  gap('impact-reactor', 'ImpactReactor warmup model not ported');
+   536→   536→  gap('flux-reactor', 'VariableReactor heat model not ported');
+   537→   537→  gap('neoplasia-reactor', 'HeaterGenerator heat output not ported');
+   538→   538→  gap('diode', 'PowerDiode one-way conduction not ported');
+   539→   539→  for (const name of ['heat-redirector', 'small-heat-redirector', 'heat-router']) {
+   540→   540→    gap(name, 'HeatConductor (erekir heat) not ported');
+   541→   541→  }
+   542→   542→  for (const name of ['oxidation-chamber', 'electric-heater', 'slag-heater', 'phase-heater', 'heat-reactor', 'heat-source']) {
+   543→   543→    gap(name, 'HeatProducer (erekir heat) not ported');
+   544→   544→  }
+   545→   545→  gap('force-projector', 'ForceProjector shields not ported');
+   546→   546→  gap('shield-projector', 'BaseShield (campaign shields) not ported');
+   547→   547→  gap('large-shield-projector', 'BaseShield (campaign shields) not ported');
+   548→   548→  gap('shielded-wall', 'ShieldWall not ported');
+   549→   549→  gap('shock-mine', 'ShockMine not ported');
+   550→   550→  gap('shockwave-tower', 'ShockwaveTower (bullet defense) not ported');
+   551→   551→  gap('radar', 'Radar (fog reveal) not ported — fog wave');
+   552→   552→  gap('segment', 'PointDefenseTurret (anti-bullet) not ported');
+   553→   553→  gap('build-tower', 'BuildTurret (assisted construction) not ported');
+   554→   554→  for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler', 'basic-assembler-module']) {
+   555→   555→    gap(name, 'UnitAssembler (payload system) not ported');
+   556→   556→  }
+   557→   557→  for (const name of ['payload-conveyor', 'reinforced-payload-conveyor', 'payload-router', 'reinforced-payload-router', 'small-deconstructor', 'deconstructor', 'payload-loader', 'payload-unloader', 'payload-mass-driver', 'large-payload-mass-driver']) {
+   558→   558→    gap(name, 'PayloadBlock family not ported');
+   559→   559→  }
+   560→   560→  gap('payload-source', 'PayloadSource not ported (payload system)');
+   561→   561→  gap('payload-void', 'PayloadVoid not ported (payload system)');
+   562→   562→  gap('constructor', 'Constructor (block payloads) not ported');
+   563→   563→  gap('large-constructor', 'Constructor (block payloads) not ported');
+   564→   564→  gap('unit-cargo-loader', 'UnitCargoLoader not ported');
+   565→   565→  gap('unit-cargo-unload-point', 'UnitCargoUnloadPoint not ported');
+   566→   566→  gap('canvas', 'CanvasBlock not ported');
+   567→   567→  gap('large-canvas', 'CanvasBlock not ported');
+   568→   568→  gap('launch-pad', 'LaunchPad (campaign) not ported');
+   569→   569→  gap('advanced-launch-pad', 'LaunchPad (campaign) not ported');
+   570→   570→  gap('landing-pad', 'LandingPad (campaign) not ported');
+   571→   571→  gap('interplanetary-accelerator', 'Accelerator (campaign) not ported');
+   572→   572→  gap('incinerator', 'Incinerator item/liquid burning not ported');
+   573→   573→  gap('slag-incinerator', 'ItemIncinerator not ported');
+   574→   574→  gap('illuminator', 'LightBlock visual only — default Building is sufficient');
+   575→   575→  gap('blast-door', 'AutoDoor auto-open requires the units wave proximity check (manual DoorBuild attached as approximation)');
+   576→   576→  gap('duct-bridge', 'DirectionBridge link draw/heat visuals simplified (save IO exact: no persistence beyond base)');
+   577→   577→  gap('plasma-bore', 'BeamDrill range scan not ported (WallCrafterBuild approximation attached)');
+   578→   578→  gap('large-plasma-bore', 'BeamDrill range scan not ported (WallCrafterBuild approximation attached)');
+   579→   579→  gap('sublimate', 'ContinuousLiquidTurret continuous beam bookkeeping simplified (LiquidTurret spray behavior)');
+   580→   580→  gap('lustre', 'ContinuousTurret continuous beam bookkeeping simplified (burst behavior)');
+   581→   581→  gap('parallax', 'TractorBeamTurret pull force simplified');
+   582→   582→  gap('duct-unloader', 'DirectionalUnloader forward-only unload behavior simplified (save IO exact: s(item), s(offset))');
+   583→   583→  gap('regen-projector', 'RegenProjector continuous heal approximated by MendProjectorBuild behavior');
+   584→   584→
+   585→   585→  // ---------------------------------------------------------------------
+   586→   586→  // content-init phase for blocks (Java ContentLoader init): consumers,
+   587→   587→  // filters, derived stats. No other module runs this for blocks yet.
+   588→   588→  // ---------------------------------------------------------------------
+   589→   589→  for (const b of content.byType(ContentType.block) as Block[]) {
+   590→   590→    b.init();
+   591→   591→  }
+   592→   592→
+   593→   593→  reportGaps();
+   594→   594→}
+   595→   595→
+   596→   596→/** Report unattached-but-registered blocks (once, console.debug). */
+   597→   597→function reportGaps(): void {
+   598→   598→  if (missing.length > 0) {
+   599→   599→    console.warn(`[applyBlockBehaviors] ${attached} behaviors attached; ${missing.length} requested blocks not found: ${[...new Set(missing)].join(', ')}`);
+   600→   600→  } else {
+   601→   601→    console.log(`[applyBlockBehaviors] ${attached} behaviors attached.`);
+   602→   602→  }
+   603→   603→
+   604→   604→  // every non-environment block that kept the default Building and is not a
+   605→   605→  // plain wall/door/prop is a gameplay gap — list it once.
+   606→   606→  const unattached: string[] = [];
+   607→   607→  for (const b of content.byType(ContentType.block) as Block[]) {
+   608→   608→    if (b.update !== true && b.hasPower !== true) continue; // static / non-updating blocks don't need behavior
+   609→   609→    let covered = false;
+   610→   610→    for (const list of attachedByFamily.values()) {
+   611→   611→      if (list.includes(b.name)) {
+   612→   612→        covered = true;
+   613→   613→        break;
+   614→   614→      }
+   615→   615→    }
+   616→   616→    if (covered) continue;
+   617→   617→    if (gaps.some((g) => g.name === b.name)) continue;
+   618→   618→    if (b.hasBuilding() || b.hasConsumers) unattached.push(b.name);
+   619→   619→  }
+   620→   620→
+   621→   621→  if (gaps.length > 0 || unattached.length > 0) {
+   622→   622→    console.debug(
+   623→   623→      `[applyBlockBehaviors] known gaps (${gaps.length}):\n` +
+   624→   624→      gaps.map((g) => `  - ${g.name}: ${g.reason}`).join('\n') +
+   625→   625→      (unattached.length > 0 ? `\n[applyBlockBehaviors] additional default-Building blocks (${unattached.length}): ${unattached.join(', ')}` : '')
+   626→   626→    );
+   627→   627→  }
+   628→   628→}
+   629→   629→
+   630→   630→// ===========================================================================
+   631→   631→// config handler adapters
+   632→   632→// ===========================================================================
+   633→   633→
+   634→   634→/** item-void style liquid deletion (LiquidVoidBuild). */
+   635→   635→class LiquidVoidBehavior extends LiquidRouterBuild {
+   636→   636→  acceptLiquid(_source: Building, _liquid: unknown): boolean {
+   637→   637→    return true;
+   638→   638→  }
+   639→   639→
+   640→   640→  handleLiquid(_source: Building, _liquid: unknown, _amount: number): void {
+   641→   641→    // deleted
+   642→   642→  }
+   643→   643→
+   644→   644→  updateTile(): void {
+   645→   645→    // delete everything each tick
+   646→   646→    if (this.liquids !== null) this.liquids.clear();
+   647→   647→  }
+   648→   648→}
+   649→   649→
+   650→   650→function unloaderConfig(build: Building, value: unknown): void {
+   651→   651→  (build as UnloaderBuild).sortItem = (value as Item) ?? null;
+   652→   652→}
+   653→   653→
+   654→   654→/** Java PowerNode config(Integer) — link/unlink with graph reflow. */
+   655→   655→function powerNodeLinkConfig(build: Building, value: unknown): void {
+   656→   656→  const b = build as PowerNodeBuild;
+   657→   657→  const pos = value as number;
+   658→   658→  const other = world.build(pos);
+   659→   659→  const contains = b.power!.links.includes(pos);
+   660→   660→  const valid = other !== null && other.power !== null;
+   661→   661→
+   662→   662→  if (contains) {
+   663→   663→    // unlink
+   664→   664→    b.power!.links = b.power!.links.filter((p) => p !== pos);
+   665→   665→    if (valid && other!.power !== null) {
+   666→   666→      other!.power.links = other!.power.links.filter((p) => p !== b.pos());
+   667→   667→    }
+   668→   668→
+   669→   669→    // reflow from this point, covering all tiles on this side
+   670→   670→    const newgraph = new PowerGraph();
+   671→   671→    newgraph.reflow(b);
+   672→   672→    newgraph.update();
+   673→   673→
+   674→   674→    if (valid && other!.power!.graph !== newgraph) {
+   675→   675→      // create new graph for other end
+   676→   676→      const og = new PowerGraph();
+   677→   677→      og.reflow(other!);
+   678→   678→    }
+   679→   679→  } else if (b.linkValid(other) && valid && b.power!.links.length < (st<PowerNodeStats>(b.block).maxNodes ?? 3)) {
+   680→   680→    b.power!.links.push(pos);
+   681→   681→    if (other!.power !== null) other!.power.links.push(b.pos());
+   682→   682→    b.power!.graph.addGraph(other!.power!.graph);
+   683→   683→  }
+   684→   684→}
+   685→   685→
+   686→   686→/** Java PowerNode config(Point2[]) — set all links at once. */
+   687→   687→function powerNodeLinksConfig(build: Building, value: unknown): void {
+   688→   688→  const b = build as PowerNodeBuild;
+   689→   689→  const points = (value as { x: number; y: number }[]) ?? [];
+   690→   690→  const maxNodes = st<PowerNodeStats>(b.block).maxNodes ?? 3;
+   691→   691→
+   692→   692→  b.power!.links.length = 0;
+   693→   693→
+   694→   694→  for (const p of points.slice(0, maxNodes)) {
+   695→   695→    const pos = packPos(p.x + b.tileX, p.y + b.tileY);
+   696→   696→    const other = world.build(pos);
+   697→   697→    if (other !== null && other.power !== null && b.linkValid(other, false)) {
+   698→   698→      b.power!.links.push(pos);
+   699→   699→      if (!other.power.links.includes(b.pos())) other.power.links.push(b.pos());
+   700→   700→    }
+   701→   701→  }
+   702→   702→
+   703→   703→  // reflow from this point
+   704→   704→  const graph = new PowerGraph();
+   705→   705→  graph.reflow(b);
+   706→   706→}
+   707→   707→
+   708→   708→function packPos(x: number, y: number): number {
+   709→   709→  return (((x & 0xffff) << 16) | (y & 0xffff)) | 0;
+   710→   710→}
+   711→   711→
+   712→   712→/** Unit factory plan requirements (resolved from the stats). */
+   713→   713→function planItems(build: Building): ItemStack[] {
+   714→   714→  const b = build as UnitFactoryBuild;
+   715→   715→  if (b.currentPlan === -1) return ItemStack.empty;
+   716→   716→  const plans = (b.block as unknown as { plans?: { requirements: ItemStack[] }[] }).plans ?? [];
+   717→   717→  const plan = plans[Math.min(b.currentPlan, plans.length - 1)];
+   718→   718→  return plan != null ? plan.requirements : ItemStack.empty;
+   719→   719→}
+   720→   720→
+   721→   721→/** Reconstructor upgrade requirements (per-upgrade requirements on the stats). */
+   722→   722→function reconItems(build: Building): ItemStack[] {
+   723→   723→  const b = build as ReconstructorBuild;
+   724→   724→  const stats = b.block as unknown as { upgrades?: { requirements?: ItemStack[] }[] };
+   725→   725→  if (stats.upgrades != null) {
+   726→   726→    for (const u of stats.upgrades) {
+   727→   727→      if (u.requirements != null) return u.requirements;
+   728→   728→    }
+   729→   729→  }
+   730→   730→  return ItemStack.empty;
+   731→   731→}
+   732→   732→

@@ -93,8 +93,15 @@ export class Scene {
   hasMouseAt(mousex: number, mousey: number): boolean { return this.hit(mousex, mousey, true) != null; }
 
   hasDialog(): boolean {
-    return this.getScrollFocus() instanceof Dialog ||
-      (this.getKeyboardFocus() != null && this.getKeyboardFocus()!.isDescendantOf(this.getDialog() ?? this.root));
+    // arc: scrollFocus instanceof Dialog || keyboardFocus is (descendant of)
+    // any Dialog — isDescendantOf(pred) includes the element itself.
+    if (this.getScrollFocus() instanceof Dialog) return true;
+    let e: Element | null = this.getKeyboardFocus();
+    while (e != null) {
+      if (e instanceof Dialog) return true;
+      e = e.parent;
+    }
+    return false;
   }
 
   hasKeyboard(): boolean { return this.getKeyboardFocus() != null; }

@@ -1,0 +1,971 @@
+     1→/**
+     2→ * dialogs-mods.ts — ModsDialog port (v159.7).
+     3→ *
+     4→ * Java reference: mindustry/core/src/mindustry/ui/dialogs/ModsDialog.java
+     5→ *   - "@mods" dialog. Buttons row: "@back" (addCloseButton, 210x64 default),
+     6→ *     "@mods.guide" (210x64, link icon) and — desktop only — "@mods.openfolder"
+     7→ *     (defaults-sized, link icon).
+     8→ *   - setup(): cont.defaults().width(min(screenW/1.05, 556)).pad(4);
+     9→ *     "@mod.reloadrequired" (invisible — no reload pending), then a
+    10→ *     flatBordert button row — "@mod.import" (add icon) and "@mods.browser"
+    11→ *     (menu icon), growX/60f/uniformX with 12f margin, width
+    12→ *     min(screenW/1.05 - 28, 520) — then either the installed-mods list
+    13→ *     (search field + rows: icon / name+description / enable+delete, clicking
+    14→ *     opens showMod) or, with mods.list() empty, a black6 80f table with
+    15→ *     "@mods.none".
+    16→ *   - Import button opens the "@mod.import" sub-dialog: Tex.button table,
+    17→ *     flatt buttons "@mod.import.file" / "@mod.import.github" (300x70).
+    18→ *   - githubImportMod: repo text input → GitHub API → zip/jar download.
+    19→ *   - showMod: name/author/version/description + repo buttons.
+    20→ *
+    21→ * Java reference: mindustry/core/src/mindustry/ui/dialogs/ModBrowserDialog.java
+    22→ *   - "@mods.browser" — search + sort toggle (date/stars), mod listing cards
+    23→ *     (icon, name, stars, installed marker) fetched from modJsonURLs;
+    24→ *     clicking a card opens the detail dialog (description + author) with
+    25→ *     Back / Add-Reinstall / Repo buttons.
+    26→ *
+    27→ * Web-port equivalents (W8-I1a — replaces the "@feature.unsupported" stubs):
+    28→ * - mod.import.file: hidden <input type=file accept=".zip,.jar" multiple>
+    29→ *   (Java FileChooser.open("zip","jar")). The zip's mod.hmeta/mod.json is
+    30→ *   parsed for real name/author/version/description; imported mods are kept
+    31→ *   as in-browser stubs (persisted to Core.settings "mods-list") and listed
+    32→ *   1:1 — actually loading mod content is not possible on the web port.
+    33→ * - mod.import.github: 1:1 text input, then the GitHub REST API (CORS-ok):
+    34→ *   repo info + mod.hmeta via the contents API; the zip/jar is delivered as
+    35→ *   a browser download (codeload URLs have no CORS headers, so the archive
+    36→ *   cannot be fetched into memory) and the mod is listed as a stub.
+    37→ * - mods.browser: fetches the real mod listing from modJsonURLs
+    38→ *   (raw.githubusercontent.com / jsdelivr — CORS-ok) with the jsdelivr
+    39→ *   fallback; cards show name/stars; detail dialog offers Add (github
+    40→ *   import) and Repo (openURI). Mod icons and the releases list are omitted.
+    41→ * - mods.openfolder: window.showDirectoryPicker() where available — picks a
+    42→ *   local folder, lists its .zip/.jar mods, clicking imports them. Fallback:
+    43→ *   a dialog listing the loaded (browser-storage) mods — the web "folder".
+    44→ */
+    45→import { Core } from '@/game/core';
+    46→import { Table } from '@/game/arc/scene/table';
+    47→import type { Cell } from '@/game/arc/scene/table';
+    48→import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
+    49→import { Label, TextField, TextButton } from '@/game/arc/scene/widgets';
+    50→import type { TextButtonStyle } from '@/game/arc/scene/widgets';
+    51→import { ColorDrawable } from '@/game/arc/scene/drawable';
+    52→import type { Drawable } from '@/game/arc/scene/drawable';
+    53→import { Color } from '@/game/arc/graphics/color';
+    54→import { Align } from '@/game/arc/graphics/font';
+    55→import { inflateRaw } from '@/game/arc/util/inflate';
+    56→import { Styles, Pal } from './styles';
+    57→import { Icon, Iconc } from './icons';
+    58→
+    59→// ---------------------------------------------------------------------------
+    60→// localized text helpers (local copies — this module must not import ui.ts)
+    61→// ---------------------------------------------------------------------------
+    62→
+    63→function bundleGet(key: string, def?: string): string {
+    64→  const b = Core.bundle;
+    65→  if (b == null) return def ?? key;
+    66→  return b.has(key) ? b.get(key) : (def ?? key);
+    67→}
+    68→
+    69→function bundleFormat(key: string, args: (string | number)[]): string {
+    70→  const b = Core.bundle;
+    71→  if (b == null) return key;
+    72→  if (!b.has(key)) return key;
+    73→  return b.get(key, args);
+    74→}
+    75→
+    76→/** Java Vars.mobile — the web port is a desktop client. */
+    77→const MOBILE = false;
+    78→
+    79→/** Java Vars.modGuideURL. */
+    80→const MOD_GUIDE_URL = 'https://mindustrygame.github.io/wiki/modding/1-modding/';
+    81→
+    82→/** Java Vars.ghApi. */
+    83→const GH_API = 'https://api.github.com';
+    84→
+    85→/** Java Vars.modJsonURLs. */
+    86→const MOD_JSON_URLS = [
+    87→  'https://raw.githubusercontent.com/Anuken/MindustryMods/master/mods.json',
+    88→  'https://cdn.jsdelivr.net/gh/anuken/mindustrymods/mods.json',
+    89→];
+    90→
+    91→/** The GitHub repo holding the mod listing (browse fallback link). */
+    92→const MOD_LISTING_URL = 'https://github.com/Anuken/MindustryMods';
+    93→
+    94→/** Local UI.showInfo — centered text + OK, no ui.ts import. */
+    95→function showInfo(info: string): void {
+    96→  const dialog = new Dialog('');
+    97→  const cell = dialog.cont.margin(15).add(info).width(400).wrap();
+    98→  (cell.get() as Label).setAlignment(Align.center, Align.center);
+    99→  dialog.cont.button(bundleGet('ok'), () => dialog.hide()).size(110, 50).pad(4);
+   100→  dialog.closeOnBack();
+   101→  dialog.show();
+   102→}
+   103→
+   104→/** Local UI.showConfirm — title/text + Cancel/OK. */
+   105→function showConfirm(title: string, text: string, onConfirmed: () => void): void {
+   106→  const dialog = new Dialog(title);
+   107→  const cell = dialog.cont.margin(15).add(text).width(420).wrap();
+   108→  (cell.get() as Label).setAlignment(Align.center, Align.center);
+   109→  dialog.cont.button(bundleGet('cancel'), () => dialog.hide()).size(130, 54).pad(4);
+   110→  dialog.cont.button(bundleGet('ok'), () => {
+   111→    dialog.hide();
+   112→    onConfirmed();
+   113→  }).size(130, 54).pad(4);
+   114→  dialog.closeOnBack();
+   115→  dialog.show();
+   116→}
+   117→
+   118→/** Local UI.showTextInput (desktop branch, UI.java L328-350). */
+   119→function showTextInput(titleText: string, text: string, def: string, confirmed: (text: string) => void): void {
+   120→  const dialog = new Dialog(titleText);
+   121→  dialog.cont.margin(30).add(text).padRight(6);
+   122→  const input = new TextField(def);
+   123→  dialog.cont.add(input).size(400, 55).padTop(8);
+   124→  dialog.cont.row();
+   125→  dialog.cont.button(bundleGet('cancel'), () => dialog.hide()).size(120, 54).pad(4);
+   126→  dialog.cont.button(bundleGet('ok'), () => {
+   127→    dialog.hide();
+   128→    confirmed(input.getText());
+   129→  }).size(120, 54).pad(4);
+   130→  dialog.closeOnBack();
+   131→  dialog.show();
+   132→  Core.scene?.setKeyboardFocus(input);
+   133→}
+   134→
+   135→/** arc Table.button(text, image, style, clicked) — typed-overload helper. */
+   136→function textIconButton(
+   137→  table: Table, text: string, image: Drawable, style: TextButtonStyle, clicked: () => void,
+   138→): Cell<TextButton> {
+   139→  return (table as unknown as {
+   140→    button(t: string, i: Drawable, s: TextButtonStyle, c: () => void): Cell<TextButton>;
+   141→  }).button(text, image, style, clicked);
+   142→}
+   143→
+   144→/** Core.app.openURI — opens a tab; shows "@linkfail" when blocked. */
+   145→function openURI(url: string): void {
+   146→  let opened = false;
+   147→  try {
+   148→    opened = typeof window !== 'undefined' && window.open(url, '_blank', 'noopener') != null;
+   149→  } catch {
+   150→    opened = false;
+   151→  }
+   152→  if (!opened) showInfo(bundleGet('linkfail'));
+   153→}
+   154→
+   155→/** Java Strings.matches — case-insensitive substring. */
+   156→function matches(query: string, text: string | null | undefined): boolean {
+   157→  if (query == null || query.length === 0) return true;
+   158→  return (text ?? '').toLowerCase().includes(query.toLowerCase());
+   159→}
+   160→
+   161→// ---------------------------------------------------------------------------
+   162→// web platform helpers
+   163→// ---------------------------------------------------------------------------
+   164→
+   165→/** FileChooser.open(ext).submitMulti — hidden <input type=file> equivalent. */
+   166→function pickFiles(accept: string, multiple: boolean, onPicked: (files: File[]) => void): void {
+   167→  if (typeof document === 'undefined') return;
+   168→  const input = document.createElement('input');
+   169→  input.type = 'file';
+   170→  input.accept = accept;
+   171→  input.multiple = multiple;
+   172→  input.style.display = 'none';
+   173→  const cleanup = (): void => input.remove();
+   174→  input.addEventListener('change', () => {
+   175→    onPicked(Array.from(input.files ?? []));
+   176→    cleanup();
+   177→  });
+   178→  input.addEventListener('cancel', cleanup);
+   179→  document.body.appendChild(input);
+   180→  input.click();
+   181→}
+   182→
+   183→/** Navigates to a download URL (zip/jar archives have no CORS headers). */
+   184→function anchorDownload(url: string, filename: string): void {
+   185→  if (typeof document === 'undefined') return;
+   186→  const a = document.createElement('a');
+   187→  a.href = url;
+   188→  a.download = filename;
+   189→  a.target = '_blank';
+   190→  a.rel = 'noopener';
+   191→  document.body.appendChild(a);
+   192→  a.click();
+   193→  a.remove();
+   194→}
+   195→
+   196→// ---------------------------------------------------------------------------
+   197→// mod metadata (mindustry.mod.ModMeta subset) + zip reader
+   198→// ---------------------------------------------------------------------------
+   199→
+   200→interface ModMeta {
+   201→  displayName?: string;
+   202→  name?: string;
+   203→  author?: string;
+   204→  version?: string;
+   205→  description?: string;
+   206→  minGameVersion?: string;
+   207→}
+   208→
+   209→/** mindustry.core.Mods metaFiles — root metadata file names. */
+   210→const META_FILES = ['mod.hmeta', 'mod.json'];
+   211→
+   212→/**
+   213→ * Minimal zip reader: locates a root-level metadata entry in the central
+   214→ * directory and inflates it (STORED or DEFLATE). Returns null when absent.
+   215→ */
+   216→function readZipMetaEntry(bytes: Uint8Array): { name: string; data: Uint8Array } | null {
+   217→  if (bytes.length < 22) return null;
+   218→  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+   219→
+   220→  // End of Central Directory record (scan backwards over the comment)
+   221→  let eocd = -1;
+   222→  const scanStart = Math.max(0, bytes.length - 22 - 65_536);
+   223→  for (let i = bytes.length - 22; i >= scanStart; i--) {
+   224→    if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+   225→      eocd = i;
+   226→      break;
+   227→    }
+   228→  }
+   229→  if (eocd < 0) return null;
+   230→  const entryCount = view.getUint16(eocd + 10, true);
+   231→
+   232→  let ptr = view.getUint32(eocd + 16, true); // central directory offset
+   233→  for (let i = 0; i < entryCount; i++) {
+   234→    if (ptr + 46 > bytes.length
+   235→      || bytes[ptr] !== 0x50 || bytes[ptr + 1] !== 0x4b || bytes[ptr + 2] !== 0x01 || bytes[ptr + 3] !== 0x02) {
+   236→      return null;
+   237→    }
+   238→    const method = view.getUint16(ptr + 10, true);
+   239→    const compressedSize = view.getUint32(ptr + 20, true);
+   240→    const nameLen = view.getUint16(ptr + 28, true);
+   241→    const extraLen = view.getUint16(ptr + 30, true);
+   242→    const commentLen = view.getUint16(ptr + 32, true);
+   243→    const localOffset = view.getUint32(ptr + 42, true);
+   244→    const name = new TextDecoder().decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+   245→
+   246→    if (META_FILES.includes(name)) {
+   247→      // local file header: 30 bytes + name + extra → data
+   248→      if (localOffset + 30 > bytes.length
+   249→        || bytes[localOffset] !== 0x50 || bytes[localOffset + 1] !== 0x4b
+   250→        || bytes[localOffset + 2] !== 0x03 || bytes[localOffset + 3] !== 0x04) {
+   251→        return null;
+   252→      }
+   253→      const lNameLen = view.getUint16(localOffset + 26, true);
+   254→      const lExtraLen = view.getUint16(localOffset + 28, true);
+   255→      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+   256→      const raw = bytes.subarray(dataStart, dataStart + compressedSize);
+   257→      if (method === 0) return { name, data: raw };
+   258→      if (method === 8) {
+   259→        const [inflated] = inflateRaw(bytes, dataStart, compressedSize);
+   260→        return { name, data: inflated };
+   261→      }
+   262→      return null;
+   263→    }
+   264→    ptr += 46 + nameLen + extraLen + commentLen;
+   265→  }
+   266→  return null;
+   267→}
+   268→
+   269→/** Mods.importMod meta step — reads mod.hmeta / mod.json from a zip/jar. */
+   270→function readModMeta(file: File): Promise<ModMeta | null> {
+   271→  return file.arrayBuffer()
+   272→    .then((buffer) => {
+   273→      const entry = readZipMetaEntry(new Uint8Array(buffer));
+   274→      if (entry == null) return null;
+   275→      try {
+   276→        return JSON.parse(new TextDecoder().decode(entry.data)) as ModMeta;
+   277→      } catch {
+   278→        return null;
+   279→      }
+   280→    })
+   281→    .catch(() => null);
+   282→}
+   283→
+   284→// ---------------------------------------------------------------------------
+   285→// mod stub store (Java mods.list() — web mods cannot inject content)
+   286→// ---------------------------------------------------------------------------
+   287→
+   288→interface ModStub {
+   289→  internalName: string;
+   290→  displayName: string;
+   291→  author: string | null;
+   292→  version: string | null;
+   293→  description: string | null;
+   294→  repo: string | null;
+   295→  java: boolean;
+   296→  enabled: boolean;
+   297→  fileName: string | null;
+   298→}
+   299→
+   300→const modsStore = {
+   301→  list: [] as ModStub[],
+   302→  loaded: false,
+   303→
+   304→  ensureLoaded(): void {
+   305→    if (this.loaded) return;
+   306→    this.loaded = true;
+   307→    const settings = Core.settings;
+   308→    if (settings == null) return;
+   309→    this.list = settings.getJson<ModStub[]>('mods-list', []);
+   310→  },
+   311→
+   312→  add(mod: ModStub): void {
+   313→    this.ensureLoaded();
+   314→    // same repo/internal name → replace (Java githubImportMod reinstall)
+   315→    const idx = this.list.findIndex((m) => (mod.repo != null && m.repo === mod.repo) || m.internalName === mod.internalName);
+   316→    if (idx >= 0) this.list[idx] = mod;
+   317→    else this.list.push(mod);
+   318→    this.persist();
+   319→  },
+   320→
+   321→  remove(mod: ModStub): void {
+   322→    const idx = this.list.indexOf(mod);
+   323→    if (idx >= 0) this.list.splice(idx, 1);
+   324→    this.persist();
+   325→  },
+   326→
+   327→  setEnabled(mod: ModStub, enabled: boolean): void {
+   328→    mod.enabled = enabled;
+   329→    this.persist();
+   330→  },
+   331→
+   332→  persist(): void {
+   333→    Core.settings?.putJson('mods-list', this.list);
+   334→  },
+   335→};
+   336→
+   337→// ---------------------------------------------------------------------------
+   338→// ModBrowserDialog (Java ModBrowserDialog) — real mod listing
+   339→// ---------------------------------------------------------------------------
+   340→
+   341→/** mindustry.mod.ModListing. */
+   342→interface ModListing {
+   343→  repo: string | null;
+   344→  name: string;
+   345→  internalName: string | null;
+   346→  author: string | null;
+   347→  lastUpdated: string | null;
+   348→  description: string | null;
+   349→  minGameVersion: string | null;
+   350→  version: string | null;
+   351→  hasScripts: boolean;
+   352→  hasJava: boolean;
+   353→  hasIcon: boolean;
+   354→  stars: number;
+   355→}
+   356→
+   357→let modListCache: ModListing[] | null = null;
+   358→let modListFetching = false;
+   359→let modListFailed = false;
+   360→
+   361→/** ModBrowserDialog.getModList — fetches modJsonURLs with fallback. */
+   362→function getModList(listener: (listings: ModListing[] | null) => void): void {
+   363→  if (modListCache != null) {
+   364→    listener(modListCache);
+   365→    return;
+   366→  }
+   367→  if (modListFetching) return;
+   368→  modListFetching = true;
+   369→
+   370→  const tryFetch = (index: number): void => {
+   371→    if (index >= MOD_JSON_URLS.length) {
+   372→      modListFetching = false;
+   373→      modListFailed = true;
+   374→      listener(null);
+   375→      return;
+   376→    }
+   377→    void fetch(MOD_JSON_URLS[index])
+   378→      .then(async (res) => {
+   379→        if (!res.ok) throw new Error(`${res.status}`);
+   380→        return JSON.parse(await res.text()) as ModListing[];
+   381→      })
+   382→      .then((listings) => {
+   383→        // Java: sort by lastUpdated, newest first
+   384→        listings.sort((a, b) => (b.lastUpdated ?? '').localeCompare(a.lastUpdated ?? ''));
+   385→        modListCache = listings;
+   386→        modListFetching = false;
+   387→        listener(listings);
+   388→      })
+   389→      .catch(() => tryFetch(index + 1));
+   390→  };
+   391→  tryFetch(0);
+   392→}
+   393→
+   394→class ModBrowserDialogImpl extends BaseDialog {
+   395→  private searchtxt = '';
+   396→  private orderDate = true;
+   397→  private browserTable = new Table();
+   398→
+   399→  constructor() {
+   400→    super(bundleGet('mods.browser', 'Mod Browser'), Styles.defaultDialog ?? undefined);
+   401→
+   402→    this.cont.table((table) => {
+   403→      table.left();
+   404→      table.image(Icon.zoom);
+   405→      table.field('', (res) => {
+   406→        this.searchtxt = res;
+   407→        this.rebuildBrowser();
+   408→      }).growX();
+   409→      const sortButton = table.button(Icon.list, Styles.emptyi, 32, () => {
+   410→        this.orderDate = !this.orderDate;
+   411→        this.updateSortTooltip(sortButton);
+   412→        this.rebuildBrowser();
+   413→      }).size(40).get();
+   414→      this.updateSortTooltip(sortButton);
+   415→    }).fillX().padBottom(4);
+   416→
+   417→    this.cont.row();
+   418→    this.browserTable.margin(10).top();
+   419→    this.cont.pane(this.browserTable).scrollX(false);
+   420→    this.addCloseButton();
+   421→    this.makeButtonOverlay();
+   422→
+   423→    this.resized(() => this.rebuildBrowser());
+   424→    this.shown(() => this.rebuildBrowser());
+   425→  }
+   426→
+   427→  /** sort toggle tooltip (Java L53-54: list/star icons + tooltip). */
+   428→  private updateSortTooltip(button: { tooltipText: string | null }): void {
+   429→    button.tooltipText = this.orderDate
+   430→      ? bundleGet('mods.browser.sortdate')
+   431→      : bundleGet('mods.browser.sortstars');
+   432→  }
+   433→
+   434→  /** ModBrowserDialog.rebuildBrowser (L204-416, icons/releases omitted). */
+   435→  rebuildBrowser(): void {
+   436→    const pane = this.browserTable;
+   437→    modsStore.ensureLoaded();
+   438→    const installed = new Set(modsStore.list.map((m) => m.repo).filter((r): r is string => r != null));
+   439→
+   440→    pane.clearChildren();
+   441→    const loading = pane.add(bundleGet('loading'));
+   442→    void loading;
+   443→
+   444→    getModList((listings) => {
+   445→      pane.clearChildren();
+   446→      if (listings == null) {
+   447→        // Java: showModError(error) → error dialog + hide
+   448→        const cell = pane.add(`[scarlet]${bundleFormat('connectfail', ['fetch failed'])}[]`).wrap().width(420).pad(6);
+   449→        (cell.get() as Label).setAlignment(Align.center, Align.center);
+   450→        pane.row();
+   451→        pane.button(bundleGet('mods.github.open'), Icon.link, () => openURI(MOD_LISTING_URL)).size(220, 56).pad(6);
+   452→        return;
+   453→      }
+   454→
+   455→      const cols = Math.max(Math.trunc((Core.graphics?.width ?? 800) / 480), 1);
+   456→      let i = 0;
+   457→      const starChar = String.fromCharCode(Iconc.codes.get('star') ?? 0x2b50);
+   458→
+   459→      const shown = this.orderDate ? listings : [...listings].sort((a, b) => b.stars - a.stars);
+   460→      for (const mod of shown) {
+   461→        if (!matches(this.searchtxt, mod.name) && !matches(this.searchtxt, mod.repo)) continue;
+   462→
+   463→        const s = 64;
+   464→        pane.button((con: Table) => {
+   465→          con.margin(0);
+   466→          con.left();
+   467→
+   468→          // icon placeholder (Java: BorderImage with the fetched mod icon)
+   469→          con.table(Styles.black6, (ic) => {
+   470→            ic.add('').width(0);
+   471→            ic.image(new ColorDrawable(Pal.darkerGray)).size(s - 16).pad(8);
+   472→          }).size(s).pad(8);
+   473→
+   474→          const isInstalled = mod.repo != null && installed.has(mod.repo);
+   475→          const infoText =
+   476→            `[accent]${mod.name.replace(/\n/g, '')}` +
+   477→            (isInstalled ? `\n[lightgray]${bundleGet('mod.installed')}` : '') +
+   478→            `\n[lightgray]${starChar} ${mod.stars}`;
+   479→          con.add(infoText).width(358).wrap().grow().pad(4, 2, 4, 6).top().left().labelAlign(Align.topLeft);
+   480→        }, Styles.grayt, () => this.showListing(mod)).width(438).pad(4).growX().left().height(s + 16).fillY();
+   481→
+   482→        if (++i % cols === 0) pane.row();
+   483→      }
+   484→    });
+   485→  }
+   486→
+   487→  /** Mod listing detail dialog (Java L329-411, releases omitted). */
+   488→  private showListing(mod: ModListing): void {
+   489→    const sel = new BaseDialog(mod.name, Styles.defaultDialog ?? undefined);
+   490→    sel.cont.pane((p) => {
+   491→      const cell = p.add(`${mod.description ?? ''}\n\n[accent]${bundleGet('editor.author')}[lightgray] ${mod.author ?? ''}`);
+   492→      cell.width(500).wrap().pad(4);
+   493→      (cell.get() as Label).setAlignment(Align.center, Align.left);
+   494→    }).grow();
+   495→    sel.buttons.defaults().size(150, 54).pad(2);
+   496→    sel.buttons.button(bundleGet('back'), Icon.left, () => sel.hide());
+   497→    sel.buttons.button(bundleGet('mods.browser.add'), Icon.download, () => {
+   498→      sel.hide();
+   499→      if (mod.repo != null) githubImportMod(mod.repo, mod.hasJava);
+   500→    });
+   501→    sel.buttons.button(bundleGet('mods.github.open'), Icon.link, () => {
+   502→      if (mod.repo != null) openURI(`https://github.com/${mod.repo}`);
+   503→    });
+   504→    sel.show();
+   505→  }
+   506→}
+   507→
+   508→let browserInstance: ModBrowserDialogImpl | null = null;
+   509→
+   510→// ---------------------------------------------------------------------------
+   511→// GitHub import (Java ModsDialog.githubImportMod, L511-600)
+   512→// ---------------------------------------------------------------------------
+   513→
+   514→async function fetchJson(url: string): Promise<{ ok: boolean; status: number; json: Record<string, unknown> | null }> {
+   515→  const res = await fetch(url, { headers: { Accept: 'application/vnd.github+json' } });
+   516→  if (!res.ok) return { ok: false, status: res.status, json: null };
+   517→  try {
+   518→    return { ok: true, status: res.status, json: JSON.parse(await res.text()) as Record<string, unknown> };
+   519→  } catch {
+   520→    return { ok: false, status: 0, json: null };
+   521→  }
+   522→}
+   523→
+   524→/** Java ModsDialog.showModError (L497-509) — never '@feature.unsupported'. */
+   525→function showModError(error: unknown): void {
+   526→  const message = error instanceof Error ? error.message : String(error);
+   527→  showInfo(bundleFormat('connectfail', [message]));
+   528→}
+   529→
+   530→/** Reads mod.hmeta / mod.json via the GitHub contents API (CORS-ok). */
+   531→async function fetchModMetaFromApi(repo: string, branch: string): Promise<ModMeta | null> {
+   532→  for (const meta of META_FILES) {
+   533→    const res = await fetchJson(`${GH_API}/repos/${repo}/contents/${meta}?ref=${encodeURIComponent(branch)}`);
+   534→    if (!res.ok || res.json == null) continue;
+   535→    const content = res.json['content'];
+   536→    const encoding = res.json['encoding'];
+   537→    if (typeof content === 'string' && encoding === 'base64') {
+   538→      try {
+   539→        return JSON.parse(atob(content.replaceAll('\n', ''))) as ModMeta;
+   540→      } catch {
+   541→        // try the next meta file
+   542→      }
+   543→    }
+   544→  }
+   545→  return null;
+   546→}
+   547→
+   548→/**
+   549→ * Java githubImportMod: repo metadata → (java? release jar : branch zipball).
+   550→ * Web: the archive itself is delivered as a browser download and the mod is
+   551→ * listed as a stub with its real metadata.
+   552→ */
+   553→function githubImportMod(repo: string, hasJavaHint: boolean): void {
+   554→  const dialog = new BaseDialog(bundleGet('mods.downloading', `Downloading Mod: ${repo}`), Styles.defaultDialog ?? undefined);
+   555→  let cancelled = false;
+   556→  dialog.cont.add(bundleFormat('mods.downloading', [repo])).wrap().width(420).pad(10);
+   557→  dialog.cont.row();
+   558→  dialog.cont.button(bundleGet('cancel'), Icon.cancel, () => {
+   559→    cancelled = true;
+   560→    dialog.hide();
+   561→  }).size(160, 56).pad(6);
+   562→  dialog.show();
+   563→
+   564→  const finish = (): void => {
+   565→    if (!cancelled) dialog.hide();
+   566→  };
+   567→
+   568→  void (async () => {
+   569→    try {
+   570→      const info = await fetchJson(`${GH_API}/repos/${repo}`);
+   571→      if (!info.ok || info.json == null) throw new Error(`repository "${repo}" not found`);
+   572→      const branch = typeof info.json['default_branch'] === 'string' ? (info.json['default_branch'] as string) : 'master';
+   573→      const language = typeof info.json['language'] === 'string' ? (info.json['language'] as string) : '';
+   574→      const repoName = typeof info.json['name'] === 'string' ? (info.json['name'] as string) : repo;
+   575→
+   576→      // Java heuristic: class mod languages → release jar path (L536)
+   577→      const isJava = hasJavaHint || ['Java', 'Kotlin', 'Groovy', 'Scala'].includes(language);
+   578→
+   579→      const meta = await fetchModMetaFromApi(repo, branch);
+   580→
+   581→      let downloadUrl: string | null = null;
+   582→      let fileName = `${repo.replace('/', '')}.zip`;
+   583→      if (isJava) {
+   584→        const release = await fetchJson(`${GH_API}/repos/${repo}/releases/latest`);
+   585→        if (release.ok && Array.isArray(release.json?.['assets'])) {
+   586→          const assets = release.json['assets'] as { name?: string; browser_download_url?: string }[];
+   587→          const asset = assets.find((a) => a.name?.startsWith('dexed') && a.name.endsWith('.jar'))
+   588→            ?? assets.find((a) => a.name?.endsWith('.jar'));
+   589→          if (asset?.browser_download_url != null) {
+   590→            downloadUrl = asset.browser_download_url;
+   591→            fileName = asset.name ?? fileName;
+   592→          }
+   593→        }
+   594→      } else {
+   595→        downloadUrl = `${GH_API}/repos/${repo}/zipball/${encodeURIComponent(branch)}`;
+   596→      }
+   597→
+   598→      if (downloadUrl != null) anchorDownload(downloadUrl, fileName);
+   599→
+   600→      modsStore.add({
+   601→        internalName: meta?.name ?? repoName,
+   602→        displayName: meta?.displayName ?? meta?.name ?? repoName,
+   603→        author: meta?.author ?? null,
+   604→        version: meta?.version ?? null,
+   605→        description: meta?.description ?? null,
+   606→        repo,
+   607→        java: isJava,
+   608→        enabled: true,
+   609→        fileName,
+   610→      });
+   611→      modsDialogRefresh();
+   612→    } catch (e) {
+   613→      showModError(e);
+   614→    } finally {
+   615→      finish();
+   616→    }
+   617→  })();
+   618→}
+   619→
+   620→// ---------------------------------------------------------------------------
+   621→// ModsDialog
+   622→// ---------------------------------------------------------------------------
+   623→
+   624→/** Refresh hook — set by ModsDialogImpl.setup so imports rebuild the list. */
+   625→let modsDialogRefresh: () => void = () => { /* assigned in setup() */ };
+   626→
+   627→class ModsDialogImpl extends BaseDialog {
+   628→  constructor() {
+   629→    super(bundleGet('mods', 'Mods'), Styles.defaultDialog ?? undefined);
+   630→
+   631→    // Java ctor: addCloseButton(); guide; openfolder (desktop); shown(setup)
+   632→    this.addCloseButton();
+   633→    this.buttons.button(bundleGet('mods.guide'), Icon.link, () => openURI(MOD_GUIDE_URL)).size(210, 64);
+   634→
+   635→    if (!MOBILE) {
+   636→      // no explicit size — inherits the addCloseButton defaults (210x64)
+   637→      this.buttons.button(bundleGet('mods.openfolder'), Icon.link, () => this.openFolder());
+   638→    }
+   639→
+   640→    this.shown(() => this.setup());
+   641→    this.resized(() => this.setup());
+   642→
+   643→    // Java: hidden(() -> mods.reload()) — web stubs never affect the game.
+   644→  }
+   645→
+   646→  /** Java: Core.app.openFolder(modDirectory) — web directory picker or the
+   647→   *  browser-storage mod list (the web port's "mod folder"). */
+   648→  private openFolder(): void {
+   649→    const picker = (window as unknown as {
+   650→      showDirectoryPicker?: () => Promise<DirectoryHandleLike>;
+   651→    }).showDirectoryPicker;
+   652→    if (typeof picker !== 'function') {
+   653→      this.showStorageFolder();
+   654→      return;
+   655→    }
+   656→    void picker.call(window).then((dir) => {
+   657→      this.showDirectoryListing(dir);
+   658→    }).catch(() => {
+   659→      // user dismissed the picker — nothing to do
+   660→    });
+   661→  }
+   662→
+   663→  /** Lists .zip/.jar mods inside a picked directory; clicking imports one. */
+   664→  private showDirectoryListing(dir: DirectoryHandleLike): void {
+   665→    const dialog = new BaseDialog(bundleGet('mods.openfolder', 'Open Folder'), Styles.defaultDialog ?? undefined);
+   666→    dialog.addCloseButton();
+   667→
+   668→    const paneTable = new Table();
+   669→    paneTable.top().margin(10);
+   670→    dialog.cont.pane(paneTable).scrollX(false);
+   671→
+   672→    const loadingCell = paneTable.add(bundleGet('loading'));
+   673→    void loadingCell;
+   674→
+   675→    void (async () => {
+   676→      const files: { name: string; getFile(): Promise<File> }[] = [];
+   677→      try {
+   678→        for await (const [name, handle] of dir.entries()) {
+   679→          if (/\.(zip|jar)$/i.test(name)) files.push({ name, getFile: () => handle.getFile() });
+   680→        }
+   681→      } catch {
+   682→        // unreadable directory → empty list
+   683→      }
+   684→      files.sort((a, b) => a.name.localeCompare(b.name));
+   685→
+   686→      paneTable.clearChildren();
+   687→      if (files.length === 0) {
+   688→        paneTable.table(Styles.black6, (t) => t.add(bundleGet('mods.none'))).height(80).growX();
+   689→        return;
+   690→      }
+   691→      for (const file of files) {
+   692→        paneTable.button(file.name, Icon.fileArchive, Styles.flatt as TextButtonStyle, () => {
+   693→          void file.getFile().then((f) => this.importModFile(f));
+   694→        }).height(56).fillX().pad(4).row();
+   695→      }
+   696→    })();
+   697→    dialog.show();
+   698→  }
+   699→
+   700→  /** Fallback "folder" view: the loaded browser-storage mod stubs. */
+   701→  private showStorageFolder(): void {
+   702→    modsStore.ensureLoaded();
+   703→    const dialog = new BaseDialog(bundleGet('mods.openfolder', 'Open Folder'), Styles.defaultDialog ?? undefined);
+   704→    dialog.addCloseButton();
+   705→    dialog.cont.pane((p) => {
+   706→      p.top().margin(10);
+   707→      if (modsStore.list.length === 0) {
+   708→        p.table(Styles.black6, (t) => t.add(bundleGet('mods.none'))).height(80).growX();
+   709→        return;
+   710→      }
+   711→      for (const mod of [...modsStore.list]) {
+   712→        p.table(Styles.button, (t) => {
+   713→          t.left().margin(8);
+   714→          t.image(Icon.fileArchive).size(32).padRight(8);
+   715→          t.add(`[accent]${mod.displayName}[]`).left().growX().row();
+   716→          t.add(`[lightgray]${mod.fileName ?? mod.internalName}[]`).left().growX();
+   717→        }).fillX().height(70).pad(4).row();
+   718→      }
+   719→    }).scrollX(false);
+   720→    dialog.show();
+   721→  }
+   722→
+   723→  /** Java: browser.show() — ModBrowserDialog with the real listing. */
+   724→  showBrowser(): void {
+   725→    if (browserInstance == null) browserInstance = new ModBrowserDialogImpl();
+   726→    browserInstance.show();
+   727→  }
+   728→
+   729→  /** ModsDialog.setup() — empty-folder or installed-mods layout, 1:1. */
+   730→  setup(): void {
+   731→    modsStore.ensureLoaded();
+   732→    modsDialogRefresh = () => this.setup();
+   733→
+   734→    const g = Core.graphics;
+   735→    const screenW = g != null ? g.width : 800;
+   736→
+   737→    this.cont.clearChildren();
+   738→
+   739→    // cont.defaults().width(min(gw/1.05, 556)).pad(4)
+   740→    const contWidth = Math.min(screenW / 1.05, 556);
+   741→    this.cont.defaults().width(contWidth).pad(4);
+   742→
+   743→    // "@mod.reloadrequired" — visible only when a reload is required (never here)
+   744→    const reload = this.cont.add(bundleGet('mod.reloadrequired')).center();
+   745→    (reload.get() as Label).setAlignment(Align.center);
+   746→    reload.visible(false);
+   747→    this.cont.row();
+   748→
+   749→    // import + browser buttons (flatBordert, 12f margin, growX/60f/uniformX)
+   750→    const w = Math.min(screenW / 1.05 - 28, 520);
+   751→    this.cont.table((buttons) => {
+   752→      buttons.left();
+   753→      buttons.defaults().growX().height(60).uniformX();
+   754→
+   755→      const style = Styles.flatBordert as TextButtonStyle;
+   756→      const margin = 12;
+   757→
+   758→      textIconButton(buttons, bundleGet('mod.import'), Icon.add, style, () => this.showImport()).margin(margin);
+   759→      textIconButton(buttons, bundleGet('mods.browser'), Icon.menu, style, () => this.showBrowser()).margin(margin);
+   760→    }).width(w);
+   761→
+   762→    this.cont.row();
+   763→
+   764→    if (modsStore.list.length > 0) {
+   765→      let paneTable: Table | null = null;
+   766→
+   767→      const rebuild = (query: string): void => {
+   768→        const pane = paneTable;
+   769→        if (pane == null) return;
+   770→        pane.clearChildren();
+   771→        for (const mod of [...modsStore.list]) {
+   772→          if (!matches(query, mod.displayName) && !matches(query, mod.internalName)) continue;
+   773→
+   774→          pane.button((t: Table) => {
+   775→            t.top().left();
+   776→            t.margin(12);
+   777→            t.defaults().left().top();
+   778→
+   779→            t.table((title1) => {
+   780→              title1.left();
+   781→
+   782→              // icon placeholder (Java: BorderImage of the mod icon)
+   783→              title1.image(new ColorDrawable(Pal.darkerGray)).size(102).padTop(-8).padLeft(-8).padRight(8);
+   784→
+   785→              title1.table((text) => {
+   786→                const shortDesc = mod.description != null && mod.description.length > 0
+   787→                  ? mod.description.split('\n')[0].slice(0, 80)
+   788→                  : '';
+   789→                const label = text.add(
+   790→                  `[accent]${mod.displayName}[]\n`
+   791→                  + (shortDesc.length > 0 ? `[lightgray]${shortDesc}[]\n` : '')
+   792→                  + (mod.enabled ? '' : `${bundleGet('mod.disabled')}[]`),
+   793→                );
+   794→                label.wrap().top().width(300).growX().left();
+   795→              }).top().growX();
+   796→
+   797→              title1.add().growX();
+   798→            }).growX().growY().left();
+   799→
+   800→            t.table((right) => {
+   801→              right.right();
+   802→              right.button(mod.enabled ? Icon.downOpen : Icon.upOpen, Styles.clearNonei, 32, () => {
+   803→                modsStore.setEnabled(mod, !mod.enabled);
+   804→                this.setup();
+   805→              }).size(50);
+   806→
+   807→              right.button(Icon.trash, Styles.clearNonei, 32, () => {
+   808→                showConfirm(bundleGet('confirm'), bundleGet('mod.remove.confirm'), () => {
+   809→                  modsStore.remove(mod);
+   810→                  this.setup();
+   811→                });
+   812→              }).size(50);
+   813→            }).growX().right().padRight(-8).padTop(-8);
+   814→          }, Styles.grayt, () => this.showMod(mod)).size(w, 110).growX().pad(4).padTop(8).row();
+   815→        }
+   816→      };
+   817→
+   818→      if (!MOBILE) {
+   819→        this.cont.table((search) => {
+   820→          search.image(Icon.zoom).padRight(8);
+   821→          search.field('', rebuild).growX();
+   822→        }).fillX().padBottom(4);
+   823→      }
+   824→
+   825→      this.cont.row();
+   826→      this.cont.pane((table1) => {
+   827→        paneTable = table1.margin(10).top();
+   828→        rebuild('');
+   829→      }).scrollX(false);
+   830→
+   831→      this.cont.row();
+   832→    } else {
+   833→      // mods.list() is empty → the "@mods.none" black6 table
+   834→      this.cont.table(Styles.black6, (t) => {
+   835→        t.add(bundleGet('mods.none'));
+   836→      }).height(80);
+   837→    }
+   838→
+   839→    this.cont.row();
+   840→  }
+   841→
+   842→  /** ModsDialog.showMod (L378-456, view-content omitted for stubs). */
+   843→  private showMod(mod: ModStub): void {
+   844→    const dialog = new BaseDialog(mod.displayName, Styles.defaultDialog ?? undefined);
+   845→
+   846→    dialog.addCloseButton();
+   847→
+   848→    if (mod.repo != null) {
+   849→      dialog.buttons.button(bundleGet('mods.github.open'), Icon.link, () => openURI(`https://github.com/${mod.repo}`)).size(210, 64);
+   850→      dialog.buttons.button(bundleGet('mods.browser.reinstall'), Icon.download, () => {
+   851→        dialog.hide();
+   852→        githubImportMod(mod.repo!, false);
+   853→      }).size(210, 64);
+   854→    }
+   855→
+   856→    dialog.cont.pane((desc) => {
+   857→      desc.center();
+   858→      desc.defaults().padTop(10).left();
+   859→
+   860→      desc.add(bundleGet('editor.name')).padRight(10).color(Color.gray).padTop(0);
+   861→      desc.row();
+   862→      desc.add(mod.displayName).growX().wrap().padTop(2);
+   863→      desc.row();
+   864→      if (mod.author != null) {
+   865→        desc.add(bundleGet('editor.author')).padRight(10).color(Color.gray);
+   866→        desc.row();
+   867→        desc.add(mod.author).growX().wrap().padTop(2);
+   868→        desc.row();
+   869→      }
+   870→      if (mod.version != null) {
+   871→        desc.add(bundleGet('mod.version')).padRight(10).color(Color.gray).top();
+   872→        desc.row();
+   873→        desc.add(mod.version).growX().wrap().padTop(2);
+   874→        desc.row();
+   875→      }
+   876→      if (mod.description != null) {
+   877→        desc.add(bundleGet('editor.description')).padRight(10).color(Color.gray).top();
+   878→        desc.row();
+   879→        desc.add(mod.description).growX().wrap().padTop(2);
+   880→        desc.row();
+   881→      }
+   882→    }).width(400);
+   883→
+   884→    dialog.show();
+   885→  }
+   886→
+   887→  /** ModsDialog import sub-dialog ("@mod.import") — 1:1 chrome, real actions. */
+   888→  showImport(): void {
+   889→    const dialog = new BaseDialog(bundleGet('mod.import'), Styles.defaultDialog ?? undefined);
+   890→
+   891→    const bstyle = Styles.flatt as TextButtonStyle;
+   892→
+   893→    // Java wraps the Tex.button table in cont.pane(p -> { p.margin(10f); ... })
+   894→    dialog.cont.pane((p) => {
+   895→      p.margin(10);
+   896→      p.table(Styles.button, (t) => {
+   897→        t.defaults().size(300, 70);
+   898→        t.margin(12);
+   899→
+   900→        // "@mod.import.file" — Java opens FileChooser → mods.importMod
+   901→        textIconButton(t, bundleGet('mod.import.file'), Icon.file, bstyle, () => {
+   902→          dialog.hide();
+   903→          pickFiles('.zip,.jar', true, (files) => {
+   904→            let idx = 0;
+   905→            const next = (): void => {
+   906→              if (idx >= files.length) {
+   907→                this.setup();
+   908→                return;
+   909→              }
+   910→              const file = files[idx++];
+   911→              void this.importModFile(file).then(next);
+   912→            };
+   913→            next();
+   914→          });
+   915→        }).margin(12);
+   916→
+   917→        t.row();
+   918→
+   919→        // "@mod.import.github" — Java shows a text input → githubImportMod
+   920→        textIconButton(t, bundleGet('mod.import.github'), Icon.github, bstyle, () => {
+   921→          dialog.hide();
+   922→          showTextInput(bundleGet('mod.import.github'), '', Core.settings?.getString('lastmod', '') ?? '', (text) => {
+   923→            // clean up the text in case somebody inputs a URL or adds spaces
+   924→            let repo = text.trim().replaceAll(' ', '');
+   925→            if (repo.startsWith('https://github.com/')) repo = repo.substring('https://github.com/'.length);
+   926→            if (repo.length === 0) return;
+   927→            Core.settings?.putString('lastmod', repo);
+   928→            githubImportMod(repo, false);
+   929→          });
+   930→        }).margin(12);
+   931→      });
+   932→    });
+   933→
+   934→    dialog.addCloseButton();
+   935→    dialog.show();
+   936→  }
+   937→
+   938→  /** mods.importMod(file) — reads the zip metadata and lists the mod. */
+   939→  private importModFile(file: File): Promise<void> {
+   940→    const ext = file.name.toLowerCase().endsWith('.jar') ? 'jar' : 'zip';
+   941→    return readModMeta(file).then((meta) => {
+   942→      const internalName = meta?.name ?? file.name.replace(/\.(zip|jar)$/i, '');
+   943→      modsStore.add({
+   944→        internalName,
+   945→        displayName: meta?.displayName ?? meta?.name ?? internalName,
+   946→        author: meta?.author ?? null,
+   947→        version: meta?.version ?? null,
+   948→        description: meta?.description ?? null,
+   949→        repo: null,
+   950→        java: ext === 'jar',
+   951→        enabled: true,
+   952→        fileName: file.name,
+   953→      });
+   954→      this.setup();
+   955→    });
+   956→  }
+   957→}
+   958→
+   959→/** Minimal typing for window.showDirectoryPicker results (TS lib fallback). */
+   960→interface DirectoryHandleLike {
+   961→  entries(): AsyncIterableIterator<[string, { getFile(): Promise<File> }]>;
+   962→}
+   963→
+   964→let modsInstance: ModsDialogImpl | null = null;
+   965→
+   966→/** The ModsDialog factory (ui.mods — ModsDialog.java). */
+   967→export function modsDialog(): BaseDialog {
+   968→  if (modsInstance == null) modsInstance = new ModsDialogImpl();
+   969→  return modsInstance;
+   970→}
+   971→

@@ -21,26 +21,29 @@
  *  - tileDamage runs synchronously (Java defers with Time.run(0f)).
  *  - lineDamage is a simplified Damage.collideLine: no pierce caps, no laser
  *    absorbers, no per-bullet hit effects (those need W3-M's Bullet).
- *  - createLightning ports Lightning.create. Java spawns a damageLightning
- *    bullet per step; here each step damages enemies near the bolt point
- *    directly (armor + shocked status + Fx.hitLancer, like the bullet would)
- *    unless `DamageHooks.lightningBullet` is registered (W3-M integration).
+ *  - createLightning ports Lightning.create; since the bullets wave (W3-b)
+ *    the port spawns REAL per-step damageLightning bullets
+ *    (entities/bullets.ts createLightningBolt) exactly like Java — armor,
+ *    statuses and building damage multipliers are applied by those bullets'
+ *    own collision path. The old direct-damage approximation is gone.
  *  - dynamicExplosion: lightning/fireballs spawn immediately (no Time.run
  *    delays) and fireballs are skipped unless DamageHooks.spawnFireball is
  *    registered (needs Bullets).
- *  - applySuppression / findAbsorber / findLength / collideLaser / linecast /
- *    collidePoint are NOT ported (need Bullet + indexer + heal-suppression).
+ *  - applySuppression / findAbsorber / findLength / collidePoint are NOT
+ *    ported (need indexer + heal-suppression); collideLaser / linecast live
+ *    in entities/bullets.ts with the Bullet entity.
  */
 import { Color } from '@/game/arc/graphics/color';
-import { Mathf, Rand, Vec2 } from '@/game/arc/util/math';
+import { Mathf } from '@/game/arc/util/math';
 import { Team } from '@/game/mindustry/core/teams';
 import { world, World } from '@/game/mindustry/world/world';
 import { Point2, Tile } from '@/game/mindustry/world/tile';
 import { StatusEffect } from '@/game/mindustry/type/types';
-import { StatusEffects } from '@/game/mindustry/content/statuses';
 import { registerUnitQuery } from '@/game/mindustry/world/blocks/behavior-bridge';
 import { Groups } from './groups';
 import { Effect, Fx, Pal } from './effects';
+import { Bullets, createLightningBolt } from './bullets';
+import type { BulletType, LightningHitter } from './bullets';
 
 /** Vars.minArmorDamage (Java: 0.1f). */
 export const minArmorDamage = 0.1;
@@ -159,11 +162,6 @@ export const DamageHooks = {
   createFire: (_tile: Tile): void => { /* no-op until the fire system exists */ },
   /** Call.createBullet(Bullets.fireball, ...) — bullets wave. */
   spawnFireball: (_team: Team, _x: number, _y: number, _angle: number, _damage: number): void => { /* no-op */ },
-  /**
-   * Lightning per-step bullet spawn (Java Lightning.create's `hitCreate`).
-   * When set, this replaces the built-in direct damage of createLightning.
-   */
-  lightningBullet: null as ((team: Team, x: number, y: number, rotation: number, damage: number) => void) | null,
 };
 
 // ===========================================================================
@@ -475,29 +473,25 @@ export const Damage = {
 
   /**
    * Java Lightning.create(team, color, damage, x, y, targetAngle, length).
-   * Use Team.derelict to damage everyone.
+   * Use Team.derelict to damage everyone. Spawns real per-step damageLightning
+   * bullets (entities/bullets.ts createLightningBolt).
    */
   createLightning(
     team: Team, color: Color, damage: number, x: number, y: number,
-    targetAngle: number, length: number, hitter?: {
-      team: Team;
-      damageMultiplier?: () => number;
-      type?: { collidesAir?: boolean; collidesGround?: boolean };
-    } | null,
+    targetAngle: number, length: number, hitter?: LightningHitter | null,
   ): void {
-    createLightningInternal(hitter ?? null, null, lastSeed++, team, color, damage, x, y, targetAngle, length);
+    createLightningInternal(hitter ?? null, null, team, color, damage, x, y, targetAngle, length);
   },
 
   /**
    * Java Lightning.create(bulletCreated, team, color, damage, ...): a custom
-   * per-step bullet type replaces damageLightning. `bulletCreated` is opaque —
-   * it is forwarded to DamageHooks.lightningBullet.
+   * per-step bullet type replaces Bullets.damageLightning.
    */
   createLightningBullet(
-    bulletCreated: unknown, team: Team, color: Color, damage: number, x: number, y: number,
+    bulletCreated: BulletType | null, team: Team, color: Color, damage: number, x: number, y: number,
     targetAngle: number, length: number,
   ): void {
-    createLightningInternal(null, bulletCreated, lastSeed++, team, color, damage, x, y, targetAngle, length);
+    createLightningInternal(null, bulletCreated, team, color, damage, x, y, targetAngle, length);
   },
 };
 
@@ -505,16 +499,9 @@ export const Damage = {
 // Lightning internals
 // ===========================================================================
 
-const lightningRand = new Rand();
-const hit = new Set<number>();
-const maxChain = 8;
-const hitRange = 30;
-let lastSeed = 0;
-
 function createLightningInternal(
-  hitter: { team: Team; damageMultiplier?: () => number; type?: { collidesAir?: boolean; collidesGround?: boolean } } | null,
-  hitCreate: unknown,
-  seed: number,
+  hitter: LightningHitter | null,
+  hitCreate: BulletType | null,
   team: Team,
   color: Color,
   damage: number,
@@ -523,115 +510,7 @@ function createLightningInternal(
   rotation: number,
   length: number,
 ): void {
-  lightningRand.setSeed(BigInt(seed | 0));
-  hit.clear();
-
-  const lines: Vec2[] = [];
-  const multiplier = hitter && typeof hitter.damageMultiplier === 'function' ? hitter.damageMultiplier() : 1;
-
-  for (let i = 0; i < length / 2; i++) {
-    // Java: hitCreate.create(null, team, x, y, rotation, damage * multiplier, ...)
-    if (DamageHooks.lightningBullet !== null && hitCreate !== null) {
-      DamageHooks.lightningBullet(team, x, y, rotation, damage * multiplier);
-    } else {
-      lightningStepDamage(hitter, team, x, y, damage * multiplier);
-    }
-    lines.push(new Vec2(x + randRange(3), y + randRange(3)));
-
-    if (lines.length > 1) {
-      // snap to insulated enemy buildings
-      const from = lines[lines.length - 2];
-      const to = lines[lines.length - 1];
-      World.raycastEach(
-        World_toTile(from.x), World_toTile(from.y), World_toTile(to.x), World_toTile(to.y),
-        (wx, wy) => {
-          const tile = world.tile(wx, wy);
-          if (tile !== null && tile.build !== null && tile.build.isInsulated() && tile.team() !== team) {
-            lines[lines.length - 1].set(wx * tilesize, wy * tilesize);
-            return true;
-          }
-          return false;
-        },
-      );
-    }
-
-    // chain to the furthest nearby enemy
-    const entities: DamageUnit[] = [];
-    if (hit.size < maxChain) {
-      nearbyEnemies(team, x, y, hitRange, (u) => {
-        if (!hit.has(u.id) &&
-          (hitter === null || unitCheckTarget(u, hitter.type?.collidesAir ?? true, hitter.type?.collidesGround ?? true))) {
-          entities.push(u);
-        }
-      });
-    }
-
-    const furthest = findFurthest(x, y, entities);
-
-    if (furthest !== null) {
-      hit.add(furthest.id);
-      x = furthest.x;
-      y = furthest.y;
-    } else {
-      rotation += randRange(20);
-      x += Math.cos(rotation * Math.PI / 180) * hitRange / 2;
-      y += Math.sin(rotation * Math.PI / 180) * hitRange / 2;
-    }
-  }
-
-  Fx.lightning.at(x, y, rotation, color, lines);
-}
-
-/**
- * Per-step damage in place of the damageLightning bullet: hits enemies close
- * to the bolt point (armor via damage(), shocked status, hitLancer effect).
- */
-function lightningStepDamage(
-  hitter: { team: Team } | null,
-  team: Team,
-  x: number,
-  y: number,
-  damage: number,
-): void {
-  if (damage <= 0) return;
-  let anyHit = false;
-  nearbyEnemies(team, x, y, 12, (u) => {
-    if (hit.has(u.id) || !unitHittable(u)) return;
-    hit.add(u.id);
-    applyUnitDamage(u, damage);
-    if (typeof u.apply === 'function' && StatusEffects.shocked != null) {
-      u.apply(StatusEffects.shocked, 10);
-    }
-    Fx.hitLancer.at(u.x, u.y);
-    anyHit = true;
-  });
-  if (!anyHit) {
-    // building hit at the bolt tile (damageLightning collides with tiles)
-    const build = world.build(World_toTile(x), World_toTile(y));
-    if (build !== null && build.team !== team && !hit.has(build.id)) {
-      hit.add(build.id);
-      build.damageFrom(hitter?.team ?? team, damage);
-      Fx.hitLancer.at(x, y);
-    }
-  }
-}
-
-/** Geometry.findFurthest. */
-function findFurthest(x: number, y: number, seq: DamageUnit[]): DamageUnit | null {
-  let furthest: DamageUnit | null = null;
-  let fld = -1;
-  for (const u of seq) {
-    const dst = Mathf.dst2(u.x, u.y, x, y);
-    if (dst > fld) {
-      fld = dst;
-      furthest = u;
-    }
-  }
-  return furthest;
-}
-
-function randRange(amount: number): number {
-  return Math.random() * amount * 2 - amount;
+  createLightningBolt(hitter, hitCreate ?? Bullets.damageLightning ?? null, team, color, damage, x, y, rotation, length);
 }
 
 function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {

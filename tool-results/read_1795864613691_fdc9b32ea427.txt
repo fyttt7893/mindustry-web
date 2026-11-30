@@ -1,0 +1,1111 @@
+     1→/**
+     2→ * Unit — runtime unit entity. Port of the generated mindustry.gen.Unit entity
+     3→ * (components merged): UnitComp, HealthComp, ShieldComp (damage/armor/shield),
+     4→ * StatusComp (statuses), WeaponsComp (mounts/aim), MinerComp (mining),
+     5→ * Itemsc (single carried stack), PhysicsComp (mass/impulse), VelComp (move +
+     6→ * drag), HitboxComp, TimedKillc (missile lifetime) — with a pragmatic
+     7→ * controller: a simplified but REAL AI state machine ('idle' | 'move' |
+     8→ * 'attack' | 'mine' | 'retreat') standing in for Java's UnitController classes
+     9→ * (GroundAI/FlyingAI/SuicideAI/MinerAI/...). The AI wave replaces
+    10→ * updateController() with the real controllers; the API here mirrors Java.
+    11→ *
+    12→ * SOURCES: mindustry/entities/comp/{UnitComp,HealthComp,ShieldComp,StatusComp,
+    13→ * WeaponsComp,MinerComp,PhysicsComp,VelComp,HitboxComp,ItemsComp}.java,
+    14→ * mindustry/ai/types/{AIController,FlyingAI,GroundAI}.java (behavior subset),
+    15→ * mindustry/entities/Units.java (closestEnemy usage via Groups).
+    16→ *
+    17→ * DEVIATIONS:
+    18→ * - Java merges component updates in one generated update(); this port merges
+    19→ *   them in update() in a fixed order (statuses → controller → physics →
+    20→ *   weapons → timers/bounds).
+    21→ * - StatusComp read-only multiplier FIELDS keep their Java names
+    22→ *   (speedMultiplier, damageMultiplier, healthMultiplier, reloadMultiplier,
+    23→ *   buildSpeedMultiplier, dragMultiplier); Java's generated getter
+    24→ *   Unit.damageMultiplier() is the field itself here.
+    25→ * - Unit-vs-unit physics collisions (push-apart) are not implemented yet
+    26→ *   (Java async PhysicsProcess) — TODO entities/wave wave.
+    27→ * - Payloads/abilities/building are stubs (later waves).
+    28→ */
+    29→import { Vec2 } from '../../arc/util/math';
+    30→import { Time } from '../../arc/util/time';
+    31→import { world } from '../world/world';
+    32→import type { Tile } from '../world/tile';
+    33→import type { Building } from '../world/building';
+    34→import { Events, UnitDestroyEvent } from '../core/events';
+    35→import { state } from '../core/state';
+    36→import { Team } from '../core/teams';
+    37→import { Vars } from '../core/vars';
+    38→import { ItemStack } from '../type/types';
+    39→import type { Item, StatusEffect } from '../type/types';
+    40→import { Items } from '../content/items';
+    41→import { StatusEffects } from '../content/statuses';
+    42→import { Groups, Angles2 } from './groups';
+    43→import { Damage } from './bullets';
+    44→import { Damage as DamageEntities } from './damage';
+    45→import type { BulletOwner } from './bullets';
+    46→import { Effect, Fx } from './effects';
+    47→import { Pathfinder, costGround, costLegs, costNaval, costNone, costHover, fieldCore } from '../ai/pathfinder';
+    48→import { playSound } from '../world/blocks/behavior-bridge';
+    49→import type { UnitType, WeaponMount } from '../content/units';
+    50→
+    51→/** Resolves an Effect by its Fx registry name (null when unknown). */
+    52→function fxByName(name: string): Effect | null {
+    53→  const fx = (Fx as unknown as Record<string, unknown>)[name];
+    54→  return fx instanceof Effect ? fx : null;
+    55→}
+    56→
+    57→/** arc Mathf.range — random in [-amount, amount]. */
+    58→function rangeRand(amount: number): number {
+    59→  return amount * (Math.random() * 2 - 1);
+    60→}
+    61→
+    62→/** arc math helpers with Java semantics (delta-scaled). */
+    63→function approachDelta(from: number, to: number, amount: number): number {
+    64→  const d = to - from;
+    65→  const a = amount * Time.delta;
+    66→  if (d > a) return from + a;
+    67→  if (d < -a) return from - a;
+    68→  return to;
+    69→}
+    70→
+    71→// ---------------------------------------------------------------------------
+    72→// StatusEntry (mindustry.entities.units.StatusEntry)
+    73→// ---------------------------------------------------------------------------
+    74→
+    75→/** A status effect on a unit. */
+    76→export class StatusEntry {
+    77→  effect: StatusEffect | null = null;
+    78→  time = 0;
+    79→  damageTime = 0;
+    80→  // dynamic-status multipliers (Java StatusEntry fields; only used by the
+    81→  // dynamic status effect)
+    82→  healthMultiplier = 1;
+    83→  speedMultiplier = 1;
+    84→  reloadMultiplier = 1;
+    85→  buildSpeedMultiplier = 1;
+    86→  dragMultiplier = 1;
+    87→  armorOverride = -1;
+    88→
+    89→  set(effect: StatusEffect, time: number): this {
+    90→    this.effect = effect;
+    91→    this.time = time;
+    92→    return this;
+    93→  }
+    94→}
+    95→
+    96→// ---------------------------------------------------------------------------
+    97→// Controller state
+    98→// ---------------------------------------------------------------------------
+    99→
+   100→/** Simplified controller states (Java UnitController implementations). */
+   101→export type UnitControllerState = 'idle' | 'move' | 'attack' | 'mine' | 'retreat';
+   102→
+   103→/** Move/target order for the 'move'/'retreat' states. */
+   104→export interface MoveCommand {
+   105→  x: number;
+   106→  y: number;
+   107→}
+   108→
+   109→// ---------------------------------------------------------------------------
+   110→// Unit
+   111→// ---------------------------------------------------------------------------
+   112→
+   113→let nextUnitId = 0;
+   114→
+   115→/** A unit entity (mindustry.gen.Unit). */
+   116→export class Unit implements BulletOwner {
+   117→  id = ++nextUnitId;
+   118→  type: UnitType;
+   119→  team: Team;
+   120→
+   121→  x = 0;
+   122→  y = 0;
+   123→  vel = new Vec2();
+   124→  rotation = 0;
+   125→
+   126→  health = 1;
+   127→  maxHealth = 1;
+   128→  dead = false;
+   129→  added = false;
+   130→
+   131→  shield = 0;
+   132→  armor = 0;
+   133→  hitSize = 8;
+   134→  shieldAlpha = 0;
+   135→
+   136→  /** 0 = grounded, 1 = flying (Java @SyncLocal elevation). */
+   137→  elevation = 0;
+   138→  hitTime = 0;
+   139→  healTime = 0;
+   140→  drownTime = 0;
+   141→
+   142→  /** Missile lifetime (TimedKillc). */
+   143→  lifetime = 0;
+   144→  time = 0;
+   145→
+   146→  // WeaponsComp
+   147→  mounts: WeaponMount[] = [];
+   148→  aimX = 0;
+   149→  aimY = 0;
+   150→  isShooting = false;
+   151→  isRotate = false;
+   152→
+   153→  // controller (simplified AI)
+   154→  controller: UnitControllerState = 'idle';
+   155→  target: Unit | Building | null = null;
+   156→  mineTile: Tile | null = null;
+   157→  targetItem: Item | null = null;
+   158→  moveCommand: MoveCommand | null = null;
+   159→  /** Items to mine (MinerAI). */
+   160→  mineItems: Item[] = [];
+   161→
+   162→  // ItemsComp: units carry a single item stack
+   163→  stack = new ItemStack(Items.copper, 0);
+   164→  mineTimer = 0;
+   165→
+   166→  // StatusComp read-only multipliers (recomputed each update)
+   167→  speedMultiplier = 1;
+   168→  damageMultiplier = 1;
+   169→  healthMultiplier = 1;
+   170→  reloadMultiplier = 1;
+   171→  buildSpeedMultiplier = 1;
+   172→  dragMultiplier = 1;
+   173→  armorOverride = -1;
+   174→  disarmed = false;
+   175→  statuses: StatusEntry[] = [];
+   176→
+   177→  /** Whether this unit is (indirectly) player controlled. */
+   178→  player: unknown | null = null;
+   179→  spawnedByCore = false;
+   180→  flag = 0;
+   181→
+   182→  constructor(type: UnitType, team: Team) {
+   183→    this.type = type;
+   184→    this.team = team;
+   185→    this.setType(type);
+   186→  }
+   187→
+   188→  // -- setup ----------------------------------------------------------------
+   189→
+   190→  /** Java UnitComp.setType. */
+   191→  setType(type: UnitType): void {
+   192→    this.type = type;
+   193→    this.maxHealth = type.health;
+   194→    this.armor = type.armor;
+   195→    this.hitSize = type.hitSize;
+   196→    this.setupWeapons(type);
+   197→    this.elevation = type.flying ? 1 : 0;
+   198→    if (type.isMissile) this.lifetime = type.lifetime;
+   199→  }
+   200→
+   201→  /** Java WeaponsComp.setupWeapons. */
+   202→  setupWeapons(def: UnitType): void {
+   203→    this.mounts = def.weapons.map((w) => w.createMount());
+   204→  }
+   205→
+   206→  // -- basic queries ----------------------------------------------------------
+   207→
+   208→  isGrounded(): boolean { return this.elevation < 0.001; }
+   209→  isFlying(): boolean { return this.elevation >= 0.09; }
+   210→  isPlayer(): boolean { return this.player != null; }
+   211→
+   212→  /** Java UnitComp.checkTarget. */
+   213→  checkTarget(targetAir: boolean, targetGround: boolean): boolean {
+   214→    return (this.isGrounded() && targetGround) || (this.isFlying() && targetAir);
+   215→  }
+   216→
+   217→  canShoot(): boolean { return !this.disarmed; }
+   218→  hittable(): boolean { return this.type.hittable; }
+   219→  killable(): boolean { return this.type.killable; }
+   220→  targetable(_from: Team): boolean { return this.type.targetable; }
+   221→  isValid(): boolean { return !this.dead && this.added; }
+   222→
+   223→  hasWeapons(): boolean { return this.type.weapons.length > 0; }
+   224→  hasEffect(effect: StatusEffect): boolean {
+   225→    return this.statuses.some((e) => e.effect === effect);
+   226→  }
+   227→  isImmune(effect: StatusEffect): boolean {
+   228→    return this.type.immunities.has(effect);
+   229→  }
+   230→  isBoss(): boolean { return this.hasEffect(StatusEffects.boss); }
+   231→
+   232→  /** Java PhysicsComp.mass. */
+   233→  mass(): number { return this.hitSize * this.hitSize * Math.PI; }
+   234→
+   235→  /** Java PhysicsComp.impulse. */
+   236→  impulse(x: number, y: number): void {
+   237→    const m = this.mass();
+   238→    this.vel.x += x / m;
+   239→    this.vel.y += y / m;
+   240→  }
+   241→
+   242→  within(x: number, y: number, dst: number): boolean {
+   243→    return Angles2.within(this.x, this.y, x, y, dst);
+   244→  }
+   245→  dstTo(x: number, y: number): number {
+   246→    return Angles2.dst(this.x, this.y, x, y);
+   247→  }
+   248→  angleTo(x: number, y: number): number {
+   249→    return Angles2.angle(this.x, this.y, x, y);
+   250→  }
+   251→  bounds(): number { return this.hitSize * 2; }
+   252→
+   253→  /** Java UnitComp.range. */
+   254→  range(): number { return this.type.maxRange; }
+   255→
+   256→  // -- speed ------------------------------------------------------------------
+   257→
+   258→  /** Java UnitComp.floorSpeedMultiplier. */
+   259→  floorSpeedMultiplier(): number {
+   260→    let mult = 1;
+   261→    if (this.isGrounded() && !this.type.hovering) {
+   262→      const floor = world.floorWorld(this.x, this.y);
+   263→      mult = Math.pow((floor as unknown as { speedMultiplier?: number }).speedMultiplier ?? 1, this.type.floorMultiplier);
+   264→    }
+   265→    return mult * this.speedMultiplier;
+   266→  }
+   267→
+   268→  /** Java UnitComp.speed — speed with boost & floor multipliers factored in. */
+   269→  speed(): number {
+   270→    const strafePenalty = this.isGrounded() || !this.isPlayer() ? 1 : 0.5;
+   271→    const boost = 1 + (this.type.canBoost ? this.type.boostMultiplier - 1 : 0) * this.elevation;
+   272→    return this.type.speed * strafePenalty * boost * this.floorSpeedMultiplier();
+   273→  }
+   274→
+   275→  // -- movement (UnitComp/VelComp) ---------------------------------------------
+   276→
+   277→  /** Java UnitComp.moveAt(vector, acceleration). */
+   278→  moveAt(vector: Vec2, acceleration = this.type.accel): void {
+   279→    const tx = vector.x - this.vel.x;
+   280→    const ty = vector.y - this.vel.y;
+   281→    const len = Math.sqrt(tx * tx + ty * ty);
+   282→    const scl = Math.min(len, acceleration * Math.sqrt(vector.x * vector.x + vector.y * vector.y) * Time.delta);
+   283→    if (len > 0) {
+   284→      this.vel.x += (tx / len) * scl;
+   285→      this.vel.y += (ty / len) * scl;
+   286→    }
+   287→  }
+   288→
+   289→  /** Java UnitComp.approach. */
+   290→  approach(vector: Vec2): void {
+   291→    const tx = vector.x - this.vel.x;
+   292→    const ty = vector.y - this.vel.y;
+   293→    const len = Math.sqrt(tx * tx + ty * ty);
+   294→    const scl = Math.min(len, this.type.accel * this.speed() * Time.delta);
+   295→    if (len > 0) {
+   296→      this.vel.x += (tx / len) * scl;
+   297→      this.vel.y += (ty / len) * scl;
+   298→    }
+   299→  }
+   300→
+   301→  /** Java UnitComp.movePref. */
+   302→  movePref(movement: Vec2): void {
+   303→    if (this.type.omniMovement) {
+   304→      this.moveAt(movement);
+   305→    } else {
+   306→      this.rotateMove(movement);
+   307→    }
+   308→  }
+   309→
+   310→  /** Java UnitComp.rotateMove. */
+   311→  rotateMove(vec: Vec2): void {
+   312→    const len = Math.sqrt(vec.x * vec.x + vec.y * vec.y);
+   313→    this.moveAt(new Vec2(Angles2.trnsx(this.rotation, len), Angles2.trnsy(this.rotation, len)));
+   314→
+   315→    if (len > 0.001) {
+   316→      const ang = Math.atan2(vec.y, vec.x) * 180 / Math.PI;
+   317→      this.rotation = Angles2.moveToward(this.rotation, (ang + 360) % 360, this.type.rotateSpeed * Time.delta * this.speedMultiplier);
+   318→    }
+   319→  }
+   320→
+   321→  /** Java UnitComp.lookAt(angle). */
+   322→  lookAt(angle: number): void {
+   323→    this.rotation = Angles2.moveToward(this.rotation, angle, this.type.rotateSpeed * Time.delta * this.speedMultiplier);
+   324→  }
+   325→  lookAtPos(x: number, y: number): void { this.lookAt(this.angleTo(x, y)); }
+   326→  faceTarget(): void {
+   327→    if (this.target != null) this.lookAt(this.angleTo(this.target.x, this.target.y));
+   328→  }
+   329→
+   330→  /** Java VelComp.move with solidity checks (simplified axis-wise). */
+   331→  move(cx: number, cy: number): void {
+   332→    if (this.solidity() != null) {
+   333→      const s = this.hitSize / 2;
+   334→      const nx = this.x + cx;
+   335→      const ny = this.y + cy;
+   336→      if (!this.solidAt(nx + Math.sign(cx) * s, this.y)) this.x = nx;
+   337→      if (!this.solidAt(this.x, ny + Math.sign(cy) * s)) this.y = ny;
+   338→    } else {
+   339→      this.x += cx;
+   340→      this.y += cy;
+   341→    }
+   342→  }
+   343→
+   344→  /** Java VelComp.solidity — ground units collide with solids. */
+   345→  private solidity(): boolean | null {
+   346→    if (this.type.hovering || this.isFlying()) return null;
+   347→    return true;
+   348→  }
+   349→
+   350→  private solidAt(x: number, y: number): boolean {
+   351→    return world.solid(Math.floor(x / Vars.tilesize), Math.floor(y / Vars.tilesize));
+   352→  }
+   353→
+   354→  // -- weapons (WeaponsComp) ----------------------------------------------------
+   355→
+   356→  /** Java WeaponsComp.aim — aim all controllable mounts at a position. */
+   357→  aim(x: number, y: number): void {
+   358→    let dx = x - this.x, dy = y - this.y;
+   359→    const len = Math.sqrt(dx * dx + dy * dy);
+   360→    if (len < this.type.aimDst) {
+   361→      const scl = len > 0 ? this.type.aimDst / len : 0;
+   362→      dx *= scl;
+   363→      dy *= scl;
+   364→    }
+   365→    x = dx + this.x;
+   366→    y = dy + this.y;
+   367→
+   368→    for (const mount of this.mounts) {
+   369→      if (mount.weapon.controllable) {
+   370→        mount.aimX = x;
+   371→        mount.aimY = y;
+   372→      }
+   373→    }
+   374→    this.aimX = x;
+   375→    this.aimY = y;
+   376→  }
+   377→
+   378→  /** Java WeaponsComp.controlWeapons. */
+   379→  controlWeapons(rotate: boolean, shoot: boolean): void {
+   380→    for (const mount of this.mounts) {
+   381→      if (mount.weapon.controllable) {
+   382→        mount.rotate = rotate;
+   383→        mount.shoot = shoot;
+   384→      }
+   385→    }
+   386→    this.isRotate = rotate;
+   387→    this.isShooting = shoot;
+   388→  }
+   389→
+   390→  // -- items (UnitComp Itemsc) ---------------------------------------------------
+   391→
+   392→  item(): Item | null {
+   393→    return this.stack.amount > 0 ? this.stack.item : null;
+   394→  }
+   395→  stackAmount(): number { return this.stack.amount; }
+   396→
+   397→  acceptsItem(item: Item): boolean {
+   398→    return this.type.itemCapacity > 0 &&
+   399→      (this.stack.amount === 0 || this.stack.item === item) &&
+   400→      this.stack.amount < this.type.itemCapacity;
+   401→  }
+   402→
+   403→  /** Java UnitComp.addItem — returns the amount NOT added. */
+   404→  addItem(item: Item, amount = 1): number {
+   405→    const max = this.type.itemCapacity - this.stack.amount;
+   406→    const add = Math.min(amount, this.stack.item === item || this.stack.amount === 0 ? max : 0);
+   407→    if (this.stack.amount === 0 || this.stack.item === item) {
+   408→      this.stack.item = item;
+   409→      this.stack.amount += add;
+   410→    }
+   411→    return amount - add;
+   412→  }
+   413→
+   414→  clearItem(): void {
+   415→    this.stack.amount = 0;
+   416→  }
+   417→
+   418→  // -- statuses (StatusComp) -------------------------------------------------------
+   419→
+   420→  /** Java StatusComp.apply. */
+   421→  apply(effect: StatusEffect | null, duration: number): void {
+   422→    if (effect == null || effect === StatusEffects.none || this.isImmune(effect)) return;
+   423→
+   424→    if (this.statuses.length > 0) {
+   425→      for (const entry of this.statuses) {
+   426→        if (entry.effect === effect) {
+   427→          entry.time = Math.max(entry.time, duration);
+   428→          return;
+   429→        } else if (entry.effect != null && entry.effect.reactsWith(effect)) {
+   430→          // find reaction (opposites/affinities)
+   431→          const to = effect;
+   432→          if (entry.effect.applyTransition(this.transUnit(), to, this.entryData(entry), duration)) {
+   433→            return;
+   434→          }
+   435→        }
+   436→      }
+   437→    }
+   438→
+   439→    if (!effect.reactive) {
+   440→      const entry = new StatusEntry();
+   441→      entry.damageTime = 0;
+   442→      entry.set(effect, duration);
+   443→      this.statuses.push(entry);
+   444→    }
+   445→  }
+   446→
+   447→  private transUnit(): import('../type/types').TransUnit {
+   448→    const unit = this;
+   449→    return {
+   450→      x: unit.x,
+   451→      y: unit.y,
+   452→      team: unit.team.id,
+   453→      bounds: () => unit.bounds(),
+   454→      damage: (amount: number) => unit.damagePierce(amount),
+   455→      damagePierce: (amount: number) => unit.damagePierce(amount),
+   456→    };
+   457→  }
+   458→
+   459→  private entryData(entry: StatusEntry): import('../type/types').StatusEntryData {
+   460→    const e = entry;
+   461→    return {
+   462→      effect: e.effect as StatusEffect,
+   463→      time: e.time,
+   464→      damageTime: e.damageTime,
+   465→      set: (effect: StatusEffect, time: number) => {
+   466→        e.effect = effect;
+   467→        e.time = time;
+   468→      },
+   469→    };
+   470→  }
+   471→
+   472→  getDuration(effect: StatusEffect): number {
+   473→    const entry = this.statuses.find((e) => e.effect === effect);
+   474→    return entry == null ? 0 : entry.time;
+   475→  }
+   476→
+   477→  clearStatuses(): void {
+   478→    this.statuses.length = 0;
+   479→  }
+   480→
+   481→  /** Java StatusComp.update — ticks entries and recomputes the multipliers. */
+   482→  updateStatuses(): void {
+   483→    this.armorOverride = -1;
+   484→    this.speedMultiplier = this.damageMultiplier = this.healthMultiplier = this.reloadMultiplier = this.buildSpeedMultiplier = this.dragMultiplier = 1;
+   485→    this.disarmed = false;
+   486→
+   487→    if (this.statuses.length === 0) return;
+   488→
+   489→    for (let i = 0; i < this.statuses.length; i++) {
+   490→      const entry = this.statuses[i];
+   491→      entry.time = Math.max(entry.time - Time.delta, 0);
+   492→
+   493→      if (entry.effect == null || (entry.time <= 0 && !entry.effect.permanent)) {
+   494→        this.statuses.splice(i, 1);
+   495→        i--;
+   496→        continue;
+   497→      }
+   498→
+   499→      const effect = entry.effect;
+   500→      if (effect.dynamic) {
+   501→        this.speedMultiplier *= entry.speedMultiplier;
+   502→        this.healthMultiplier *= entry.healthMultiplier;
+   503→        this.damageMultiplier *= 1; // dynamic damage multiplier not tracked on entries; statuses with damageMultiplier use effect.damage
+   504→        this.reloadMultiplier *= entry.reloadMultiplier;
+   505→        this.buildSpeedMultiplier *= entry.buildSpeedMultiplier;
+   506→        this.dragMultiplier *= entry.dragMultiplier;
+   507→        if (entry.armorOverride >= 0) this.armorOverride = entry.armorOverride;
+   508→      } else {
+   509→        this.speedMultiplier *= effect.speedMultiplier;
+   510→        this.healthMultiplier *= effect.healthMultiplier;
+   511→        this.damageMultiplier *= effect.damageMultiplier;
+   512→        this.reloadMultiplier *= effect.reloadMultiplier;
+   513→        this.buildSpeedMultiplier *= effect.buildSpeedMultiplier;
+   514→        this.dragMultiplier *= effect.dragMultiplier;
+   515→      }
+   516→
+   517→      this.disarmed = this.disarmed || effect.disarm;
+   518→
+   519→      // StatusEffect.update: damage/heal ticks
+   520→      if (effect.damage > 0) {
+   521→        entry.damageTime += Time.delta;
+   522→        if (entry.damageTime >= 1) {
+   523→          this.damageContinuous(effect.damage * entry.damageTime);
+   524→          entry.damageTime = 0;
+   525→        }
+   526→      } else if (effect.damage < 0) {
+   527→        entry.damageTime += Time.delta;
+   528→        if (entry.damageTime >= 1) {
+   529→          this.heal(-effect.damage * entry.damageTime);
+   530→          entry.damageTime = 0;
+   531→        }
+   532→      }
+   533→      if (effect.intervalDamage > 0 && effect.intervalDamageTime > 0) {
+   534→        entry.damageTime += Time.delta;
+   535→        if (entry.damageTime >= effect.intervalDamageTime) {
+   536→          if (effect.intervalDamagePierce) {
+   537→            this.damagePierce(effect.intervalDamage * entry.damageTime);
+   538→          } else {
+   539→            this.damageContinuous(effect.intervalDamage * entry.damageTime);
+   540→          }
+   541→          entry.damageTime = 0;
+   542→        }
+   543→      }
+   544→    }
+   545→  }
+   546→
+   547→  // -- damage/heal (ShieldComp + HealthComp) -----------------------------------
+   548→
+   549→  /** Java ShieldComp.damage — armor + healthMultiplier + rules applied. */
+   550→  damage(amount: number, withEffect = true): void {
+   551→    const pre = this.hitTime;
+   552→    this.rawDamage(Damage.applyArmor(amount, this.armorOverride >= 0 ? this.armorOverride : this.armor) /
+   553→      this.healthMultiplier / state.rules.unitHealth(this.team));
+   554→    if (!withEffect) this.hitTime = pre;
+   555→  }
+   556→
+   557→  /** Damage and pierce armor. */
+   558→  damagePierce(amount: number, withEffect = true): void {
+   559→    const pre = this.hitTime;
+   560→    this.rawDamage(amount / this.healthMultiplier / state.rules.unitHealth(this.team));
+   561→    if (!withEffect) this.hitTime = pre;
+   562→  }
+   563→
+   564→  /** Damage and multiply armor received. */
+   565→  damageArmorMult(amount: number, armorMult: number, withEffect = true): void {
+   566→    const pre = this.hitTime;
+   567→    this.rawDamage(Damage.applyArmor(amount, (this.armorOverride >= 0 ? this.armorOverride : this.armor) * armorMult) /
+   568→      this.healthMultiplier / state.rules.unitHealth(this.team));
+   569→    if (!withEffect) this.hitTime = pre;
+   570→  }
+   571→
+   572→  damageContinuous(amount: number): void {
+   573→    this.damage(amount * Time.delta, this.hitTime <= -10 + 9);
+   574→  }
+   575→
+   576→  /** Java ShieldComp.rawDamage — shields absorb first. */
+   577→  private rawDamage(amount: number): void {
+   578→    const hadShields = this.shield > 0.0001;
+   579→    if (hadShields) this.shieldAlpha = 1;
+   580→
+   581→    if (Number.isNaN(this.health)) this.health = 0;
+   582→
+   583→    const shieldDamage = Math.min(Math.max(this.shield, 0), amount);
+   584→    this.shield -= shieldDamage;
+   585→    this.hitTime = 1;
+   586→    amount -= shieldDamage;
+   587→
+   588→    if (amount > 0 && this.type.killable) {
+   589→      this.health -= amount;
+   590→      if (this.health <= 0 && !this.dead) {
+   591→        this.kill();
+   592→      }
+   593→    }
+   594→    // Fx.unitShieldBreak: TODO effects wave
+   595→  }
+   596→
+   597→  heal(): void;
+   598→  heal(amount: number): void;
+   599→  heal(amount?: number): void {
+   600→    if (amount === undefined) {
+   601→      this.dead = false;
+   602→      this.health = this.maxHealth;
+   603→    } else {
+   604→      if (this.health < this.maxHealth && amount > 0) this.healTime = 1;
+   605→      this.health += amount;
+   606→      this.clampHealth();
+   607→    }
+   608→  }
+   609→
+   610→  healFract(amount: number): void {
+   611→    this.heal(amount * this.maxHealth);
+   612→  }
+   613→
+   614→  clampHealth(): void {
+   615→    this.health = Math.min(this.health, this.maxHealth);
+   616→    if (Number.isNaN(this.health)) this.health = 0;
+   617→  }
+   618→
+   619→  damaged(): boolean { return this.health < this.maxHealth - 0.001; }
+   620→
+   621→  // -- death ---------------------------------------------------------------------
+   622→
+   623→  /** Java UnitComp.kill. */
+   624→  kill(): void {
+   625→    if (this.dead || !this.killable()) return;
+   626→    this.killed();
+   627→  }
+   628→
+   629→  /** Java UnitComp.killed. */
+   630→  killed(): void {
+   631→    this.health = Math.min(this.health, 0);
+   632→    this.dead = true;
+   633→
+   634→    // don't waste time when the unit is already on the ground, just destroy it
+   635→    if (!this.type.flying || !this.type.createWreck) {
+   636→      this.destroy();
+   637→    } else {
+   638→      // flying units fall as wrecks and explode on impact (Java: wreck physics
+   639→      // + type.wreckSound); without the wreck renderer the fall is shortened
+   640→      // to a fixed delay so the unit is still removed + explodes.
+   641→      playSound(this.type.wreckSound, this.x, this.y, this.type.wreckSoundVolume, 1);
+   642→      const unit = this;
+   643→      Time.run(30, () => {
+   644→        if (unit.dead && unit.added) unit.destroy();
+   645→      });
+   646→    }
+   647→  }
+   648→
+   649→  /** Java UnitComp.destroy — explosions, effects/sounds, events, crash damage, removal. */
+   650→  destroy(): void {
+   651→    if (!this.added || !this.killable()) return;
+   652→
+   653→    // carried item explosion stats
+   654→    const item = this.item();
+   655→    const explosiveness = 2 + (item ? item.explosiveness * this.stack.amount * 1.53 : 0);
+   656→    const flammability = item ? item.flammability * this.stack.amount / 1.9 : 0;
+   657→    const power = item ? item.charge * Math.pow(this.stack.amount, 1.11) * 160 : 0;
+   658→
+   659→    if (!this.spawnedByCore) {
+   660→      // Damage.dynamicExplosion (radius from bounds, scaled item stats)
+   661→      const radius = (this.bounds() + this.type.legLength / 1.7) / 2;
+   662→      DamageEntities.dynamicExplosion(this.x, this.y, flammability, explosiveness, power, radius,
+   663→        state.rules.damageExplosions && state.rules.unitCrashDamage(this.team) > 0,
+   664→        (item ? item.flammability : 0) > 1, this.team,
+   665→        fxByName(this.type.deathExplosionEffect) ?? undefined, 0);
+   666→    } else {
+   667→      // player/core-spawned units: plain death explosion effect
+   668→      fxByName(this.type.deathExplosionEffect)?.at(this.x, this.y, this.bounds() / 2 / 8);
+   669→    }
+   670→
+   671→    // shake + death sound (Java: Effect.shake + type.deathSound.at)
+   672→    const shake = this.type.deathShake < 0 ? 3 + this.hitSize / 3 : this.type.deathShake;
+   673→    Effect.shake(shake, shake, this.x, this.y);
+   674→    playSound(this.type.deathSound, this.x, this.y, this.type.deathSoundVolume, 1);
+   675→
+   676→    Events.fire(new UnitDestroyEvent(this));
+   677→
+   678→    // shootOnDeath weapons (suicide bombers)
+   679→    for (const mount of this.mounts) {
+   680→      if (mount.weapon.shootOnDeath && !(mount.weapon.bullet != null && mount.weapon.bullet.killShooter && mount.totalShots > 0)) {
+   681→        mount.reload = 0;
+   682→        mount.shoot = true;
+   683→        mount.weapon.update(this, mount);
+   684→      }
+   685→    }
+   686→
+   687→    // crash damage for flying units
+   688→    if (this.type.flying && !this.spawnedByCore && this.type.createWreck && state.rules.unitCrashDamage(this.team) > 0) {
+   689→      const crashDamage = Math.pow(this.hitSize, 0.75) * this.type.crashDamageMultiplier * 2.5 * state.rules.unitCrashDamage(this.team);
+   690→      Damage.damage(this.team, this.x, this.y, Math.pow(this.hitSize, 0.94) * 1.25, crashDamage, true, false, true);
+   691→    }
+   692→
+   693→    this.remove();
+   694→  }
+   695→
+   696→  /** Java UnitComp.remove (entity removal + team count bookkeeping). */
+   697→  remove(): void {
+   698→    if (!this.added) return;
+   699→    this.added = false;
+   700→    this.team.data().updateCount(this.type, -1);
+   701→    Groups.unit.remove(this);
+   702→  }
+   703→
+   704→  /** Java Entityc.add. */
+   705→  add(): void {
+   706→    if (this.added) return;
+   707→    this.added = true;
+   708→    this.team.data().updateCount(this.type, 1);
+   709→    Groups.unit.add(this);
+   710→  }
+   711→
+   712→  // -- mining (MinerComp) ----------------------------------------------------------
+   713→
+   714→  /** Java MinerComp.canMine(Item). */
+   715→  canMine(item: Item | null): boolean {
+   716→    if (item == null) return false;
+   717→    return this.type.mineTier >= item.hardness;
+   718→  }
+   719→
+   720→  /** Java MinerComp.getMineResult. */
+   721→  getMineResult(tile: Tile | null): Item | null {
+   722→    if (tile == null) return null;
+   723→    let result: Item | null;
+   724→    if (this.type.mineFloor && tile.blockID === 0) {
+   725→      result = tile.drop();
+   726→    } else if (this.type.mineWalls) {
+   727→      result = tile.wallDrop();
+   728→    } else {
+   729→      return null;
+   730→    }
+   731→    return this.canMine(result) ? result : null;
+   732→  }
+   733→
+   734→  /** Java MinerComp.validMine. */
+   735→  validMine(tile: Tile | null, checkDst = true): boolean {
+   736→    if (tile == null) return false;
+   737→    if (checkDst && !this.within(tile.worldx(), tile.worldy(), this.type.mineRange)) return false;
+   738→    return this.getMineResult(tile) != null;
+   739→  }
+   740→
+   741→  /** Java MinerComp.canMine(). */
+   742→  canMineAtAll(): boolean {
+   743→    return this.type.mineSpeed * state.rules.unitMineSpeed(this.team) > 0 && this.type.mineTier >= 0;
+   744→  }
+   745→
+   746→  mining(): boolean { return this.mineTile != null; }
+   747→
+   748→  /** Java MinerComp.offloadImmediately — players deposit instantly. */
+   749→  offloadImmediately(): boolean {
+   750→    return this.isPlayer();
+   751→  }
+   752→
+   753→  /** Java MinerComp.update — mining progress + pickup + core deposit. */
+   754→  updateMining(): void {
+   755→    if (this.mineTile == null) return;
+   756→
+   757→    const core = this.closestCore();
+   758→    const item = this.getMineResult(this.mineTile);
+   759→
+   760→    // offload to core when full (non-player units only; players deposit each swing)
+   761→    if (core != null && item != null && !this.acceptsItem(item) && this.within(core.x, core.y, Vars.mineTransferRange) && !this.offloadImmediately()) {
+   762→      const accepted = core.acceptStack(this.stack.item, this.stack.amount, this);
+   763→      if (accepted > 0) {
+   764→        // Call.transferItemTo: stack decrement + core deposit (visuals: effects wave)
+   765→        this.stack.amount -= accepted;
+   766→        core.handleStack(this.stack.item, accepted, this);
+   767→      }
+   768→    }
+   769→
+   770→    if (!this.validMine(this.mineTile)) {
+   771→      this.mineTile = null;
+   772→      this.mineTimer = 0;
+   773→    } else if (this.mining() && item != null) {
+   774→      this.mineTimer += Time.delta * this.type.mineSpeed * state.rules.unitMineSpeed(this.team);
+   775→
+   776→      // Fx.pulverizeSmall puffs (Java: Mathf.chance(0.06 * Time.delta))
+   777→      if (Math.random() < 0.06 * Time.delta) {
+   778→        fxByName('pulverizeSmall')?.at(
+   779→          this.mineTile.worldx() + rangeRand(Vars.tilesize / 2),
+   780→          this.mineTile.worldy() + rangeRand(Vars.tilesize / 2),
+   781→          0, item.color);
+   782→      }
+   783→
+   784→      if (this.mineTimer >= 50 + (this.type.mineHardnessScaling ? item.hardness * 15 : 15)) {
+   785→        this.mineTimer = 0;
+   786→
+   787→        if (core != null && this.within(core.x, core.y, Vars.mineTransferRange) &&
+   788→          core.acceptStack(item, 1, this) === 1 && this.offloadImmediately()) {
+   789→          // player near core: pick up, then transfer straight into the core
+   790→          // (Java: addItem + Call.transferItemTo → stack-1 + core.handleStack)
+   791→          if (this.item() === item) this.addItem(item, 1);
+   792→          this.stack.amount = Math.max(this.stack.amount - 1, 0);
+   793→          core.handleStack(item, 1, this);
+   794→        } else if (this.acceptsItem(item)) {
+   795→          // InputHandler.transferItemToUnit → addItem
+   796→          this.addItem(item, 1);
+   797→        } else {
+   798→          this.mineTile = null;
+   799→          this.mineTimer = 0;
+   800→        }
+   801→      }
+   802→
+   803→      // mining beam sound loop (Java: control.sound.loop(mineSound))
+   804→      playSound(this.type.mineSound, this.x, this.y, this.type.mineSoundVolume, 1);
+   805→    }
+   806→  }
+   807→
+   808→  /** Java UnitComp.closestCore. */
+   809→  closestCore(): Building | null {
+   810→    return this.team.core() as Building | null;
+   811→  }
+   812→
+   813→  /** Java UnitComp.closestEnemyCore (simplified: first enemy core found). */
+   814→  closestEnemyCore(): Building | null {
+   815→    for (const data of state.teams.active) {
+   816→      if (data.team !== this.team && data.cores.length > 0) {
+   817→        return data.cores[0] as Building;
+   818→      }
+   819→    }
+   820→    return null;
+   821→  }
+   822→
+   823→  // ---------------------------------------------------------------------------
+   824→  // Controller (simplified AI; Java ai/types/*.java)
+   825→  // ---------------------------------------------------------------------------
+   826→
+   827→  /** Called by the game loop (Java AIController.updateUnit via Groups). */
+   828→  updateController(): void {
+   829→    switch (this.controller) {
+   830→      case 'attack': this.updateAttack(); break;
+   831→      case 'mine': this.updateMineAI(); break;
+   832→      case 'move':
+   833→      case 'retreat':
+   834→        this.updateMove(); break;
+   835→      default: break; // idle
+   836→    }
+   837→  }
+   838→
+   839→  /** FlyingAI/GroundAI subset: approach target, aim, fire. */
+   840→  private updateAttack(): void {
+   841→    // validate / find target
+   842→    if (this.target != null) {
+   843→      const t = this.target;
+   844→      if (t.team === this.team || !Angles2.within(this.x, this.y, t.x, t.y, 1200) ||
+   845→        (isUnitTarget(t) && (t.dead || !t.added))) {
+   846→        this.target = null;
+   847→      }
+   848→    }
+   849→    if (this.target == null) {
+   850→      const scan = Math.max(this.type.maxRange, 240) * 2;
+   851→      this.target = Groups.unit.closestEnemy(this.team, this.x, this.y, scan, (u) =>
+   852→        (u.isFlying() ? this.type.targetAir : this.type.targetGround));
+   853→      if (this.target == null) {
+   854→        this.target = this.closestEnemyCore();
+   855→      }
+   856→    }
+   857→
+   858→    if (this.target != null && this.hasWeapons()) {
+   859→      const t = this.target;
+   860→      if (this.type.circleTarget) {
+   861→        // circle around the target (bombers)
+   862→        const ang = Angles2.angle(t.x, t.y, this.x, this.y) + 1;
+   863→        this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   864→        this.lookAtPos(t.x, t.y);
+   865→      } else {
+   866→        const stopAt = this.type.range * 0.8;
+   867→        if (!this.within(t.x, t.y, stopAt)) {
+   868→          if (this.isGrounded() && !this.type.hovering) {
+   869→            // Java GroundAI: flow-field pathfinding toward the enemy core
+   870→            this.pathfindTowardCore();
+   871→          } else {
+   872→            // Java FlyingAI: straight-line moveTo(target)
+   873→            const ang = this.angleTo(t.x, t.y);
+   874→            this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   875→          }
+   876→        }
+   877→        if (this.type.faceTarget) this.lookAtPos(t.x, t.y);
+   878→      }
+   879→    }
+   880→
+   881→    // aim + fire
+   882→    if (this.target != null) {
+   883→      this.aim(this.target.x, this.target.y);
+   884→      const margin = (this.target as any).hitSize ? (this.target as any).hitSize : 8;
+   885→      const inRange = this.within(this.target.x, this.target.y, this.type.maxRange + margin);
+   886→      this.controlWeapons(inRange, inRange && this.canShoot());
+   887→    } else {
+   888→      this.controlWeapons(false, false);
+   889→      // no target: advance toward the enemy core (GroundAI/FlyingAI main-target behavior)
+   890→      const core = this.closestEnemyCore();
+   891→      if (core != null && !this.within(core.x, core.y, this.type.range * 0.8)) {
+   892→        if (this.isGrounded() && !this.type.hovering) {
+   893→          this.pathfindTowardCore();
+   894→        } else {
+   895→          const ang = this.angleTo(core.x, core.y);
+   896→          this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   897→        }
+   898→        this.lookAtPos(core.x, core.y);
+   899→      }
+   900→    }
+   901→  }
+   902→
+   903→  /**
+   904→   * Java AIController.pathfind(Pathfinder.fieldCore): move toward the next
+   905→   * flow-field tile (enemy cores as goals). No-op when no field/path exists.
+   906→   */
+   907→  private pathfindTowardCore(): void {
+   908→    const tile = world.tile(Math.round(this.x / Vars.tilesize), Math.round(this.y / Vars.tilesize));
+   909→    if (tile == null) return;
+   910→
+   911→    const field = Pathfinder.getField(this.team, this.flowfieldCostType(), fieldCore);
+   912→    const targetTile = field.getNextTile(tile);
+   913→
+   914→    // at the destination tile, or cannot enter the next tile: stop
+   915→    if (targetTile === null || targetTile === tile) return;
+   916→
+   917→    const ang = this.angleTo(targetTile.worldx(), targetTile.worldy());
+   918→    this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   919→  }
+   920→
+   921→  /** Java UnitType.initPathType flow-field cost selection. */
+   922→  private flowfieldCostType(): number {
+   923→    if (this.type.naval) return costNaval;
+   924→    if (this.type.allowLegStep) return costLegs;
+   925→    if (this.type.flying) return costNone;
+   926→    if (this.type.hovering) return costHover;
+   927→    return costGround;
+   928→  }
+   929→
+   930→  /** MinerAI subset: find ore of targetItem, fly to it, mine. */
+   931→  private updateMineAI(): void {
+   932→    if (this.mineTile == null || !this.validMine(this.mineTile, false)) {
+   933→      this.mineTile = this.findOreTile();
+   934→    }
+   935→    if (this.mineTile != null) {
+   936→      const tx = this.mineTile.worldx(), ty = this.mineTile.worldy();
+   937→      if (!this.within(tx, ty, this.type.mineRange * 0.9)) {
+   938→        const ang = this.angleTo(tx, ty);
+   939→        this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   940→      } else {
+   941→        this.lookAtPos(tx, ty);
+   942→      }
+   943→      // NOTE: mining progress itself runs in update() (MinerComp merged update);
+   944→      // the AI only steers toward ore + deposits when full.
+   945→      const core = this.closestCore();
+   946→      const item = this.item();
+   947→      if (core != null && item != null && !this.acceptsItem(item) && this.within(core.x, core.y, Vars.mineTransferRange)) {
+   948→        const ang = this.angleTo(core.x, core.y);
+   949→        this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   950→      }
+   951→    }
+   952→  }
+   953→
+   954→  /** Find the nearest tile that drops a mineable item. */
+   955→  private findOreTile(): Tile | null {
+   956→    if (this.targetItem == null) {
+   957→      this.targetItem = (this.type.mineItems.length > 0 ? this.type.mineItems : [Items.copper])[0];
+   958→    }
+   959→    const range = Math.min(this.type.mineRange * 2, 200);
+   960→    const baseX = Math.floor(this.x / Vars.tilesize);
+   961→    const baseY = Math.floor(this.y / Vars.tilesize);
+   962→    const r = Math.ceil(range / Vars.tilesize);
+   963→    let best: Tile | null = null;
+   964→    let bestDist = Infinity;
+   965→    for (let dx = -r; dx <= r; dx++) {
+   966→      for (let dy = -r; dy <= r; dy++) {
+   967→        const tile = world.tile(baseX + dx, baseY + dy);
+   968→        if (tile == null) continue;
+   969→        const drop = this.type.mineFloor && tile.blockID === 0 ? tile.drop() : (this.type.mineWalls ? tile.wallDrop() : null);
+   970→        if (drop !== this.targetItem) continue;
+   971→        const d = dx * dx + dy * dy;
+   972→        if (d < bestDist) {
+   973→          bestDist = d;
+   974→          best = tile;
+   975→        }
+   976→      }
+   977→    }
+   978→    return best;
+   979→  }
+   980→
+   981→  /** Simple steering toward moveCommand. */
+   982→  private updateMove(): void {
+   983→    if (this.moveCommand == null) return;
+   984→    const { x, y } = this.moveCommand;
+   985→    if (!this.within(x, y, 4)) {
+   986→      const ang = this.angleTo(x, y);
+   987→      this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
+   988→      this.lookAt(ang);
+   989→    }
+   990→  }
+   991→
+   992→  // ---------------------------------------------------------------------------
+   993→  // Frame update (merged component updates)
+   994→  // ---------------------------------------------------------------------------
+   995→
+   996→  /** Called once per frame by the game loop. */
+   997→  update(): void {
+   998→    // StatusComp
+   999→    this.updateStatuses();
+  1000→
+  1001→    // controller AI
+  1002→    this.updateController();
+  1003→
+  1004→    // MinerComp.update — mining progress (no-op without a mineTile; the
+  1005→    // input handler sets mineTile for players, the MinerAI for AI units)
+  1006→    this.updateMining();
+  1007→
+  1008→    // VelComp: integrate velocity + drag
+  1009→    this.updatePhysics();
+  1010→
+  1011→    // WeaponsComp: update all mounts
+  1012→    this.updateWeapons();
+  1013→
+  1014→    // HealthComp.update: hitTime
+  1015→    this.hitTime -= Time.delta / 9;
+  1016→
+  1017→    // ShieldComp.update: shieldAlpha
+  1018→    this.shieldAlpha -= Time.delta / 15;
+  1019→    if (this.shieldAlpha < 0) this.shieldAlpha = 0;
+  1020→
+  1021→    // heal flash timer
+  1022→    this.healTime -= Time.delta / 20;
+  1023→
+  1024→    // TimedKillc (missiles): explode at end of lifetime
+  1025→    if (this.type.isMissile) {
+  1026→      this.time += Time.delta;
+  1027→      if (this.time >= this.lifetime) {
+  1028→        this.kill();
+  1029→      }
+  1030→    }
+  1031→
+  1032→    // bounds (UnitComp)
+  1033→    this.updateBounds();
+  1034→  }
+  1035→
+  1036→  /** Java VelComp.update + UnitComp drag calculation. */
+  1037→  updatePhysics(): void {
+  1038→    const floor = world.floorWorld(this.x, this.y);
+  1039→    const floorDrag = this.isGrounded() ? ((floor as unknown as { dragMultiplier?: number }).dragMultiplier ?? 1) : 1;
+  1040→    const drag = this.type.drag * floorDrag * this.dragMultiplier * state.rules.dragMultiplier;
+  1041→
+  1042→    const px = this.x, py = this.y;
+  1043→    this.move(this.vel.x * Time.delta, this.vel.y * Time.delta);
+  1044→    if (px === this.x) this.vel.x = 0;
+  1045→    if (py === this.y) this.vel.y = 0;
+  1046→    this.vel.scl(Math.max(1 - drag * Time.delta, 0));
+  1047→  }
+  1048→
+  1049→  /** Java WeaponsComp.update. */
+  1050→  updateWeapons(): void {
+  1051→    for (const mount of this.mounts) {
+  1052→      mount.weapon.update(this, mount);
+  1053→    }
+  1054→  }
+  1055→
+  1056→  /** Java UnitComp bounds handling (clamped to map, killed far outside). */
+  1057→  updateBounds(): void {
+  1058→    if (!this.type.bounded) return;
+  1059→
+  1060→    const left = 0, bot = 0;
+  1061→    const right = world.unitWidth();
+  1062→    const top = world.unitHeight();
+  1063→
+  1064→    // repel out of bounds
+  1065→    let dx = 0, dy = 0;
+  1066→    if (this.x < left) dx += -(this.x - left) / 8;
+  1067→    if (this.y < bot) dy += -(this.y - bot) / 8;
+  1068→    if (this.x > right - Vars.tilesize) dx -= this.x - (right - Vars.tilesize) / 8;
+  1069→    if (this.y > top - Vars.tilesize) dy -= this.y - (top - Vars.tilesize) / 8;
+  1070→    if (dx !== 0 || dy !== 0) {
+  1071→      this.vel.x += dx * Time.delta;
+  1072→      this.vel.y += dy * Time.delta;
+  1073→    }
+  1074→
+  1075→    const margin = Vars.tilesize;
+  1076→    this.x = Math.min(Math.max(this.x, left - margin), right - Vars.tilesize + margin);
+  1077→    this.y = Math.min(Math.max(this.y, bot - margin), top - Vars.tilesize + margin);
+  1078→
+  1079→    if (this.isGrounded()) {
+  1080→      this.x = Math.min(Math.max(this.x, left), right - Vars.tilesize);
+  1081→      this.y = Math.min(Math.max(this.y, bot), top - Vars.tilesize);
+  1082→    }
+  1083→
+  1084→    // kill when far out of bounds
+  1085→    if (this.x < -250 + left || this.y < -250 + bot || this.x >= right + 250 || this.y >= top + 250) {
+  1086→      this.kill();
+  1087→    }
+  1088→  }
+  1089→
+  1090→  // -- save serialization stubs (units are written by the save wave; the fields
+  1091→  // above are the ones TypeIO writes) ------------------------------------------
+  1092→
+  1093→  /** Java TypeIO.writeUnit subset — stable field set for the save wave. */
+  1094→  write(out: { f: (v: number) => void; s: (v: number) => void; b: (v: number) => void }): void {
+  1095→    out.f(this.x);
+  1096→    out.f(this.y);
+  1097→    out.f(this.health);
+  1098→    out.f(this.rotation);
+  1099→    out.s(this.type.id);
+  1100→    out.b(this.team.id);
+  1101→  }
+  1102→
+  1103→  toString(): string {
+  1104→    return `Unit#${this.id}:${this.type.name} (${this.x}, ${this.y})`;
+  1105→  }
+  1106→}
+  1107→
+  1108→function isUnitTarget(t: Unit | Building): t is Unit {
+  1109→  return (t as Unit).mounts !== undefined;
+  1110→}
+  1111→

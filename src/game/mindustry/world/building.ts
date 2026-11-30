@@ -34,6 +34,9 @@ import { Block, BlockStatus } from './block';
 import { PowerModule } from './power';
 import { ItemModule } from '../type/types';
 import type { Item, Liquid } from '../type/types';
+import {
+  ContentLike, GlobalVars, LAccess, LAccessE, isContent, noSensed, rangeOf, toDoubleBitsf,
+} from '../logic/logic';
 
 const tilesize = Vars.tilesize;
 
@@ -1782,7 +1785,241 @@ export class Building {
     return true;
   }
 
-  // TODO(logic wave): sense / senseObject / control / setProp
+  // -------------------------------------------------------------------------
+  // logic selection / payloads (BuildingComp — canControlSelect, getPayload*)
+  // -------------------------------------------------------------------------
+
+  /** @return whether the player can select (but not actually control) this building. */
+  canControlSelect(_player: unknown): boolean {
+    return false;
+  }
+
+  /**
+   * ControlBlock check. The Java base Building does not implement ControlBlock;
+   * player-controllable blocks (turrets, routers, ...) override this with true.
+   */
+  canControl(): boolean {
+    return false;
+  }
+
+  /** The payload this block currently holds, if applicable (payloads wave overrides). */
+  getPayload(): unknown {
+    return null;
+  }
+
+  /** Tries to take the payload. Returns null if no payload is present. */
+  takePayload(): unknown {
+    return null;
+  }
+
+  /** Payload sequence for multi-payload blocks (PayloadSeq); null otherwise. */
+  getPayloads(): PayloadSeqLike | null {
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // logic sensing (BuildingComp — Senseable)
+  // -------------------------------------------------------------------------
+
+  /** Java sense(LAccess sensor). Values are in "logic" units (tiles). */
+  sense(sensor: LAccessE): number {
+    switch (sensor) {
+      case LAccess.x: return this.x / tilesize; // World.conv(x)
+      case LAccess.y: return this.y / tilesize;
+      case LAccess.color: return toDoubleBitsf(this.team.color.r, this.team.color.g, this.team.color.b, 1);
+      case LAccess.dead: return !this.isValid() ? 1 : 0;
+      case LAccess.solid: return this.block!.solid || this.checkSolid() ? 1 : 0;
+      case LAccess.team: return this.team.id;
+      case LAccess.health: return this.health;
+      case LAccess.maxHealth: return this.maxHealth;
+      case LAccess.efficiency: return this.efficiency;
+      case LAccess.timescale: return this.timeScale;
+      case LAccess.range: {
+        // this instanceof Ranged r ? r.range() / tilesize : 0
+        const r = rangeOf(this);
+        return r !== null ? r / tilesize : 0;
+      }
+      case LAccess.rotation: return this.rotation;
+      // totalLiquids is inherently bad design, but unfortunately it is useful for conduits/tanks
+      case LAccess.totalItems: return this.items === null ? 0 : this.items.total;
+      case LAccess.totalLiquids: return this.liquids === null ? 0 : this.liquids.currentAmount();
+      case LAccess.totalPower:
+        return this.power === null || this.block!.consPower === null
+          ? 0
+          : this.power.status * (this.block!.consPower.buffered ? this.block!.consPower.capacity : 1);
+      case LAccess.itemCapacity: return this.block!.hasItems ? this.block!.itemCapacity : 0;
+      case LAccess.liquidCapacity: return this.block!.hasLiquids ? this.block!.liquidCapacity : 0;
+      case LAccess.powerCapacity: return this.block!.consPower !== null ? this.block!.consPower.capacity : 0;
+      case LAccess.powerNetIn: return this.power === null ? 0 : this.power.graph.getLastScaledPowerIn() * 60;
+      case LAccess.powerNetOut: return this.power === null ? 0 : this.power.graph.getLastScaledPowerOut() * 60;
+      case LAccess.powerNetStored: return this.power === null ? 0 : this.power.graph.getLastPowerStored();
+      case LAccess.powerNetCapacity: return this.power === null ? 0 : this.power.graph.getLastCapacity();
+      case LAccess.enabled: return this.enabled ? 1 : 0;
+      case LAccess.controlled: {
+        // this instanceof ControlBlock c && c.isControlled() ? GlobalVars.ctrlPlayer : 0
+        const u = this.blockUnit();
+        return u !== null && u.isPlayer() ? GlobalVars.ctrlPlayer : 0;
+      }
+      case LAccess.payloadCount:
+        return (this.getPayloads() !== null ? this.getPayloads()!.total() : 0) + (this.getPayload() !== null ? 1 : 0);
+      case LAccess.size: return this.block!.size;
+      case LAccess.cameraX:
+      case LAccess.cameraY:
+      case LAccess.cameraWidth:
+      case LAccess.cameraHeight: {
+        // this instanceof ControlBlock c ? c.unit().sense(sensor) : 0
+        const u = this.blockUnit();
+        return u !== null && u.sense !== undefined ? u.sense(sensor) : 0;
+      }
+      default: return Number.NaN; // gets converted to null in logic
+    }
+  }
+
+  /** Java senseObject(LAccess sensor). */
+  senseObject(sensor: LAccessE): unknown {
+    switch (sensor) {
+      case LAccess.type: return this.block;
+      case LAccess.firstItem: return this.items === null ? null : this.items.first();
+      case LAccess.config: return this.block!.configSenseable() ? this.config() : null;
+      case LAccess.payloadType: {
+        // getPayload() instanceof UnitPayload ? .unit.type : instanceof BuildPayload ? .block() : null
+        const p = this.getPayload() as { unit?: { type: unknown } | null; block?: () => unknown } | null;
+        if (p !== null && p !== undefined) {
+          if (p.unit != null) return p.unit.type;
+          if (typeof p.block === 'function') return p.block();
+        }
+        return null;
+      }
+      default: return noSensed;
+    }
+  }
+
+  /** Java sense(Content content) — item / liquid / payload counts. */
+  senseContent(content: ContentLike): number {
+    if (this.items !== null && content.contentType === ContentType.item) {
+      return this.items.get(content as unknown as Item);
+    }
+    if (this.liquids !== null && content.contentType === ContentType.liquid) {
+      return this.liquids.get(content as unknown as Liquid);
+    }
+    const payloads = this.getPayloads();
+    if (payloads !== null) {
+      if (content.contentType === ContentType.unit || content.contentType === ContentType.block) {
+        return payloads.get(content);
+      }
+    }
+    return Number.NaN; // invalid sense
+  }
+
+  // -------------------------------------------------------------------------
+  // logic control (BuildingComp — Controllable)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Java control(LAccess type, double p1, ...) and control(LAccess type, Object p1, ...).
+   * A numeric p1 selects the double overload, anything else the Object one
+   * (ControlI dispatches exactly like the Java overload resolution).
+   */
+  control(type: LAccessE, p1: number | unknown, _p2: number, _p3: number, _p4: number): void {
+    if (typeof p1 === 'number') {
+      // control(LAccess type, double p1, double p2, double p3, double p4)
+      if (type === LAccess.enabled) {
+        this.enabled = !Mathf.zero(p1);
+      }
+      return;
+    }
+
+    // control(LAccess type, Object p1, double p2, double p3, double p4)
+    // don't execute configure instructions that copy logic building configures; this can cause extreme lag
+    if (type === LAccess.config && this.block!.logicConfigurable && !isLogicBuild(p1)) {
+      // change config only if it's new
+      this.configured(null, p1);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // logic properties (BuildingComp — Settable)
+  // -------------------------------------------------------------------------
+
+  /** Java setProp(LAccess prop, double value) / setProp(LAccess prop, Object value). */
+  setProp(prop: LAccessE, value: number | unknown): void;
+  /** Java setProp(UnlockableContent content, double value). */
+  setProp(content: ContentLike, value: number): void;
+  setProp(prop: LAccessE | ContentLike, value: number | unknown): void {
+    if (isContent(prop)) {
+      this.setPropContent(prop, typeof value === 'number' ? value : Number(value));
+      return;
+    }
+
+    if (typeof value === 'number') {
+      // setProp(LAccess prop, double value)
+      switch (prop) {
+        case LAccess.health: {
+          this.health = Mathf.clamp(value, 0, this.maxHealth);
+          if (this.health <= 0 && !this.dead) {
+            // Call.buildDestroyed(self()) -> killed() (singleplayer path)
+            this.killed();
+          } else {
+            this.healthChanged();
+          }
+          break;
+        }
+        case LAccess.team: {
+          const team = Team.get(Math.trunc(value));
+          if (this.team !== team) {
+            this.changeTeam(team);
+          }
+          break;
+        }
+        case LAccess.totalPower: {
+          if (this.power !== null && this.block!.consPower !== null && this.block!.consPower.buffered) {
+            this.power.status = Mathf.clamp(value / this.block!.consPower.capacity);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      return;
+    }
+
+    // setProp(LAccess prop, Object value)
+    if (prop === LAccess.team && value instanceof Team && this.team !== value) {
+      this.changeTeam(value);
+    }
+  }
+
+  /** Java setProp(UnlockableContent content, double value) — items and liquids. */
+  private setPropContent(content: ContentLike, value: number): void {
+    if (content.contentType === ContentType.item && this.items !== null) {
+      const item = content as unknown as Item;
+      const amount = Math.trunc(value);
+      if (this.items.get(item) !== amount) {
+        if (this.items.get(item) < amount) {
+          this.handleStack(item, this.acceptStack(item, amount - this.items.get(item), null), null);
+        } else if (amount >= 0) {
+          this.removeStack(item, this.items.get(item) - amount);
+        }
+      }
+    } else if (content.contentType === ContentType.liquid && this.liquids !== null) {
+      const liquid = content as unknown as Liquid;
+      const amount = Mathf.clamp(value, 0, this.block!.liquidCapacity);
+      // decreasing amount is always allowed
+      if (amount < this.liquids.get(liquid) ||
+        (this.acceptLiquid(this, liquid) &&
+          (this.liquids.current() === liquid || this.liquids.currentAmount() <= 0.1 || this.block!.consumesLiquid(liquid)))) {
+        this.liquids.set(liquid, amount);
+      }
+    }
+  }
+
+  /** ControlBlock.unit() proxy — only ControlBlock builds expose one (units wave). */
+  private blockUnit(): BlockUnitLike | null {
+    const unit = (this as unknown as { unit?: () => unknown }).unit;
+    if (typeof unit !== 'function') return null;
+    const u = unit.call(this) as BlockUnitLike | null | undefined;
+    return u ?? null;
+  }
 
   toString(): string {
     return `Building#${this.id}[${this.tileX},${this.tileY}]:${this.block}`;
@@ -1792,6 +2029,23 @@ export class Building {
 // ===========================================================================
 // helpers
 // ===========================================================================
+
+/** PayloadSeq surface used by sense/senseContent (payloads wave provides the real one). */
+export interface PayloadSeqLike {
+  total(): number;
+  get(content: ContentLike): number;
+}
+
+/** ControlBlock.unit() proxy surface (BlockUnit — units wave provides the real one). */
+interface BlockUnitLike {
+  isPlayer(): boolean;
+  sense?(sensor: LAccessE): number;
+}
+
+/** Java `p1 instanceof LogicBuild` — processors are the only builds carrying an LExecutor. */
+function isLogicBuild(p1: unknown): boolean {
+  return p1 != null && typeof p1 === 'object' && (p1 as { executor?: unknown }).executor != null;
+}
 
 /** Java: value class -> config handler key. */
 function configTagOf(value: unknown): string {

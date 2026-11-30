@@ -6,10 +6,10 @@
  * Mindustry's BaseDialog fills the screen and adds the accent title
  * underline.
  */
-import { Element, Group, Align, InputListener, InputEvent, VisibilityEvent, VisibilityListener, ResizeListener, SceneResizeEvent } from './element';
+import { Element, Group, Align, InputListener, InputEvent, VisibilityEvent, VisibilityListener, ResizeListener, SceneResizeEvent, FocusListener, FocusEvent } from './element';
 import { Table } from './table';
 import type { Cell } from './table';
-import { Label, LabelStyle, defaultFont } from './widgets';
+import { Label, LabelStyle, defaultFont, ScrollPane, Image } from './widgets';
 import { Drawable, ColorDrawable } from './drawable';
 import { Color } from '../graphics/color';
 import { Core } from '../../core';
@@ -49,6 +49,20 @@ export class Dialog extends Table {
   previousKeyboardFocus: Element | null = null;
   previousScrollFocus: Element | null = null;
 
+  /** arc Dialog.ignoreTouchDown — attached while the hide fade runs, it
+   *  cancels every touchDown that reaches the dialog. */
+  protected ignoreTouchDown: InputListener = new (class extends InputListener {
+    touchDown(event: InputEvent): boolean {
+      event.cancel();
+      return false;
+    }
+  })();
+
+  /** arc Dialog.focusListener — while modal and topmost, cancels focus
+   *  changes to elements outside this dialog. Attached whenever the dialog
+   *  is removed from the scene (arc setScene(null) quirk, sic). */
+  protected focusListener: FocusListener = Dialog.createFocusListener(this);
+
   readonly cont: Table;
   readonly buttons: Table;
   readonly title: Label;
@@ -58,6 +72,9 @@ export class Dialog extends Table {
   protected fadeDuration = 0.1;
   protected fadeTarget = 1;
   protected fadingOut = false;
+  // root size last seen (fires SceneResizeEvent on change — arc Dialog.act)
+  private lastRootWidth = -1;
+  private lastRootHeight = -1;
 
   constructor(title: string, style?: DialogStyle) {
     super();
@@ -113,9 +130,39 @@ export class Dialog extends Table {
 
     this.cont.defaults().pad(3);
     this.buttons.defaults().pad(3);
+
+    // arc Dialog ctor tail: shown(this::updateScrollFocus) — gives inner
+    // ScrollPanes the scene scroll focus (deferred, see updateScrollFocus).
+    this.shown(() => this.updateScrollFocus());
   }
 
   getStyle(): DialogStyle { return this.styleD; }
+
+  /** arc Dialog.setScene — the modal focus guard is attached while the
+   *  dialog is NOT in a scene (and thus while it is shown after a hide). */
+  setScene(stage: Scene | null): void {
+    if (stage == null) this.addListener(this.focusListener);
+    else this.removeListener(this.focusListener);
+    super.setScene(stage);
+  }
+
+  private static createFocusListener(dialog: Dialog): FocusListener {
+    const changed = (event: FocusEvent): void => {
+      const stage = dialog.getScene();
+      if (!dialog.isModal || stage == null) return;
+      const children = stage.getElements().getChildren();
+      if (children.length === 0 || children[children.length - 1] !== dialog) return; // not topmost
+      const newFocusedActor = event.relatedActor;
+      if (newFocusedActor != null && !newFocusedActor.isDescendantOf(dialog)
+        && newFocusedActor !== dialog.previousKeyboardFocus && newFocusedActor !== dialog.previousScrollFocus) {
+        event.cancel();
+      }
+    };
+    return new (class extends FocusListener {
+      keyboardFocusChanged(event: FocusEvent, _element: Element, _focused: boolean): void { if (!_focused) changed(event); }
+      scrollFocusChanged(event: FocusEvent, _element: Element, _focused: boolean): void { if (!_focused) changed(event); }
+    })();
+  }
 
   setStyle(style: DialogStyle): void {
     if (style == null) throw new Error('style cannot be null.');
@@ -131,6 +178,17 @@ export class Dialog extends Table {
     if (scene != null) {
       this.keepWithinStageBounds();
       if (this.centered && !this.isMovable) this.centerWindow();
+
+      // arc Dialog.act: fire a SceneResizeEvent when the scene root resizes
+      // (drives ResizeListeners — dialogs rebuild on window resize).
+      const rootW = scene.root.getWidth();
+      const rootH = scene.root.getHeight();
+      if (this.lastRootWidth >= 0 && this.lastRootHeight >= 0
+        && (this.lastRootWidth !== rootW || this.lastRootHeight !== rootH)) {
+        this.fire(new SceneResizeEvent());
+      }
+      this.lastRootWidth = rootW;
+      this.lastRootHeight = rootH;
 
       // fade tween
       if (this.color.a !== this.fadeTarget) {
@@ -210,18 +268,20 @@ export class Dialog extends Table {
     this.keepInStage();
   }
 
-  /** Focuses the first ScrollPane child (posted). */
+  /** Focuses the first ScrollPane child (posted — arc defers via app.post so
+   * it runs after show() sets the initial scroll focus to the dialog). */
   updateScrollFocus(): void {
-    const scene = this.getScene();
+    const scene = this.getScene() ?? Core.scene;
     if (!scene) return;
-    let done = false;
-    this.forEach((child) => {
-      if (done) return;
-      const c = child as unknown as { requestScroll?: () => void };
-      if (typeof c.requestScroll === 'function') {
-        c.requestScroll();
-        done = true;
-      }
+    Core.app?.post(() => {
+      let done = false;
+      this.forEach((child) => {
+        if (done) return;
+        if (child instanceof ScrollPane) {
+          scene.setScrollFocus(child);
+          done = true;
+        }
+      });
     });
   }
 
@@ -258,9 +318,13 @@ export class Dialog extends Table {
 
   resizedInvoke(invoke: boolean, run: () => void): void {
     if (invoke) run();
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const self = this;
     this.addListener(new class extends ResizeListener {
       resized(): void {
         run();
+        // arc: refocus scrollpanes automatically after a rebuild
+        self.updateScrollFocus();
       }
     }());
   }
@@ -271,7 +335,9 @@ export class Dialog extends Table {
     const self = this;
     this.keyDown((key) => {
       if (key === KeyCode.escape || key === KeyCode.back) {
-        self.hide();
+        // arc defers the hide to the next frame (Core.app.post)
+        if (Core.app) Core.app.post(() => self.hide());
+        else self.hide();
         callback?.();
       }
     });
@@ -284,9 +350,15 @@ export class Dialog extends Table {
     const st = stage ?? Core.scene;
     if (!st) return this;
 
+    // arc Dialog.show(stage, action): the clip from the constructor is
+    // disabled and the transform enabled for the duration of the animation.
     this.setOrigin(Align.center);
+    this.setClip(false);
+    this.setTransform(true);
 
     this.fire(new VisibilityEvent(false));
+
+    this.removeCaptureListener(this.ignoreTouchDown);
 
     this.previousKeyboardFocus = null;
     const actor = st.getKeyboardFocus();
@@ -318,6 +390,11 @@ export class Dialog extends Table {
   /** Hides the dialog with a fade-out, then removes it. */
   hide(): void {
     if (!this.isShown()) return;
+    // arc Dialog.hide(): clip off, transform on for the fade-out.
+    this.setOrigin(Align.center);
+    this.setClip(false);
+    this.setTransform(true);
+
     this.fire(new VisibilityEvent(true));
 
     const stage = this.getScene();
@@ -338,6 +415,9 @@ export class Dialog extends Table {
     }
 
     if (this.fadeDuration > 0 && this.color.a > 0) {
+      // arc: addCaptureListener(ignoreTouchDown) — input is dead during the
+      // fade-out; removed again on the next show().
+      this.addCaptureListener(this.ignoreTouchDown);
       this.fadeTarget = 0;
       this.fadingOut = true;
     } else {
@@ -357,27 +437,22 @@ export class Dialog extends Table {
  * shown()/hidden() listeners.
  */
 export class BaseDialog extends Dialog {
-  protected titleImage: Element | null = null;
+  protected titleImage: Image | null = null;
 
   constructor(title: string, style?: DialogStyle) {
     super(title, style ?? Core.scene?.getStyle<DialogStyle>('dialog') ?? defaultDialogStyle());
     this.setFillParent(true);
     this.title.setAlignment(Align.center);
     this.titleTable.row();
-    // accent underline (Mindustry: Tex.whiteui tinted Pal.accent)
-    const underline = new ColorDrawable(new Color().setHex('#ffd37f'));
-    const image = new (class extends Element {
-      draw(batch: SpriteBatch): void {
-        underline.draw(batch, this.x, this.y, this.getWidth(), this.getHeight());
-      }
-    })();
-    this.titleImage = image;
-    this.titleTable.add(image).growX().height(3).pad(4);
+    // accent underline — 1:1 with Mindustry BaseDialog:
+    // titleTable.image(Tex.whiteui, Pal.accent).growX().height(3f).pad(4f).get()
+    this.titleImage = this.titleTable.image(new ColorDrawable(Color.white), new Color().setHex('#ffd37f'))
+      .growX().height(3).pad(4).get();
   }
 
   setTitleColor(color: Color): void {
     this.title.setColor(color);
-    // underline keeps the accent color like Mindustry's titleImage tint
+    this.titleImage?.setColor(color);
   }
 
   /** Places the buttons as an overlay on top of the content. */

@@ -543,12 +543,16 @@ export class WebInput implements InputApi {
     else if (e.deltaMode === 2) { dy *= 800; dx *= 800; } // pages
     this.wheelAccY += dy;
     this.wheelAccX += dx;
-    // emit notch-like units
+    // emit notch-like units. Arc convention (SDL backend negates the OS sign,
+    // SdlInput.java: scrolled(-sign(x), -sign(y))): scrolling DOWN emits
+    // amountY = +1, scrolling UP emits -1; scrolling RIGHT emits amountX = -1
+    // (MinimapFragment relies on this: zoom -= amountY/10). Browser deltas are
+    // +down/+right, so y keeps its sign and x is negated.
     const unit = 50;
-    while (this.wheelAccY >= unit) { this.queue.push(evScroll(0, -1)); this.wheelAccY -= unit; }
-    while (this.wheelAccY <= -unit) { this.queue.push(evScroll(0, 1)); this.wheelAccY += unit; }
-    while (this.wheelAccX >= unit) { this.queue.push(evScroll(1, 0)); this.wheelAccX -= unit; }
-    while (this.wheelAccX <= -unit) { this.queue.push(evScroll(-1, 0)); this.wheelAccX += unit; }
+    while (this.wheelAccY >= unit) { this.queue.push(evScroll(0, 1)); this.wheelAccY -= unit; }
+    while (this.wheelAccY <= -unit) { this.queue.push(evScroll(0, -1)); this.wheelAccY += unit; }
+    while (this.wheelAccX >= unit) { this.queue.push(evScroll(-1, 0)); this.wheelAccX -= unit; }
+    while (this.wheelAccX <= -unit) { this.queue.push(evScroll(1, 0)); this.wheelAccX += unit; }
     // small leftovers decay (trackpad inertia) — keep the last direction
     if (Math.abs(this.wheelAccY) > 1e6) this.wheelAccY = 0;
     if (Math.abs(this.wheelAccX) > 1e6) this.wheelAccX = 0;

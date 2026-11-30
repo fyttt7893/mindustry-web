@@ -1,0 +1,591 @@
+     1→/**
+     2→ * MapIO — port of mindustry.io.MapIO (v159.7): reads and writes .msav map files
+     3→ * and renders map previews.
+     4→ *
+     5→ * A map file is a SaveVersion stream (see saveio.ts) whose meta region carries
+     6→ * the map tags (name/author/description/rules/genfilters/waves/...) merged
+     7→ * with the standard save meta keys. MapIO.createMap reads the header + meta
+     8→ * region only; generatePreview additionally walks the content header + map
+     9→ * region to render floors/walls/buildings into a Pixmap.
+    10→ *
+    11→ * Deviations from Java:
+    12→ * - createMap returns plain data (MapCreateInfo); the GameMap wrapper lives in
+    13→ *   maps/maps.ts (avoids a circular import; Java's MapIO returns a Map).
+    14→ * - generatePreview uses a dedicated lightweight parser instead of
+    15→ *   WorldContext + CachedTile + real Building construction: building team
+    16→ *   colors are read from the building chunk header (team byte at offset 6)
+    17→ *   instead of instantiating buildings. Produces the same pixels without
+    18→ *   touching the world.
+    19→ * - Map previews are Pixmaps kept in memory (Java additionally caches them as
+    20→ *   PNG files under previews/; the maps registry caches lazily instead).
+    21→ * - Block mapColors come from the embedded BLOCK_MAP_COLOR_DATA table (the
+    22→ *   shipped v159.7 sprites/block_colors.png) instead of
+    23→ *   ContentLoader.loadColors() — see the table docs below.
+    24→ * - Cliff / ColoredFloor / ColoredWall minimapColor overrides live in
+    25→ *   previewMinimapColor() because the block classes in this port don't
+    26→ *   override minimapColor.
+    27→ */
+    28→import { ByteBuf } from '@/game/arc/util/io';
+    29→import { inflate } from '@/game/arc/util/deflate';
+    30→import { Fi } from '@/game/arc/files/fi';
+    31→import { Pixmap } from '@/game/arc/graphics/pixmap';
+    32→import { ContentType, content } from '@/game/mindustry/core/content';
+    33→import { Team, rgbaPacked } from '@/game/mindustry/core/teams';
+    34→import { Version } from '@/game/mindustry/core/vars';
+    35→import { Tiles } from '@/game/mindustry/world/tile';
+    36→import type { Tile } from '@/game/mindustry/world/tile';
+    37→import { BlockFlag } from '@/game/mindustry/world/block';
+    38→import type { Block } from '@/game/mindustry/world/block';
+    39→import {
+    40→  SaveIO,
+    41→  readRegion,
+    42→  readStringMap,
+    43→  skipChunk,
+    44→  wrapBytes,
+    45→} from './saveio';
+    46→
+    47→/** Minimal shape MapIO needs from a map (GameMap satisfies this structurally). */
+    48→export interface PreviewableMap {
+    49→  fi: Fi | null;
+    50→  width: number;
+    51→  height: number;
+    52→  teams: Set<number>;
+    53→  spawns: number;
+    54→}
+    55→
+    56→/** Data read from a map file's header + meta region. */
+    57→export interface MapCreateInfo {
+    58→  fi: Fi;
+    59→  width: number;
+    60→  height: number;
+    61→  tags: Map<string, string>;
+    62→  custom: boolean;
+    63→  version: number;
+    64→  build: number;
+    65→}
+    66→
+    67→const pngHeader = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    68→
+    69→// ===========================================================================
+    70→// block map colors — the shipped v159.7 sprites/block_colors.png
+    71→// ===========================================================================
+    72→
+    73→/**
+    74→ * Per-block minimap/preview colors exactly as shipped in v159.7.
+    75→ *
+    76→ * Java block definitions don't carry mapColor values: the sprite generator
+    77→ * writes the average color of every block's full icon into
+    78→ * `sprites/block_colors.png` (one pixel per block id; alpha < 255 only flags a
+    79→ * non-square sprite) and ContentLoader.loadColors() applies it at startup
+    80→ * (`block.mapColor.rgba8888(color); mapColor.a = 1f; hasColor = true` for
+    81→ * every pixel that is not 0 or 255).
+    82→ *
+    83→ * Without this table every non-ore environment block keeps the default black
+    84→ * mapColor and map previews render as black silhouettes with scattered ore /
+    85→ * team dots. Ore blocks are intentionally absent: their pixels are 0 (skipped
+    86→ * by loadColors), so OreBlock's item-color mapColor (blocks-def.ts) stays
+    87→ * authoritative. Alpha is forced opaque (0xff) — loadColors only used it for
+    88→ * the squareSprite flag.
+    89→ *
+    90→ * Values keyed by content name (block ids are save-relative). Generated from
+    91→ * public/assets/sprites/block_colors.png indexed by the Java Blocks.java
+    92→ * registration order, which this port's blocks.ts mirrors 1:1.
+    93→ */
+    94→const BLOCK_MAP_COLOR_DATA = `
+    95→  spawn:a93527ff, remove-wall:ff603cff, remove-ore:c4432aff, cliff:7f7f7fff, deep-water:3d4980ff, shallow-water:47548fff,
+    96→  tainted-water:4a3972ff, deep-tainted-water:352953ff, darksand-tainted-water:39324aff, sand-water:74687aff, darksand-water:353751ff, tar:161817ff,
+    97→  pooled-cryofluid:549db5ff, molten-slag:c46332ff, space:050012ff, stone:424247ff, crater-stone:434347ff, char:3c3c42ff,
+    98→  basalt:312f2fff, hotrock:433831ff, magmarock:684a35ff, sand-floor:a7896fff, darksand:302e2eff, dirt:4f312aff,
+    99→  mud:291815ff, dacite:787986ff, rhyolite:5b392eff, rhyolite-crater:59372cff, rough-rhyolite:51322bff, regolith:724b36ff,
+   100→  yellow-stone:744d36ff, carbon-stone:22262bff, ferric-stone:383231ff, ferric-craters:3c3533ff, beryllic-stone:29302bff, crystalline-stone:2d272fff,
+   101→  crystal-floor:3a2f43ff, yellow-stone-plates:815d38ff, red-stone:8b3d41ff, dense-red-stone:924744ff, red-ice:c1aea8ff, arkycite-floor:55703bff,
+   102→  arkyic-stone:384932ff, rhyolite-vent:42231eff, carbon-vent:17191fff, arkyic-vent:283629ff, yellow-stone-vent:5c3826ff, red-stone-vent:6c2e37ff,
+   103→  crystalline-vent:1f1c22ff, stone-vent:333138ff, basalt-vent:262324ff, redmat:452b2aff, bluemat:2d2740ff, grass:548449ff,
+   104→  salt:bcbdbfff, snow:b3b7bbff, ice:a2a2c2ff, ice-snow:9c9ebbff, shale:4a4665ff, moss:56365cff,
+   105→  core-zone:6b5b4bff, spore-moss:563868ff, stone-wall:7a7a7fff, spore-wall:8b5695ff, dirt-wall:704640ff, dacite-wall:a0a1b8ff,
+   106→  ice-wall:d3d1ffff, snow-wall:eff7ffff, dune-wall:5a5959ff, regolith-wall:ca9a5aff, yellow-stone-wall:a46f48ff, rhyolite-wall:754539ff,
+   107→  carbon-wall:444c51ff, ferric-stone-wall:6d635cff, beryllic-stone-wall:4e5d50ff, arkyic-wall:678456ff, crystalline-stone-wall:6a5a69ff, red-ice-wall:fbdce3ff,
+   108→  red-stone-wall:bb5359ff, red-diamond-wall:e38166ff, sand-wall:ffdfbcff, salt-wall:f4f8ffff, shrubs:70bb67ff, shale-wall:7274a0ff,
+   109→  spore-pine:924e94ff, snow-pine:eef7ffff, pine:5a9f5cff, white-tree-dead:e1eafcff, white-tree:d6dbf9ff, spore-cluster:c4b2faff,
+   110→  redweed:dd6f4eff, pur-bush:5c58a4ff, yellowcoral:e68248ff, boulder:7c7c81ff, snow-boulder:eff7ffff, shale-boulder:777aa9ff,
+   111→  sand-boulder:ffddb9ff, dacite-boulder:a9aabeff, basalt-boulder:5b5a5aff, carbon-boulder:474f54ff, ferric-boulder:71665fff, beryllic-boulder:516153ff,
+   112→  yellow-stone-boulder:a06c45ff, arkyic-boulder:658155ff, crystal-cluster:846d82ff, vibrant-crystal-cluster:b97eb3ff, crystal-blocks:cfa15aff, crystal-orbs:7c9c62ff,
+   113→  crystalline-boulder:675666ff, red-ice-boulder:fedce1ff, rhyolite-boulder:96644bff, red-stone-boulder:bc5559ff, metal-floor:555760ff, metal-floor-damaged:53545eff,
+   114→  metal-floor-2:50515aff, metal-floor-3:5a5b65ff, metal-floor-4:5d5f6aff, metal-floor-5:6c584cff, dark-panel-1:3c3e47ff, dark-panel-2:413e45ff,
+   115→  dark-panel-3:3b3c45ff, dark-panel-4:43454fff, dark-panel-5:46434bff, dark-panel-6:4e454cff, dark-metal:7e808fff, metal-tiles-1:3a3a41ff,
+   116→  metal-tiles-2:2c2c33ff, metal-tiles-3:5d493cff, metal-tiles-4:633a3fff, metal-tiles-5:2f2f36ff, metal-tiles-6:864845ff, metal-tiles-7:3a3a41ff,
+   117→  metal-tiles-8:2d2c33ff, metal-tiles-9:313239ff, metal-tiles-10:38383fff, metal-tiles-11:34343bff, metal-tiles-12:783a3dff, metal-tiles-13:36373eff,
+   118→  metal-wall-1:5c5c67ff, metal-wall-2:666672ff, metal-wall-3:53535fff, colored-floor:b1acb8ff, colored-wall:f0ebfdff, character-overlay:545662ff,
+   119→  character-overlay-white:c4c4c4ff, rune-overlay:545662ff, rune-overlay-crux:c45551ff, pebbles:48474bff, tendrils:523459ff, graphitic-wall:505a6bff,
+   120→  graphite-press:9397a1ff, multi-press:8e929bff, silicon-smelter:898c94ff, silicon-crucible:8a8d95ff, kiln:a39a9cff, plastanium-compressor:aeb6aaff,
+   121→  phase-weaver:c6b09dff, surge-smelter:b4a698ff, cryofluid-mixer:9ba1baff, pyratite-mixer:baada8ff, blast-mixer:baa7a7ff, melter:bb9995ff,
+   122→  separator:b09c9fff, disassembler:b49a9bff, spore-press:9f9fb8ff, pulverizer:828591ff, coal-centrifuge:b1baa7ff, incinerator:8d706eff,
+   123→  silicon-arc-furnace:736e73ff, electrolyzer:73847eff, atmospheric-concentrator:8189a3ff, oxidation-chamber:71867eff, electric-heater:887f87ff, slag-heater:947c7eff,
+   124→  phase-heater:948988ff, heat-redirector:887f87ff, small-heat-redirector:8a7f86ff, heat-router:857e88ff, slag-incinerator:a08483ff, carbide-crucible:a07f7cff,
+   125→  slag-centrifuge:967c7cff, surge-crucible:8f8580ff, cyanogen-synthesizer:858ca6ff, phase-synthesizer:9f8c80ff, heat-reactor:887b82ff, copper-wall:c69b81ff,
+   126→  copper-wall-large:c79b81ff, titanium-wall:7f8fedff, titanium-wall-large:7e8fecff, plastanium-wall:e2f197ff, plastanium-wall-large:dbeb90ff, thorium-wall:8e81b5ff,
+   127→  thorium-wall-large:8e81b5ff, phase-wall:ffe1b6ff, phase-wall-large:ffdbafff, surge-wall:fddd7eff, surge-wall-large:fddc7eff, door:9faabaff,
+   128→  door-large:9ca4b6ff, scrap-wall:a5afc3ff, scrap-wall-large:a9b4c8ff, scrap-wall-huge:a7b2c5ff, scrap-wall-gigantic:a7b3c6ff, thruster:9fa8bcff,
+   129→  beryllium-wall:66a77aff, beryllium-wall-large:5e9a72ff, tungsten-wall:828491ff, tungsten-wall-large:7d7f8cff, blast-door:798389ff, reinforced-surge-wall:ffe885ff,
+   130→  reinforced-surge-wall-large:ffe283ff, carbide-wall:a48ab5ff, carbide-wall-large:9c84b0ff, shielded-wall:ffdbb0ff, mender:95b6a9ff, mend-projector:96b6a9ff,
+   131→  overdrive-projector:b7a1a1ff, overdrive-dome:ba9f9eff, force-projector:b0a9a8ff, shock-mine:595b65ff, radar:91847cff, build-tower:827674ff,
+   132→  regen-projector:80879dff, shockwave-tower:948185ff, shield-projector:938887ff, large-shield-projector:928887ff, conveyor:6f717cff, titanium-conveyor:676e92ff,
+   133→  plastanium-conveyor:747a69ff, armored-conveyor:686483ff, junction:818391ff, bridge-conveyor:7c7d8aff, phase-conveyor:bcaba2ff, sorter:6e707cff,
+   134→  inverted-sorter:77737aff, router:787a88ff, distributor:7d7f8cff, overflow-gate:70727eff, underflow-gate:79757dff, unloader:aaa3a4ff,
+   135→  mass-driver:9f9da1ff, duct:73747fff, armored-duct:848c9dff, duct-router:81838eff, overflow-duct:7d7f8cff, underflow-duct:85848cff,
+   136→  duct-bridge:737481ff, duct-unloader:8c8e99ff, surge-conveyor:8c776cff, surge-router:baa295ff, unit-cargo-loader:a28d82ff, unit-cargo-unload-point:978b87ff,
+   137→  mechanical-pump:a49da1ff, rotary-pump:949cc6ff, impulse-pump:8f99cfff, conduit:989da5ff, pulse-conduit:8b97c1ff, plated-conduit:8a85a7ff,
+   138→  liquid-router:969aa7ff, liquid-container:99a0c3ff, liquid-tank:969ec3ff, liquid-junction:adb4beff, bridge-conduit:a5aab5ff, phase-conduit:939cc5ff,
+   139→  reinforced-pump:7d8782ff, reinforced-conduit:85ab85ff, reinforced-liquid-junction:8da491ff, reinforced-bridge-conduit:728d79ff, reinforced-liquid-router:73857bff, reinforced-liquid-container:71877eff,
+   140→  reinforced-liquid-tank:748280ff, power-node:c4bba0ff, power-node-large:c8bfa1ff, surge-tower:d1b997ff, diode:a19f9eff, battery:c8b79fff,
+   141→  battery-large:c5b29dff, combustion-generator:bda894ff, thermal-generator:bd9f9eff, steam-generator:b7afa4ff, differential-generator:c1b39fff, rtg-generator:857ea1ff,
+   142→  solar-panel:8c92a1ff, solar-panel-large:808396ff, thorium-reactor:827e9aff, impact-reactor:b19799ff, beam-node:76907eff, beam-tower:748683ff,
+   143→  beam-link:738d80ff, turbine-condenser:907d81ff, chemical-combustion-chamber:758782ff, pyrolysis-generator:73877fff, flux-reactor:8e8581ff, neoplasia-reactor:947f83ff,
+   144→  mechanical-drill:9f8e88ff, pneumatic-drill:969ba6ff, laser-drill:9998b2ff, blast-drill:aa989cff, water-extractor:9198b2ff, cultivator:9293a6ff,
+   145→  oil-extractor:a3aaa2ff, vent-condenser:6e847aff, cliff-crusher:948584ff, large-cliff-crusher:8a7f80ff, plasma-bore:ad8e85ff, large-plasma-bore:9f8782ff,
+   146→  impact-drill:937f82ff, eruption-drill:80869dff, core-shard:c7b6a7ff, core-foundation:cdb5a0ff, core-nucleus:d1b59dff, core-bastion:a59287ff,
+   147→  core-citadel:b39886ff, core-acropolis:ae9686ff, container:b8afacff, vault:bbb1acff, reinforced-container:9f8f87ff, reinforced-vault:9a8d8bff,
+   148→  duo:908282ff, scatter:7f818aff, scorch:948c90ff, hail:968c8eff, wave:9a949dff, lancer:969fc0ff,
+   149→  arc:9599adff, parallax:a7acbcff, swarmer:957876ff, salvo:9293adff, segment:aca9b1ff, tsunami:83889cff,
+   150→  fuse:7c829bff, ripple:8b8185ff, cyclone:918e8aff, foreshadow:898682ff, spectre:8d8284ff, meltdown:877d7fff,
+   151→  breach:657273ff, diffuse:776c72ff, sublimate:766d80ff, titan:776e74ff, disperse:747784ff, afflict:797676ff,
+   152→  lustre:727582ff, scathe:7f7074ff, smite:827776ff, malign:807388ff, ground-factory:918990ff, air-factory:829393ff,
+   153→  naval-factory:81879fff, additive-reconstructor:89888eff, multiplicative-reconstructor:888890ff, exponential-reconstructor:89888fff, tetrative-reconstructor:8a868aff, repair-point:7d8d8dff,
+   154→  repair-turret:869a96ff, tank-fabricator:76696eff, ship-fabricator:6a687dff, mech-fabricator:6b6f80ff, tank-refabricator:726669ff, ship-refabricator:676478ff,
+   155→  mech-refabricator:686c7cff, prime-refabricator:746d6eff, tank-assembler:81757bff, ship-assembler:767389ff, mech-assembler:777b8cff, basic-assembler-module:786d6aff,
+   156→  unit-repair-tower:728981ff, payload-conveyor:6d707aff, payload-router:767985ff, reinforced-payload-conveyor:4d4f57ff, reinforced-payload-router:5a5b63ff, payload-mass-driver:7a7173ff,
+   157→  large-payload-mass-driver:82797aff, small-deconstructor:7b6f74ff, deconstructor:816c6dff, constructor:756d6fff, large-constructor:746c6fff, payload-loader:585667ff,
+   158→  payload-unloader:625c5dff, power-source:c4b2a0ff, power-void:ae9b89ff, item-source:907e71ff, item-void:917d72ff, liquid-source:b5a597ff,
+   159→  liquid-void:bba99cff, payload-source:8c827fff, payload-void:8f8083ff, heat-source:928788ff, illuminator:adb2bdff, launch-pad:b5a69fff,
+   160→  advanced-launch-pad:aba3a3ff, landing-pad:aba5a6ff, interplanetary-accelerator:b0a9a9ff, message:848396ff, switch:7b7990ff, micro-processor:a096c5ff,
+   161→  logic-processor:a09ac0ff, hyper-processor:a096c4ff, memory-cell:847d9dff, memory-bank:847a9eff, logic-display:717186ff, large-logic-display:68687bff,
+   162→  tile-logic-display:848897ff, canvas:5c5255ff, large-canvas:53494cff, reinforced-message:837c86ff, world-processor:c9ae9cff, world-cell:948982ff,
+   163→  world-message:8a898aff, world-switch:857f81ff,
+   164→`;
+   165→
+   166→/** content name → packed rgba8888 mapColor (opaque). */
+   167→const blockMapColors = (() => {
+   168→  const map = new Map<string, number>();
+   169→  for (const token of BLOCK_MAP_COLOR_DATA.split(/[,\n]/)) {
+   170→    const entry = token.trim();
+   171→    if (entry.length === 0) continue;
+   172→    const idx = entry.indexOf(':');
+   173→    if (idx <= 0) continue;
+   174→    const value = parseInt(entry.slice(idx + 1), 16);
+   175→    if (Number.isNaN(value) || value === 0) continue; // 0/255 pixels are skipped by loadColors
+   176→    map.set(entry.slice(0, idx), value);
+   177→  }
+   178→  return map;
+   179→})();
+   180→
+   181→/** packed rgba8888 of a block's mapColor, falling back to the shipped table. */
+   182→export function packedMapColor(block: Block): number {
+   183→  if (block.hasColor) return rgbaPacked(block.mapColor);
+   184→  const fromTable = blockMapColors.get(block.name);
+   185→  return fromTable !== undefined ? fromTable : rgbaPacked(block.mapColor);
+   186→}
+   187→
+   188→/** Java Map.hasColor after loadColors(): whether the block has a map color. */
+   189→export function hasMapColor(block: Block): boolean {
+   190→  return block.hasColor || blockMapColors.has(block.name);
+   191→}
+   192→
+   193→/** arc Color.mul(float) on a packed rgba8888 color (rgb multiplied, clamped). */
+   194→function mulColorPacked(packed: number, mul: number): number {
+   195→  const r = Math.min(1, (((packed >>> 24) & 0xff) / 255) * mul);
+   196→  const g = Math.min(1, (((packed >>> 16) & 0xff) / 255) * mul);
+   197→  const b = Math.min(1, (((packed >>> 8) & 0xff) / 255) * mul);
+   198→  return ((Math.trunc(r * 255) << 24) | (Math.trunc(g * 255) << 16) | (Math.trunc(b * 255) << 8) | 255) >>> 0;
+   199→}
+   200→
+   201→/**
+   202→ * Block.minimapColor(Tile) for preview/minimap rendering, with the Java
+   203→ * overrides that this port's block classes don't implement:
+   204→ * - Cliff: floor mapColor brightened by 1.2 (Cliff.java minimapColor)
+   205→ * - ColoredFloor / ColoredWall: the color stored in tile extraData
+   206→ */
+   207→function previewMinimapColor(block: Block, tile: Tile, floor: Block | null, extraData: number): number {
+   208→  const base = block.minimapColor(tile);
+   209→  if (base !== 0) return base;
+   210→  if (block.name === 'cliff') {
+   211→    return floor !== null ? mulColorPacked(packedMapColor(floor), 1.2) : 0;
+   212→  }
+   213→  if (block.name === 'colored-floor' || block.name === 'colored-wall') {
+   214→    return (extraData | 0xff) >>> 0;
+   215→  }
+   216→  return 0;
+   217→}
+   218→
+   219→// ===========================================================================
+   220→// MapIO
+   221→// ===========================================================================
+   222→
+   223→function blockById(id: number): Block | null {
+   224→  return content.get<Block>(ContentType.block, id) ?? null;
+   225→}
+   226→
+   227→/** MapIO.colorFor — the minimap/preview color of a tile state. */
+   228→export function colorFor(wall: Block, floor: Block, overlay: Block, team: Team): number {
+   229→  if (wall.synthetic()) {
+   230→    return rgbaPacked(team.color);
+   231→  }
+   232→  const overlayWallOre = (overlay as unknown as { wallOre?: boolean }).wallOre === true;
+   233→  if (overlayWallOre) {
+   234→    return packedMapColor(overlay);
+   235→  }
+   236→  if (wall.solid) {
+   237→    return packedMapColor(wall);
+   238→  }
+   239→  // Java: !overlay.useColor ? floor.mapColor : overlay.mapColor.
+   240→  // AirBlock sets useColor=false in Java; our air keeps the default, so the
+   241→  // id-0 block is special-cased here (same effective behavior).
+   242→  if (!overlay.useColor || overlay.id === 0) {
+   243→    return packedMapColor(floor);
+   244→  }
+   245→  return packedMapColor(overlay);
+   246→}
+   247→
+   248→/** Result of a map preview generation. */
+   249→export interface MapPreviewResult {
+   250→  pixmap: Pixmap;
+   251→  spawns: number;
+   252→  teams: Set<number>;
+   253→}
+   254→
+   255→export const MapIO = {
+   256→  /** Whether this file is a PNG image (MapIO.isImage). */
+   257→  async isImage(fi: Fi): Promise<boolean> {
+   258→    try {
+   259→      const bytes = await fi.readBytes();
+   260→      for (let i = 0; i < pngHeader.length; i++) {
+   261→        if (bytes[i] !== pngHeader[i]) return false;
+   262→      }
+   263→      return true;
+   264→    } catch {
+   265→      return false;
+   266→    }
+   267→  },
+   268→
+   269→  /** MapIO.createMap — reads the header + meta region of a map file. */
+   270→  async createMap(fi: Fi, custom: boolean): Promise<MapCreateInfo> {
+   271→    const data = await inflate(await fi.readBytes());
+   272→    const stream = wrapBytes(data);
+   273→    SaveIO.readHeader(stream);
+   274→    const version = stream.readInt();
+   275→    // NOTE: the meta region is first with identical framing in every save
+   276→    // version (1-13), so map meta is read without a version-specific reader —
+   277→    // this keeps old built-in maps (v2-v9 assets) loadable in the registry.
+   278→    const tags = new Map<string, string>();
+   279→    readRegion('meta', stream, (input) => {
+   280→      for (const [k, v] of readStringMap(input)) tags.set(k, v);
+   281→    });
+   282→    const width = parseInt(tags.get('width') ?? '0', 10) || 0;
+   283→    const height = parseInt(tags.get('height') ?? '0', 10) || 0;
+   284→    return { fi, width, height, tags, custom, version, build: Version.build };
+   285→  },
+   286→
+   287→  /** MapIO.writeMap — saves the current world as a map file with the given tags. */
+   288→  async writeMap(fi: Fi, tags: Map<string, string>, embed = true): Promise<void> {
+   289→    await SaveIO.write(fi, { embedAssets: embed, extraTags: tags });
+   290→  },
+   291→
+   292→  /** MapIO.loadMap — loads a map file into the world. */
+   293→  async loadMap(fi: Fi, context: Parameters<typeof SaveIO.load>[1]): Promise<void> {
+   294→    await SaveIO.load(fi, context);
+   295→  },
+   296→
+   297→  /**
+   298→   * MapIO.generatePreview(Map) — renders a map file's preview pixmap without
+   299→   * touching the world. Also fills in spawn count + core teams.
+   300→   */
+   301→  async generatePreview(map: PreviewableMap): Promise<Pixmap> {
+   302→    const result = await this.generatePreviewData(map);
+   303→    return result.pixmap;
+   304→  },
+   305→
+   306→  /** Like generatePreview but also returns the discovered spawns/teams. */
+   307→  async generatePreviewData(map: PreviewableMap): Promise<MapPreviewResult> {
+   308→    if (map.fi === null) throw new Error('MapIO: cannot generate preview of a map with no file');
+   309→    map.spawns = 0;
+   310→    map.teams.clear();
+   311→    return this.generatePreviewDataInner(map);
+   312→  },
+   313→
+   314→  async generatePreviewDataInner(map: PreviewableMap): Promise<MapPreviewResult> {
+   315→    if (map.fi === null) throw new Error('MapIO: cannot generate preview of a map with no file');
+   316→    const data = await inflate(await map.fi.readBytes());
+   317→    const stream = wrapBytes(data);
+   318→    SaveIO.readHeader(stream);
+   319→    const version = stream.readInt();
+   320→    const ver = SaveIO.getSaveWriterFor(version);
+   321→    if (ver === null || version < 4) {
+   322→      // v1-3 use an entirely different map format (LegacySaveVersion.readMap);
+   323→      // previews unsupported
+   324→      throw new Error(`Unsupported map version for preview: ${version}`);
+   325→    }
+   326→
+   327→    try {
+   328→      // meta region (read + discarded — tags were already read by createMap)
+   329→      readRegion('meta', stream, (input) => {
+   330→        readStringMap(input);
+   331→      });
+   332→
+   333→      const floors = new Pixmap(map.width, map.height);
+   334→      const walls = new Pixmap(map.width, map.height);
+   335→      const black = 255;
+   336→      const shade = 0x00000080; // Color.rgba8888(0, 0, 0, 0.5)
+   337→
+   338→      // region order + chunk framing by version (see saveio.ts version chain)
+   339→      if (ver.version >= 12) skipChunk(stream); // patches region
+   340→      readRegion('content', stream, (input) => ver.readContentHeader(input));
+   341→      if (ver.version === 11) skipChunk(stream); // patches after content in v11
+   342→
+   343→      // v4-9 map regions use ShortChunkSaveVersion framing: 2-byte building
+   344→      // chunk lengths and the legacy bit-2 (1-byte) tile data format.
+   345→      const legacy = version <= 9;
+   346→
+   347→      readRegion('map', stream, (input) => {
+   348→        this.readMapPreview(input, map, floors, walls, black, shade, legacy);
+   349→      });
+   350→
+   351→      // floors.draw(walls, true) — alpha-blended blit
+   352→      for (let i = 0; i < floors.pixels.length; i++) {
+   353→        const src = walls.pixels[i];
+   354→        if ((src & 0xff) !== 0) {
+   355→          floors.pixels[i] = Pixmap.blend(src, floors.pixels[i]);
+   356→        }
+   357→      }
+   358→
+   359→      return { pixmap: floors, spawns: map.spawns, teams: map.teams };
+   360→    } finally {
+   361→      content.setTemporaryMapper(null);
+   362→    }
+   363→  },
+   364→
+   365→  /**
+   366→   * The map-region preview parser. Mirrors SaveVersion.readMap (v10+) and
+   367→   * ShortChunkSaveVersion.readMap (v4-9, `legacy`) framing but renders colors
+   368→   * instead of creating tiles/buildings (see header notes).
+   369→   */
+   370→  readMapPreview(
+   371→    stream: ByteBuf,
+   372→    map: PreviewableMap,
+   373→    floors: Pixmap,
+   374→    walls: Pixmap,
+   375→    black: number,
+   376→    shade: number,
+   377→    legacy: boolean
+   378→  ): void {
+   379→    const width = stream.readUShort();
+   380→    const height = stream.readUShort();
+   381→    const n = width * height;
+   382→    const air = blockById(0);
+   383→    if (air === null) return; // no content registry — nothing to render
+   384→    const stone = content.getByName<Block>(ContentType.block, 'stone');
+   385→    const spawn = content.getByName<Block>(ContentType.block, 'spawn');
+   386→    const floorIds = new Int16Array(n);
+   387→    const overlays = new Uint8Array(n);
+   388→
+   389→    // floor + overlay pass (WorldContext.create per tile)
+   390→    for (let i = 0; i < n; i++) {
+   391→      let floorid = stream.readShort();
+   392→      const oreid = stream.readShort();
+   393→      const consecutives = stream.readByte();
+   394→      if (blockById(floorid) === air && stone !== null) {
+   395→        floorid = stone.id;
+   396→      }
+   397→
+   398→      for (let j = i; j <= i + consecutives && j < n; j++) {
+   399→        const x = j % width;
+   400→        const y = Math.trunc(j / width);
+   401→        const ore = oreid !== 0 ? blockById(oreid) : null;
+   402→        if (ore !== null) {
+   403→          floors.set(x, height - 1 - y, colorFor(air, air, ore, Team.derelict));
+   404→        } else {
+   405→          floors.set(x, height - 1 - y, colorFor(air, blockById(floorid) ?? air, air, Team.derelict));
+   406→        }
+   407→        if (spawn !== null && ore === spawn) {
+   408→          map.spawns++;
+   409→        }
+   410→        floorIds[j] = floorid;
+   411→        overlays[j] = ore !== null ? 1 : 0;
+   412→      }
+   413→
+   414→      i += consecutives;
+   415→    }
+   416→
+   417→    // fake tile handed to Block.minimapColor overrides (base ignores it)
+   418→    const fakeTile = {
+   419→      x: 0,
+   420→      y: 0,
+   421→      data: 0,
+   422→      floorID: 0,
+   423→      overlayID: 0,
+   424→      blockID: 0,
+   425→    } as unknown as Tile;
+   426→
+   427→    /** CachedTile.setBlock override: wall color + shade line under it. */
+   428→    const drawWall = (block: Block, x: number, y: number): void => {
+   429→      const c = colorFor(block, air, air, Team.derelict);
+   430→      if (c !== black) {
+   431→        walls.set(x, walls.height - 1 - y, c);
+   432→        // Java writes at height-1-y+1 (one row further down); arc Pixmap drops
+   433→        // the write for y=0 — guarded here to keep Pixmap's OOB warn quiet.
+   434→        if (y > 0) floors.set(x, floors.height - y, shade);
+   435→      }
+   436→    };
+   437→
+   438→    // block pass
+   439→    for (let i = 0; i < n; i++) {
+   440→      const bid = stream.readShort();
+   441→      const block = blockById(bid) ?? air;
+   442→      const tileX = i % width;
+   443→      const tileY = Math.trunc(i / width);
+   444→
+   445→      const packed = stream.readByte();
+   446→      const hadEntity = (packed & 1) !== 0;
+   447→      const hadDataOld = legacy && (packed & 2) !== 0; // legacy 1-byte data
+   448→      const hadDataNew = (packed & 4) !== 0; // 7-byte data
+   449→
+   450→      let data = 0;
+   451→      let floorData = 0;
+   452→      let overlayData = 0;
+   453→      let extraData = 0;
+   454→      if (hadDataNew) {
+   455→        data = stream.readByte();
+   456→        floorData = stream.readByte();
+   457→        overlayData = stream.readByte();
+   458→        extraData = stream.readInt();
+   459→      }
+   460→
+   461→      let isCenter = true;
+   462→      if (hadEntity) {
+   463→        isCenter = stream.readBool();
+   464→      }
+   465→
+   466→      if (isCenter) {
+   467→        // Tile.setBlock → CachedTile override
+   468→        drawWall(block, tileX, tileY);
+   469→      }
+   470→
+   471→      if (hadDataNew) {
+   472→        // onReadTileData: minimap colors for env blocks / floors
+   473→        const effBlock = isCenter ? block : air; // setBlock only ran for centers
+   474→        fakeTile.x = tileX;
+   475→        fakeTile.y = tileY;
+   476→        fakeTile.data = data;
+   477→        fakeTile.floorData = floorData;
+   478→        fakeTile.overlayData = overlayData;
+   479→        fakeTile.extraData = extraData;
+   480→        fakeTile.floorID = floorIds[i];
+   481→        fakeTile.blockID = effBlock.id;
+   482→        const floor = blockById(floorIds[i]);
+   483→        if (!effBlock.synthetic() && effBlock !== air) {
+   484→          const color = previewMinimapColor(effBlock, fakeTile, floor, extraData);
+   485→          if (color !== 0) {
+   486→            walls.set(tileX, walls.height - 1 - tileY, color);
+   487→          }
+   488→        } else if (overlays[i] === 0 && effBlock === air && floor !== null) {
+   489→          const color = previewMinimapColor(floor, fakeTile, floor, extraData);
+   490→          if (color !== 0) {
+   491→            floors.set(tileX, floors.height - 1 - tileY, color);
+   492→          }
+   493→        }
+   494→      }
+   495→
+   496→      if (hadEntity) {
+   497→        if (isCenter) {
+   498→          // read the building chunk (or skip it for non-building blocks)
+   499→          if (block.hasBuilding()) {
+   500→            let teamId = 0;
+   501→            readChunkPreview(stream, legacy, (bytes) => {
+   502→              // [0]=revision, [1..4]=health float, [5]=rotation, [6]=team
+   503→              if (bytes.length > 6) teamId = bytes[6];
+   504→            });
+   505→            // onReadBuilding: team color across the block footprint
+   506→            const c = rgbaPacked(Team.get(teamId).color);
+   507→            const size = block.size;
+   508→            const offset = -Math.trunc((size - 1) / 2);
+   509→            for (let dx = 0; dx < size; dx++) {
+   510→              for (let dy = 0; dy < size; dy++) {
+   511→                const drawx = tileX + dx + offset;
+   512→                const drawy = tileY + dy + offset;
+   513→                // arc Pixmap ignores out-of-bounds writes; guarded to keep
+   514→                // its OOB warn quiet (buildings may touch the map border)
+   515→                if (drawx >= 0 && drawx < width && drawy >= 0 && drawy < height) {
+   516→                  walls.set(drawx, floors.height - 1 - drawy, c);
+   517→                }
+   518→              }
+   519→            }
+   520→            if (block.flags.has(BlockFlag.core) || block.name.startsWith('core-')) {
+   521→              map.teams.add(teamId);
+   522→            }
+   523→          } else {
+   524→            skipChunkPreview(stream, legacy);
+   525→          }
+   526→        }
+   527→      } else if (hadDataOld) {
+   528→        // legacy bit-2 data: setBlock fired, then a single (unused) data byte
+   529→        drawWall(block, tileX, tileY);
+   530→        stream.readByte();
+   531→      } else if (!hadDataNew) {
+   532→        const consecutives = stream.readByte();
+   533→        // consecutive tiles each get setBlock → wall color + shade
+   534→        for (let j = i + 1; j <= i + consecutives && j < n; j++) {
+   535→          drawWall(block, j % width, Math.trunc(j / width));
+   536→        }
+   537→        i += consecutives;
+   538→      }
+   539→    }
+   540→  },
+   541→
+   542→  /** MapIO.generatePreview(Tiles) — preview from a live world. */
+   543→  generatePreviewFromTiles(tiles: Tiles): Pixmap {
+   544→    const pixmap = new Pixmap(tiles.width, tiles.height);
+   545→    const air = blockById(0);
+   546→    for (let x = 0; x < pixmap.width; x++) {
+   547→      for (let y = 0; y < pixmap.height; y++) {
+   548→        const tile = tiles.getn(x, y);
+   549→        let color = 0;
+   550→        if (tile.block !== air && !tile.block.synthetic()) {
+   551→          color = previewMinimapColor(tile.block, tile, tile.floor, tile.extraData);
+   552→        } else if (tile.overlay === air && tile.block === air && air !== null) {
+   553→          color = previewMinimapColor(tile.floor, tile, tile.floor, tile.extraData);
+   554→        }
+   555→        if (color === 0 && air !== null) {
+   556→          color = colorFor(tile.block, tile.floor, tile.overlay, tile.getTeam());
+   557→        }
+   558→        pixmap.set(x, pixmap.height - 1 - y, color);
+   559→      }
+   560→    }
+   561→    return pixmap;
+   562→  },
+   563→
+   564→  /** MapIO.writeImage — editor image export (floor colors only). */
+   565→  writeImage(tiles: Tiles): Pixmap {
+   566→    const pix = new Pixmap(tiles.width, tiles.height);
+   567→    for (const tile of tiles) {
+   568→      const color =
+   569→        hasMapColor(tile.block) && !tile.block.hasBuilding()
+   570→          ? packedMapColor(tile.block)
+   571→          : packedMapColor(tile.floor);
+   572→      pix.set(tile.x, tiles.height - 1 - tile.y, color);
+   573→    }
+   574→    return pix;
+   575→  },
+   576→};
+   577→
+   578→/** Reads one framed chunk and hands the raw bytes to the consumer. */
+   579→function readChunkPreview(stream: ByteBuf, legacy: boolean, cons: (bytes: Uint8Array) => void): void {
+   580→  const length = legacy ? stream.readUShort() : stream.readInt();
+   581→  cons(stream.readBytes(length));
+   582→}
+   583→
+   584→/** Skips one framed chunk (SaveFileReader.skipChunk / skipLegacyShortChunk). */
+   585→function skipChunkPreview(stream: ByteBuf, legacy: boolean): void {
+   586→  const length = legacy ? stream.readUShort() : stream.readInt();
+   587→  stream.pos += length;
+   588→}
+   589→
+   590→/** (MapIO.readImage — PNG import — is not supported: use .msav maps.) */
+   591→

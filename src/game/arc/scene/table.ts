@@ -557,21 +557,23 @@ export class Cell<T extends Element = Element> {
 
 /** arc.scene.ui.layout.WidgetGroup — a Group participating in layout. */
 export class WidgetGroup extends Group {
-  private layoutEnabledW = true;
-
   getMinWidth(): number { return this.getPrefWidth(); }
   getMinHeight(): number { return this.getPrefHeight(); }
 
+  /**
+   * arc: guard, set the flag, then recurse over children (children invalidate
+   * themselves when re-enabled — plain Element.setLayoutEnabled does that).
+   * Uses the Element-level flag so validate() honors it (1:1 with the single
+   * `layoutEnabled` field in Java).
+   */
   setLayoutEnabled(enabled: boolean): void {
-    if (this.layoutEnabledW === enabled) return;
-    this.layoutEnabledW = enabled;
-    if (enabled) {
-      this.invalidateHierarchy();
-      for (const child of this.children) child.setLayoutEnabled(enabled);
-    }
+    if (this.layoutEnabledFlag === enabled) return;
+    this.layoutEnabledFlag = enabled;
+    if (enabled) this.invalidateHierarchy(); // arc Element.setLayoutEnabled
+    for (const child of this.children) child.setLayoutEnabled(enabled);
   }
 
-  isLayoutEnabled(): boolean { return this.layoutEnabledW; }
+  isLayoutEnabled(): boolean { return this.layoutEnabledFlag; }
 
   protected childrenChanged(): void { this.invalidateHierarchy(); }
 
@@ -597,6 +599,12 @@ export class Stack extends WidgetGroup {
   constructor(...actors: Element[]) {
     super();
     for (const a of actors) this.addChild(a);
+  }
+
+  /** arc Stack.add(actor) — adds and invalidates. */
+  add(actor: Element): void {
+    this.addChild(actor);
+    this.invalidate();
   }
 
   addChild(actor: Element): void {
@@ -709,17 +717,27 @@ export class Table extends WidgetGroup {
 
   draw(batch: SpriteBatch): void {
     this.validate();
-    this.drawBackground(batch, this.x, this.y);
-    if (this.clip) {
-      const padLeft = this.getMarginLeft();
-      const padTop = this.getMarginTop();
-      const w = this.getWidth() - padLeft - this.getMarginRight();
-      const h = this.getHeight() - padTop - this.getMarginBottom();
-      if (this.clipBegin(padLeft, padTop, w, h)) {
+    if (this.isTransform()) {
+      // arc Table.draw transform branch: children are drawn in this table's
+      // local space under a pushed batch transform; the background is drawn
+      // at the local origin.
+      this.applyTransform(batch);
+      this.drawBackground(batch, 0, 0);
+      if (this.clip) {
+        const padLeft = this.getMarginLeft();
+        const padTop = this.getMarginTop();
+        const w = this.getWidth() - padLeft - this.getMarginRight();
+        const h = this.getHeight() - padTop - this.getMarginBottom();
+        if (this.clipBegin(padLeft, padTop, w, h)) {
+          this.drawChildren(batch);
+          this.clipEnd();
+        }
+      } else {
         this.drawChildren(batch);
-        this.clipEnd();
       }
+      this.resetTransform(batch);
     } else {
+      this.drawBackground(batch, this.x, this.y);
       this.drawChildren(batch);
     }
   }
@@ -763,8 +781,14 @@ export class Table extends WidgetGroup {
 
   getClip(): boolean { return this.clip; }
 
+  /**
+   * Causes the contents to be clipped if they exceed the table element's
+   * bounds. Enabling clipping sets transform to true (arc: setClip also
+   * calls setTransform(enabled)).
+   */
   setClip(enabled: boolean): void {
     this.clip = enabled;
+    this.setTransform(enabled);
     this.invalidate();
   }
 
@@ -844,8 +868,11 @@ export class Table extends WidgetGroup {
     }
     this.cells.push(cell);
 
+    // NOTE (1:1 with arc): row() creates rowDefaults but arc's add() never
+    // applies them — applying them here would clobber table defaults() for
+    // every cell after a row() (verified against Table.java: rowDefaults is
+    // only freed/reassigned in row()/clearChildren()).
     cell.set(this.cellDefaults);
-    if (this.rowDefaults != null) cell.set(this.rowDefaults);
 
     if (element != null) this.addChild(element);
 

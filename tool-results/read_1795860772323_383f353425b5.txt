@@ -1,0 +1,2002 @@
+     1→/**
+     2→ * Scene2D widgets — port of arc.scene.ui.*
+     3→ * (Label, Image, Button, TextButton, ImageButton, CheckBox, Slider,
+     4→ * ProgressBar, TextField, ScrollPane, ButtonGroup) plus
+     5→ * installWidgetFactories() which augments Table.prototype with the
+     6→ * Mindustry widget factories (button/field/slider/check/pane/...).
+     7→ *
+     8→ * Styles are plain objects matching the arc style classes; defaults come
+     9→ * from the Scene style registry ("label", "button", "textButton", ...) and
+    10→ * fall back to built-ins so widgets work before UI.load().
+    11→ */
+    12→import { Element, Group, Align, InputListener, ClickListener, ChangeEvent, ChangeListener, FocusEvent, FocusListener, isDisabledElem } from './element';
+    13→import type { InputEvent, EventListener, Touchable } from './element';
+    14→import { Table, Cell, widgetRegistry } from './table';
+    15→import type { Drawable } from './drawable';
+    16→import { ColorDrawable, TextureRegionDrawable } from './drawable';
+    17→import { Color } from '../graphics/color';
+    18→import { TextureRegion } from '../graphics/region';
+    19→import { Draw, Fill, ScissorStack } from '../graphics/batch';
+    20→import type { SpriteBatch } from '../graphics/batch';
+    21→import type { Font } from '../graphics/font';
+    22→import { Core } from '../../core';
+    23→import { Mathf, Vec2, Rect } from '../util/math';
+    24→import { KeyCode } from '../input/input';
+    25→
+    26→const tmpColor = new Color();
+    27→
+    28→/** Resolves a named style from the scene registry. */
+    29→export function sceneStyle<T>(name: string): T | null {
+    30→  return (Core.scene?.getStyle(name) as T | undefined) ?? null;
+    31→}
+    32→
+    33→export function defaultFont(): Font | null {
+    34→  const ls = sceneStyle<{ font: Font | null }>('label');
+    35→  if (ls?.font) return ls.font;
+    36→  return Core.fonts?.get('default') ?? null;
+    37→}
+    38→
+    39→/** Base for all widget styles (arc.scene.style.Style). */
+    40→export class Style { }
+    41→
+    42→// ---------------------------------------------------------------------------
+    43→// text helpers
+    44→// ---------------------------------------------------------------------------
+    45→
+    46→/** Wraps text into lines at wrapWidth using the font's measure. */
+    47→export function wrapText(font: Font, text: string, wrapWidth: number): string[] {
+    48→  const lines: string[] = [];
+    49→  for (const paragraph of text.split('\n')) {
+    50→    if (wrapWidth <= 0) { lines.push(paragraph); continue; }
+    51→    const words = paragraph.split(/(\s+)/).filter((w) => w.length > 0);
+    52→    let current = '';
+    53→    for (const word of words) {
+    54→      const candidate = current + word;
+    55→      if (current.length > 0 && font.getWidth(candidate.replace(/\s+$/, '')) > wrapWidth) {
+    56→        lines.push(current.replace(/\s+$/, ''));
+    57→        current = word.replace(/^\s+/, '');
+    58→      } else {
+    59→        current = candidate;
+    60→      }
+    61→    }
+    62→    lines.push(current.replace(/\s+$/, ''));
+    63→  }
+    64→  return lines;
+    65→}
+    66→
+    67→function applyEllipsis(font: Font, line: string, width: number, ellipsis: string): string {
+    68→  if (ellipsis == null || font.getWidth(line) <= width) return line;
+    69→  let s = line;
+    70→  while (s.length > 0 && font.getWidth(s + ellipsis) > width) s = s.slice(0, -1);
+    71→  return s + ellipsis;
+    72→}
+    73→
+    74→// ---------------------------------------------------------------------------
+    75→// Scaling
+    76→// ---------------------------------------------------------------------------
+    77→
+    78→export type Scaling = 'fit' | 'fill' | 'stretch' | 'x' | 'y';
+    79→export const Scaling = {
+    80→  fit: 'fit' as Scaling,
+    81→  fill: 'fill' as Scaling,
+    82→  stretch: 'stretch' as Scaling,
+    83→  x: 'x' as Scaling,
+    84→  y: 'y' as Scaling,
+    85→};
+    86→
+    87→export function applyScaling(scaling: Scaling, sourceWidth: number, sourceHeight: number,
+    88→  targetWidth: number, targetHeight: number): Vec2 {
+    89→  switch (scaling) {
+    90→    case 'fit': {
+    91→      const scale = Math.min(targetWidth / sourceWidth, targetHeight / sourceHeight);
+    92→      return new Vec2(sourceWidth * scale, sourceHeight * scale);
+    93→    }
+    94→    case 'fill': {
+    95→      const scale = Math.max(targetWidth / sourceWidth, targetHeight / sourceHeight);
+    96→      return new Vec2(sourceWidth * scale, sourceHeight * scale);
+    97→    }
+    98→    case 'x': return new Vec2(targetWidth, sourceHeight * targetWidth / sourceWidth);
+    99→    case 'y': return new Vec2(sourceWidth * targetHeight / sourceHeight, targetHeight);
+   100→    default: return new Vec2(targetWidth, targetHeight);
+   101→  }
+   102→}
+   103→
+   104→// ---------------------------------------------------------------------------
+   105→// Label
+   106→// ---------------------------------------------------------------------------
+   107→
+   108→export class LabelStyle extends Style {
+   109→  font: Font | null = null;
+   110→  fontColor: Color | null = null;
+   111→  background: Drawable | null = null;
+   112→
+   113→  constructor(font?: Font | null, fontColor?: Color | null) {
+   114→    super();
+   115→    this.font = font ?? null;
+   116→    this.fontColor = fontColor ?? null;
+   117→  }
+   118→}
+   119→
+   120→export class Label extends Element {
+   121→  protected textStr = '';
+   122→  style: LabelStyle | null = null;
+   123→  protected labelAlign: number = Align.left;
+   124→  protected lineAlign: number = Align.left;
+   125→  protected wrap = false;
+   126→  protected wrapFit = false;
+   127→  protected lastPrefHeight = -1;
+   128→  protected prefSizeInvalid = true;
+   129→  protected prefW = 0;
+   130→  protected prefH = 0;
+   131→  fontScaleX = 1;
+   132→  fontScaleY = 1;
+   133→  protected fontScaleChanged = false;
+   134→  protected ellipsisStr: string | null = null;
+   135→  protected layoutLines: string[] = [];
+   136→
+   137→  constructor(text: string | (() => string), style?: LabelStyle | null) {
+   138→    super();
+   139→    this.style = style ?? sceneStyle<LabelStyle>('label') ?? new LabelStyle(defaultFont(), Color.white);
+   140→    if (typeof text === 'function') {
+   141→      const prov = text;
+   142→      this.setText(prov());
+   143→      this.update(() => this.setText(prov()));
+   144→    } else {
+   145→      this.setText(text);
+   146→    }
+   147→    if (this.textStr.length > 0) this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   148→  }
+   149→
+   150→  getStyle(): LabelStyle | null { return this.style; }
+   151→
+   152→  setStyle(style: LabelStyle): void {
+   153→    if (style == null) throw new Error('style cannot be null.');
+   154→    this.style = style;
+   155→    this.invalidateHierarchy();
+   156→  }
+   157→
+   158→  setText(newText: string | (() => string)): void {
+   159→    if (typeof newText === 'function') {
+   160→      const prov = newText;
+   161→      this.update(() => this.setTextInternal(prov()));
+   162→      this.setTextInternal(prov());
+   163→      return;
+   164→    }
+   165→    this.setTextInternal(newText);
+   166→  }
+   167→
+   168→  private setTextInternal(newText: string | null): void {
+   169→    if (newText == null) newText = '';
+   170→    // bundle resolution ($key / @key) like arc Label
+   171→    if (newText.length > 0 && (newText[0] === '$' || newText[0] === '@') && Core.bundle != null) {
+   172→      const key = newText.substring(1);
+   173→      newText = Core.bundle.has(key) ? Core.bundle.get(key) : newText;
+   174→    }
+   175→    if (this.textStr === newText) return;
+   176→    this.textStr = newText;
+   177→    this.invalidateHierarchy();
+   178→  }
+   179→  textEquals(other: string): boolean { return this.textStr === other; }
+   180→  getText(): string { return this.textStr; }
+   181→
+   182→  invalidate(): void {
+   183→    super.invalidate();
+   184→    this.prefSizeInvalid = true;
+   185→  }
+   186→
+   187→  private withScale<T>(fn: () => T): T {
+   188→    const font = this.style?.font;
+   189→    if (!font) return fn();
+   190→    const ox = font.data.scaleX, oy = font.data.scaleY;
+   191→    if (this.fontScaleChanged) font.data.setScale(this.fontScaleX, this.fontScaleY);
+   192→    try {
+   193→      return fn();
+   194→    } finally {
+   195→      if (this.fontScaleChanged) font.data.setScale(ox, oy);
+   196→    }
+   197→  }
+   198→
+   199→  private computePrefSize(): void {
+   200→    this.prefSizeInvalid = false;
+   201→    const font = this.style?.font;
+   202→    if (!font) {
+   203→      this.prefW = 0;
+   204→      this.prefH = 0;
+   205→      return;
+   206→    }
+   207→    this.withScale(() => {
+   208→      let lines: string[];
+   209→      if (this.wrap && this.ellipsisStr == null) {
+   210→        let width = this.getWidth();
+   211→        if (this.style?.background != null) {
+   212→          width -= this.style.background.getLeftWidth() + this.style.background.getRightWidth();
+   213→        }
+   214→        lines = wrapText(font, this.textStr, width);
+   215→      } else {
+   216→        lines = this.textStr.split('\n');
+   217→      }
+   218→      let w = 0;
+   219→      for (const l of lines) w = Math.max(w, font.getWidth(l));
+   220→      this.prefW = w;
+   221→      this.prefH = lines.length * font.lineHeight;
+   222→    });
+   223→  }
+   224→
+   225→  layout(): void {
+   226→    const font = this.style?.font;
+   227→    if (!font) { this.layoutLines = []; return; }
+   228→
+   229→    const wrap = this.wrap && this.ellipsisStr == null;
+   230→    if (wrap) {
+   231→      const prefHeight = this.getPrefHeight();
+   232→      if (prefHeight !== this.lastPrefHeight) {
+   233→        this.lastPrefHeight = prefHeight;
+   234→        this.invalidateHierarchy();
+   235→      }
+   236→    }
+   237→
+   238→    let width = this.getWidth(), height = this.getHeight();
+   239→    let x = 0, y = 0;
+   240→    const background = this.style!.background;
+   241→    if (background != null) {
+   242→      x = background.getLeftWidth();
+   243→      y = background.getTopHeight();
+   244→      width -= background.getLeftWidth() + background.getRightWidth();
+   245→      height -= background.getTopHeight() + background.getBottomHeight();
+   246→    }
+   247→
+   248→    this.withScale(() => {
+   249→      if (wrap) {
+   250→        this.layoutLines = wrapText(font, this.textStr, width);
+   251→      } else {
+   252→        // arc: ellipsis == null lays the full text out (may overflow); only
+   253→        // an explicit ellipsis truncates to the label width.
+   254→        this.layoutLines = this.ellipsisStr != null
+   255→          ? this.textStr.split('\n').map((l) => applyEllipsis(font, l, width, this.ellipsisStr!))
+   256→          : this.textStr.split('\n');
+   257→      }
+   258→    });
+   259→  }
+   260→
+   261→  draw(batch: SpriteBatch): void {
+   262→    this.validate();
+   263→    const font = this.style?.font;
+   264→    if (this.style?.background != null) {
+   265→      const c = Draw.getColor();
+   266→      Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+   267→      this.style.background.draw(batch, this.x, this.y, this.width, this.height);
+   268→      Draw.color(c);
+   269→      void tmpColor;
+   270→    }
+   271→    if (!font || this.layoutLines.length === 0) return;
+   272→
+   273→    tmpColor.setc(this.color);
+   274→    tmpColor.a *= this.parentAlpha;
+   275→    if (this.style?.fontColor != null) tmpColor.mul(this.style.fontColor);
+   276→
+   277→    let x = 0, y = 0;
+   278→    let width = this.getWidth(), height = this.getHeight();
+   279→    const background = this.style!.background;
+   280→    if (background != null) {
+   281→      x = background.getLeftWidth();
+   282→      y = background.getTopHeight();
+   283→      width -= background.getLeftWidth() + background.getRightWidth();
+   284→      height -= background.getTopHeight() + background.getBottomHeight();
+   285→    }
+   286→
+   287→    const lineH = font.lineHeight * this.fontScaleY;
+   288→    // arc Label: multi-line-capable text (wrap or embedded newlines) measures
+   289→    // its actual block and aligns the block per labelAlign; a single line uses
+   290→    // the full width and capHeight for vertical centering.
+   291→    const multi = this.wrap || this.textStr.includes('\n');
+   292→    const descent = (font as unknown as { descent?: number }).descent ?? 0;
+   293→    const textHeight = multi ? this.layoutLines.length * lineH : font.capHeight * this.fontScaleY;
+   294→
+   295→    // vertical block alignment (y-down: top = small y; arc flips descent)
+   296→    if ((this.labelAlign & Align.top) !== 0) y += descent;
+   297→    else if ((this.labelAlign & Align.bottom) !== 0) y += height - textHeight - descent;
+   298→    else y += (height - textHeight) / 2;
+   299→
+   300→    // horizontal: align the text block per labelAlign (multi-line only)
+   301→    let blockWidth = width;
+   302→    if (multi) {
+   303→      let textWidth = 0;
+   304→      for (const line of this.layoutLines) textWidth = Math.max(textWidth, font.getWidth(line));
+   305→      blockWidth = Math.max(1, textWidth);
+   306→      if ((this.labelAlign & Align.left) === 0) {
+   307→        if ((this.labelAlign & Align.right) !== 0) x += width - textWidth;
+   308→        else x += (width - textWidth) / 2;
+   309→      }
+   310→    }
+   311→
+   312→    const ox = this.x + x;
+   313→    const capY = font.capHeight * this.fontScaleY;
+   314→
+   315→    this.withScale(() => {
+   316→      for (const line of this.layoutLines) {
+   317→        // horizontal line alignment within the text block
+   318→        let lx = ox;
+   319→        if ((this.lineAlign & Align.right) !== 0) lx += blockWidth - font.getWidth(line);
+   320→        else if ((this.lineAlign & Align.left) === 0) lx += (blockWidth - font.getWidth(line)) / 2;
+   321→        font.draw(line, lx, this.y + y + capY, tmpColor);
+   322→        y += lineH;
+   323→      }
+   324→    });
+   325→  }
+   326→
+   327→  getMinWidth(): number { return this.wrap ? 0 : super.getMinWidth(); }
+   328→
+   329→  getPrefWidth(): number {
+   330→    if (this.style == null || (this.wrap && this.wrapFit)) return 0;
+   331→    if (this.prefSizeInvalid) this.computePrefSize();
+   332→    let width = this.prefW;
+   333→    if (this.style.background != null) width += this.style.background.getLeftWidth() + this.style.background.getRightWidth();
+   334→    return width;
+   335→  }
+   336→
+   337→  getPrefHeight(): number {
+   338→    if (this.style == null) return 0;
+   339→    if (this.prefSizeInvalid) this.computePrefSize();
+   340→    let height = this.prefH;
+   341→    if (this.style.background != null) height += this.style.background.getTopHeight() + this.style.background.getBottomHeight();
+   342→    return height;
+   343→  }
+   344→
+   345→  setWrap(wrap: boolean, wrapFit = false): void {
+   346→    this.wrap = wrap;
+   347→    this.wrapFit = wrapFit;
+   348→    this.invalidateHierarchy();
+   349→  }
+   350→
+   351→  getLabelAlign(): number { return this.labelAlign; }
+   352→  getLineAlign(): number { return this.lineAlign; }
+   353→
+   354→  setAlignment(alignment: number): void;
+   355→  setAlignment(labelAlign: number, lineAlign: number): void;
+   356→  setAlignment(labelAlign: number, lineAlign?: number): void {
+   357→    this.labelAlign = labelAlign;
+   358→    const la = lineAlign ?? labelAlign;
+   359→    if ((la & Align.left) !== 0) this.lineAlign = Align.left;
+   360→    else if ((la & Align.right) !== 0) this.lineAlign = Align.right;
+   361→    else this.lineAlign = Align.center;
+   362→    this.invalidate();
+   363→  }
+   364→
+   365→  setFontScale(scale: number): void;
+   366→  setFontScale(fontScaleX: number, fontScaleY: number): void;
+   367→  setFontScale(fontScaleX: number, fontScaleY?: number): void {
+   368→    const sy = fontScaleY ?? fontScaleX;
+   369→    this.fontScaleChanged = true;
+   370→    this.fontScaleX = fontScaleX;
+   371→    this.fontScaleY = sy;
+   372→    this.invalidateHierarchy();
+   373→  }
+   374→
+   375→  getFontScaleX(): number { return this.fontScaleX; }
+   376→  getFontScaleY(): number { return this.fontScaleY; }
+   377→  setFontScaleX(v: number): void { this.setFontScale(v, this.fontScaleY); }
+   378→  setFontScaleY(v: number): void { this.setFontScale(this.fontScaleX, v); }
+   379→
+   380→  setEllipsis(ellipsis: boolean | string | null): void {
+   381→    if (typeof ellipsis === 'string') this.ellipsisStr = ellipsis;
+   382→    else if (ellipsis === true) this.ellipsisStr = '...';
+   383→    else this.ellipsisStr = null;
+   384→  }
+   385→
+   386→  toString(): string { return `${super.toString()}: ${this.textStr}`; }
+   387→}
+   388→
+   389→// ---------------------------------------------------------------------------
+   390→// Image
+   391→// ---------------------------------------------------------------------------
+   392→
+   393→export class Image extends Element {
+   394→  protected imageX = 0;
+   395→  protected imageY = 0;
+   396→  protected imageW = 0;
+   397→  protected imageH = 0;
+   398→  protected scaling: Scaling = 'stretch';
+   399→  protected align: number = Align.center;
+   400→  protected drawable: Drawable | null = null;
+   401→
+   402→  constructor(drawable?: Drawable | TextureRegion | string | null, scaling: Scaling = 'stretch', align: number = Align.center) {
+   403→    super();
+   404→    if (typeof drawable === 'string') {
+   405→      const region = Core.atlas?.find(drawable) ?? null;
+   406→      this.setDrawable(region ? new TextureRegionDrawable(region) : null);
+   407→    } else if (drawable instanceof TextureRegion) {
+   408→      this.setDrawable(new TextureRegionDrawable(drawable));
+   409→    } else {
+   410→      this.setDrawable(drawable ?? null);
+   411→    }
+   412→    this.scaling = scaling;
+   413→    this.align = align;
+   414→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   415→  }
+   416→
+   417→  layout(): void {
+   418→    if (this.drawable == null) return;
+   419→    const regionWidth = this.drawable.getMinWidth();
+   420→    const regionHeight = this.drawable.getMinHeight();
+   421→    const width = this.getWidth();
+   422→    const height = this.getHeight();
+   423→
+   424→    const size = applyScaling(this.scaling, regionWidth, regionHeight, width, height);
+   425→    this.imageW = size.x;
+   426→    this.imageH = size.y;
+   427→
+   428→    if ((this.align & Align.left) !== 0) this.imageX = 0;
+   429→    else if ((this.align & Align.right) !== 0) this.imageX = Math.trunc(width - this.imageW);
+   430→    else this.imageX = Math.trunc(width / 2 - this.imageW / 2);
+   431→
+   432→    // y-down: top = 0
+   433→    if ((this.align & Align.top) !== 0) this.imageY = 0;
+   434→    else if ((this.align & Align.bottom) !== 0) this.imageY = Math.trunc(height - this.imageH);
+   435→    else this.imageY = Math.trunc(height / 2 - this.imageH / 2);
+   436→  }
+   437→
+   438→  draw(batch: SpriteBatch): void {
+   439→    this.validate();
+   440→    const c = Draw.getColor();
+   441→    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+   442→    if (this.drawable != null) {
+   443→      if (this.drawable.drawTransformed) {
+   444→        this.drawable.drawTransformed(batch, this.x + this.imageX, this.y + this.imageY,
+   445→          this.originX - this.imageX, this.originY - this.imageY,
+   446→          this.imageW, this.imageH, this.scaleX, this.scaleY, this.rotation);
+   447→      } else {
+   448→        this.drawable.draw(batch, this.x + this.imageX, this.y + this.imageY,
+   449→          this.imageW * this.scaleX, this.imageH * this.scaleY);
+   450→      }
+   451→    }
+   452→    Draw.color(c);
+   453→  }
+   454→
+   455→  getRegion(): TextureRegion | null {
+   456→    return this.drawable instanceof TextureRegionDrawable ? this.drawable.getRegion() : null;
+   457→  }
+   458→
+   459→  getDrawable(): Drawable | null { return this.drawable; }
+   460→
+   461→  setDrawable(drawable: Drawable | TextureRegion | string | null): void {
+   462→    let d: Drawable | null;
+   463→    if (typeof drawable === 'string') {
+   464→      const region = Core.atlas?.find(drawable) ?? null;
+   465→      d = region ? new TextureRegionDrawable(region) : null;
+   466→    } else if (drawable instanceof TextureRegion) {
+   467→      d = new TextureRegionDrawable(drawable);
+   468→    } else {
+   469→      d = drawable;
+   470→    }
+   471→    if (this.drawable === d) return;
+   472→    if (d != null) {
+   473→      if (this.getPrefWidth() !== d.getMinWidth() || this.getPrefHeight() !== d.getMinHeight()) this.invalidateHierarchy();
+   474→    } else {
+   475→      this.invalidateHierarchy();
+   476→    }
+   477→    this.drawable = d;
+   478→  }
+   479→
+   480→  setScaling(scaling: Scaling): this {
+   481→    this.scaling = scaling;
+   482→    this.invalidate();
+   483→    return this;
+   484→  }
+   485→
+   486→  setAlign(align: number): void {
+   487→    this.align = align;
+   488→    this.invalidate();
+   489→  }
+   490→
+   491→  getMinWidth(): number { return 0; }
+   492→  getMinHeight(): number { return 0; }
+   493→  getPrefWidth(): number { return this.drawable != null ? this.drawable.getMinWidth() : 0; }
+   494→  getPrefHeight(): number { return this.drawable != null ? this.drawable.getMinHeight() : 0; }
+   495→
+   496→  getImageX(): number { return this.imageX; }
+   497→  getImageY(): number { return this.imageY; }
+   498→  getImageWidth(): number { return this.imageW; }
+   499→  getImageHeight(): number { return this.imageH; }
+   500→}
+   501→
+   502→// ---------------------------------------------------------------------------
+   503→// Button
+   504→// ---------------------------------------------------------------------------
+   505→
+   506→export class ButtonStyle extends Style {
+   507→  up: Drawable | null = null;
+   508→  down: Drawable | null = null;
+   509→  over: Drawable | null = null;
+   510→  checked: Drawable | null = null;
+   511→  checkedOver: Drawable | null = null;
+   512→  disabled: Drawable | null = null;
+   513→  pressedOffsetX = 0; pressedOffsetY = 0;
+   514→  unpressedOffsetX = 0; unpressedOffsetY = 0;
+   515→  checkedOffsetX = 0; checkedOffsetY = 0;
+   516→
+   517→  constructor(up?: Drawable | null, down?: Drawable | null, checked?: Drawable | null) {
+   518→    super();
+   519→    this.up = up ?? null;
+   520→    this.down = down ?? null;
+   521→    this.checked = checked ?? null;
+   522→  }
+   523→
+   524→  static from(style: ButtonStyle): ButtonStyle {
+   525→    const s = new ButtonStyle();
+   526→    Object.assign(s, style);
+   527→    return s;
+   528→  }
+   529→}
+   530→
+   531→export class Button extends Table {
+   532→  /** press sound hook — the UI wave wires Sounds.click here */
+   533→  static clickSound: (() => void) | null = null;
+   534→
+   535→  isChecked = false;
+   536→  protected isDisabledFlag = false;
+   537→  buttonGroup: ButtonGroup<Button> | null = null;
+   538→  protected disabledProvider: (() => boolean) | null = null;
+   539→  style: ButtonStyle | null = null;
+   540→  protected clickListener: ClickListener;
+   541→  programmaticChangeEvents = false;
+   542→  private lastPressedState = false;
+   543→
+   544→  constructor(style?: ButtonStyle | Drawable) {
+   545→    super();
+   546→    this.touchable = 'enabled';
+   547→    const resolved = style == null
+   548→      ? sceneStyle<ButtonStyle>('button') ?? new ButtonStyle()
+   549→      : (style instanceof ButtonStyle ? style : new ButtonStyle(style));
+   550→    this.clickListener = new ClickListener();
+   551→    this.addListener(this.clickListener);
+   552→    this.addListener(new class extends InputListener {
+   553→      enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: Element | null): void {
+   554→        if (pointer === -1) Core.graphics?.requestCursor('pointer');
+   555→      }
+   556→      exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: Element | null): void {
+   557→        if (pointer === -1) Core.graphics?.requestCursor('default');
+   558→      }
+   559→    }());
+   560→    // internal toggle on click
+   561→    // eslint-disable-next-line @typescript-eslint/no-this-alias
+   562→    const self = this;
+   563→    this.addListener(new class extends ClickListener {
+   564→      clicked(_e: InputEvent, _x: number, _y: number): void {
+   565→        if (self.isDisabled()) return;
+   566→        self.setCheckedInternal(!self.isChecked, true);
+   567→      }
+   568→    }());
+   569→    this.setStyle(resolved);
+   570→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   571→  }
+   572→
+   573→  act(delta: number): void {
+   574→    super.act(delta);
+   575→    if (this.disabledProvider != null) {
+   576→      this.setDisabled(this.disabledProvider());
+   577→    }
+   578→  }
+   579→
+   580→  setCheckedInternal(isChecked: boolean, fireEvent: boolean): void {
+   581→    if (this.isChecked === isChecked) return;
+   582→    if (this.buttonGroup != null && !this.buttonGroup.canCheck(this, isChecked)) return;
+   583→    this.isChecked = isChecked;
+   584→    this.disabled = this.isDisabledFlag;
+   585→    if (fireEvent) {
+   586→      const changeEvent = new ChangeEvent();
+   587→      if (this.fire(changeEvent)) this.isChecked = !isChecked;
+   588→    }
+   589→  }
+   590→
+   591→  toggle(): void { this.setChecked(!this.isChecked); }
+   592→
+   593→  isCheckedFn(): boolean { return this.isChecked; }
+   594→
+   595→  setChecked(isChecked: boolean): void {
+   596→    this.setCheckedInternal(isChecked, this.programmaticChangeEvents);
+   597→  }
+   598→
+   599→  isPressed(): boolean { return this.clickListener.isVisualPressed(); }
+   600→  isOver(): boolean { return this.clickListener.isOver(); }
+   601→
+   602→  getClickListener(): ClickListener { return this.clickListener; }
+   603→
+   604→  isDisabled(): boolean { return this.isDisabledFlag; }
+   605→
+   606→  setDisabled(disabled: boolean | (() => boolean)): void {
+   607→    if (typeof disabled === 'function') {
+   608→      this.disabledProvider = disabled;
+   609→      this.isDisabledFlag = disabled();
+   610→    } else {
+   611→      this.isDisabledFlag = disabled;
+   612→      this.disabled = disabled;
+   613→    }
+   614→  }
+   615→
+   616→  setProgrammaticChangeEvents(v: boolean): void { this.programmaticChangeEvents = v; }
+   617→
+   618→  getStyle(): ButtonStyle | null { return this.style; }
+   619→
+   620→  setStyle(style: ButtonStyle): void {
+   621→    if (style == null) throw new Error('style cannot be null.');
+   622→    this.style = style;
+   623→
+   624→    let background: Drawable | null;
+   625→    if (this.isPressed() && !this.isDisabled()) {
+   626→      background = style.down == null ? style.up : style.down;
+   627→    } else {
+   628→      if (this.isDisabled() && style.disabled != null) background = style.disabled;
+   629→      else if (this.isChecked && style.checked != null) {
+   630→        background = (this.isOver() && style.checkedOver != null) ? style.checkedOver : style.checked;
+   631→      } else if (this.isOver() && style.over != null) background = style.over;
+   632→      else background = style.up;
+   633→    }
+   634→    this.setBackground(background);
+   635→  }
+   636→
+   637→  getButtonGroup(): ButtonGroup<Button> | null { return this.buttonGroup; }
+   638→
+   639→  draw(batch: SpriteBatch): void {
+   640→    this.validate();
+   641→
+   642→    const isDisabled = this.isDisabled();
+   643→    const isPressed = this.isPressed();
+   644→    const isChecked = this.isChecked;
+   645→    const isOver = this.isOver();
+   646→    const style = this.style!;
+   647→    const pressed = this.clickListener.isPressed();
+   648→    if (pressed !== this.lastPressedState) {
+   649→      this.lastPressedState = pressed;
+   650→      if (pressed && !isDisabled) Button.clickSound?.();
+   651→    }
+   652→
+   653→    let background: Drawable | null = null;
+   654→    if (isDisabled && style.disabled != null) background = style.disabled;
+   655→    else if (isPressed && style.down != null) background = style.down;
+   656→    else if (isChecked && style.checked != null) {
+   657→      background = (style.checkedOver != null && isOver) ? style.checkedOver : style.checked;
+   658→    } else if (isOver && style.over != null) background = style.over;
+   659→    else if (style.up != null) background = style.up;
+   660→
+   661→    this.setBackground(background);
+   662→
+   663→    let offsetX: number, offsetY: number;
+   664→    if (isPressed && !isDisabled) {
+   665→      offsetX = style.pressedOffsetX;
+   666→      offsetY = style.pressedOffsetY;
+   667→    } else if (isChecked && !isDisabled) {
+   668→      offsetX = style.checkedOffsetX;
+   669→      offsetY = style.checkedOffsetY;
+   670→    } else {
+   671→      offsetX = style.unpressedOffsetX;
+   672→      offsetY = style.unpressedOffsetY;
+   673→    }
+   674→
+   675→    const children = this.getChildren();
+   676→    for (const child of children) child.moveBy(offsetX, offsetY);
+   677→    super.draw(batch);
+   678→    for (const child of children) child.moveBy(-offsetX, -offsetY);
+   679→  }
+   680→
+   681→  getPrefWidth(): number {
+   682→    let width = super.getPrefWidth();
+   683→    const style = this.style!;
+   684→    if (style.up != null) width = Math.max(width, style.up.getMinWidth());
+   685→    if (style.down != null) width = Math.max(width, style.down.getMinWidth());
+   686→    if (style.checked != null) width = Math.max(width, style.checked.getMinWidth());
+   687→    return width;
+   688→  }
+   689→
+   690→  getPrefHeight(): number {
+   691→    let height = super.getPrefHeight();
+   692→    const style = this.style!;
+   693→    if (style.up != null) height = Math.max(height, style.up.getMinHeight());
+   694→    if (style.down != null) height = Math.max(height, style.down.getMinHeight());
+   695→    if (style.checked != null) height = Math.max(height, style.checked.getMinHeight());
+   696→    return height;
+   697→  }
+   698→
+   699→  getMinWidth(): number { return this.getPrefWidth(); }
+   700→  getMinHeight(): number { return this.getPrefHeight(); }
+   701→}
+   702→
+   703→// ---------------------------------------------------------------------------
+   704→// TextButton
+   705→// ---------------------------------------------------------------------------
+   706→
+   707→export class TextButtonStyle extends ButtonStyle {
+   708→  font: Font | null = null;
+   709→  fontColor: Color | null = null;
+   710→  downFontColor: Color | null = null;
+   711→  overFontColor: Color | null = null;
+   712→  checkedFontColor: Color | null = null;
+   713→  checkedOverFontColor: Color | null = null;
+   714→  disabledFontColor: Color | null = null;
+   715→
+   716→  constructor(up?: Drawable | null, down?: Drawable | null, checked?: Drawable | null, font?: Font | null) {
+   717→    super(up, down, checked);
+   718→    this.font = font ?? null;
+   719→  }
+   720→
+   721→  static from(style: TextButtonStyle): TextButtonStyle {
+   722→    const s = new TextButtonStyle();
+   723→    Object.assign(s, style);
+   724→    return s;
+   725→  }
+   726→}
+   727→
+   728→export class TextButton extends Button {
+   729→  /** the wrapped Label (renamed from arc's `label` — Table.label() is a method) */
+   730→  protected labelEl: Label | null = null;
+   731→  declare style: TextButtonStyle | null;
+   732→
+   733→  constructor(text: string, style?: TextButtonStyle) {
+   734→    const resolved = style ?? sceneStyle<TextButtonStyle>('textButton') ?? new TextButtonStyle(null, null, null, defaultFont());
+   735→    super(resolved);
+   736→    this.style = resolved;
+   737→    this.labelEl = new Label(text, new LabelStyle(resolved.font, resolved.fontColor));
+   738→    this.labelEl.setAlignment(Align.center);
+   739→    this.add(this.labelEl).grow().wrap();
+   740→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   741→  }
+   742→
+   743→  getStyle(): TextButtonStyle | null { return this.style; }
+   744→
+   745→  setStyle(style: ButtonStyle): void {
+   746→    if (style == null) throw new Error('style cannot be null.');
+   747→    super.setStyle(style);
+   748→    this.style = style as TextButtonStyle;
+   749→    if (this.labelEl != null) {
+   750→      const textButtonStyle = style as TextButtonStyle;
+   751→      const labelStyle = this.labelEl.getStyle() ?? new LabelStyle();
+   752→      labelStyle.font = textButtonStyle.font;
+   753→      labelStyle.fontColor = textButtonStyle.fontColor;
+   754→      this.labelEl.setStyle(labelStyle);
+   755→    }
+   756→  }
+   757→
+   758→  draw(batch: SpriteBatch): void {
+   759→    const style = this.style!;
+   760→    let fontColor: Color | null;
+   761→    if (this.isDisabled() && style.disabledFontColor != null) fontColor = style.disabledFontColor;
+   762→    else if (this.isPressed() && style.downFontColor != null) fontColor = style.downFontColor;
+   763→    else if (this.isChecked && style.checkedFontColor != null) {
+   764→      fontColor = (this.isOver() && style.checkedOverFontColor != null) ? style.checkedOverFontColor : style.checkedFontColor;
+   765→    } else if (this.isOver() && style.overFontColor != null) fontColor = style.overFontColor;
+   766→    else fontColor = style.fontColor;
+   767→    if (fontColor != null && this.labelEl?.getStyle()) {
+   768→      this.labelEl.getStyle()!.fontColor = fontColor;
+   769→    }
+   770→    super.draw(batch);
+   771→  }
+   772→
+   773→  getLabel(): Label {
+   774→    return this.labelEl!;
+   775→  }
+   776→
+   777→  getLabelCell(): Cell<Label> | null {
+   778→    return this.labelEl ? (this.getCell(this.labelEl) as unknown as Cell<Label> | null) : null;
+   779→  }
+   780→
+   781→  getText(): string { return this.labelEl ? this.labelEl.getText() : ''; }
+   782→  setText(text: string): void { this.labelEl?.setText(text); }
+   783→}
+   784→
+   785→// ---------------------------------------------------------------------------
+   786→// ImageButton
+   787→// ---------------------------------------------------------------------------
+   788→
+   789→export class ImageButtonStyle extends ButtonStyle {
+   790→  imageUp: Drawable | null = null;
+   791→  imageDown: Drawable | null = null;
+   792→  imageOver: Drawable | null = null;
+   793→  imageChecked: Drawable | null = null;
+   794→  imageCheckedOver: Drawable | null = null;
+   795→  imageDisabled: Drawable | null = null;
+   796→  imageUpColor: Color | null = null;
+   797→  imageDownColor: Color | null = null;
+   798→  imageOverColor: Color | null = null;
+   799→  imageCheckedColor: Color | null = null;
+   800→  imageDisabledColor: Color | null = null;
+   801→
+   802→  constructor(up?: Drawable | null, down?: Drawable | null, checked?: Drawable | null,
+   803→    imageUp?: Drawable | null, imageDown?: Drawable | null, imageChecked?: Drawable | null) {
+   804→    super(up, down, checked);
+   805→    this.imageUp = imageUp ?? null;
+   806→    this.imageDown = imageDown ?? null;
+   807→    this.imageChecked = imageChecked ?? null;
+   808→  }
+   809→
+   810→  static from(style: ImageButtonStyle): ImageButtonStyle {
+   811→    const s = new ImageButtonStyle();
+   812→    Object.assign(s, style);
+   813→    return s;
+   814→  }
+   815→}
+   816→
+   817→export class ImageButton extends Button {
+   818→  /** the icon Image (renamed from arc's `image` — Table.image() is a factory) */
+   819→  protected imageWidget: Image | null = null;
+   820→  declare style: ImageButtonStyle | null;
+   821→
+   822→  constructor(icon?: Drawable | TextureRegion | string | null, style?: ImageButtonStyle) {
+   823→    const resolved = style ?? sceneStyle<ImageButtonStyle>('imageButton') ?? new ImageButtonStyle();
+   824→    let iconDrawable: Drawable | null = null;
+   825→    if (typeof icon === 'string') {
+   826→      const region = Core.atlas?.find(icon) ?? null;
+   827→      iconDrawable = region ? new TextureRegionDrawable(region) : null;
+   828→    } else if (icon instanceof TextureRegion) {
+   829→      iconDrawable = new TextureRegionDrawable(icon);
+   830→    } else if (icon != null) {
+   831→      iconDrawable = icon;
+   832→      const s = ImageButtonStyle.from(resolved);
+   833→      s.imageUp = icon;
+   834→      Object.assign(resolved, s);
+   835→    }
+   836→    super(resolved);
+   837→    this.style = resolved;
+   838→    let upRegion: TextureRegion | null = null;
+   839→    if (resolved.imageUp instanceof TextureRegionDrawable) upRegion = resolved.imageUp.getRegion();
+   840→    else if (iconDrawable instanceof TextureRegionDrawable) upRegion = iconDrawable.getRegion();
+   841→    const white = Core.atlas?.find(Core.atlas?.has('whiteui') ? 'whiteui' : 'white') ?? null;
+   842→    this.imageWidget = new Image(upRegion ?? white, 'fit');
+   843→    this.add(this.imageWidget);
+   844→    this.setStyle(resolved);
+   845→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   846→  }
+   847→
+   848→  getStyle(): ImageButtonStyle | null { return this.style; }
+   849→
+   850→  setStyle(style: ButtonStyle): void {
+   851→    super.setStyle(style);
+   852→    this.style = style as ImageButtonStyle;
+   853→    if (this.imageWidget != null) this.updateImage();
+   854→  }
+   855→
+   856→  replaceImage(element: Element): void {
+   857→    this.getImageCell()?.setElement(element);
+   858→    this.addChild(element);
+   859→    this.imageWidget?.remove();
+   860→  }
+   861→
+   862→  /** Updates the image drawable from the style by state. */
+   863→  protected updateImage(): void {
+   864→    const style = this.style!;
+   865→    let drawable: Drawable | null = null;
+   866→    if (this.isDisabled() && style.imageDisabled != null) drawable = style.imageDisabled;
+   867→    else if (this.isPressed() && style.imageDown != null) drawable = style.imageDown;
+   868→    else if (this.isChecked && style.imageChecked != null) {
+   869→      drawable = (style.imageCheckedOver != null && this.isOver()) ? style.imageCheckedOver : style.imageChecked;
+   870→    } else if (this.isOver() && style.imageOver != null) drawable = style.imageOver;
+   871→    else if (style.imageUp != null) drawable = style.imageUp;
+   872→
+   873→    let color: Color | null = null;
+   874→    if (this.isDisabled() && style.imageDisabledColor != null) color = style.imageDisabledColor;
+   875→    else if (this.isPressed() && style.imageDownColor != null) color = style.imageDownColor;
+   876→    else if (this.isChecked && style.imageCheckedColor != null) color = style.imageCheckedColor;
+   877→    else if (this.isOver() && style.imageOverColor != null) color = style.imageOverColor;
+   878→    else if (style.imageUpColor != null) color = style.imageUpColor;
+   879→
+   880→    this.imageWidget!.setDrawable(drawable);
+   881→    if (color != null) this.imageWidget!.setColor(color);
+   882→  }
+   883→
+   884→  draw(batch: SpriteBatch): void {
+   885→    this.updateImage();
+   886→    super.draw(batch);
+   887→  }
+   888→
+   889→  getImage(): Image {
+   890→    return this.imageWidget!;
+   891→  }
+   892→
+   893→  getImageCell(): Cell<Image> | null {
+   894→    const c = this.imageWidget ? this.getCell(this.imageWidget) : null;
+   895→    return (c ?? (this.cells.length > 0 ? this.cells[0] : null)) as unknown as Cell<Image> | null;
+   896→  }
+   897→
+   898→  resizeImage(size: number): void {
+   899→    this.getImageCell()?.size(size);
+   900→  }
+   901→}
+   902→
+   903→// ---------------------------------------------------------------------------
+   904→// CheckBox
+   905→// ---------------------------------------------------------------------------
+   906→
+   907→export class CheckBoxStyle extends TextButtonStyle {
+   908→  checkboxOn: Drawable | null = null;
+   909→  checkboxOff: Drawable | null = null;
+   910→  checkboxOver: Drawable | null = null;
+   911→  checkboxOnDisabled: Drawable | null = null;
+   912→  checkboxOffDisabled: Drawable | null = null;
+   913→  checkboxOnOver: Drawable | null = null;
+   914→}
+   915→
+   916→export class CheckBox extends TextButton {
+   917→  protected checkboxImage: Image | null = null;
+   918→  protected imageCell: Cell<Image> | null = null;
+   919→  declare style: CheckBoxStyle | null;
+   920→
+   921→  constructor(text: string, style?: CheckBoxStyle) {
+   922→    const resolved = style ?? sceneStyle<CheckBoxStyle>('checkBox') ?? (() => {
+   923→      const s = new CheckBoxStyle();
+   924→      s.font = defaultFont();
+   925→      s.fontColor = Color.white;
+   926→      const off = Core.atlas?.find('checkOff') ?? null;
+   927→      const on = Core.atlas?.find('checkOn') ?? null;
+   928→      s.checkboxOff = off ? new TextureRegionDrawable(off) : new ColorDrawable(Color.white);
+   929→      s.checkboxOn = on ? new TextureRegionDrawable(on) : new ColorDrawable(Color.green);
+   930→      return s;
+   931→    })();
+   932→    super(text, resolved);
+   933→    this.style = resolved;
+   934→    this.clearChildren();
+   935→    const label = this.getLabel();
+   936→    this.imageCell = this.add(this.checkboxImage = new Image(resolved.checkboxOff, 'stretch'));
+   937→    this.add(label).padLeft(4);
+   938→    label.setAlignment(Align.left);
+   939→    label.setWrap(false);
+   940→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   941→  }
+   942→
+   943→  getStyle(): CheckBoxStyle | null { return this.style; }
+   944→
+   945→  draw(batch: SpriteBatch): void {
+   946→    const style = this.style!;
+   947→    let checkbox: Drawable | null = null;
+   948→    if (this.isDisabled()) {
+   949→      if (this.isChecked && style.checkboxOnDisabled != null) checkbox = style.checkboxOnDisabled;
+   950→      else checkbox = style.checkboxOffDisabled;
+   951→    }
+   952→    if (checkbox == null) {
+   953→      if (this.isChecked && this.isOver() && style.checkboxOnOver != null) checkbox = style.checkboxOnOver;
+   954→      else if (this.isChecked && style.checkboxOn != null) checkbox = style.checkboxOn;
+   955→      else if (this.isOver() && style.checkboxOver != null && !this.isDisabled()) checkbox = style.checkboxOver;
+   956→      else checkbox = style.checkboxOff;
+   957→    }
+   958→    this.checkboxImage?.setDrawable(checkbox);
+   959→    super.draw(batch);
+   960→  }
+   961→
+   962→  getImage(): Image | null { return this.checkboxImage; }
+   963→
+   964→  getImageCell(): Cell<Image> | null { return this.imageCell; }
+   965→}
+   966→
+   967→// ---------------------------------------------------------------------------
+   968→// ProgressBar
+   969→// ---------------------------------------------------------------------------
+   970→
+   971→export class ProgressBarStyle extends Style {
+   972→  background: Drawable | null = null;
+   973→  disabledBackground: Drawable | null = null;
+   974→  knob: Drawable | null = null;
+   975→  disabledKnob: Drawable | null = null;
+   976→  knobBefore: Drawable | null = null;
+   977→  knobAfter: Drawable | null = null;
+   978→  disabledKnobBefore: Drawable | null = null;
+   979→  disabledKnobAfter: Drawable | null = null;
+   980→
+   981→  constructor(background?: Drawable | null, knob?: Drawable | null) {
+   982→    super();
+   983→    this.background = background ?? null;
+   984→    this.knob = knob ?? null;
+   985→  }
+   986→}
+   987→
+   988→export class ProgressBar extends Element {
+   989→  readonly vertical: boolean;
+   990→  protected position = 0;
+   991→  protected disabledFlag = false;
+   992→  protected style: ProgressBarStyle;
+   993→  protected minV: number;
+   994→  protected maxV: number;
+   995→  protected stepSizeV: number;
+   996→  protected value = 0;
+   997→  protected animateFromValue = 0;
+   998→  protected animateDuration = 0;
+   999→  protected animateTime = 0;
+  1000→  protected round = true;
+  1001→
+  1002→  constructor(min: number, max: number, stepSize: number, vertical: boolean, style?: ProgressBarStyle) {
+  1003→    super();
+  1004→    if (min > max) throw new Error(`max must be > min. min,max: ${min}, ${max}`);
+  1005→    if (stepSize <= 0) throw new Error(`stepSize must be > 0: ${stepSize}`);
+  1006→    this.style = style ?? sceneStyle<ProgressBarStyle>('progressBar') ?? new ProgressBarStyle();
+  1007→    this.minV = min;
+  1008→    this.maxV = max;
+  1009→    this.stepSizeV = stepSize;
+  1010→    this.vertical = vertical;
+  1011→    this.value = min;
+  1012→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+  1013→  }
+  1014→
+  1015→  getStyle(): ProgressBarStyle { return this.style; }
+  1016→
+  1017→  setStyle(style: ProgressBarStyle): void {
+  1018→    if (style == null) throw new Error('style cannot be null.');
+  1019→    this.style = style;
+  1020→    this.invalidateHierarchy();
+  1021→  }
+  1022→
+  1023→  act(delta: number): void {
+  1024→    super.act(delta);
+  1025→    if (this.animateTime > 0) this.animateTime -= delta;
+  1026→  }
+  1027→
+  1028→  draw(batch: SpriteBatch): void {
+  1029→    const style = this.style;
+  1030→    const disabled = this.disabledFlag;
+  1031→    const knob = this.getKnobDrawable();
+  1032→    const bg = (disabled && style.disabledBackground != null) ? style.disabledBackground : style.background;
+  1033→    const knobBefore = (disabled && style.disabledKnobBefore != null) ? style.disabledKnobBefore : style.knobBefore;
+  1034→    const knobAfter = (disabled && style.disabledKnobAfter != null) ? style.disabledKnobAfter : style.knobAfter;
+  1035→
+  1036→    const x = this.x;
+  1037→    const y = this.y;
+  1038→    const width = this.getWidth();
+  1039→    const height = this.getHeight();
+  1040→    const knobHeight = knob == null ? 0 : knob.getMinHeight();
+  1041→    const knobWidth = knob == null ? 0 : knob.getMinWidth();
+  1042→    const percent = this.getVisualPercent();
+  1043→
+  1044→    const prev = Draw.getColor();
+  1045→    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+  1046→
+  1047→    if (this.vertical) {
+  1048→      let positionHeight = height;
+  1049→      let bgTopHeight = 0, bgBottomHeight = 0;
+  1050→      if (bg != null) {
+  1051→        bg.draw(batch, Math.round(x + (width - bg.getMinWidth()) * 0.5), y, Math.round(bg.getMinWidth()), height);
+  1052→        bgTopHeight = bg.getTopHeight();
+  1053→        bgBottomHeight = bg.getBottomHeight();
+  1054→        positionHeight -= bgTopHeight + bgBottomHeight;
+  1055→      }
+  1056→      let knobHeightHalf = 0;
+  1057→      if (this.minV !== this.maxV) {
+  1058→        if (knob == null) {
+  1059→          knobHeightHalf = knobBefore == null ? 0 : knobBefore.getMinHeight() * 0.5;
+  1060→          // y-down: fill grows from the bottom
+  1061→          this.position = Math.min(positionHeight - knobHeightHalf, (positionHeight - knobHeightHalf) * percent);
+  1062→          this.position = positionHeight - this.position;
+  1063→        } else {
+  1064→          knobHeightHalf = knobHeight * 0.5;
+  1065→          this.position = Math.min(positionHeight - knobHeight, (positionHeight - knobHeight) * percent);
+  1066→          this.position = positionHeight - this.position - knobHeight + bgBottomHeight;
+  1067→        }
+  1068→        this.position = Math.max(0, this.position);
+  1069→      }
+  1070→      if (knobBefore != null) {
+  1071→        const beforeH = Math.max(0, positionHeight - this.position);
+  1072→        knobBefore.draw(batch, Math.round(x + (width - knobBefore.getMinWidth()) * 0.5),
+  1073→          Math.round(y + height - beforeH), Math.round(knobBefore.getMinWidth()), Math.round(beforeH));
+  1074→      }
+  1075→      if (knobAfter != null) {
+  1076→        knobAfter.draw(batch, Math.round(x + (width - knobAfter.getMinWidth()) * 0.5),
+  1077→          Math.round(y), Math.round(knobAfter.getMinWidth()), Math.round(this.position));
+  1078→      }
+  1079→      if (knob != null) {
+  1080→        knob.draw(batch, Math.round(x + (width - knobWidth) * 0.5), Math.round(y + this.position),
+  1081→          Math.round(knobWidth), Math.round(knobHeight));
+  1082→      }
+  1083→    } else {
+  1084→      let positionWidth = width;
+  1085→      let bgLeftWidth = 0;
+  1086→      if (bg != null) {
+  1087→        bg.draw(batch, x, y, width, height);
+  1088→        bgLeftWidth = bg.getLeftWidth();
+  1089→        positionWidth -= bgLeftWidth + bg.getRightWidth();
+  1090→      }
+  1091→      let knobWidthHalf = 0;
+  1092→      if (this.minV !== this.maxV) {
+  1093→        if (knob == null) {
+  1094→          knobWidthHalf = knobBefore == null ? 0 : knobBefore.getMinWidth() * 0.5;
+  1095→          this.position = (positionWidth - knobWidthHalf) * percent;
+  1096→          this.position = Math.min(positionWidth - knobWidthHalf, this.position) + bgLeftWidth;
+  1097→        } else {
+  1098→          knobWidthHalf = knobWidth * 0.5;
+  1099→          this.position = (positionWidth - knobWidth) * percent;
+  1100→          this.position = Math.min(positionWidth - knobWidth, this.position) + bgLeftWidth;
+  1101→        }
+  1102→        this.position = Math.max(0, this.position);
+  1103→      }
+  1104→      if (knobBefore != null) {
+  1105→        knobBefore.draw(batch, Math.round(x + bgLeftWidth), Math.round(y + (height - knobBefore.getMinHeight()) * 0.5),
+  1106→          Math.round(this.position + knobWidthHalf - bgLeftWidth), Math.round(knobBefore.getMinHeight()));
+  1107→      }
+  1108→      if (knobAfter != null) {
+  1109→        knobAfter.draw(batch, Math.round(x + this.position + knobWidthHalf), Math.round(y + (height - knobAfter.getMinHeight()) * 0.5),
+  1110→          Math.round(width - this.position - knobWidthHalf), Math.round(knobAfter.getMinHeight()));
+  1111→      }
+  1112→      if (knob != null) {
+  1113→        knob.draw(batch, Math.round(x + this.position), Math.round(y + (height - knobHeight) * 0.5),
+  1114→          Math.round(knobWidth), Math.round(knobHeight));
+  1115→      }
+  1116→    }
+  1117→    Draw.color(prev);
+  1118→  }
+  1119→
+  1120→  getValue(): number { return this.value; }
+  1121→
+  1122→  getVisualValue(): number {
+  1123→    if (this.animateTime > 0 && this.animateDuration > 0) {
+  1124→      const t = 1 - this.animateTime / this.animateDuration;
+  1125→      const smooth = t * t * (3 - 2 * t);
+  1126→      return this.animateFromValue + (this.value - this.animateFromValue) * smooth;
+  1127→    }
+  1128→    return this.value;
+  1129→  }
+  1130→
+  1131→  getPercent(): number { return (this.value - this.minV) / (this.maxV - this.minV); }
+  1132→  getVisualPercent(): number { return Mathf.clamp((this.getVisualValue() - this.minV) / (this.maxV - this.minV), 0, 1); }
+  1133→
+  1134→  protected getKnobDrawable(): Drawable | null {
+  1135→    return (this.disabledFlag && this.style.disabledKnob != null) ? this.style.disabledKnob : this.style.knob;
+  1136→  }
+  1137→
+  1138→  getKnobPosition(): number { return this.position; }
+  1139→
+  1140→  setValue(value: number, fireChanged = true): boolean {
+  1141→    value = this.clamp(Math.round(value / this.stepSizeV) * this.stepSizeV);
+  1142→    const oldValue = this.value;
+  1143→    if (value === oldValue) return false;
+  1144→    const oldVisualValue = this.getVisualValue();
+  1145→    this.value = value;
+  1146→    const changeEvent = fireChanged ? new ChangeEvent() : null;
+  1147→    const cancelled = changeEvent != null && this.fire(changeEvent);
+  1148→    if (cancelled) this.value = oldValue;
+  1149→    else if (this.animateDuration > 0) {
+  1150→      this.animateFromValue = oldVisualValue;
+  1151→      this.animateTime = this.animateDuration;
+  1152→    }
+  1153→    return !cancelled;
+  1154→  }
+  1155→
+  1156→  protected clamp(value: number): number { return Mathf.clamp(value, this.minV, this.maxV); }
+  1157→
+  1158→  setRange(min: number, max: number): void {
+  1159→    if (min > max) throw new Error('min must be <= max');
+  1160→    this.minV = min;
+  1161→    this.maxV = max;
+  1162→    if (this.value < min) this.setValue(min);
+  1163→    else if (this.value > max) this.setValue(max);
+  1164→  }
+  1165→
+  1166→  getPrefWidth(): number {
+  1167→    if (this.vertical) {
+  1168→      const knob = this.getKnobDrawable();
+  1169→      const bg = this.style.background;
+  1170→      return Math.max(knob == null ? 0 : knob.getMinWidth(), bg == null ? 0 : bg.getMinWidth());
+  1171→    }
+  1172→    return 140;
+  1173→  }
+  1174→
+  1175→  getPrefHeight(): number {
+  1176→    if (this.vertical) return 140;
+  1177→    const knob = this.getKnobDrawable();
+  1178→    const bg = (this.disabledFlag && this.style.disabledBackground != null) ? this.style.disabledBackground : this.style.background;
+  1179→    return Math.max(knob == null ? 0 : knob.getMinHeight(), bg == null ? 0 : bg.getMinHeight());
+  1180→  }
+  1181→
+  1182→  getMinValue(): number { return this.minV; }
+  1183→  getMaxValue(): number { return this.maxV; }
+  1184→  getStepSize(): number { return this.stepSizeV; }
+  1185→
+  1186→  setStepSize(stepSize: number): void {
+  1187→    if (stepSize <= 0) throw new Error(`steps must be > 0: ${stepSize}`);
+  1188→    this.stepSizeV = stepSize;
+  1189→  }
+  1190→
+  1191→  setAnimateDuration(duration: number): void { this.animateDuration = duration; }
+  1192→  setRound(round: boolean): void { this.round = round; }
+  1193→
+  1194→  isDisabled(): boolean { return this.disabledFlag; }
+  1195→  setDisabled(disabled: boolean): void { this.disabledFlag = disabled; this.disabled = disabled; }
+  1196→  isVertical(): boolean { return this.vertical; }
+  1197→}
+  1198→
+  1199→// ---------------------------------------------------------------------------
+  1200→// Slider
+  1201→// ---------------------------------------------------------------------------
+  1202→
+  1203→export class SliderStyle extends ProgressBarStyle {
+  1204→  knobOver: Drawable | null = null;
+  1205→  knobDown: Drawable | null = null;
+  1206→}
+  1207→
+  1208→export class Slider extends ProgressBar {
+  1209→  protected draggingPointer: number | null = null;
+  1210→  protected mouseOver = false;
+  1211→  protected snapValues: number[] | null = null;
+  1212→  protected snapThreshold = 0;
+  1213→
+  1214→  constructor(min: number, max: number, stepSize: number, vertical = false, style?: SliderStyle) {
+  1215→    super(min, max, stepSize, vertical,
+  1216→      (style ?? sceneStyle<SliderStyle>('slider') ?? new SliderStyle()) as ProgressBarStyle);
+  1217→    this.addListener(new class extends InputListener {
+  1218→      enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: Element | null): void {
+  1219→        if (pointer === -1) Core.graphics?.requestCursor('pointer');
+  1220→      }
+  1221→      exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: Element | null): void {
+  1222→        if (pointer === -1) Core.graphics?.requestCursor('default');
+  1223→      }
+  1224→    }());
+  1225→    // eslint-disable-next-line @typescript-eslint/no-this-alias
+  1226→    const self = this;
+  1227→    this.addListener(new class extends InputListener {
+  1228→      touchDown(_e: InputEvent, x: number, y: number, pointer: number, _button: KeyCode | null): boolean {
+  1229→        if (self.isDisabled()) return false;
+  1230→        if (self.draggingPointer != null) return false;
+  1231→        self.draggingPointer = pointer;
+  1232→        self.calculatePositionAndValue(x, y);
+  1233→        return true;
+  1234→      }
+  1235→      touchUp(_e: InputEvent, x: number, y: number, pointer: number, _button: KeyCode | null): void {
+  1236→        if (pointer !== self.draggingPointer) return;
+  1237→        self.draggingPointer = null;
+  1238→        if (!self.calculatePositionAndValue(x, y)) {
+  1239→          self.fire(new ChangeEvent());
+  1240→        }
+  1241→      }
+  1242→      touchDragged(_e: InputEvent, x: number, y: number, pointer: number): void {
+  1243→        if (pointer !== self.draggingPointer) return;
+  1244→        self.calculatePositionAndValue(x, y);
+  1245→      }
+  1246→      enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: Element | null): void {
+  1247→        if (pointer === -1) self.mouseOver = true;
+  1248→      }
+  1249→      exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: Element | null): void {
+  1250→        if (pointer === -1) self.mouseOver = false;
+  1251→      }
+  1252→    }());
+  1253→  }
+  1254→
+  1255→  getStyle(): SliderStyle {
+  1256→    return this.style as SliderStyle;
+  1257→  }
+  1258→
+  1259→  protected getKnobDrawable(): Drawable | null {
+  1260→    const style = this.getStyle();
+  1261→    return (this.isDisabled() && style.disabledKnob != null) ? style.disabledKnob
+  1262→      : (this.isDragging() && style.knobDown != null) ? style.knobDown
+  1263→        : ((this.mouseOver && style.knobOver != null) ? style.knobOver : style.knob);
+  1264→  }
+  1265→
+  1266→  calculatePositionAndValue(x: number, y: number): boolean {
+  1267→    const style = this.getStyle();
+  1268→    const knob = this.getKnobDrawable();
+  1269→    const bg = (this.isDisabled() && style.disabledBackground != null) ? style.disabledBackground : style.background;
+  1270→
+  1271→    let value: number;
+  1272→    const oldPosition = this.position;
+  1273→
+  1274→    const min = this.getMinValue();
+  1275→    const max = this.getMaxValue();
+  1276→
+  1277→    if (this.vertical) {
+  1278→      const height = this.getHeight() - (bg ? bg.getTopHeight() + bg.getBottomHeight() : 0);
+  1279→      const knobHeight = knob == null ? 0 : knob.getMinHeight();
+  1280→      const range = height - knobHeight;
+  1281→      // y-down: y=0 is the top; the max value is at the top (like upstream)
+  1282→      this.position = Mathf.clamp(y - (bg ? bg.getBottomHeight() : 0) - knobHeight * 0.5, 0, Math.max(0, range));
+  1283→      value = max - (max - min) * (range > 0 ? this.position / range : 0);
+  1284→    } else {
+  1285→      const width = this.getWidth() - (bg ? bg.getLeftWidth() + bg.getRightWidth() : 0);
+  1286→      const knobWidth = knob == null ? 0 : knob.getMinWidth();
+  1287→      this.position = x - (bg ? bg.getLeftWidth() : 0) - knobWidth * 0.5;
+  1288→      value = min + (max - min) * (width - knobWidth > 0 ? this.position / (width - knobWidth) : 0);
+  1289→      this.position = Math.max(0, this.position);
+  1290→      this.position = Math.min(width - knobWidth, this.position);
+  1291→    }
+  1292→
+  1293→    const oldValue = value;
+  1294→    const input = Core.input;
+  1295→    const shift = (input != null && (input.keyDown(KeyCode.shiftLeft) || input.keyDown(KeyCode.shiftRight))) || false;
+  1296→    if (!shift) value = this.snap(value);
+  1297→    const valueSet = this.setValue(value);
+  1298→    if (value === oldValue) this.position = oldPosition;
+  1299→    return valueSet;
+  1300→  }
+  1301→
+  1302→  moved(listener: (value: number) => void): void {
+  1303→    this.changed(() => listener(this.getValue()));
+  1304→  }
+  1305→
+  1306→  protected snap(value: number): number {
+  1307→    if (this.snapValues == null) return value;
+  1308→    for (const v of this.snapValues) {
+  1309→      if (Math.abs(value - v) <= this.snapThreshold) return v;
+  1310→    }
+  1311→    return value;
+  1312→  }
+  1313→
+  1314→  setSnapToValues(values: number[] | null, threshold: number): void {
+  1315→    this.snapValues = values;
+  1316→    this.snapThreshold = threshold;
+  1317→  }
+  1318→
+  1319→  isDragging(): boolean { return this.draggingPointer != null; }
+  1320→}
+  1321→
+  1322→// ---------------------------------------------------------------------------
+  1323→// TextField
+  1324→// ---------------------------------------------------------------------------
+  1325→
+  1326→export class TextFieldStyle extends Style {
+  1327→  font: Font | null = null;
+  1328→  fontColor: Color | null = null;
+  1329→  focusedFontColor: Color | null = null;
+  1330→  disabledFontColor: Color | null = null;
+  1331→  background: Drawable | null = null;
+  1332→  focusedBackground: Drawable | null = null;
+  1333→  disabledBackground: Drawable | null = null;
+  1334→  invalidBackground: Drawable | null = null;
+  1335→  cursor: Drawable | null = null;
+  1336→  selection: Drawable | null = null;
+  1337→  messageFont: Font | null = null;
+  1338→  messageFontColor: Color | null = null;
+  1339→}
+  1340→
+  1341→export interface TextFieldFilter {
+  1342→  acceptChar(field: TextField, c: string): boolean;
+  1343→}
+  1344→
+  1345→export const TextFieldFilter = {
+  1346→  digitsOnly: { acceptChar(_f: TextField, c: string): boolean { return c >= '0' && c <= '9'; } } as TextFieldFilter,
+  1347→  floatsOnly: {
+  1348→    acceptChar(f: TextField, c: string): boolean {
+  1349→      return (c >= '0' && c <= '9') || (!f.getText().includes('.') && c === '.');
+  1350→    },
+  1351→  } as TextFieldFilter,
+  1352→};
+  1353→
+  1354→let hiddenInput: HTMLInputElement | null = null;
+  1355→let hiddenInputOwner: TextField | null = null;
+  1356→
+  1357→// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- moveCursor is installed on the prototype below (arc package-private)
+  1358→export class TextField extends Element {
+  1359→  static keyRepeatInitialTime = 0.4;
+  1360→  static keyRepeatTime = 0.1;
+  1361→
+  1362→  protected textStr = '';
+  1363→  protected cursor = 0;
+  1364→  protected selectionStart = 0;
+  1365→  protected hasSelection = false;
+  1366→  protected displayText = '';
+  1367→  protected fontOffset = 0;
+  1368→  protected textHeight = 16;
+  1369→  protected textOffset = 0;
+  1370→  protected style: TextFieldStyle;
+  1371→  protected validator: ((text: string) => boolean) | null = null;
+  1372→  protected filter: TextFieldFilter | null = null;
+  1373→  protected disabledFlag = false;
+  1374→  protected focusTraversal = true;
+  1375→  protected passwordMode = false;
+  1376→  protected renderOffset = 0;
+  1377→  protected cursorOn = true;
+  1378→  protected lastBlink = 0;
+  1379→  protected programmaticChangeEvents = false;
+  1380→  protected messageText: string | null = null;
+  1381→  protected textHAlign: number = Align.left;
+  1382→  protected selectionX = 0;
+  1383→  protected selectionWidth = 0;
+  1384→  protected visibleTextStart = 0;
+  1385→  protected visibleTextEnd = 0;
+  1386→  protected maxLength = 0;
+  1387→  protected blinkTime = 0.32;
+  1388→  protected glyphPositions: number[] = [0];
+  1389→  protected usingHiddenInput = false;
+  1390→  protected lastChangeTime = 0;
+  1391→
+  1392→  constructor(text = '', style?: TextFieldStyle) {
+  1393→    super();
+  1394→    this.style = style ?? sceneStyle<TextFieldStyle>('textField') ?? (() => {
+  1395→      const s = new TextFieldStyle();
+  1396→      s.font = defaultFont();
+  1397→      s.fontColor = Color.white;
+  1398→      return s;
+  1399→    })();
+  1400→    this.textHeight = this.style.font ? this.style.font.capHeight : 16;
+  1401→    this.initialize();
+  1402→    this.setText(text);
+  1403→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+  1404→  }
+  1405→
+  1406→  protected initialize(): void {
+  1407→    this.addListener(this.createInputListener());
+  1408→    // eslint-disable-next-line @typescript-eslint/no-this-alias
+  1409→    const self = this;
+  1410→    this.addListener(new class extends InputListener {
+  1411→      enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: Element | null): void {
+  1412→        if (pointer === -1) Core.graphics?.requestCursor('text');
+  1413→      }
+  1414→      exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: Element | null): void {
+  1415→        if (pointer === -1) Core.graphics?.requestCursor('default');
+  1416→      }
+  1417→    }());
+  1418→    this.addListener(new class extends FocusListener {
+  1419→      keyboardFocusChanged(_event: FocusEvent, _element: Element, focused: boolean): void {
+  1420→        if (focused) self.focusHiddenInput();
+  1421→        else self.removeHiddenInput();
+  1422→      }
+  1423→    }());
+  1424→  }
+  1425→
+  1426→  protected createInputListener(): InputListener {
+  1427→    return new TextFieldClickListener(this);
+  1428→  }
+  1429→
+  1430→  getStyle(): TextFieldStyle { return this.style; }
+  1431→
+  1432→  setStyle(style: TextFieldStyle): void {
+  1433→    if (style == null) throw new Error('style cannot be null.');
+  1434→    this.style = style;
+  1435→    this.textHeight = style.font ? style.font.capHeight : 16;
+  1436→    this.invalidateHierarchy();
+  1437→  }
+  1438→
+  1439→  // -- hidden DOM input for IME / native text editing ----------------------
+  1440→
+  1441→  protected focusHiddenInput(): void {
+  1442→    if (typeof document === 'undefined' || this.usingHiddenInput) return;
+  1443→    this.usingHiddenInput = true;
+  1444→    // eslint-disable-next-line @typescript-eslint/no-this-alias -- module-scoped owner tracking
+  1445→    hiddenInputOwner = this;
+  1446→    // eslint-disable-next-line @typescript-eslint/no-this-alias
+  1447→    const self = this;
+  1448→    if (!hiddenInput) {
+  1449→      hiddenInput = document.createElement('input');
+  1450→      hiddenInput.type = 'text';
+  1451→      hiddenInput.autocomplete = 'off';
+  1452→      hiddenInput.spellcheck = false;
+  1453→      hiddenInput.tabIndex = -1;
+  1454→      Object.assign(hiddenInput.style, {
+  1455→        position: 'fixed', top: '0px', left: '0px', width: '1px', height: '1px',
+  1456→        opacity: '0.01', border: 'none', zIndex: '-1', pointerEvents: 'none',
+  1457→      });
+  1458→      document.body.appendChild(hiddenInput);
+  1459→    }
+  1460→    const input = hiddenInput;
+  1461→    input.value = self.textStr;
+  1462→    input.maxLength = self.maxLength > 0 ? self.maxLength : 524288;
+  1463→    input.oninput = () => { self.syncFromHiddenInput(); };
+  1464→    input.onkeydown = (ev) => { self.hiddenKeyDown(ev); };
+  1465→    input.onblur = () => {
+  1466→      if (hiddenInputOwner === self) {
+  1467→        const scene = self.getScene();
+  1468→        if (scene && scene.getKeyboardFocus() === self) scene.setKeyboardFocus(null);
+  1469→      }
+  1470→    };
+  1471→    // focus async so the current click event finishes
+  1472→    setTimeout(() => {
+  1473→      if (hiddenInputOwner === self) {
+  1474→        input.focus({ preventScroll: true });
+  1475→        input.setSelectionRange(self.cursor, self.hasSelection ? self.selectionStart : self.cursor);
+  1476→      }
+  1477→    }, 0);
+  1478→  }
+  1479→
+  1480→  protected removeHiddenInput(): void {
+  1481→    if (!this.usingHiddenInput) return;
+  1482→    this.usingHiddenInput = false;
+  1483→    if (hiddenInputOwner === this) {
+  1484→      hiddenInputOwner = null;
+  1485→      if (hiddenInput) {
+  1486→        hiddenInput.oninput = null;
+  1487→        hiddenInput.onkeydown = null;
+  1488→        hiddenInput.onblur = null;
+  1489→        hiddenInput.blur();
+  1490→      }
+  1491→    }
+  1492→  }
+  1493→
+  1494→  protected syncFromHiddenInput(): void {
+  1495→    const input = hiddenInput;
+  1496→    if (!input || hiddenInputOwner !== this) return;
+  1497→    const value = input.value;
+  1498→    this.cursor = input.selectionStart ?? value.length;
+  1499→    const selEnd = input.selectionEnd ?? this.cursor;
+  1500→    if (selEnd !== this.cursor) {
+  1501→      this.selectionStart = selEnd;
+  1502→      this.hasSelection = true;
+  1503→    } else {
+  1504→      this.hasSelection = false;
+  1505→    }
+  1506→    if (value !== this.textStr) {
+  1507→      this.changeText(this.textStr, value);
+  1508→      this.updateDisplayText();
+  1509→    }
+  1510→  }
+  1511→
+  1512→  protected hiddenKeyDown(ev: KeyboardEvent): void {
+  1513→    const input = hiddenInput;
+  1514→    if (!input || hiddenInputOwner !== this) return;
+  1515→    let handled = true;
+  1516→    switch (ev.key) {
+  1517→      case 'Escape': {
+  1518→        const scene = this.getScene();
+  1519→        scene?.setKeyboardFocus(null);
+  1520→        break;
+  1521→      }
+  1522→      case 'Enter':
+  1523→        this.fire(new ChangeEvent());
+  1524→        if (this.focusTraversal) {
+  1525→          this.getScene()?.setKeyboardFocus(null);
+  1526→        }
+  1527→        break;
+  1528→      case 'ArrowLeft': case 'ArrowRight': case 'Home': case 'End':
+  1529→        handled = false; // native caret movement, then re-sync
+  1530→        setTimeout(() => this.syncFromHiddenInput(), 0);
+  1531→        break;
+  1532→      default:
+  1533→        handled = false;
+  1534→    }
+  1535→    if (handled) ev.preventDefault();
+  1536→  }
+  1537→
+  1538→  // -- measurement ---------------------------------------------------------
+  1539→
+  1540→  protected updateDisplayText(): void {
+  1541→    const font = this.style.font;
+  1542→    if (!font) {
+  1543→      this.displayText = this.textStr;
+  1544→      this.glyphPositions = [0];
+  1545→      return;
+  1546→    }
+  1547→    let text = this.textStr;
+  1548→    if (this.passwordMode) text = '\u2022'.repeat(text.length);
+  1549→    this.displayText = text;
+  1550→
+  1551→    this.glyphPositions = [0];
+  1552→    let x = 0;
+  1553→    for (let i = 0; i < text.length; i++) {
+  1554→      this.glyphPositions.push(x);
+  1555→      x += font.getWidth(text[i]);
+  1556→    }
+  1557→    this.glyphPositions.push(x);
+  1558→    this.fontOffset = 0;
+  1559→    if (this.selectionStart > text.length) this.selectionStart = text.length;
+  1560→  }
+  1561→
+  1562→  protected calculateOffsets(): void {
+  1563→    let visibleWidth = this.getWidth();
+  1564→    const background = this.getBackgroundDrawable();
+  1565→    if (background != null) visibleWidth -= background.getLeftWidth() + background.getRightWidth();
+  1566→
+  1567→    const glyphPositions = this.glyphPositions;
+  1568→    const glyphCount = glyphPositions.length;
+  1569→
+  1570→    this.cursor = Mathf.clamp(this.cursor, 0, glyphCount - 1);
+  1571→    const distance = glyphPositions[Math.max(0, this.cursor - 1)] + this.renderOffset;
+  1572→    if (distance <= 0) this.renderOffset -= distance;
+  1573→    else {
+  1574→      const index = Math.min(glyphCount - 1, this.cursor + 1);
+  1575→      const minX = glyphPositions[index] - visibleWidth;
+  1576→      if (-this.renderOffset < minX) this.renderOffset = -minX;
+  1577→    }
+  1578→
+  1579→    let maxOffset = 0;
+  1580→    const width = glyphPositions[Mathf.clamp(glyphCount - 1, 0, glyphCount - 1)];
+  1581→    for (let i = glyphCount - 2; i >= 0; i--) {
+  1582→      const x = glyphPositions[i];
+  1583→      if (width - x > visibleWidth) break;
+  1584→      maxOffset = x;
+  1585→    }
+  1586→    if (-this.renderOffset > maxOffset) this.renderOffset = -maxOffset;
+  1587→
+  1588→    this.visibleTextStart = 0;
+  1589→    let startX = 0;
+  1590→    for (let i = 0; i < glyphCount; i++) {
+  1591→      if (glyphPositions[i] >= -this.renderOffset) {
+  1592→        this.visibleTextStart = Math.max(0, i);
+  1593→        startX = glyphPositions[i];
+  1594→        break;
+  1595→      }
+  1596→    }
+  1597→
+  1598→    const length = Math.min(this.displayText.length, glyphCount - 1);
+  1599→    this.visibleTextEnd = Math.min(length, this.cursor + 1);
+  1600→    for (; this.visibleTextEnd <= length; this.visibleTextEnd++) {
+  1601→      if (glyphPositions[this.visibleTextEnd] > startX + visibleWidth) break;
+  1602→    }
+  1603→    this.visibleTextEnd = Math.max(0, this.visibleTextEnd - 1);
+  1604→
+  1605→    if ((this.textHAlign & Align.left) === 0) {
+  1606→      this.textOffset = visibleWidth - (glyphPositions[this.visibleTextEnd] - startX);
+  1607→      if ((this.textHAlign & Align.center) !== 0) this.textOffset = Math.round(this.textOffset * 0.5);
+  1608→    } else {
+  1609→      this.textOffset = startX + this.renderOffset;
+  1610→    }
+  1611→
+  1612→    if (this.hasSelection) {
+  1613→      const minIndex = Math.min(this.cursor, this.selectionStart);
+  1614→      const maxIndex = Math.max(this.cursor, this.selectionStart);
+  1615→      const minX = Math.max(glyphPositions[minIndex] - glyphPositions[this.visibleTextStart], -this.textOffset);
+  1616→      const maxX = Math.min(glyphPositions[maxIndex] - glyphPositions[this.visibleTextStart], visibleWidth - this.textOffset);
+  1617→      this.selectionX = minX;
+  1618→      this.selectionWidth = maxX - minX;
+  1619→    }
+  1620→  }
+  1621→
+  1622→  protected getBackgroundDrawable(): Drawable | null {
+  1623→    const stage = this.getScene();
+  1624→    const focused = stage != null && stage.getKeyboardFocus() === this;
+  1625→    return (this.disabledFlag && this.style.disabledBackground != null) ? this.style.disabledBackground
+  1626→      : (this.style.invalidBackground != null) && !this.isValid() ? this.style.invalidBackground
+  1627→        : ((focused && this.style.focusedBackground != null) ? this.style.focusedBackground : this.style.background);
+  1628→  }
+  1629→
+  1630→  // -- drawing --------------------------------------------------------------
+  1631→
+  1632→  draw(batch: SpriteBatch): void {
+  1633→    super.draw(batch);
+  1634→    const stage = this.getScene();
+  1635→    const focused = stage != null && stage.getKeyboardFocus() === this;
+  1636→
+  1637→    const font = this.style.font;
+  1638→    const fontColor = (this.disabledFlag && this.style.disabledFontColor != null) ? this.style.disabledFontColor
+  1639→      : ((focused && this.style.focusedFontColor != null) ? this.style.focusedFontColor : this.style.fontColor);
+  1640→    const selection = this.style.selection;
+  1641→    const cursorPatch = this.style.cursor;
+  1642→    const background = this.getBackgroundDrawable();
+  1643→
+  1644→    const prev = Draw.getColor();
+  1645→    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+  1646→
+  1647→    let bgLeftWidth = 0;
+  1648→    if (background != null) {
+  1649→      background.draw(batch, this.x, this.y, this.getWidth(), this.getHeight());
+  1650→      bgLeftWidth = background.getLeftWidth();
+  1651→    }
+  1652→
+  1653→    if (!font) {
+  1654→      Draw.color(prev);
+  1655→      return;
+  1656→    }
+  1657→
+  1658→    const textTop = this.getTextTop();
+  1659→    this.calculateOffsets();
+  1660→
+  1661→    if (focused && this.hasSelection && selection != null) {
+  1662→      selection.draw(batch, this.x + bgLeftWidth + this.textOffset + this.selectionX + this.fontOffset,
+  1663→        this.y + textTop, this.selectionWidth, this.textHeight);
+  1664→    }
+  1665→
+  1666→    if (this.displayText.length === 0) {
+  1667→      if (!focused && this.messageText != null) {
+  1668→        const messageColor = this.style.messageFontColor ?? Color.gray;
+  1669→        font.draw(this.messageText, this.x + bgLeftWidth + this.textOffset,
+  1670→          textTop + font.capHeight, messageColor);
+  1671→      }
+  1672→    } else {
+  1673→      font.draw(this.displayText, this.x + bgLeftWidth + this.textOffset, textTop + font.capHeight,
+  1674→        fontColor ?? Color.white);
+  1675→    }
+  1676→
+  1677→    if (focused && !this.disabledFlag) {
+  1678→      this.blink();
+  1679→      if (this.cursorOn && cursorPatch != null) {
+  1680→        cursorPatch.draw(batch,
+  1681→          this.x + bgLeftWidth + this.textOffset + this.glyphPositions[this.cursor] - this.glyphPositions[this.visibleTextStart] + this.fontOffset,
+  1682→          this.y + textTop, cursorPatch.getMinWidth(), this.textHeight);
+  1683→      }
+  1684→    }
+  1685→    Draw.color(prev);
+  1686→  }
+  1687→
+  1688→  /** y-down: distance from element top to the text's top edge. */
+  1689→  protected getTextTop(): number {
+  1690→    const background = this.getBackgroundDrawable();
+  1691→    let top = (this.getHeight() - this.textHeight) / 2;
+  1692→    if (background != null) {
+  1693→      const bgTop = background.getTopHeight();
+  1694→      const bgBottom = background.getBottomHeight();
+  1695→      top = bgTop + (this.getHeight() - bgTop - bgBottom - this.textHeight) / 2;
+  1696→    }
+  1697→    return top;
+  1698→  }
+  1699→
+  1700→  protected blink(): void {
+  1701→    const time = Date.now();
+  1702→    if ((time - this.lastBlink) / 1000 > this.blinkTime) {
+  1703→      this.cursorOn = !this.cursorOn;
+  1704→      this.lastBlink = time;
+  1705→    }
+  1706→  }
+  1707→
+  1708→  isValid(): boolean { return this.validator == null || this.validator(this.textStr); }
+  1709→
+  1710→  // -- text editing ----------------------------------------------------------
+  1711→
+  1712→  copy(): void {
+  1713→    if (this.hasSelection && !this.passwordMode) {
+  1714→      const text = this.textStr.substring(Math.min(this.cursor, this.selectionStart), Math.max(this.cursor, this.selectionStart));
+  1715→      void navigator?.clipboard?.writeText?.(text);
+  1716→      Core.app?.setClipboard(text);
+  1717→    }
+  1718→  }
+  1719→
+  1720→  cut(fireChangeEvent = this.programmaticChangeEvents): void {
+  1721→    if (this.hasSelection && !this.passwordMode) {
+  1722→      this.copy();
+  1723→      this.cursor = this.deleteText(fireChangeEvent);
+  1724→      this.updateDisplayText();
+  1725→      this.syncHiddenInput();
+  1726→    }
+  1727→  }
+  1728→
+  1729→  paste(content: string | null, fireChangeEvent = true): void {
+  1730→    if (content == null) return;
+  1731→    let buffer = '';
+  1732→    let textLength = this.textStr.length;
+  1733→    if (this.hasSelection) textLength -= Math.abs(this.cursor - this.selectionStart);
+  1734→    for (let i = 0; i < content.length; i++) {
+  1735→      if (!this.withinMaxLength(textLength + buffer.length)) break;
+  1736→      const c = content[i];
+  1737→      if (c === '\r' || c === '\n') continue;
+  1738→      if (this.filter != null && !this.filter.acceptChar(this, c)) continue;
+  1739→      buffer += c;
+  1740→    }
+  1741→    if (this.hasSelection) this.cursor = this.deleteText(false);
+  1742→    const newText = this.insert(this.cursor, buffer, this.textStr);
+  1743→    if (fireChangeEvent) this.changeText(this.textStr, newText);
+  1744→    else this.textStr = newText;
+  1745→    this.updateDisplayText();
+  1746→    this.cursor += buffer.length;
+  1747→    this.syncHiddenInput();
+  1748→  }
+  1749→
+  1750→  protected insert(position: number, text: string, to: string): string {
+  1751→    if (to.length === 0) return text;
+  1752→    return to.substring(0, position) + text + to.substring(position);
+  1753→  }
+  1754→
+  1755→  protected deleteText(fireChangeEvent: boolean): number {
+  1756→    const from = this.selectionStart;
+  1757→    const to = this.cursor;
+  1758→    const minIndex = Math.min(from, to);
+  1759→    const maxIndex = Math.max(from, to);
+  1760→    const newText = (minIndex > 0 ? this.textStr.substring(0, minIndex) : '')
+  1761→      + (maxIndex < this.textStr.length ? this.textStr.substring(maxIndex) : '');
+  1762→    if (fireChangeEvent) this.changeText(this.textStr, newText);
+  1763→    else this.textStr = newText;
+  1764→    this.clearSelection();
+  1765→    return minIndex;
+  1766→  }
+  1767→
+  1768→  protected withinMaxLength(size: number): boolean { return this.maxLength <= 0 || size < this.maxLength; }
+  1769→
+  1770→  changeText(oldText: string, newText: string): boolean {
+  1771→    if (newText === oldText) return false;
+  1772→    this.textStr = newText;
+  1773→    const changeEvent = new ChangeEvent();
+  1774→    const cancelled = this.fire(changeEvent);
+  1775→    if (cancelled) this.textStr = oldText;
+  1776→    return !cancelled;
+  1777→  }
+  1778→
+  1779→  getMaxLength(): number { return this.maxLength; }
+  1780→
+  1781→  setMaxLength(maxLength: number): void {
+  1782→    this.maxLength = maxLength;
+  1783→    if (hiddenInput && hiddenInputOwner === this) hiddenInput.maxLength = maxLength > 0 ? maxLength : 524288;
+  1784→  }
+  1785→
+  1786→  clearText(): void { this.setText(''); }
+  1787→
+  1788→  getProgrammaticChangeEvents(): boolean { return this.programmaticChangeEvents; }
+  1789→  setProgrammaticChangeEvents(v: boolean): void { this.programmaticChangeEvents = v; }
+  1790→
+  1791→  appendText(str: string | null): void {
+  1792→    if (str == null) str = '';
+  1793→    this.clearSelection();
+  1794→    this.cursor = this.textStr.length;
+  1795→    this.paste(str, this.programmaticChangeEvents);
+  1796→  }
+  1797→
+  1798→  getText(): string { return this.textStr; }
+  1799→
+  1800→  setText(str: string | null): void {
+  1801→    if (str == null) str = '';
+  1802→    if (str === this.textStr) {
+  1803→      this.syncHiddenInput();
+  1804→      return;
+  1805→    }
+  1806→    this.clearSelection();
+  1807→    const oldText = this.textStr;
+  1808→    this.textStr = '';
+  1809→    this.paste(str, false);
+  1810→    if (this.programmaticChangeEvents) this.changeText(oldText, this.textStr);
+  1811→    this.cursor = 0;
+  1812→    this.syncHiddenInput();
+  1813→  }
+  1814→
+  1815→  protected syncHiddenInput(): void {
+  1816→    if (hiddenInput && hiddenInputOwner === this) {
+  1817→      if (hiddenInput.value !== this.textStr) hiddenInput.value = this.textStr;
+  1818→      hiddenInput.setSelectionRange(this.cursor, this.cursor);
+  1819→    }
+  1820→  }
+  1821→
+  1822→  getSelectionStart(): number { return this.selectionStart; }
+  1823→
+  1824→  getSelection(): string {
+  1825→    return this.hasSelection
+  1826→      ? this.textStr.substring(Math.min(this.selectionStart, this.cursor), Math.max(this.selectionStart, this.cursor))
+  1827→      : '';
+  1828→  }
+  1829→
+  1830→  setSelection(selectionStart: number, selectionEnd: number): void {
+  1831→    if (selectionStart < 0 || selectionEnd < 0) throw new Error('selectionStart/End must be >= 0');
+  1832→    selectionStart = Math.min(this.textStr.length, selectionStart);
+  1833→    selectionEnd = Math.min(this.textStr.length, selectionEnd);
+  1834→    if (selectionEnd === selectionStart) {
+  1835→      this.clearSelection();
+  1836→      return;
+  1837→    }
+  1838→    if (selectionEnd < selectionStart) {
+  1839→      const temp = selectionEnd;
+  1840→      selectionEnd = selectionStart;
+  1841→      selectionStart = temp;
+  1842→    }
+  1843→    this.hasSelection = true;
+  1844→    this.selectionStart = selectionStart;
+  1845→    this.cursor = selectionEnd;
+  1846→    this.syncHiddenInput();
+  1847→  }
+  1848→
+  1849→  selectAll(): void { this.setSelection(0, this.textStr.length); }
+  1850→  clearSelection(): void { this.hasSelection = false; }
+  1851→
+  1852→  getCursorPosition(): number { return this.cursor; }
+  1853→
+  1854→  setCursorPosition(cursorPosition: number): void {
+  1855→    if (cursorPosition < 0) throw new Error('cursorPosition must be >= 0');
+  1856→    this.clearSelection();
+  1857→    this.cursor = Math.min(cursorPosition, this.textStr.length);
+  1858→    this.syncHiddenInput();
+  1859→  }
+  1860→
+  1861→  getFilter(): TextFieldFilter | null { return this.filter; }
+  1862→  setFilter(filter: TextFieldFilter | null): void { this.filter = filter; }
+  1863→
+  1864→  getValidator(): ((text: string) => boolean) | null { return this.validator; }
+  1865→  setValidator(validator: ((text: string) => boolean) | null): void { this.validator = validator; }
+  1866→
+  1867→  setFocusTraversal(v: boolean): void { this.focusTraversal = v; }
+  1868→
+  1869→  getMessageText(): string | null { return this.messageText; }
+  1870→
+  1871→  setMessageText(messageText: string | null): void {
+  1872→    if (messageText != null && (messageText.startsWith('$') || messageText.startsWith('@'))
+  1873→      && Core.bundle != null && Core.bundle.has(messageText.substring(1))) {
+  1874→      this.messageText = Core.bundle.get(messageText.substring(1));
+  1875→    } else {
+  1876→      this.messageText = messageText;
+  1877→    }
+  1878→  }
+  1879→
+  1880→  setAlignment(alignment: number): void { this.textHAlign = alignment; }
+  1881→
+  1882→  isPasswordMode(): boolean { return this.passwordMode; }
+  1883→  setPasswordMode(passwordMode: boolean): void {
+  1884→    this.passwordMode = passwordMode;
+  1885→    this.updateDisplayText();
+  1886→  }
+  1887→
+  1888→  setBlinkTime(blinkTime: number): void { this.blinkTime = blinkTime; }
+  1889→
+  1890→  isDisabled(): boolean { return this.disabledFlag; }
+  1891→  setDisabled(disabled: boolean): void {
+  1892→    this.disabledFlag = disabled;
+  1893→    this.disabled = disabled;
+  1894→  }
+  1895→
+  1896→  getPrefWidth(): number { return 150; }
+  1897→
+  1898→  getPrefHeight(): number {
+  1899→    let topAndBottom = 0, minHeight = 0;
+  1900→    if (this.style.background != null) {
+  1901→      topAndBottom = Math.max(topAndBottom, this.style.background.getBottomHeight() + this.style.background.getTopHeight());
+  1902→      minHeight = Math.max(minHeight, this.style.background.getMinHeight());
+  1903→    }
+  1904→    if (this.style.focusedBackground != null) {
+  1905→      topAndBottom = Math.max(topAndBottom, this.style.focusedBackground.getBottomHeight() + this.style.focusedBackground.getTopHeight());
+  1906→      minHeight = Math.max(minHeight, this.style.focusedBackground.getMinHeight());
+  1907→    }
+  1908→    if (this.style.disabledBackground != null) {
+  1909→      topAndBottom = Math.max(topAndBottom, this.style.disabledBackground.getBottomHeight() + this.style.disabledBackground.getTopHeight());
+  1910→      minHeight = Math.max(minHeight, this.style.disabledBackground.getMinHeight());
+  1911→    }
+  1912→    return Math.max(topAndBottom + this.textHeight, minHeight);
+  1913→  }
+  1914→}
+  1915→
+  1916→/** arc TextFieldClickListener — scene-driven keyboard/touch editing. */
+  1917→export class TextFieldClickListener extends ClickListener {
+  1918→  constructor(protected field: TextField) {
+  1919→    super();
+  1920→  }
+  1921→
+  1922→  clicked(_event: InputEvent, x: number, _y: number): void {
+  1923→    const field = this.field;
+  1924→    const count = this.getTapCount() % 4;
+  1925→    if (count === 0) field.clearSelection();
+  1926→    if (count === 2) {
+  1927→      const range = wordUnderCursorIndex(field, letterUnderCursor(field, x));
+  1928→      field.setSelection(range[0], range[1]);
+  1929→    }
+  1930→    if (count === 3) field.selectAll();
+  1931→  }
+  1932→
+  1933→  touchDown(event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): boolean {
+  1934→    if (!super.touchDown(event, x, y, pointer, button)) return false;
+  1935→    const field = this.field;
+  1936→    if (pointer === 0 && button !== KeyCode.mouseLeft) return false;
+  1937→    if (field.isDisabled()) return true;
+  1938→    field.setCursorPosition(letterUnderCursor(field, x));
+  1939→    (field as unknown as { selectionStart: number }).selectionStart =
+  1940→      (field as unknown as { cursor: number }).cursor;
+  1941→    const stage = field.getScene();
+  1942→    if (stage != null) stage.setKeyboardFocus(field);
+  1943→    (field as unknown as { hasSelection: boolean }).hasSelection = true;
+  1944→    return true;
+  1945→  }
+  1946→
+  1947→  touchDragged(event: InputEvent, x: number, y: number, pointer: number): void {
+  1948→    super.touchDragged(event, x, y, pointer);
+  1949→    this.field.setCursorPosition(letterUnderCursor(this.field, x));
+  1950→  }
+  1951→
+  1952→  touchUp(event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): void {
+  1953→    const field = this.field;
+  1954→    const f = field as unknown as { selectionStart: number; cursor: number; hasSelection: boolean };
+  1955→    if (f.selectionStart === f.cursor) f.hasSelection = false;
+  1956→    super.touchUp(event, x, y, pointer, button);
+  1957→  }
+  1958→
+  1959→  keyDown(event: InputEvent, keycode: KeyCode | null): boolean {
+  1960→    const field = this.field;
+  1961→    const f = field as unknown as {
+  1962→      cursor: number; selectionStart: number; hasSelection: boolean; usingHiddenInput: boolean;
+  1963→      passwordMode: boolean; moveCursor(forward: boolean, jump: boolean): void;
+  1964→    };
+  1965→    if (field.isDisabled()) return false;
+  1966→    if (f.usingHiddenInput) return true; // the hidden DOM input handles keys
+  1967→    field.setCursorPosition(f.cursor);
+  1968→
+  1969→    const stage = field.getScene();
+  1970→    if (stage == null || stage.getKeyboardFocus() !== field) return false;
+  1971→
+  1972→    const input = Core.input;
+  1973→    const ctrl = input != null && input.ctrl() && !input.alt();
+  1974→    const jump = ctrl && !f.passwordMode;
+  1975→
+  1976→    if (ctrl && keycode != null) {
+  1977→      if (keycode === KeyCode.v) {
+  1978→        void (async () => {
+  1979→          const clip = await (navigator?.clipboard?.readText?.() ?? Promise.resolve(null));
+  1980→          field.paste(clip, true);
+  1981→        })();
+  1982→        return true;
+  1983→      }
+  1984→      if (keycode === KeyCode.c || keycode === KeyCode.insert) {
+  1985→        field.copy();
+  1986→        return true;
+  1987→      }
+  1988→      if (keycode === KeyCode.x) {
+  1989→        field.cut(true);
+  1990→        return true;
+  1991→      }
+  1992→      if (keycode === KeyCode.a) {
+  1993→        field.selectAll();
+  1994→        return true;
+  1995→      }
+  1996→    }
+  1997→
+  1998→    const shift = input != null && input.shift();
+  1999→    if (shift) {
+  2000→      const temp = f.cursor;
+
+[showing lines 1-2000 of 3050; use offset=2001 with limit to continue reading]

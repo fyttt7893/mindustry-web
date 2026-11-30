@@ -43,13 +43,107 @@
  */
 import { Color } from '@/game/arc/graphics/color';
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
-import { Mathf, Rand, Vec2 } from '@/game/arc/util/math';
+import { Mathf, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Liquids } from '@/game/mindustry/content/liquids';
 import { registerEffectRunner } from '@/game/mindustry/world/blocks/behavior-bridge';
 
 const tilesize = Vars.tilesize;
+
+// ===========================================================================
+// arc.math.Rand — bit-exact xorshift128+ port
+// ---------------------------------------------------------------------------
+// Java's Fx/Angles/Mathf randomness all use arc.math.Rand (xorshift128+), NOT
+// java.util.Random. The shared arc/util/math Rand is the java.util.Random LCG
+// (used by save IO / world gen) and produces a completely different stream,
+// so every effect particle position was wrong vs Java. This local class is a
+// 1:1 port of arc/arc-core/src/arc/math/Rand.java (same as graphics/layer.ts).
+// ===========================================================================
+
+/** Rand.murmurHash3 — 64-bit finalizer with signed long arithmetic. */
+function arcMurmurHash3(x: bigint): bigint {
+  let h = BigInt.asIntN(64, x);
+  h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+  h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xff51afd7ed558ccdn));
+  h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+  h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xc4ceb9fe1a85ec53n));
+  h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+  return h;
+}
+
+/** arc.math.Rand — xorshift128+ (Fx.rand, Angles.rand, Mathf.seedr). */
+export class ArcRand {
+  private seed0 = 0n;
+  private seed1 = 0n;
+
+  /** Rand.setSeed(long) — murmur-hashed initial state (0 → Long.MIN_VALUE). */
+  setSeed(seed: bigint): void {
+    const s = seed === 0n ? 0x8000000000000000n : seed;
+    const s0 = arcMurmurHash3(s);
+    this.seed0 = s0;
+    this.seed1 = arcMurmurHash3(s0);
+  }
+
+  /** Rand.nextLong — one xorshift128+ step (signed 64-bit result). */
+  nextLong(): bigint {
+    let s1 = this.seed0;
+    const s0 = this.seed1;
+    this.seed0 = s0;
+    s1 = BigInt.asIntN(64, s1 << 23n);
+    const next = BigInt.asIntN(
+      64,
+      s1 ^ s0 ^ (BigInt.asUintN(64, s1) >> 17n) ^ (BigInt.asUintN(64, s0) >> 26n),
+    );
+    this.seed1 = next;
+    return BigInt.asIntN(64, next + s0);
+  }
+
+  /** Rand.nextInt() — (int)nextLong(). */
+  nextInt(): number {
+    return Number(BigInt.asIntN(32, this.nextLong()));
+  }
+
+  /** Rand.nextInt(n) — (int)nextLong(n) with the Java rejection rule. */
+  nextIntBound(n: number): number {
+    const bn = BigInt(n);
+    for (;;) {
+      const bits = BigInt.asUintN(64, this.nextLong()) >> 1n; // >>> 1
+      const value = bits % bn;
+      if (BigInt.asIntN(64, bits - value + (bn - 1n)) >= 0n) {
+        return Number(value);
+      }
+    }
+  }
+
+  /** Rand.nextFloat — (float)((nextLong() >>> 40) * NORM_FLOAT). */
+  nextFloat(): number {
+    return Number(BigInt.asUintN(64, this.nextLong()) >> 40n) * (1 / (1 << 24));
+  }
+
+  /** Rand.range(float) — symmetric -amount..amount. */
+  range(amount: number): number {
+    return this.nextFloat() * amount * 2 - amount;
+  }
+
+  /**
+   * Rand.random — the FLOAT overloads:
+   *   random(max)          → nextFloat() * max
+   *   random(min, max)     → min + (max - min) * nextFloat()
+   * Java picks these for every f-suffixed call in Fx.java; the INT overload
+   * (int literals, inclusive) is `randomInt` below / the randInt helper.
+   */
+  random(minOrMax: number, max?: number): number {
+    if (max === undefined) return this.nextFloat() * minOrMax;
+    return minOrMax + (max - minOrMax) * this.nextFloat();
+  }
+
+  /** Rand.random(int min, int max) — INT overload, inclusive (Fx.java int literals). */
+  randomInt(min: number, max: number): number {
+    if (min >= max) return min;
+    return min + this.nextIntBound(max - min + 1);
+  }
+}
 
 // ===========================================================================
 // arc.math.Interp — subset used by Fx renderers
@@ -300,25 +394,27 @@ function vtrns(v: Vec2, angle: number, len: number): Vec2 {
   return v.set(trnsx(angle, len), trnsy(angle, len));
 }
 
-/** Fx.rand (Java public static Rand). */
-export const fxRand = new Rand();
+/** Fx.rand (Java public static arc.math.Rand). */
+export const fxRand = new ArcRand();
 /** Fx.v (Java public static Vec2). */
 export const fxV = new Vec2();
 /** Java `Mathf.signs`. */
 const SIGNS = [-1, 1];
 
-/** Rand.range(amount): symmetric -amount..amount (arc Rand). */
-function randRange(rand: Rand, amount: number): number { return rand.nextFloat() * amount * 2 - amount; }
-/** Rand.random(min, max) int overload. */
-function randInt(rand: Rand, min: number, max: number): number {
-  if (min >= max) return min;
-  return min + rand.nextIntBound(max - min + 1);
+/** Rand.range(amount) — delegate (arc semantics, xorshift128+ stream). */
+function randRange(rand: ArcRand, amount: number): number { return rand.range(amount); }
+/** Rand.random(min, max) int overload — delegate. */
+function randInt(rand: ArcRand, min: number, max: number): number {
+  return rand.randomInt(min, max);
 }
 function seedOf(n: number): bigint { return BigInt(Math.trunc(n) | 0); }
 
 // --- Mathf.randomSeed family (deterministic, Java-compatible) ---------------
+// Exact arc.math.RandomSeed semantics on the arc Rand (seedr is `static final
+// Rand seedr` in Mathf.java); note the *99999 seed scrambling appears in every
+// overload EXCEPT randomSeed(seed, min, max).
 
-const seedr = new Rand();
+const seedr = new ArcRand();
 
 /** Mathf.randomSeed(seed) — float in 0..1. */
 function randomSeed(seed: number): number {
@@ -330,7 +426,7 @@ function randomSeedMax(seed: number, max: number): number {
   seedr.setSeed(seedOf(seed * 99999));
   return seedr.nextFloat() * max;
 }
-/** Mathf.randomSeed(seed, min, max) — float in min..max. */
+/** Mathf.randomSeed(seed, min, max) — float in min..max (NO 99999 scramble). */
 function randomSeedMinMax(seed: number, min: number, max: number): number {
   seedr.setSeed(seedOf(seed));
   return min + seedr.nextFloat() * (max - min);
@@ -347,7 +443,7 @@ function chance(d: number): boolean { return d >= 1 || Math.random() < d; }
 // Angles.randLenVectors — arc port (uses its own static Rand, like Java)
 // ===========================================================================
 
-const anglesRand = new Rand();
+const anglesRand = new ArcRand();
 const anglesV = new Vec2();
 
 function randLenVectors(
@@ -981,7 +1077,7 @@ export const Fx = {
       Drawf.tri(e.x, e.y, e.fout() * 0.2 + 2, 5 + 30 * e.fout(), e.rotation + 155 * i);
     }
 
-    for (let s = 0; s < fxRand.random(1, 5); s++) {
+    for (let s = 0, n = randInt(fxRand, 1, 5); s < n; s++) {
       const stroke = fxRand.random(e.fin() * 0.5, e.fin());
       const angle = fxRand.random(e.rotation - 20, e.rotation + 20);
       vtrns(Tmp.v1, angle, fxRand.random(2, 40) * e.fin());
@@ -1709,7 +1805,7 @@ export const Fx = {
     Draw.colorLerp(Color.white, e.color, fxRand.random(0.8, 1.5) * e.fin());
     Lines.stroke(fxRand.random(0.4, 0.8) + e.fout() * 2);
     const rot = fxRand.random(45, 180) * e.fin();
-    const rotation = fxRand.random(0, 1) > 0.5 ? rot : -rot;
+    const rotation = randInt(fxRand, 0, 1) > 0.5 ? rot : -rot;
     Lines.squareRot(e.x, e.y, e.fin() * fxRand.random(4, 11) + 4, e.rotation + fxRand.random(360) + rotation);
     Drawf.light(e.x, e.y, 23, e.color, e.fout() * 0.7);
   }),
@@ -2130,7 +2226,7 @@ export const Fx = {
       Fill.circle(e.x + Tmp.v1.x, e.y + Tmp.v1.y, 0.4 + e.fout() * 3.5);
     }
 
-    for (let s = 0; s < fxRand.random(0, 2); s++) {
+    for (let s = 0, n = randInt(fxRand, 0, 2); s < n; s++) {
       const len = fxRand.random(0.5, 1.2);
       const angle = fxRand.random(360);
       vtrns(Tmp.v2, angle, e.fin() * 10 * len);
@@ -2260,7 +2356,7 @@ export const Fx = {
 
     const length = 3 + e.finpow() * 10;
     fxRand.setSeed(seedOf(e.id));
-    for (let i = 0; i < fxRand.random(3, 5); i++) {
+    for (let i = 0, n = randInt(fxRand, 3, 5); i < n; i++) {
       vtrns(fxV, fxRand.random(360), fxRand.random(length));
       Fill.circle(e.x + fxV.x, e.y + fxV.y, fxRand.random(1.2, 3.5) + e.fslope() * 1.1);
     }

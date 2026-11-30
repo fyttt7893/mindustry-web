@@ -28,6 +28,7 @@ import {
   BehaviorBuild,
   Timers,
   approachDelta,
+  randomRange,
   canDraw,
   findRegion,
   runEffect,
@@ -50,10 +51,12 @@ export interface DrillStats {
   drillEffectChance?: number;
   updateEffectChance?: number;
   updateEffect?: string;
-  /** item names the drill cannot mine (blockedItems) */
-  blockedItems?: string[];
-  /** per-item drill speed multipliers (item name -> multiplier) */
-  drillMultipliers?: Record<string, number>;
+  /** item the drill cannot mine (Java blockedItem — Drill.init() folds it into blockedItems). */
+  blockedItem?: Item | null;
+  /** items the drill cannot mine (Java blockedItems: Seq<Item>) */
+  blockedItems?: Item[];
+  /** per-item drill time multipliers (Java ObjectFloatMap<Item>, default 1). */
+  drillMultipliers?: Map<Item, number>;
 }
 
 /** Java GenericCrafter.legacyReadWarmup — only the cultivator sets it (Blocks.java). */
@@ -157,7 +160,10 @@ export class DrillBuild extends BehaviorBuild {
   protected updateDominant(): void {
     const stats = st<DrillStats>(this.block);
     const tier = stats.tier ?? 1;
-    const blocked = new Set(stats.blockedItems ?? []);
+    // Java blockedItems: Seq<Item> — object containment, not names.
+    // (Java Drill.init() folds a lone blockedItem into blockedItems; the port
+    // has no Drill.init hook, so fold it here — behaviorally identical.)
+    const blocked = new Set<Item>(stats.blockedItems ?? (stats.blockedItem != null ? [stats.blockedItem] : []));
     this.oreCount.clear();
     this.itemArray.length = 0;
 
@@ -170,12 +176,15 @@ export class DrillBuild extends BehaviorBuild {
       }
     }
 
+    // Java Drill.countOre: ascending sort by (!lowPriority, oreCount, id);
+    // the dominant item is itemArray.peek() — the LAST element, i.e. the
+    // non-lowPriority item with the MOST ore tiles (highest id as tiebreak).
     this.itemArray = [...this.oreCount.keys()].map((id) => content.get<Item>(ContentType.item, id));
     this.itemArray.sort((item1, item2) => {
       const type = Number(!item1.lowPriority) - Number(!item2.lowPriority);
-      if (type !== 0) return -type;
+      if (type !== 0) return type;
       const amounts = (this.oreCount.get(item1.id) ?? 0) - (this.oreCount.get(item2.id) ?? 0);
-      if (amounts !== 0) return -amounts;
+      if (amounts !== 0) return amounts;
       return item1.id - item2.id;
     });
 
@@ -189,15 +198,15 @@ export class DrillBuild extends BehaviorBuild {
     this.dominantItems = this.oreCount.get(this.dominantItem.id) ?? 0;
   }
 
-  protected canMine(tile: Tile, tier: number, blocked: Set<string>): boolean {
+  protected canMine(tile: Tile, tier: number, blocked: Set<Item>): boolean {
     if (tile.block.isStatic()) return false;
     const drops = tile.drop();
-    return drops !== null && drops.hardness <= tier && !blocked.has(drops.name);
+    return drops !== null && drops.hardness <= tier && !blocked.has(drops);
   }
 
   getDrillTime(item: Item): number {
     const stats = st<DrillStats>(this.block);
-    const mult = stats.drillMultipliers?.[item.name] ?? 1;
+    const mult = stats.drillMultipliers?.get(item) ?? 1;
     return ((stats.drillTime ?? 300) + (stats.hardnessDrillMultiplier ?? 50) * item.hardness) / mult;
   }
 
@@ -219,15 +228,17 @@ export class DrillBuild extends BehaviorBuild {
       const speed = Mathf.lerp(1, stats.liquidBoostIntensity ?? 1.6, this.optionalEfficiency) * this.efficiency;
 
       this.lastDrillSpeed = (speed * this.dominantItems * this.warmupv) / delay;
-      this.warmupv = Mathf.approachDelta(this.warmupv, speed, stats.warmupSpeed ?? 0.015);
+      this.warmupv = approachDelta(this.warmupv, speed, stats.warmupSpeed ?? 0.015);
       this.progressv += this.delta() * this.dominantItems * speed * this.warmupv;
 
-      if (Math.random() < Math.min((stats.updateEffectChance ?? 0) * this.warmupv, 1) * Time.delta) {
-        runEffect(stats.updateEffect, this.x + Mathf.range(this.block.size * 2), this.y + Mathf.range(this.block.size * 2));
+      // Java: Mathf.chanceDelta(updateEffectChance * warmup)
+      const updateChance = (stats.updateEffectChance ?? 0) * this.warmupv;
+      if (updateChance > 0 && Math.random() < updateChance * Time.delta) {
+        runEffect(stats.updateEffect, this.x + randomRange(this.block.size * 2), this.y + randomRange(this.block.size * 2));
       }
     } else {
       this.lastDrillSpeed = 0;
-      this.warmupv = Mathf.approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.015);
+      this.warmupv = approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.015);
       return;
     }
 
@@ -239,8 +250,10 @@ export class DrillBuild extends BehaviorBuild {
 
       this.progressv %= delay;
 
-      if (Math.random() < Math.min((stats.drillEffectChance ?? 0.02) * this.warmupv, 1) * Time.delta) {
-        runEffect('mine', this.x + Mathf.range(this.block.size), this.y + Mathf.range(this.block.size), 0, this.dominantItem!.color.packRgba());
+      // Java: Mathf.chanceDelta(drillEffectChance * warmup)
+      const drillChance = (stats.drillEffectChance ?? 0.02) * this.warmupv;
+      if (drillChance > 0 && Math.random() < drillChance * Time.delta) {
+        runEffect('mine', this.x + randomRange(this.block.size), this.y + randomRange(this.block.size), 0, this.dominantItem!.color.packRgba());
       }
     }
   }
@@ -342,7 +355,7 @@ export class GenericCrafterBuild extends BehaviorBuild {
 
     if (this.efficiency > 0) {
       this.progressv += this.getProgressIncrease(this.craftTime);
-      this.warmupv = Mathf.approachDelta(this.warmupv, this.warmupTarget(), stats.warmupSpeed ?? 0.019);
+      this.warmupv = approachDelta(this.warmupv, this.warmupTarget(), stats.warmupSpeed ?? 0.019);
 
       // continuously output based on efficiency
       if (this.outputLiquids !== null) {
@@ -352,11 +365,13 @@ export class GenericCrafterBuild extends BehaviorBuild {
         }
       }
 
-      if (Math.random() < Math.min((stats.updateEffectChance ?? 0) * this.efficiency, 1) * Time.delta) {
-        runEffect(stats.updateEffect, this.x + Mathf.range(this.block.size * 4), this.y + Mathf.range(this.block.size * 4));
+      // Java: Mathf.chanceDelta(updateEffectChance * efficiency)
+      const updateChance = (stats.updateEffectChance ?? 0) * this.efficiency;
+      if (updateChance > 0 && Math.random() < updateChance * Time.delta) {
+        runEffect(stats.updateEffect, this.x + randomRange(this.block.size * 4), this.y + randomRange(this.block.size * 4));
       }
     } else {
-      this.warmupv = Mathf.approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.019);
+      this.warmupv = approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.019);
     }
 
     this.totalProgressv += this.warmupv * Time.delta;
@@ -591,9 +606,9 @@ export class PumpBuild extends BehaviorBuild {
         this.consTimer %= 1;
       }
 
-      this.warmupv = Mathf.approachDelta(this.warmupv, maxPump > 0.001 ? 1 : 0, stats.warmupSpeed ?? 0.019);
+      this.warmupv = approachDelta(this.warmupv, maxPump > 0.001 ? 1 : 0, stats.warmupSpeed ?? 0.019);
     } else {
-      this.warmupv = Mathf.approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.019);
+      this.warmupv = approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.019);
     }
 
     this.totalProgressv += this.warmupv * Time.delta;
@@ -736,17 +751,17 @@ export class WallCrafterBuild extends BehaviorBuild {
     }
 
     if (this.dominantItem === null) {
-      this.warmupv = Mathf.approachDelta(this.warmupv, 0, 0.02);
+      this.warmupv = approachDelta(this.warmupv, 0, 0.02);
       return;
     }
 
     this.timeDrilled += this.warmupv * this.delta();
 
     if (this.items!.total < this.block.itemCapacity && this.efficiency > 0) {
-      this.warmupv = Mathf.approachDelta(this.warmupv, this.efficiency, 0.02);
+      this.warmupv = approachDelta(this.warmupv, this.efficiency, 0.02);
       this.progressv += this.delta() * this.efficiency;
     } else {
-      this.warmupv = Mathf.approachDelta(this.warmupv, 0, 0.02);
+      this.warmupv = approachDelta(this.warmupv, 0, 0.02);
       return;
     }
 

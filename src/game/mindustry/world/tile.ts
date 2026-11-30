@@ -6,10 +6,13 @@
  * arc layer.
  *
  * Deviations from Java (documented):
- * - Java `Tile` holds direct `Block`/`Floor` references; here the IDs
+ * - Java `Tile` holds direct `Block`/`Floor` references; here the GLOBAL ids
  *   (`floorID`/`overlayID`/`blockID`) are stored and the block getters lazily
- *   resolve them through `content.get(ContentType.block, id)`. This requires
- *   `Blocks.air` (id 0) to be registered first — content/blocks.ts does this.
+ *   resolve them through `content.get(ContentType.block, id)`. The id-based
+ *   constructor resolves through the ACTIVE save content mapper FIRST (Java
+ *   Tile.java L68-70), so ids in tiles are always global — the lazy getters
+ *   then never see save-relative ids. This requires `Blocks.air` (id 0) to be
+ *   registered first — content/blocks.ts does this.
  * - Java byte fields (`data`, `floorData`, `overlayData`) are numbers 0..255.
  * - Renderer/pathfinder/net hooks (`recache`, `removeFloorIndex`, `*Net`
  *   remote variants) are no-ops / omitted; those systems arrive later.
@@ -267,13 +270,45 @@ function asFloor(b: Block): FloorBlock {
   return b as FloorBlock;
 }
 
-/** content lookup helper — block id 0 is `air`. */
+/**
+ * content lookup helper — block id 0 is `air`.
+ *
+ * Bypasses the temporary save content mapper on purpose. Tiles store GLOBAL
+ * ids (the id-based constructor resolves save-relative ids through the ACTIVE
+ * mapper first — see resolveBlockID; Java Tile.java L68-70 keeps direct Block
+ * references resolved the same way), so re-resolving them through
+ * `content.get` — which honors the mapper while a save/map is being read —
+ * would look the GLOBAL id up in the SAVE's own content header and hand back
+ * an unrelated block (Java's direct references never re-resolve; the mapper
+ * only exists at construction time). Map filters run at context.end(), inside
+ * SaveVersion.read and still under the mapper, so this getter must read the
+ * raw global registry (byType) instead.
+ */
 function blockByID(id: number): Block {
-  const block = content.get<Block>(ContentType.block, id);
+  const block = content.byType(ContentType.block)[id] as Block | undefined;
   if (block === undefined) {
     throw new Error(`Tile: no block registered with id ${id} (content not initialized?)`);
   }
   return block;
+}
+
+/**
+ * Java Tile(int x, int y, int floor, int overlay, int wall):
+ * `this(x, y, content.block(floor), content.block(overlay), content.block(wall))`
+ * (Tile.java L68-70) — the ids are resolved through the ACTIVE temporary save
+ * content mapper at construction time. Old maps (v≤13) index the ids in the
+ * file into the save's OWN content header (readContentHeader →
+ * setTemporaryMapper), which only lines up with the global registry when the
+ * map was saved by the same build; every other map would resolve floor/ore/
+ * wall ids to unrelated global blocks if resolved lazily after the mapper is
+ * cleared. Resolving here — while the mapper is still active during readMap —
+ * stores GLOBAL ids, matching Java's direct Block references exactly.
+ * Out-of-range ids resolve to air (Java getByID returns null → the map loader
+ * replaces air floors with stone; overlays just drop).
+ */
+function resolveBlockID(id: number): number {
+  const block = content.get<Block>(ContentType.block, id);
+  return block === undefined ? 0 : block.id;
 }
 
 // ---------------------------------------------------------------------------
@@ -313,9 +348,11 @@ export class Tile {
     this.y = y & 0xffff;
     if (floor !== undefined && overlay !== undefined && wall !== undefined) {
       if (typeof floor === 'number') {
-        this.floorID = floor;
-        this.overlayID = overlay as number;
-        this.blockID = wall as number;
+        // ids resolved through the active save content mapper (see
+        // resolveBlockID) — the stored ids are GLOBAL registry ids.
+        this.floorID = resolveBlockID(floor);
+        this.overlayID = resolveBlockID(overlay as number);
+        this.blockID = resolveBlockID(wall as number);
       } else {
         this.floorID = floor.id;
         this.overlayID = (overlay as Block).id;
@@ -932,8 +969,12 @@ export function airBlock(): Block {
   throw new Error('Tile: no air block registered (content/blocks.ts must register "air" first)');
 }
 
-/** Vars.emptyTile — a tile at (32707, 32707) used for payload buildings. */
-export const emptyTile = new Tile(32707, 32707);
+/**
+ * Vars.emptyTile — a tile at (Short.MAX_VALUE - 20, Short.MAX_VALUE - 20)
+ * (Java Vars.java:387) used for payload buildings; BuildingComp compares by
+ * identity (`tile == emptyTile`).
+ */
+export const emptyTile = new Tile(32767 - 20, 32767 - 20);
 
 // ---------------------------------------------------------------------------
 // Tiles

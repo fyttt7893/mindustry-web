@@ -25,10 +25,15 @@
  * - Chunks are read by copying their bytes into a bounded buffer instead of
  *   sharing the stream (over-reads become impossible; under-reads in regions
  *   are still detected, matching Java's counter check).
- * - World entities (units/bullets/puddles) are serialized through the
- *   `WorldEntityIO` hook — the entities wave registers it. Without it, the
- *   entities region is written with a count of 0 (valid format; desktop
- *   reads it as "no entities").
+ * - World entities (units/bullets) are serialized through the
+ *   `WorldEntityIO` hook, implemented by ./entityio.ts (registered at module
+ *   init here). Bullets are a port extension — desktop never saves them
+ *   (BulletComp is @EntityDef(serialize=false)) — and the port's single Unit
+ *   class uses two port-reserved classIds (254/255) instead of desktop's
+ *   per-unit-type generated entities; see entityio.ts for the full story.
+ * - Duplicate entity ids are detected per class id: the port has independent
+ *   unit/bullet id counters (desktop one global), so ids only collide
+ *   meaningfully within one entity kind.
  * - Markers are always written empty ("{}") and discarded on load.
  * - MapMarkers/UBJson, campaign sector info, data patches (asset embedding)
  *   and control groups are not tracked; defaults matching the Java "empty"
@@ -65,6 +70,7 @@ import { Point2 } from '@/game/mindustry/world/tile';
 import { BlockPlan, Team } from '@/game/mindustry/core/teams';
 import type { Block } from '@/game/mindustry/world/block';
 import { writeObject, readObject } from './typeio';
+import { entityIO } from './entityio';
 
 // ===========================================================================
 // SaveFileReader — fallback names + chunk/region/string-map IO
@@ -263,6 +269,8 @@ export interface WorldEntityIO {
   mapByName(name: string): SaveEntityReader | null;
   /** Entities to write, in Java order (Groups.all serialize() then Groups.unit). */
   entities(): SaveEntityWriter[];
+  /** Resets per-load state; called at the top of readWorldEntities. */
+  beginRead(): void;
   /** Java Entityc.afterReadAll over all groups. */
   afterReadAll(): void;
 }
@@ -273,6 +281,11 @@ let worldEntityIO: WorldEntityIO | null = null;
 export function registerWorldEntityIO(io: WorldEntityIO): void {
   worldEntityIO = io;
 }
+
+// The port's entity IO (units + bullets, io/entityio.ts) is active as soon as
+// this module loads — the same self-registration pattern maps.ts uses for
+// saveRegistry.byName.
+registerWorldEntityIO(entityIO);
 
 // ===========================================================================
 // SaveVersion

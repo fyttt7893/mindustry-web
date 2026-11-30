@@ -881,8 +881,9 @@ export interface BuildingLike extends Senseable, Controllable, Settable {
   enabled: boolean;
   readonly block: BlockLike;
   isValid(): boolean;
-  tileX(): number;
-  tileY(): number;
+  /** tile coordinate getters (our Building exposes these as property getters). */
+  readonly tileX: number;
+  readonly tileY: number;
   /** control-`enabled` support */
   noSleep(): void;
   lastDisabler: BuildingLike | null;
@@ -1475,8 +1476,20 @@ export function isContent(o: unknown): o is ContentLike {
   return c != null && typeof c.name === 'string' && typeof c.contentType === 'number';
 }
 export function isRanged(o: unknown): o is Ranged {
-  const r = o as Ranged | null | undefined;
-  return r != null && typeof r.range === 'function' && typeof r.x === 'number';
+  return rangeOf(o) !== null && typeof (o as Ranged).x === 'number';
+}
+
+/**
+ * Ranged.range() value — Java builds implement `range()` as a method; our turret/projector
+ * builds expose `range` as a property getter. Both forms are accepted here; callers use this
+ * helper instead of invoking `.range()` directly.
+ */
+export function rangeOf(o: unknown): number | null {
+  if (o == null) return null;
+  const r = o as { range?: unknown };
+  if (typeof r.range === 'function') return (r.range as () => number).call(o);
+  if (typeof r.range === 'number') return r.range;
+  return null;
 }
 export function isWeather(o: unknown): o is WeatherLike {
   const w = o as WeatherLike | null | undefined;

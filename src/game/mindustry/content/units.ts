@@ -792,7 +792,15 @@ export class Weapon {
       let shoot = false;
       if (mount.target != null) {
         const t = mount.target;
-        const sized = (t as Unit).hitSize !== undefined ? (t as Unit).hitSize : (t as Building).hitSize();
+        // Java Weapon.update: within(range + |shootY| + target.hitSize()/2).
+        // Unit.hitSize is a FIELD here, Building.hitSize is a METHOD (and
+        // RepairBeamWeapon targets buildings) — resolve both shapes bound
+        // (W4-e targetHitSize pattern in entities/unit.ts); treating the
+        // method as a field made the range NaN → weapons never shot buildings.
+        const raw = t as unknown as { hitSize?: number | (() => number) };
+        const sized = typeof raw.hitSize === 'function'
+          ? (raw.hitSize as () => number).call(t)
+          : typeof raw.hitSize === 'number' ? raw.hitSize : 0;
         shoot = Angles2.within(mountX, mountY, t.x, t.y, this.bullet.range + Math.abs(this.shootY) + sized / 2) && can;
 
         // Java uses Predict.intercept here; aims at current position.

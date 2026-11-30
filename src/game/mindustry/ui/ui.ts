@@ -27,8 +27,6 @@ import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
 import { Font, registerFontFace, Align } from '@/game/arc/graphics/font';
 import type { GL } from '@/game/arc/graphics/gl';
-import { Texture } from '@/game/arc/graphics/texture';
-import { TextureRegion } from '@/game/arc/graphics/region';
 import { Draw, Fill } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { KeyCode } from '@/game/arc/input/input';
@@ -45,6 +43,12 @@ import {
   settingsDialog, languageDialog, customGameDialog, loadDialog,
   pausedDialog, gameOverDialog, joinDialog,
 } from './dialogs';
+import { databaseDialog } from './dialogs-info';
+import { campaignDialog } from './dialogs-campaign';
+import { schematicsDialog } from './dialogs-schematics';
+import { aboutDialog } from './dialogs-about';
+import { modsDialog } from './dialogs-mods';
+import { editorDialog } from './dialogs-editor';
 
 // ---------------------------------------------------------------------------
 // Fonts (mindustry.ui.Fonts)
@@ -232,11 +236,23 @@ class UIImpl {
   settings!: BaseDialog;
   language!: BaseDialog;
   custom!: BaseDialog;
+  /** DatabaseDialog (Java `ui.database` — the Core Database / ContentInfo view). */
+  database!: BaseDialog;
   /** LoadDialog (Java `ui.load`; renamed — TS cannot have a `load` field + `load()` method). */
   loadGame!: BaseDialog;
   paused!: BaseDialog;
   restart!: BaseDialog;
   join!: BaseDialog;
+  /** Java ui.campaign (PlanetDialog). Placeholder until dialogs-campaign lands. */
+  campaign!: BaseDialog;
+  /** Java ui.schematics (SchematicsDialog). Placeholder until dialogs-schematics lands. */
+  schematics!: BaseDialog;
+  /** Java ui.about (AboutDialog). Placeholder until dialogs-about lands. */
+  about!: BaseDialog;
+  /** Java ui.editor (MapEditorDialog). Placeholder until dialogs-editor lands. */
+  editor!: BaseDialog;
+  /** Java ui.mods (ModsDialog). Placeholder until dialogs-mods lands. */
+  mods!: BaseDialog;
 
   billions = '';
   millions = '';
@@ -261,6 +277,12 @@ class UIImpl {
 
   /** UI.init() — build the scene groups, fragments and dialogs. */
   init(scene: Scene): void {
+    // W8-R4: Styles.load() first ran during UI.load() when Core.scene was
+    // still null — its scene-registry install block was skipped, leaving
+    // implicit-style widgets (TextField etc.) frameless. Re-run it now that
+    // the scene exists (idempotent: rebuilds style objects and installs them
+    // into the registry; fragments/dialogs are created after this point).
+    Styles.load();
     this.billions = Core.bundle?.get('unit.billions') ?? 'B';
     this.millions = Core.bundle?.get('unit.millions') ?? 'M';
     this.thousands = Core.bundle?.get('unit.thousands') ?? 'K';
@@ -288,10 +310,18 @@ class UIImpl {
     this.settings = settingsDialog();
     this.language = languageDialog();
     this.custom = customGameDialog();
+    this.database = databaseDialog();
     this.loadGame = loadDialog();
     this.paused = pausedDialog();
     this.restart = gameOverDialog();
     this.join = joinDialog();
+
+    this.campaign = campaignDialog();
+    this.schematics = schematicsDialog();
+    this.about = aboutDialog();
+    // Java ui.editor (MapEditorDialog) — dialogs-editor wave (W7-12).
+    this.editor = editorDialog();
+    this.mods = modsDialog();
   }
 
   /** UI.update(): act + draw the scene (called from the game loop). */
@@ -469,114 +499,3 @@ export const UI = new UIImpl();
 
 export { Vars, Version, state, State, Events, Pal, Styles, Icon, Draw, Fill, Color, TextButton, BaseDialog, Dialog, Table };
 export type { SpriteBatch };
-
-// ---------------------------------------------------------------------------
-// Menu background (simplified MenuRenderer)
-// ---------------------------------------------------------------------------
-
-/**
- * Menu background: dark space gradient + twinkling starfield + rotating
- * planet (serpulo.png) with an atmosphere rim. Stands in for W4-R's
- * MenuRenderer; swapped out via `setMenuBackground`.
- */
-export class MenuBackground {
-  private stars: { x: number; y: number; r: number; p: number }[] = [];
-  private planetTexture: Texture | null = null;
-  private planetRegion: TextureRegion | null = null;
-  private planetImage: HTMLImageElement | null = null;
-  private rotation = 0;
-  private static instance: MenuBackground | null = null;
-
-  static get shared(): MenuBackground {
-    if (MenuBackground.instance == null) MenuBackground.instance = new MenuBackground();
-    return MenuBackground.instance;
-  }
-
-  constructor() {
-    let seed = 1337;
-    const rand = () => {
-      seed = (seed * 16807) % 2147483647;
-      return seed / 2147483647;
-    };
-    for (let i = 0; i < 220; i++) {
-      this.stars.push({ x: rand(), y: rand(), r: 0.5 + rand() * 1.5, p: rand() });
-    }
-    // fetch the planet texture (DOM img — NOT the scene Image widget)
-    if (typeof document !== 'undefined') {
-      void (async () => {
-        try {
-          const img = document.createElement('img');
-          img.src = '/assets/sprites/planets/serpulo.png';
-          await img.decode();
-          this.planetImage = img;
-        } catch { /* planet texture unavailable — procedural fallback */ }
-      })();
-    }
-  }
-
-  render(): void {
-    const width = Core.graphics?.width ?? 0;
-    const height = Core.graphics?.height ?? 0;
-    const time = Time.globalTime / 60;
-    this.rotation += 0.0006;
-
-    // deep space gradient
-    Draw.color(0.02, 0.02, 0.05, 1);
-    Fill.crect(0, 0, width, height);
-    Draw.color(0.05, 0.03, 0.09, 1);
-    Fill.crect(0, height / 2, width, height / 2);
-
-    // twinkling stars
-    for (const s of this.stars) {
-      const a = 0.35 + 0.6 * Math.abs(Math.sin(time * (0.4 + s.p) + s.p * 10));
-      Draw.color(1, 1, 1, a * (0.3 + s.p * 0.7));
-      Fill.crect(s.x * width, s.y * height, s.r, s.r);
-    }
-
-    const cx = width * 0.78;
-    const cy = height * 0.62;
-    const diameter = Math.min(width, height) * 0.85;
-
-    // upload the planet texture lazily once GL is available
-    if (this.planetTexture == null && this.planetImage != null) {
-      const gl = Draw.batch?.gl;
-      if (gl != null) {
-        this.planetTexture = Texture.fromImage(gl.raw, this.planetImage);
-        const region = new TextureRegion();
-        region.texture = this.planetTexture;
-        region.u = 0; region.v = 0; region.u2 = 1; region.v2 = 1;
-        region.width = this.planetTexture.width;
-        region.height = this.planetTexture.height;
-        this.planetRegion = region;
-      }
-    }
-
-    if (this.planetRegion != null) {
-      Draw.color(1, 1, 1, 1);
-      Draw.rect(this.planetRegion, cx, cy, diameter, diameter, this.rotation * 30);
-    } else {
-      Draw.color(0.35, 0.33, 0.42, 1);
-      Fill.poly(cx, cy, 40, diameter / 2);
-      Draw.color(0.45, 0.42, 0.5, 1);
-      Fill.poly(cx, cy, 40, diameter / 2 * 0.92);
-    }
-    // atmosphere rim
-    Draw.color(0.55, 0.45, 0.8, 0.25);
-    Fill.poly(cx, cy, 40, diameter / 2 * 1.06);
-    Draw.color(0.6, 0.5, 0.85, 0.12);
-    Fill.poly(cx, cy, 40, diameter / 2 * 1.14);
-    Draw.color(1, 1, 1, 1);
-  }
-}
-
-let menuBackgroundRenderer: { render(): void } = MenuBackground.shared;
-
-/** Replaces the menu background renderer (used by W4-R when it lands). */
-export function setMenuBackground(renderer: { render(): void }): void {
-  menuBackgroundRenderer = renderer;
-}
-
-/** The active menu background renderer. */
-export function menuBackground(): { render(): void } {
-  return menuBackgroundRenderer;
-}

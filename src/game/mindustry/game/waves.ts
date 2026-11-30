@@ -30,7 +30,7 @@ import { Time } from '@/game/arc/util/time';
 import { getSound } from '@/game/arc/audio/audio';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { state, SpawnGroup } from '@/game/mindustry/core/state';
-import { Events, TileOverlayChangeEvent, WorldLoadEvent, UnitSpawnEvent } from '@/game/mindustry/core/events';
+import { Events, TileOverlayChangeEvent, WorldLoadEvent, UnitSpawnEvent, WaveEvent } from '@/game/mindustry/core/events';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from '@/game/mindustry/world/world';
@@ -415,7 +415,8 @@ class WaveSpawnerImpl {
 
         this.eachFlyerSpawn(g.spawn, (spawnX, spawnY) => {
           for (let i = 0; i < spawned; i++) {
-            this.spawnUnit(g, spawnX + Mathf.range(spread), spawnY + Mathf.range(spread));
+            // Java Mathf.range(x) = random(-x, x) — the arc port has no range()
+            this.spawnUnit(g, spawnX + Mathf.random(-spread, spread), spawnY + Mathf.random(-spread, spread));
           }
         });
       } else {
@@ -626,10 +627,15 @@ export const waves = new WaveSpawnerImpl();
 // bind immediately so any state.runWave() call spawns enemies (module side effect)
 state.waveRunner = () => waves.spawnEnemies();
 
-/** Fires the waveSpawn announcement sound (used by logic on wave start). */
+/** Fires the waveSpawn announcement sound (Java: Control's WaveEvent listener). */
 export function playWaveSpawnSound(): void {
-  getSound('waveSpawn').play(0.9);
+  getSound('waveSpawn').play();
 }
+
+// Java Control: Events.on(WaveEvent.class, e -> Sounds.waveSpawn.play())
+Events.on(WaveEvent, () => {
+  playWaveSpawnSound();
+});
 
 /**
  * Recomputes per-team unit lists + boss lists (Java Teams.updateTeamStats via

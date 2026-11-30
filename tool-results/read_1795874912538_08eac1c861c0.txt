@@ -1,0 +1,702 @@
+     1→/**
+     2→ * Scene2D widgets — port of arc.scene.ui.*
+     3→ * (Label, Image, Button, TextButton, ImageButton, CheckBox, Slider,
+     4→ * ProgressBar, TextField, ScrollPane, ButtonGroup) plus
+     5→ * installWidgetFactories() which augments Table.prototype with the
+     6→ * Mindustry widget factories (button/field/slider/check/pane/...).
+     7→ *
+     8→ * Styles are plain objects matching the arc style classes; defaults come
+     9→ * from the Scene style registry ("label", "button", "textButton", ...) and
+    10→ * fall back to built-ins so widgets work before UI.load().
+    11→ */
+    12→import { Element, Group, Align, InputListener, ClickListener, ChangeEvent, ChangeListener, FocusEvent, FocusListener, isDisabledElem } from './element';
+    13→import type { InputEvent, EventListener, Touchable } from './element';
+    14→import { Table, Cell, widgetRegistry } from './table';
+    15→import type { Drawable } from './drawable';
+    16→import { ColorDrawable, TextureRegionDrawable } from './drawable';
+    17→import { Color } from '../graphics/color';
+    18→import { TextureRegion } from '../graphics/region';
+    19→import { Draw, Fill, ScissorStack } from '../graphics/batch';
+    20→import type { SpriteBatch } from '../graphics/batch';
+    21→import type { Font } from '../graphics/font';
+    22→import { Core } from '../../core';
+    23→import { Mathf, Vec2, Rect } from '../util/math';
+    24→import { KeyCode } from '../input/input';
+    25→
+    26→const tmpColor = new Color();
+    27→
+    28→/** Resolves a named style from the scene registry. */
+    29→export function sceneStyle<T>(name: string): T | null {
+    30→  return (Core.scene?.getStyle(name) as T | undefined) ?? null;
+    31→}
+    32→
+    33→export function defaultFont(): Font | null {
+    34→  const ls = sceneStyle<{ font: Font | null }>('label');
+    35→  if (ls?.font) return ls.font;
+    36→  return Core.fonts?.get('default') ?? null;
+    37→}
+    38→
+    39→/** Base for all widget styles (arc.scene.style.Style). */
+    40→export class Style { }
+    41→
+    42→// ---------------------------------------------------------------------------
+    43→// text helpers
+    44→// ---------------------------------------------------------------------------
+    45→
+    46→/** Wraps text into lines at wrapWidth using the font's measure. */
+    47→export function wrapText(font: Font, text: string, wrapWidth: number): string[] {
+    48→  const lines: string[] = [];
+    49→  for (const paragraph of text.split('\n')) {
+    50→    if (wrapWidth <= 0) { lines.push(paragraph); continue; }
+    51→    const words = paragraph.split(/(\s+)/).filter((w) => w.length > 0);
+    52→    let current = '';
+    53→    for (const word of words) {
+    54→      const candidate = current + word;
+    55→      if (current.length > 0 && font.getWidth(candidate.replace(/\s+$/, '')) > wrapWidth) {
+    56→        lines.push(current.replace(/\s+$/, ''));
+    57→        current = word.replace(/^\s+/, '');
+    58→      } else {
+    59→        current = candidate;
+    60→      }
+    61→    }
+    62→    lines.push(current.replace(/\s+$/, ''));
+    63→  }
+    64→  return lines;
+    65→}
+    66→
+    67→function applyEllipsis(font: Font, line: string, width: number, ellipsis: string): string {
+    68→  if (ellipsis == null || font.getWidth(line) <= width) return line;
+    69→  let s = line;
+    70→  while (s.length > 0 && font.getWidth(s + ellipsis) > width) s = s.slice(0, -1);
+    71→  return s + ellipsis;
+    72→}
+    73→
+    74→// ---------------------------------------------------------------------------
+    75→// Scaling
+    76→// ---------------------------------------------------------------------------
+    77→
+    78→export type Scaling = 'fit' | 'fill' | 'stretch' | 'x' | 'y';
+    79→export const Scaling = {
+    80→  fit: 'fit' as Scaling,
+    81→  fill: 'fill' as Scaling,
+    82→  stretch: 'stretch' as Scaling,
+    83→  x: 'x' as Scaling,
+    84→  y: 'y' as Scaling,
+    85→};
+    86→
+    87→export function applyScaling(scaling: Scaling, sourceWidth: number, sourceHeight: number,
+    88→  targetWidth: number, targetHeight: number): Vec2 {
+    89→  switch (scaling) {
+    90→    case 'fit': {
+    91→      const scale = Math.min(targetWidth / sourceWidth, targetHeight / sourceHeight);
+    92→      return new Vec2(sourceWidth * scale, sourceHeight * scale);
+    93→    }
+    94→    case 'fill': {
+    95→      const scale = Math.max(targetWidth / sourceWidth, targetHeight / sourceHeight);
+    96→      return new Vec2(sourceWidth * scale, sourceHeight * scale);
+    97→    }
+    98→    case 'x': return new Vec2(targetWidth, sourceHeight * targetWidth / sourceWidth);
+    99→    case 'y': return new Vec2(sourceWidth * targetHeight / sourceHeight, targetHeight);
+   100→    default: return new Vec2(targetWidth, targetHeight);
+   101→  }
+   102→}
+   103→
+   104→// ---------------------------------------------------------------------------
+   105→// Label
+   106→// ---------------------------------------------------------------------------
+   107→
+   108→export class LabelStyle extends Style {
+   109→  font: Font | null = null;
+   110→  fontColor: Color | null = null;
+   111→  background: Drawable | null = null;
+   112→
+   113→  constructor(font?: Font | null, fontColor?: Color | null) {
+   114→    super();
+   115→    this.font = font ?? null;
+   116→    this.fontColor = fontColor ?? null;
+   117→  }
+   118→}
+   119→
+   120→export class Label extends Element {
+   121→  protected textStr = '';
+   122→  style: LabelStyle | null = null;
+   123→  protected labelAlign: number = Align.left;
+   124→  protected lineAlign: number = Align.left;
+   125→  protected wrap = false;
+   126→  protected wrapFit = false;
+   127→  protected lastPrefHeight = -1;
+   128→  protected prefSizeInvalid = true;
+   129→  protected prefW = 0;
+   130→  protected prefH = 0;
+   131→  fontScaleX = 1;
+   132→  fontScaleY = 1;
+   133→  protected fontScaleChanged = false;
+   134→  protected ellipsisStr: string | null = null;
+   135→  protected layoutLines: string[] = [];
+   136→
+   137→  constructor(text: string | (() => string), style?: LabelStyle | null) {
+   138→    super();
+   139→    this.style = style ?? sceneStyle<LabelStyle>('label') ?? new LabelStyle(defaultFont(), Color.white);
+   140→    if (typeof text === 'function') {
+   141→      const prov = text;
+   142→      this.setText(prov());
+   143→      this.update(() => this.setText(prov()));
+   144→    } else {
+   145→      this.setText(text);
+   146→    }
+   147→    if (this.textStr.length > 0) this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   148→  }
+   149→
+   150→  getStyle(): LabelStyle | null { return this.style; }
+   151→
+   152→  setStyle(style: LabelStyle): void {
+   153→    if (style == null) throw new Error('style cannot be null.');
+   154→    this.style = style;
+   155→    this.invalidateHierarchy();
+   156→  }
+   157→
+   158→  setText(newText: string | (() => string)): void {
+   159→    if (typeof newText === 'function') {
+   160→      const prov = newText;
+   161→      this.update(() => this.setTextInternal(prov()));
+   162→      this.setTextInternal(prov());
+   163→      return;
+   164→    }
+   165→    this.setTextInternal(newText);
+   166→  }
+   167→
+   168→  private setTextInternal(newText: string | null): void {
+   169→    if (newText == null) newText = '';
+   170→    // bundle resolution ($key / @key) like arc Label
+   171→    if (newText.length > 0 && (newText[0] === '$' || newText[0] === '@') && Core.bundle != null) {
+   172→      const key = newText.substring(1);
+   173→      newText = Core.bundle.has(key) ? Core.bundle.get(key) : newText;
+   174→    }
+   175→    if (this.textStr === newText) return;
+   176→    this.textStr = newText;
+   177→    this.invalidateHierarchy();
+   178→  }
+   179→  textEquals(other: string): boolean { return this.textStr === other; }
+   180→  getText(): string { return this.textStr; }
+   181→
+   182→  invalidate(): void {
+   183→    super.invalidate();
+   184→    this.prefSizeInvalid = true;
+   185→  }
+   186→
+   187→  private withScale<T>(fn: () => T): T {
+   188→    const font = this.style?.font;
+   189→    if (!font) return fn();
+   190→    const ox = font.data.scaleX, oy = font.data.scaleY;
+   191→    if (this.fontScaleChanged) font.data.setScale(this.fontScaleX, this.fontScaleY);
+   192→    try {
+   193→      return fn();
+   194→    } finally {
+   195→      if (this.fontScaleChanged) font.data.setScale(ox, oy);
+   196→    }
+   197→  }
+   198→
+   199→  private computePrefSize(): void {
+   200→    this.prefSizeInvalid = false;
+   201→    const font = this.style?.font;
+   202→    if (!font) {
+   203→      this.prefW = 0;
+   204→      this.prefH = 0;
+   205→      return;
+   206→    }
+   207→    this.withScale(() => {
+   208→      let lines: string[];
+   209→      if (this.wrap && this.ellipsisStr == null) {
+   210→        let width = this.getWidth();
+   211→        if (this.style?.background != null) {
+   212→          width -= this.style.background.getLeftWidth() + this.style.background.getRightWidth();
+   213→        }
+   214→        lines = wrapText(font, this.textStr, width);
+   215→      } else {
+   216→        lines = this.textStr.split('\n');
+   217→      }
+   218→      let w = 0;
+   219→      for (const l of lines) w = Math.max(w, font.getWidth(l));
+   220→      this.prefW = w;
+   221→      // arc: prefSize.y = GlyphLayout.height = capHeight + (lines-1)*lineHeight
+   222→      // (data metrics are already font-scaled inside withScale); prefHeight
+   223→      // then subtracts descent*2 — arc's descent is negative, so it ADDS
+   224→      // 2*descent in this y-down port (Label.java L247-255 + GlyphLayout L302).
+   225→      this.prefH = font.capHeight
+   226→        + Math.max(0, lines.length - 1) * font.lineHeight
+   227→        + 2 * font.data.descent;
+   228→    });
+   229→  }
+   230→
+   231→  layout(): void {
+   232→    const font = this.style?.font;
+   233→    if (!font) { this.layoutLines = []; return; }
+   234→
+   235→    const wrap = this.wrap && this.ellipsisStr == null;
+   236→    if (wrap) {
+   237→      const prefHeight = this.getPrefHeight();
+   238→      if (prefHeight !== this.lastPrefHeight) {
+   239→        this.lastPrefHeight = prefHeight;
+   240→        this.invalidateHierarchy();
+   241→      }
+   242→    }
+   243→
+   244→    let width = this.getWidth(), height = this.getHeight();
+   245→    let x = 0, y = 0;
+   246→    const background = this.style!.background;
+   247→    if (background != null) {
+   248→      x = background.getLeftWidth();
+   249→      y = background.getTopHeight();
+   250→      width -= background.getLeftWidth() + background.getRightWidth();
+   251→      height -= background.getTopHeight() + background.getBottomHeight();
+   252→    }
+   253→
+   254→    this.withScale(() => {
+   255→      if (wrap) {
+   256→        this.layoutLines = wrapText(font, this.textStr, width);
+   257→      } else {
+   258→        // arc: ellipsis == null lays the full text out (may overflow); only
+   259→        // an explicit ellipsis truncates to the label width.
+   260→        this.layoutLines = this.ellipsisStr != null
+   261→          ? this.textStr.split('\n').map((l) => applyEllipsis(font, l, width, this.ellipsisStr!))
+   262→          : this.textStr.split('\n');
+   263→      }
+   264→    });
+   265→  }
+   266→
+   267→  draw(batch: SpriteBatch): void {
+   268→    this.validate();
+   269→    const font = this.style?.font;
+   270→    if (this.style?.background != null) {
+   271→      const c = Draw.getColor();
+   272→      Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+   273→      this.style.background.draw(batch, this.x, this.y, this.width, this.height);
+   274→      Draw.color(c);
+   275→      void tmpColor;
+   276→    }
+   277→    if (!font || this.layoutLines.length === 0) return;
+   278→
+   279→    tmpColor.setc(this.color);
+   280→    tmpColor.a *= this.parentAlpha;
+   281→    if (this.style?.fontColor != null) tmpColor.mul(this.style.fontColor);
+   282→
+   283→    let x = 0, y = 0;
+   284→    let width = this.getWidth(), height = this.getHeight();
+   285→    const background = this.style!.background;
+   286→    if (background != null) {
+   287→      x = background.getLeftWidth();
+   288→      y = background.getTopHeight();
+   289→      width -= background.getLeftWidth() + background.getRightWidth();
+   290→      height -= background.getTopHeight() + background.getBottomHeight();
+   291→    }
+   292→
+   293→    // arc Label.layout() with the font scale applied (withScale scales the
+   294→    // data metrics, so font.capHeight/lineHeight/descent below are scaled).
+   295→    // Font.draw's y is the CAP-LINE (top of capitals) — the same convention
+   296→    // as arc's FontCache (cache y = cap-line: +ascent in addText is cancelled
+   297→    // by the negated glyph yoffsets).
+   298→    this.withScale(() => {
+   299→      const lineH = font.lineHeight;
+   300→      const multi = this.wrap || this.textStr.includes('\n');
+   301→      // arc GlyphLayout.height = capHeight + (lines-1)*lineHeight
+   302→      const textHeight = multi
+   303→        ? font.capHeight + Math.max(0, this.layoutLines.length - 1) * lineH
+   304→        : font.capHeight;
+   305→
+   306→      // vertical block alignment (y-down: top = small y; arc flips descent).
+   307→      // Center aligns the CAP box (arc Label.java L198-207 — no descent term).
+   308→      if ((this.labelAlign & Align.top) !== 0) y += font.data.descent;
+   309→      else if ((this.labelAlign & Align.bottom) !== 0) y += height - textHeight - font.data.descent;
+   310→      else y += (height - textHeight) / 2;
+   311→
+   312→      // horizontal: align the text block per labelAlign (multi-line only)
+   313→      let blockWidth = width;
+   314→      if (multi) {
+   315→        let textWidth = 0;
+   316→        for (const line of this.layoutLines) textWidth = Math.max(textWidth, font.getWidth(line));
+   317→        blockWidth = Math.max(1, textWidth);
+   318→        if ((this.labelAlign & Align.left) === 0) {
+   319→          if ((this.labelAlign & Align.right) !== 0) x += width - textWidth;
+   320→          else x += (width - textWidth) / 2;
+   321→        }
+   322→      }
+   323→
+   324→      const ox = this.x + x;
+   325→      for (const line of this.layoutLines) {
+   326→        // horizontal line alignment within the text block
+   327→        let lx = ox;
+   328→        if ((this.lineAlign & Align.right) !== 0) lx += blockWidth - font.getWidth(line);
+   329→        else if ((this.lineAlign & Align.left) === 0) lx += (blockWidth - font.getWidth(line)) / 2;
+   330→        font.draw(line, lx, this.y + y, tmpColor);
+   331→        y += lineH;
+   332→      }
+   333→    });
+   334→  }
+   335→
+   336→  getMinWidth(): number { return this.wrap ? 0 : super.getMinWidth(); }
+   337→
+   338→  getPrefWidth(): number {
+   339→    if (this.style == null || (this.wrap && this.wrapFit)) return 0;
+   340→    if (this.prefSizeInvalid) this.computePrefSize();
+   341→    let width = this.prefW;
+   342→    if (this.style.background != null) width += this.style.background.getLeftWidth() + this.style.background.getRightWidth();
+   343→    return width;
+   344→  }
+   345→
+   346→  getPrefHeight(): number {
+   347→    if (this.style == null) return 0;
+   348→    if (this.prefSizeInvalid) this.computePrefSize();
+   349→    let height = this.prefH;
+   350→    if (this.style.background != null) height += this.style.background.getTopHeight() + this.style.background.getBottomHeight();
+   351→    return height;
+   352→  }
+   353→
+   354→  setWrap(wrap: boolean, wrapFit = false): void {
+   355→    this.wrap = wrap;
+   356→    this.wrapFit = wrapFit;
+   357→    this.invalidateHierarchy();
+   358→  }
+   359→
+   360→  getLabelAlign(): number { return this.labelAlign; }
+   361→  getLineAlign(): number { return this.lineAlign; }
+   362→
+   363→  setAlignment(alignment: number): void;
+   364→  setAlignment(labelAlign: number, lineAlign: number): void;
+   365→  setAlignment(labelAlign: number, lineAlign?: number): void {
+   366→    this.labelAlign = labelAlign;
+   367→    const la = lineAlign ?? labelAlign;
+   368→    if ((la & Align.left) !== 0) this.lineAlign = Align.left;
+   369→    else if ((la & Align.right) !== 0) this.lineAlign = Align.right;
+   370→    else this.lineAlign = Align.center;
+   371→    this.invalidate();
+   372→  }
+   373→
+   374→  setFontScale(scale: number): void;
+   375→  setFontScale(fontScaleX: number, fontScaleY: number): void;
+   376→  setFontScale(fontScaleX: number, fontScaleY?: number): void {
+   377→    const sy = fontScaleY ?? fontScaleX;
+   378→    this.fontScaleChanged = true;
+   379→    this.fontScaleX = fontScaleX;
+   380→    this.fontScaleY = sy;
+   381→    this.invalidateHierarchy();
+   382→  }
+   383→
+   384→  getFontScaleX(): number { return this.fontScaleX; }
+   385→  getFontScaleY(): number { return this.fontScaleY; }
+   386→  setFontScaleX(v: number): void { this.setFontScale(v, this.fontScaleY); }
+   387→  setFontScaleY(v: number): void { this.setFontScale(this.fontScaleX, v); }
+   388→
+   389→  setEllipsis(ellipsis: boolean | string | null): void {
+   390→    if (typeof ellipsis === 'string') this.ellipsisStr = ellipsis;
+   391→    else if (ellipsis === true) this.ellipsisStr = '...';
+   392→    else this.ellipsisStr = null;
+   393→  }
+   394→
+   395→  toString(): string { return `${super.toString()}: ${this.textStr}`; }
+   396→}
+   397→
+   398→// ---------------------------------------------------------------------------
+   399→// Image
+   400→// ---------------------------------------------------------------------------
+   401→
+   402→export class Image extends Element {
+   403→  protected imageX = 0;
+   404→  protected imageY = 0;
+   405→  protected imageW = 0;
+   406→  protected imageH = 0;
+   407→  protected scaling: Scaling = 'stretch';
+   408→  protected align: number = Align.center;
+   409→  protected drawable: Drawable | null = null;
+   410→
+   411→  constructor(drawable?: Drawable | TextureRegion | string | null, scaling: Scaling = 'stretch', align: number = Align.center) {
+   412→    super();
+   413→    if (typeof drawable === 'string') {
+   414→      const region = Core.atlas?.find(drawable) ?? null;
+   415→      this.setDrawable(region ? new TextureRegionDrawable(region) : null);
+   416→    } else if (drawable instanceof TextureRegion) {
+   417→      this.setDrawable(new TextureRegionDrawable(drawable));
+   418→    } else {
+   419→      this.setDrawable(drawable ?? null);
+   420→    }
+   421→    this.scaling = scaling;
+   422→    this.align = align;
+   423→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   424→  }
+   425→
+   426→  layout(): void {
+   427→    if (this.drawable == null) return;
+   428→    const regionWidth = this.drawable.getMinWidth();
+   429→    const regionHeight = this.drawable.getMinHeight();
+   430→    const width = this.getWidth();
+   431→    const height = this.getHeight();
+   432→
+   433→    const size = applyScaling(this.scaling, regionWidth, regionHeight, width, height);
+   434→    this.imageW = size.x;
+   435→    this.imageH = size.y;
+   436→
+   437→    if ((this.align & Align.left) !== 0) this.imageX = 0;
+   438→    else if ((this.align & Align.right) !== 0) this.imageX = Math.trunc(width - this.imageW);
+   439→    else this.imageX = Math.trunc(width / 2 - this.imageW / 2);
+   440→
+   441→    // y-down: top = 0
+   442→    if ((this.align & Align.top) !== 0) this.imageY = 0;
+   443→    else if ((this.align & Align.bottom) !== 0) this.imageY = Math.trunc(height - this.imageH);
+   444→    else this.imageY = Math.trunc(height / 2 - this.imageH / 2);
+   445→  }
+   446→
+   447→  draw(batch: SpriteBatch): void {
+   448→    this.validate();
+   449→    const c = Draw.getColor();
+   450→    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+   451→    if (this.drawable != null) {
+   452→      if (this.drawable.drawTransformed) {
+   453→        this.drawable.drawTransformed(batch, this.x + this.imageX, this.y + this.imageY,
+   454→          this.originX - this.imageX, this.originY - this.imageY,
+   455→          this.imageW, this.imageH, this.scaleX, this.scaleY, this.rotation);
+   456→      } else {
+   457→        this.drawable.draw(batch, this.x + this.imageX, this.y + this.imageY,
+   458→          this.imageW * this.scaleX, this.imageH * this.scaleY);
+   459→      }
+   460→    }
+   461→    Draw.color(c);
+   462→  }
+   463→
+   464→  getRegion(): TextureRegion | null {
+   465→    return this.drawable instanceof TextureRegionDrawable ? this.drawable.getRegion() : null;
+   466→  }
+   467→
+   468→  getDrawable(): Drawable | null { return this.drawable; }
+   469→
+   470→  setDrawable(drawable: Drawable | TextureRegion | string | null): void {
+   471→    let d: Drawable | null;
+   472→    if (typeof drawable === 'string') {
+   473→      const region = Core.atlas?.find(drawable) ?? null;
+   474→      d = region ? new TextureRegionDrawable(region) : null;
+   475→    } else if (drawable instanceof TextureRegion) {
+   476→      d = new TextureRegionDrawable(drawable);
+   477→    } else {
+   478→      d = drawable;
+   479→    }
+   480→    if (this.drawable === d) return;
+   481→    if (d != null) {
+   482→      if (this.getPrefWidth() !== d.getMinWidth() || this.getPrefHeight() !== d.getMinHeight()) this.invalidateHierarchy();
+   483→    } else {
+   484→      this.invalidateHierarchy();
+   485→    }
+   486→    this.drawable = d;
+   487→  }
+   488→
+   489→  setScaling(scaling: Scaling): this {
+   490→    this.scaling = scaling;
+   491→    this.invalidate();
+   492→    return this;
+   493→  }
+   494→
+   495→  setAlign(align: number): void {
+   496→    this.align = align;
+   497→    this.invalidate();
+   498→  }
+   499→
+   500→  getMinWidth(): number { return 0; }
+   501→  getMinHeight(): number { return 0; }
+   502→  getPrefWidth(): number { return this.drawable != null ? this.drawable.getMinWidth() : 0; }
+   503→  getPrefHeight(): number { return this.drawable != null ? this.drawable.getMinHeight() : 0; }
+   504→
+   505→  getImageX(): number { return this.imageX; }
+   506→  getImageY(): number { return this.imageY; }
+   507→  getImageWidth(): number { return this.imageW; }
+   508→  getImageHeight(): number { return this.imageH; }
+   509→}
+   510→
+   511→// ---------------------------------------------------------------------------
+   512→// Button
+   513→// ---------------------------------------------------------------------------
+   514→
+   515→export class ButtonStyle extends Style {
+   516→  up: Drawable | null = null;
+   517→  down: Drawable | null = null;
+   518→  over: Drawable | null = null;
+   519→  checked: Drawable | null = null;
+   520→  checkedOver: Drawable | null = null;
+   521→  disabled: Drawable | null = null;
+   522→  pressedOffsetX = 0; pressedOffsetY = 0;
+   523→  unpressedOffsetX = 0; unpressedOffsetY = 0;
+   524→  checkedOffsetX = 0; checkedOffsetY = 0;
+   525→
+   526→  constructor(up?: Drawable | null, down?: Drawable | null, checked?: Drawable | null) {
+   527→    super();
+   528→    this.up = up ?? null;
+   529→    this.down = down ?? null;
+   530→    this.checked = checked ?? null;
+   531→  }
+   532→
+   533→  static from(style: ButtonStyle): ButtonStyle {
+   534→    const s = new ButtonStyle();
+   535→    Object.assign(s, style);
+   536→    return s;
+   537→  }
+   538→}
+   539→
+   540→export class Button extends Table {
+   541→  /** press sound hook — the UI wave wires Sounds.click here */
+   542→  static clickSound: (() => void) | null = null;
+   543→
+   544→  isChecked = false;
+   545→  protected isDisabledFlag = false;
+   546→  buttonGroup: ButtonGroup<Button> | null = null;
+   547→  protected disabledProvider: (() => boolean) | null = null;
+   548→  style: ButtonStyle | null = null;
+   549→  protected clickListener: ClickListener;
+   550→  programmaticChangeEvents = false;
+   551→  private lastPressedState = false;
+   552→
+   553→  constructor(style?: ButtonStyle | Drawable) {
+   554→    super();
+   555→    this.touchable = 'enabled';
+   556→    const resolved = style == null
+   557→      ? sceneStyle<ButtonStyle>('button') ?? new ButtonStyle()
+   558→      : (style instanceof ButtonStyle ? style : new ButtonStyle(style));
+   559→    this.clickListener = new ClickListener();
+   560→    this.addListener(this.clickListener);
+   561→    this.addListener(new class extends InputListener {
+   562→      enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: Element | null): void {
+   563→        if (pointer === -1) Core.graphics?.requestCursor('pointer');
+   564→      }
+   565→      exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: Element | null): void {
+   566→        if (pointer === -1) Core.graphics?.requestCursor('default');
+   567→      }
+   568→    }());
+   569→    // internal toggle on click
+   570→    // eslint-disable-next-line @typescript-eslint/no-this-alias
+   571→    const self = this;
+   572→    this.addListener(new class extends ClickListener {
+   573→      clicked(_e: InputEvent, _x: number, _y: number): void {
+   574→        if (self.isDisabled()) return;
+   575→        self.setCheckedInternal(!self.isChecked, true);
+   576→      }
+   577→    }());
+   578→    this.setStyle(resolved);
+   579→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   580→  }
+   581→
+   582→  act(delta: number): void {
+   583→    super.act(delta);
+   584→    if (this.disabledProvider != null) {
+   585→      this.setDisabled(this.disabledProvider());
+   586→    }
+   587→  }
+   588→
+   589→  setCheckedInternal(isChecked: boolean, fireEvent: boolean): void {
+   590→    if (this.isChecked === isChecked) return;
+   591→    if (this.buttonGroup != null && !this.buttonGroup.canCheck(this, isChecked)) return;
+   592→    this.isChecked = isChecked;
+   593→    this.disabled = this.isDisabledFlag;
+   594→    if (fireEvent) {
+   595→      const changeEvent = new ChangeEvent();
+   596→      if (this.fire(changeEvent)) this.isChecked = !isChecked;
+   597→    }
+   598→  }
+   599→
+   600→  toggle(): void { this.setChecked(!this.isChecked); }
+   601→
+   602→  isCheckedFn(): boolean { return this.isChecked; }
+   603→
+   604→  setChecked(isChecked: boolean): void {
+   605→    this.setCheckedInternal(isChecked, this.programmaticChangeEvents);
+   606→  }
+   607→
+   608→  isPressed(): boolean { return this.clickListener.isVisualPressed(); }
+   609→  isOver(): boolean { return this.clickListener.isOver(); }
+   610→
+   611→  getClickListener(): ClickListener { return this.clickListener; }
+   612→
+   613→  isDisabled(): boolean { return this.isDisabledFlag; }
+   614→
+   615→  setDisabled(disabled: boolean | (() => boolean)): void {
+   616→    if (typeof disabled === 'function') {
+   617→      this.disabledProvider = disabled;
+   618→      this.isDisabledFlag = disabled();
+   619→    } else {
+   620→      this.isDisabledFlag = disabled;
+   621→      this.disabled = disabled;
+   622→    }
+   623→  }
+   624→
+   625→  setProgrammaticChangeEvents(v: boolean): void { this.programmaticChangeEvents = v; }
+   626→
+   627→  getStyle(): ButtonStyle | null { return this.style; }
+   628→
+   629→  setStyle(style: ButtonStyle): void {
+   630→    if (style == null) throw new Error('style cannot be null.');
+   631→    this.style = style;
+   632→
+   633→    let background: Drawable | null;
+   634→    if (this.isPressed() && !this.isDisabled()) {
+   635→      background = style.down == null ? style.up : style.down;
+   636→    } else {
+   637→      if (this.isDisabled() && style.disabled != null) background = style.disabled;
+   638→      else if (this.isChecked && style.checked != null) {
+   639→        background = (this.isOver() && style.checkedOver != null) ? style.checkedOver : style.checked;
+   640→      } else if (this.isOver() && style.over != null) background = style.over;
+   641→      else background = style.up;
+   642→    }
+   643→    this.setBackground(background);
+   644→  }
+   645→
+   646→  getButtonGroup(): ButtonGroup<Button> | null { return this.buttonGroup; }
+   647→
+   648→  draw(batch: SpriteBatch): void {
+   649→    this.validate();
+   650→
+   651→    const isDisabled = this.isDisabled();
+   652→    const isPressed = this.isPressed();
+   653→    const isChecked = this.isChecked;
+   654→    const isOver = this.isOver();
+   655→    const style = this.style!;
+   656→    const pressed = this.clickListener.isPressed();
+   657→    if (pressed !== this.lastPressedState) {
+   658→      this.lastPressedState = pressed;
+   659→      if (pressed && !isDisabled) Button.clickSound?.();
+   660→    }
+   661→
+   662→    let background: Drawable | null = null;
+   663→    if (isDisabled && style.disabled != null) background = style.disabled;
+   664→    else if (isPressed && style.down != null) background = style.down;
+   665→    else if (isChecked && style.checked != null) {
+   666→      background = (style.checkedOver != null && isOver) ? style.checkedOver : style.checked;
+   667→    } else if (isOver && style.over != null) background = style.over;
+   668→    else if (style.up != null) background = style.up;
+   669→
+   670→    this.setBackground(background);
+   671→
+   672→    let offsetX: number, offsetY: number;
+   673→    if (isPressed && !isDisabled) {
+   674→      offsetX = style.pressedOffsetX;
+   675→      offsetY = style.pressedOffsetY;
+   676→    } else if (isChecked && !isDisabled) {
+   677→      offsetX = style.checkedOffsetX;
+   678→      offsetY = style.checkedOffsetY;
+   679→    } else {
+   680→      offsetX = style.unpressedOffsetX;
+   681→      offsetY = style.unpressedOffsetY;
+   682→    }
+   683→
+   684→    const children = this.getChildren();
+   685→    for (const child of children) child.moveBy(offsetX, offsetY);
+   686→    super.draw(batch);
+   687→    for (const child of children) child.moveBy(-offsetX, -offsetY);
+   688→  }
+   689→
+   690→  getPrefWidth(): number {
+   691→    let width = super.getPrefWidth();
+   692→    const style = this.style!;
+   693→    if (style.up != null) width = Math.max(width, style.up.getMinWidth());
+   694→    if (style.down != null) width = Math.max(width, style.down.getMinWidth());
+   695→    if (style.checked != null) width = Math.max(width, style.checked.getMinWidth());
+   696→    return width;
+   697→  }
+   698→
+   699→  getPrefHeight(): number {
+   700→    let height = super.getPrefHeight();
+
+[showing lines 1-700 of 3091; use offset=701 with limit to continue reading]

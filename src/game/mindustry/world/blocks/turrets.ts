@@ -30,6 +30,8 @@ import { Reads, Writes } from '@/game/arc/util/io';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { Draw, Lines } from '@/game/arc/graphics/batch';
 import { Vars } from '@/game/mindustry/core/vars';
+import { Team } from '@/game/mindustry/core/teams';
+import { state } from '@/game/mindustry/core/state';
 import { Building } from '../building';
 import type { Block } from '../block';
 import { BlockStatus } from '../block';
@@ -75,6 +77,9 @@ import {
 
 const tilesize = Vars.tilesize;
 
+/** Java Units.bestEnemy skips units on the derelict team. */
+const TeamDerelictId = Team.derelict.id;
+
 // ===========================================================================
 // stat interfaces (populated by content/blocks-def.ts — FINAL shapes)
 // ===========================================================================
@@ -92,6 +97,8 @@ export interface TurretStats {
   targetGround?: boolean;
   /** whether buildings can be targeted (Turret.targetBlocks, default true) */
   targetBlocks?: boolean;
+  /** Turret.targetUnderBlocks — also target blocks with underBullets (conveyors). Default false. */
+  targetUnderBlocks?: boolean;
   /** turret can heal ally buildings (targetHealing) */
   targetHealing?: boolean;
   /** barrel sprite offset (Turret.shootX/shootY; shootY -inf = auto) */
@@ -120,6 +127,8 @@ export interface TurretStats {
   shootPattern?: { shots?: number; spread?: number } | null;
   /** whether the turret rotates to the target (default true) */
   rotate?: boolean;
+  /** If true, ammo is only consumed once per shot regardless of bullet count (Turret.consumeAmmoOnce, default true). */
+  consumeAmmoOnce?: boolean;
 }
 
 /** ItemTurret ammo map (blocks-def ItemTurretBlock.ammoTypes: Map<Item, AmmoData>). */
@@ -478,6 +487,11 @@ export class TurretBuild extends BehaviorBuild {
     return st<TurretStats>(this.block).shootPattern?.spread ?? 0;
   }
 
+  /** Java Turret.consumeAmmoOnce (default true). */
+  get consumeAmmoOnce(): boolean {
+    return st<TurretStats>(this.block).consumeAmmoOnce !== false;
+  }
+
   // ------------------------------------------------------------- turret API
 
   /** @return whether the turret has ammo. */
@@ -512,7 +526,9 @@ export class TurretBuild extends BehaviorBuild {
 
   updateTile(): void {
     if (!this.validateTarget()) this.target = null;
-    this.isShooting = this.target != null;
+    // Java: isShooting = alwaysShooting || (player ? unit.isShooting() :
+    // logicControlled() ? logicShooting : target != null)
+    this.isShooting = this.logicControlled ? this.logicShooting : this.target != null;
 
     const warmupTarget = (this.isShooting && this.canConsume()) || this.charging() ? 1 : 0;
     if (warmupTarget > 0) this.warmupHold = 1;
@@ -558,9 +574,17 @@ export class TurretBuild extends BehaviorBuild {
       }
 
       if (this.validateTarget()) {
-        this.targetPosition();
+        let canShoot: boolean;
 
-        const canShoot = this.target != null && this.within2(this.target.x, this.target.y, this.range + this.target.hitSize / 1.9);
+        if (this.logicControlled) {
+          // Java logic branch: shoot at the logic-assigned position; the AI
+          // targetPosition() is NOT consulted.
+          canShoot = this.logicShooting;
+        } else {
+          // default AI behavior
+          this.targetPosition();
+          canShoot = this.target != null && this.within2(this.target.x, this.target.y, this.range + this.target.hitSize / 1.9);
+        }
 
         const targetRot = angleTo(this.x, this.y, this.targetPosX, this.targetPosY);
 
@@ -579,17 +603,21 @@ export class TurretBuild extends BehaviorBuild {
   }
 
   protected validateTarget(): boolean {
-    return !this.invalidateTarget(this.target, this.team, this.x, this.y, this.range);
+    // Java: !Units.invalidateTarget(target, team, x, y) || controlled() ||
+    // logicControlled(). The 4-arg invalidateTarget overload passes
+    // range = Float.MAX_VALUE (NO range check — an out-of-range target stays
+    // valid; re-finding happens on the target timer).
+    return !this.invalidateTarget(this.target, this.team, this.x, this.y, Infinity) || this.logicControlled;
   }
 
-  /** Units.invalidateTarget port. */
+  /** Units.invalidateTarget port (range = Infinity disables the range check). */
   protected invalidateTarget(target: TargetPos | null, team: { id: number }, x: number, y: number, range: number): boolean {
     return (
       target == null ||
       target.dead ||
       !target.isValid() ||
       target.team.id === team.id ||
-      !this.within2(target.x, target.y, range + target.hitSize / 2)
+      (range !== Infinity && !this.within2(target.x, target.y, range + target.hitSize / 2))
     );
   }
 
@@ -615,51 +643,110 @@ export class TurretBuild extends BehaviorBuild {
     };
   }
 
+  /**
+   * Java TurretBuild.findEnemy → Units.bestTarget order:
+   *  1. best enemy UNIT (Units.bestEnemy: targetPriority first — a higher
+   *     priority always beats distance — then closest; derelict-team units and
+   *     missiles (unless the ammo targets them) are skipped),
+   *  2. if (and only if) no unit was found: the closest enemy BUILDING
+   *     (Units.findEnemyTile) — this is how turrets attack cores when no
+   *     units are around.
+   */
   protected findEnemy(range: number): TargetPos | null {
+    // air-only turrets only ever target units (Java findEnemy branch 1)
+    if (this.shootsAir && !this.shootsGround) {
+      const air = this.findBestUnit(range, true);
+      return air != null ? this.unitTarget(air) : null;
+    }
+
+    const ammo = this.peekAmmo();
+    const buildings = this.shootsGround && st<TurretStats>(this.block).targetBlocks !== false && (ammo == null || ammo.targetBlocks);
+    const missiles = ammo == null || ammo.targetMissiles;
+
+    // units always take priority over buildings (Java Units.bestTarget)
+    const unit = this.findBestUnit(range, missiles);
+    if (unit != null) return this.unitTarget(unit);
+
+    if (!buildings) return null;
+    const building = this.findEnemyBuilding(range);
+    return building != null ? this.buildTarget(building) : null;
+  }
+
+  /** Java Units.bestEnemy (closest + targetPriority) over the bridge query. */
+  protected findBestUnit(range: number, missiles: boolean): UnitRef | null {
+    if (!this.shootsAir && !this.shootsGround) return null;
+
+    let best: UnitRef | null = null;
+    let bestDst = 0;
+    let bestPriority = -99999;
+
+    const units = queryUnits(null, this.x, this.y, range, (u) => {
+      if (u.dead || !u.isValid()) return false;
+      if (u.team.id === this.team.id || u.team.id === TeamDerelictId) return false; // Java skips derelict
+      // Java bestEnemy: !e.targetable(team) — structural check (Unit.targetable
+      // just returns type.targetable; avoids an unbound method call on fakes)
+      const uType = (u as unknown as { type?: { targetable?: boolean } }).type;
+      if (uType != null && uType.targetable === false) return false;
+      if (u.isGrounded() && !this.shootsGround) return false;
+      if (!u.isGrounded() && !this.shootsAir) return false;
+      if (!missiles && (u as unknown as { type?: { isMissile?: boolean } }).type?.isMissile === true) return false;
+      // Java bestEnemy margin: within(x, y, range + hitSize/2)
+      const dx = u.x - this.x, dy = u.y - this.y;
+      const r = range + u.hitSize / 2;
+      return dx * dx + dy * dy <= r * r;
+    });
+
+    for (const u of units) {
+      const dx = u.x - this.x, dy = u.y - this.y;
+      const dst = dx * dx + dy * dy;
+      const priority = (u as unknown as { type?: { targetPriority?: number } }).type?.targetPriority ?? 0;
+      // Java: (result == null || cost < cdist || priority > cpriority) && priority >= cpriority
+      if ((best === null || dst < bestDst || priority > bestPriority) && priority >= bestPriority) {
+        best = u;
+        bestDst = dst;
+        bestPriority = priority;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Java Units.findEnemyTile → BlockIndexer.findEnemyTile:
+   *  - skips own team; derelict buildings are skipped unless rules.coreCapture
+   *  - filters through the Turret.buildingFilter
+   *    (`targetUnderBlocks || !b.block.underBullets` — conveyors are NOT
+   *    targeted by default) and `b.block.targetable`
+   *  - distance is `dst - hitSize/2` (must be < range)
+   *  - ordering: higher Block.targetPriority always wins, then closest
+   *    (TargetPriority: wall -3 < under -2 < transport -1 < base 0 < turret 1
+   *    < core 2 — turrets prefer cores over factories, walls last).
+   */
+  protected findEnemyBuilding(range: number): Building | null {
     const stats = st<TurretStats>(this.block);
-    const targetBlocks = stats.targetBlocks !== false;
+    let best: Building | null = null;
+    let bestDst = 0;
+    let bestPriority = 0;
+    for (const b of world.builds()) {
+      if (b.dead || !b.isValid()) continue;
+      if (b.team.id === this.team.id) continue;
+      if (b.team.id === TeamDerelictId && !state.rules.coreCapture) continue;
+      // Java Turret.buildingFilter
+      if (!(stats.targetUnderBlocks === true || !b.block!.underBullets)) continue;
+      if (!b.block!.targetable) continue;
 
-    let bestUnit: UnitRef | null = null;
-    if (this.shootsAir || this.shootsGround) {
-      const units = queryUnits(null, this.x, this.y, range, (u) => {
-        if (u.dead || !u.isValid()) return false;
-        if (u.team.id === this.team.id) return false;
-        if (u.isGrounded() && !this.shootsGround) return false;
-        if (!u.isGrounded() && !this.shootsAir) return false;
-        return true;
-      });
-      // closest first
-      let bestDst = Infinity;
-      for (const u of units) {
-        const d = (u.x - this.x) * (u.x - this.x) + (u.y - this.y) * (u.y - this.y);
-        if (d < bestDst) {
-          bestDst = d;
-          bestUnit = u;
-        }
+      const dx = b.x - this.x, dy = b.y - this.y;
+      const bdst = Math.sqrt(dx * dx + dy * dy) - b.hitSize() / 2;
+      if (bdst >= range) continue;
+
+      const priority = b.block!.priority;
+      // Java findTile: closer AND at least equal priority, or higher priority
+      if (best === null || (bdst < bestDst && bestPriority <= priority) || bestPriority < priority) {
+        best = b;
+        bestDst = bdst;
+        bestPriority = priority;
       }
     }
-
-    let bestBuild: Building | null = null;
-    if (targetBlocks && this.shootsGround) {
-      let bestDst = Infinity;
-      for (const b of world.builds()) {
-        if (b.team.id === this.team.id || b.dead || !b.isValid()) continue;
-        const d = (b.x - this.x) * (b.x - this.x) + (b.y - this.y) * (b.y - this.y);
-        if (d > range * range) continue;
-        if (d < bestDst) {
-          bestDst = d;
-          bestBuild = b;
-        }
-      }
-    }
-
-    if (bestUnit != null && bestBuild != null) {
-      const du = (bestUnit.x - this.x) ** 2 + (bestUnit.y - this.y) ** 2;
-      const db = (bestBuild.x - this.x) ** 2 + (bestBuild.y - this.y) ** 2;
-      return du < db ? this.unitTarget(bestUnit) : this.buildTarget(bestBuild);
-    }
-    if (bestUnit != null) return this.unitTarget(bestUnit);
-    return bestBuild != null ? this.buildTarget(bestBuild) : null;
+    return best;
   }
 
   protected unitTarget(u: UnitRef): TargetPos {
@@ -695,7 +782,14 @@ export class TurretBuild extends BehaviorBuild {
   }
 
   protected updateReload(): void {
-    this.reloadCounter += this.delta() * this.ammoReloadMultiplier();
+    // Java ReloadTurretBuild.updateReload: delta * ammoReloadMultiplier * baseReloadSpeed()
+    // (baseReloadSpeed = efficiency — power turrets cannot reload without power).
+    this.reloadCounter += this.delta() * this.ammoReloadMultiplier() * this.baseReloadSpeed();
+  }
+
+  /** Java ReloadTurretBuild.baseReloadSpeed. */
+  protected baseReloadSpeed(): number {
+    return this.efficiency;
   }
 
   protected ammoReloadMultiplier(): number {
@@ -740,12 +834,18 @@ export class TurretBuild extends BehaviorBuild {
     }
 
     this.barrelCounter++;
+
+    // Java Turret.shoot: with consumeAmmoOnce the whole volley costs one ammo
+    if (this.consumeAmmoOnce) {
+      this.useAmmo();
+    }
   }
 
   protected bullet(type: BulletType, xOffset: number, yOffset: number, angleOffset: number): void {
     this.queuedBullets--;
 
-    if (this.dead || !this.hasAmmo()) return;
+    // Java: only check ammo when it is consumed per bullet
+    if (this.dead || (!this.consumeAmmoOnce && !this.hasAmmo())) return;
 
     const stats = st<TurretStats>(this.block);
     const shootYAuto = (this.block.size * tilesize) / 2;
@@ -755,12 +855,15 @@ export class TurretBuild extends BehaviorBuild {
     const shootAngle = this.turRotation + angleOffset + rangeVal((stats.inaccuracy ?? 0) + type.inaccuracy);
 
     const velocityRnd = stats.velocityRnd ?? 0;
+    const typeRange = Math.max(type.range, 0.001);
     const lifeScl = type.scaleLife
-      ? Mathf.clamp(Mathf.dst(bulletX, bulletY, this.targetPosX, this.targetPosY) / Math.max(type.range, 0.001))
+      ? Mathf.clamp(Mathf.dst(bulletX, bulletY, this.targetPosX, this.targetPosY) / typeRange, 0, this.range / typeRange)
       : 1;
+    // Java: velocityScl = (1 - velocityRnd) + Mathf.random(velocityRnd)
+    const velocityScl = 1 - velocityRnd + rangeVal(velocityRnd);
     const bullet = type.createFull(
       this as unknown as BulletOwner, this as unknown as BulletOwner, this.team,
-      bulletX, bulletY, shootAngle, -1, 1 - velocityRnd, lifeScl, null,
+      bulletX, bulletY, shootAngle, -1, velocityScl, lifeScl, null,
       this.targetPosX, this.targetPosY, null
     );
     this.handleBullet(bullet, xOffset, yOffset, shootAngle - this.turRotation);
@@ -771,7 +874,10 @@ export class TurretBuild extends BehaviorBuild {
     this.heat = 1;
     this.totalShots++;
 
-    this.useAmmo();
+    // Java: per-bullet ammo consumption when consumeAmmoOnce is false
+    if (!this.consumeAmmoOnce) {
+      this.useAmmo();
+    }
   }
 
   /** LaserTurret hook. */
@@ -954,8 +1060,10 @@ export class ItemTurretBuild extends TurretBuild {
       }
     }
 
-    // must not be found
-    this.ammo.push(new ItemEntry(item, type));
+    // must not be found — Java starts the entry at ammoMultiplier units
+    const entry = new ItemEntry(item, type);
+    entry.amount = mult;
+    this.ammo.push(entry);
   }
 
   protected ammoMultiplierOf(data: AmmoDataRef): number {
@@ -1151,8 +1259,9 @@ export class LaserTurretBuild extends PowerTurretBuild {
   }
 
   shouldConsume(): boolean {
-    // still consumes power when bullet is around
-    if (this.bullets.length > 0 || (this.target != null || this.wasShooting) && this.enabled) return true;
+    // still consumes power when bullet is around (Java: bullets.any() || isActive(),
+    // isActive() = (target != null || wasShooting) && enabled && activationTimer <= 0)
+    if (this.bullets.length > 0 || ((this.target != null || this.wasShooting) && this.enabled && this.activationTimer <= 0)) return true;
     return this.isShooting;
   }
 
@@ -1180,8 +1289,9 @@ export class LaserTurretBuild extends PowerTurretBuild {
         entry.bullet.rotation = angle;
         entry.bullet.x = bulletX;
         entry.bullet.y = bulletY;
-        // Java: bullet.time = type.lifetime * type.optimalLifeFract (bullet-type
-        // fields are owned by the bullets wave; keepAlive keeps the beam alive)
+        // Java: bullet.time = type.lifetime * type.optimalLifeFract (keeps the
+        // continuous beam's fin()/fout() at the optimal draw fraction)
+        entry.bullet.time = entry.bullet.type.lifetime * entry.bullet.type.optimalLifeFract;
         entry.bullet.keepAlive = true;
         entry.life -= (Time.delta * this.timeScaleValue()) / Math.max(this.efficiency, 0.00001);
       }
@@ -1190,14 +1300,32 @@ export class LaserTurretBuild extends PowerTurretBuild {
       this.heat = 1;
       this.curRecoil = 1;
     } else if (this.reloadCounter > 0) {
-      // laser turrets cool down by coolant only
-      this.updateCooling();
+      // Java LaserTurretBuild: cool down by coolant only — the counter counts
+      // DOWN to 0 (unlike regular turrets, whose reload counts up to `reload`).
+      const stats = st<TurretStats>(this.block);
+      const coolant = stats.coolant;
+      if (coolant != null && this.liquids != null) {
+        const liquid = this.liquids.current();
+        const maxUsed = coolant.amount;
+        const used = (this.cheating() ? maxUsed : Math.min(this.liquids.get(liquid), maxUsed)) * this.delta();
+        this.reloadCounter -= used * liquid.heatCapacity * (stats.coolantMultiplier ?? 5);
+        this.liquids.remove(liquid, used);
+
+        if (chanceDelta(0.06 * used)) {
+          // coolEffect — entities wave
+        }
+      } else {
+        this.reloadCounter -= this.edelta();
+      }
     }
   }
 
   progressValue(): number {
     return 1 - Mathf.clamp(this.reloadCounter / this.reload);
   }
+
+  /** Java LaserTurretBuild.updateReload — updated in updateTile() depending on coolant. */
+  protected updateReload(): void { /* no-op */ }
 
   updateShooting(): void {
     if (this.bullets.length > 0) return;
@@ -1332,12 +1460,12 @@ export class TractorBeamTurretBuild extends TurretBuild {
     const u = this.targetUnit;
     if (u == null || u.dead || !u.isValid()) return;
 
-    u.impulse?.(
+    u.impulse?.call(u,
       trnsx(this.turRotation, this.force * this.delta()),
       trnsy(this.turRotation, this.force * this.delta())
     );
     if (this.beamDamage > 0) {
-      u.damage?.(this.beamDamage * this.edelta());
+      u.damage?.call(u, this.beamDamage * this.edelta());
     }
   }
 

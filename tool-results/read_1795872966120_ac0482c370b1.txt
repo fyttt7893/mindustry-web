@@ -1,0 +1,2002 @@
+     1→/**
+     2→ * effects.ts — port of mindustry.entities.Effect + mindustry.content.Fx
+     3→ * (v159.7 @ c9686eb5) plus the small helpers the Fx renderers need:
+     4→ * arc.math.Interp (subset), arc.math.Scaled semantics (on EffectContainer),
+     5→ * Angles.randLenVectors, Mathf.randomSeed*, mindustry.graphics.{Pal, Drawf}
+     6→ * (minimal) and a local copy of the mindustry.graphics.Layer constants.
+     7→ *
+     8→ * Sources:
+     9→ *   mindustry/core/src/mindustry/entities/Effect.java
+    10→ *   mindustry/core/src/mindustry/content/Fx.java            (~190 effects ported)
+    11→ *   mindustry/core/src/mindustry/entities/comp/EffectStateComp.java
+    12→ *   mindustry/core/src/mindustry/graphics/{Drawf, Pal, Layer}.java
+    13→ *   arc/arc-core/src/arc/math/{Interp, Scaled, Angles, geom/Vec2}.java
+    14→ *
+    15→ * Web-port notes / deviations (all documented in the final report):
+    16→ *  - Effects are a plain queue, not pooled entities. `Effect.create()` queues an
+    17→ *    EffectState; the cap (5000 live states, oldest dropped first) mirrors the
+    18→ *    contract's "EffectCap". Camera-bounds culling from Java `create()` is not
+    19→ *    performed (the renderer wave can cull at draw time).
+    20→ *  - `Effect.update()` advances every state by `Time.delta` (1 tick at 60 tps);
+    21→ *    lifetimes are in ticks, exactly like Java (lifetime 30 == 0.5s).
+    22→ *  - `Effect.render()` is a NO-OP while `Draw.batch` is null (headless tests /
+    23→ *    pre-boot). All renderers therefore never touch GL headlessly.
+    24→ *  - The renderer callback receives an `EffectContainer` with Java's Scaled
+    25→ *    helpers as METHODS (`e.fin()`, `e.fout()`, `e.fin(interp)`, `e.fout(interp)`,
+    26→ *    `e.fout(margin)`, `e.finpow()`, `e.fslope()`, `e.scaled(life, cons)`) —
+    27→ *    faithful to Fx.java instead of the contract's sketch of numeric
+    28→ *    fin/fout fields. `e.lifetime` writes persist (Java render() return value).
+    29→ *  - Regions are atlas NAME strings (W1 contract); Draw.rect with a missing
+    30→ *    atlas is a graceful no-op. `block.fullIcon` -> block.icon(),
+    31→ *    `unit.fullIcon` -> unit.icon() (or data.fullIcon when present).
+    32→ *  - startDelay is implemented as a per-state tick delay (no Time.run).
+    33→ *  - followParent: the state tracks `data` (Posc-like: object with numeric
+    34→ *    x/y, not an array) each render; rotWithParent adds parent rotation.
+    35→ *  - Fx.rand / Fx.v module statics are kept (exported) like Java.
+    36→ *  - Effects whose Java versions depend on systems not yet ported fall back to
+    37→ *    `Fx.none`-alike no-op renderers and are marked with a DEVIGATION comment:
+    38→ *    trailFade (Trail), airBubble (renderer.bubbles), payloadDeposit (YeetData),
+    39→ *    legDestroy (LegDestroyData), arcShieldBreak (ShieldArcAbility geometry).
+    40→ *  - Drawf.light is a no-op hook (light renderer arrives with the render wave).
+    41→ *  - Draw.z is a hint only (the batch has no z-sorting yet); layer values are
+    42→ *    still recorded like Java.
+    43→ */
+    44→import { Color } from '@/game/arc/graphics/color';
+    45→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    46→import { Mathf, Rand, Vec2 } from '@/game/arc/util/math';
+    47→import { Time } from '@/game/arc/util/time';
+    48→import { Vars } from '@/game/mindustry/core/vars';
+    49→import { Liquids } from '@/game/mindustry/content/liquids';
+    50→import { registerEffectRunner } from '@/game/mindustry/world/blocks/behavior-bridge';
+    51→
+    52→const tilesize = Vars.tilesize;
+    53→
+    54→// ===========================================================================
+    55→// arc.math.Interp — subset used by Fx renderers
+    56→// ===========================================================================
+    57→
+    58→export type InterpFn = (a: number) => number;
+    59→
+    60→function powIn(power: number): InterpFn { return (a) => Math.pow(a, power); }
+    61→function powOut(power: number): InterpFn {
+    62→  return (a) => Math.pow(a - 1, power) * (power % 2 === 0 ? -1 : 1) + 1;
+    63→}
+    64→
+    65→/** arc.math.Interp (v159.7) — the interpolators referenced by Fx.java. */
+    66→export const Interp = {
+    67→  linear: ((a) => a) as InterpFn,
+    68→  reverse: ((a) => 1 - a) as InterpFn,
+    69→  /** Aka "smoothstep". */
+    70→  smooth: ((a) => a * a * (3 - 2 * a)) as InterpFn,
+    71→  smooth2: ((a) => { a = a * a * (3 - 2 * a); return a * a * (3 - 2 * a); }) as InterpFn,
+    72→  slope: ((a) => 1 - Math.abs(a - 0.5) * 2) as InterpFn,
+    73→  pow2In: powIn(2),
+    74→  pow2Out: powOut(2),
+    75→  pow2InInverse: ((a) => Math.sqrt(a)) as InterpFn,
+    76→  pow3: ((a) => (a <= 0.5 ? Math.pow(a * 2, 3) / 2 : Math.pow((a - 1) * 2, 3) / (3 % 2 === 0 ? -2 : 2) + 1)) as InterpFn,
+    77→  pow3In: powIn(3),
+    78→  pow3Out: powOut(3),
+    79→  pow4Out: powOut(4),
+    80→  pow5In: powIn(5),
+    81→  pow5Out: powOut(5),
+    82→  pow10In: powIn(10),
+    83→  pow10Out: powOut(10),
+    84→};
+    85→
+    86→// ===========================================================================
+    87→// mindustry.graphics.Layer — values referenced by Fx (local copy until the
+    88→// graphics wave owns a full Layer module; values are 1:1 with Layer.java)
+    89→// ===========================================================================
+    90→
+    91→const Layer = {
+    92→  floor: 0,
+    93→  scorch: 10,
+    94→  debris: 20,
+    95→  block: 30,
+    96→  turret: 50,
+    97→  groundUnit: 60,
+    98→  power: 70,
+    99→  darkness: 80,
+   100→  flyingUnitLow: 90,
+   101→  bullet: 100,
+   102→  effect: 110,
+   103→  flyingUnit: 115,
+   104→  overlayUI: 120,
+   105→  buildBeam: 122,
+   106→  shields: 125,
+   107→  weather: 130,
+   108→  light: 140,
+   109→};
+   110→
+   111→// ===========================================================================
+   112→// mindustry.graphics.Pal — 1:1 color values (Pal.java)
+   113→// ===========================================================================
+   114→
+   115→function pal(hex: string): Color { return new Color().setHex(hex); }
+   116→
+   117→/** mindustry.graphics.Pal port. The graphics wave may centralize this later. */
+   118→export const Pal = {
+   119→  water: pal('596ab8'),
+   120→  darkOutline: pal('2d2f39'),
+   121→  thoriumPink: pal('f9a3c7'),
+   122→  coalBlack: pal('272727'),
+   123→
+   124→  items: pal('2ea756'),
+   125→  command: pal('eab678'),
+   126→
+   127→  sap: pal('665c9f'),
+   128→  sapBullet: pal('bf92f9'),
+   129→  sapBulletBack: pal('6d56bf'),
+   130→
+   131→  suppress: new Color().setc(pal('665c9f')).mulFloat(1.6),
+   132→
+   133→  regen: pal('d1efff'),
+   134→
+   135→  reactorPurple: pal('bf92f9'),
+   136→  reactorPurple2: pal('8a73c6'),
+   137→
+   138→  spore: pal('7457ce'),
+   139→
+   140→  shield: pal('ffd37f').aof(0.7),
+   141→
+   142→  bulletYellow: pal('fff8e8'),
+   143→  bulletYellowBack: pal('f9c27a'),
+   144→
+   145→  darkMetal: pal('6e7080'),
+   146→  darkerMetal: pal('565666'),
+   147→  darkestMetal: pal('38393f'),
+   148→
+   149→  missileYellow: pal('ffd2ae'),
+   150→  missileYellowBack: pal('e58956'),
+   151→
+   152→  meltdownHit: pal('ffb98b'),
+   153→
+   154→  plastaniumBack: pal('d8d97f'),
+   155→  plastaniumFront: pal('fffac6'),
+   156→
+   157→  lightFlame: pal('ffdd55'),
+   158→  darkFlame: pal('db401c'),
+   159→
+   160→  lightPyraFlame: pal('ffb855'),
+   161→  darkPyraFlame: pal('db661c'),
+   162→
+   163→  turretHeat: pal('ab3400'),
+   164→
+   165→  lightOrange: pal('f68021'),
+   166→  lightishOrange: pal('f8ad42'),
+   167→  lighterOrange: pal('f6e096'),
+   168→
+   169→  lightishGray: pal('a2a2a2'),
+   170→  darkishGray: new Color(0.3, 0.3, 0.3, 1),
+   171→  darkerGray: new Color(0.2, 0.2, 0.2, 1),
+   172→  darkestGray: new Color(0.1, 0.1, 0.1, 1),
+   173→  darkestestGray: new Color(0.05, 0.05, 0.05, 1),
+   174→  shadow: new Color(0, 0, 0, 0.22),
+   175→  ammo: pal('ff8947'),
+   176→  rubble: pal('1c1817'),
+   177→
+   178→  boostTo: pal('ffad4d'),
+   179→  boostFrom: pal('ff7f57'),
+   180→
+   181→  lancerLaser: pal('a9d8ff'),
+   182→
+   183→  stoneGray: pal('8f8f8f'),
+   184→  engine: pal('ffbb64'),
+   185→
+   186→  yellowBoltFront: pal('ffd27e'),
+   187→  health: pal('ff341c'),
+   188→  heal: pal('98ffa9'),
+   189→  bar: Color.slate,
+   190→  accent: pal('ffd37f'),
+   191→  stat: pal('ffd37f'),
+   192→  negativeStat: pal('e55454'),
+   193→  gray: pal('454545'),
+   194→  metalGrayDark: pal('6e7080'),
+   195→  accentBack: pal('d4816b'),
+   196→  place: pal('6335f8'),
+   197→  remove: pal('e55454'),
+   198→  noplace: pal('ffa697'),
+   199→  removeBack: pal('a73e3e'),
+   200→  placeRotate: null as unknown as Color,
+   201→  breakInvalid: pal('d44b3d'),
+   202→  range: pal('f4ba6e'),
+   203→  power: pal('fbad67'),
+   204→  powerBar: pal('ec7b4c'),
+   205→  powerLight: pal('fbd367'),
+   206→  placing: null as unknown as Color,
+   207→
+   208→  unitFront: pal('ffa665'),
+   209→  unitBack: pal('d06b53'),
+   210→
+   211→  lightTrail: pal('ffe2a9'),
+   212→
+   213→  surge: pal('f3e979'),
+   214→
+   215→  plastanium: pal('a1b46e'),
+   216→
+   217→  redSpark: pal('fbb97f'),
+   218→  orangeSpark: pal('d2b29c'),
+   219→
+   220→  redDust: pal('ffa480'),
+   221→  redderDust: pal('ff7b69'),
+   222→
+   223→  plasticSmoke: pal('f1e479'),
+   224→
+   225→  adminChat: pal('ff4000'),
+   226→
+   227→  neoplasmOutline: pal('2e191d'),
+   228→  neoplasm1: pal('f98f4a'),
+   229→  neoplasmMid: pal('e05438'),
+   230→  neoplasm2: pal('9e172c'),
+   231→  neoplasmAcid: pal('8ead44'),
+   232→  neoplasmAcidGlow: pal('68e43e'),
+   233→
+   234→  logicBlocks: pal('d4816b'),
+   235→  logicControl: pal('6bb2b2'),
+   236→  logicOperations: pal('877bad'),
+   237→  logicIo: pal('a08a8a'),
+   238→  logicUnits: pal('c7b59d'),
+   239→  logicWorld: pal('6b84d4'),
+   240→
+   241→  berylShot: pal('b1dd7e'),
+   242→  tungstenShot: pal('768a9a'),
+   243→
+   244→  plasticBurn: pal('e9ead3'),
+   245→
+   246→  muddy: pal('432722'),
+   247→
+   248→  redLight: pal('feb380'),
+   249→  slagOrange: pal('ffa166'),
+   250→  techBlue: pal('8ca9e8'),
+   251→
+   252→  vent: pal('6b4e4e'),
+   253→  vent2: pal('3b2a2a'),
+   254→
+   255→  copperAmmoFront: pal('eac1a8'),
+   256→  copperAmmoBack: pal('d39169'),
+   257→
+   258→  graphiteAmmoBack: pal('7d89d8'),
+   259→  graphiteAmmoFront: pal('dae1ee'),
+   260→
+   261→  siliconAmmoBack: pal('707594'),
+   262→  siliconAmmoFront: pal('999ba0'),
+   263→
+   264→  glassAmmoBack: pal('b9c9df'),
+   265→  glassAmmoFront: pal('ffffff'),
+   266→
+   267→  scrapAmmoFront: pal('f5e0cc'),
+   268→  scrapAmmoBack: pal('d8887e'),
+   269→
+   270→  surgeAmmoFront: Color.white.cpy(),
+   271→  surgeAmmoBack: null as unknown as Color,
+   272→
+   273→  blastAmmoBack: pal('e9665b'),
+   274→  blastAmmoFront: pal('eeab89'),
+   275→
+   276→  thoriumAmmoBack: pal('f595be'),
+   277→  thoriumAmmoFront: Color.white.cpy(),
+   278→};
+   279→Pal.placeRotate = Pal.accent;
+   280→Pal.placing = Pal.accent;
+   281→Pal.surgeAmmoBack = Pal.surge.cpy();
+   282→
+   283→// ===========================================================================
+   284→// scratch objects + helpers (Java Tmp.*, Angles.trnsx/y, Fx.rand, Fx.v)
+   285→// ===========================================================================
+   286→
+   287→const Tmp = {
+   288→  v1: new Vec2(),
+   289→  v2: new Vec2(),
+   290→  v3: new Vec2(),
+   291→  v4: new Vec2(),
+   292→  c1: new Color(),
+   293→  c2: new Color(),
+   294→};
+   295→
+   296→function trnsx(angle: number, len: number): number { return Math.cos(angle * Math.PI / 180) * len; }
+   297→function trnsy(angle: number, len: number): number { return Math.sin(angle * Math.PI / 180) * len; }
+   298→/** Vec2.trns(angle, len) — set to a rotation vector. */
+   299→function vtrns(v: Vec2, angle: number, len: number): Vec2 {
+   300→  return v.set(trnsx(angle, len), trnsy(angle, len));
+   301→}
+   302→
+   303→/** Fx.rand (Java public static Rand). */
+   304→export const fxRand = new Rand();
+   305→/** Fx.v (Java public static Vec2). */
+   306→export const fxV = new Vec2();
+   307→/** Java `Mathf.signs`. */
+   308→const SIGNS = [-1, 1];
+   309→
+   310→/** Rand.range(amount): symmetric -amount..amount (arc Rand). */
+   311→function randRange(rand: Rand, amount: number): number { return rand.nextFloat() * amount * 2 - amount; }
+   312→/** Rand.random(min, max) int overload. */
+   313→function randInt(rand: Rand, min: number, max: number): number {
+   314→  if (min >= max) return min;
+   315→  return min + rand.nextIntBound(max - min + 1);
+   316→}
+   317→function seedOf(n: number): bigint { return BigInt(Math.trunc(n) | 0); }
+   318→
+   319→// --- Mathf.randomSeed family (deterministic, Java-compatible) ---------------
+   320→
+   321→const seedr = new Rand();
+   322→
+   323→/** Mathf.randomSeed(seed) — float in 0..1. */
+   324→function randomSeed(seed: number): number {
+   325→  seedr.setSeed(seedOf(seed * 99999));
+   326→  return seedr.nextFloat();
+   327→}
+   328→/** Mathf.randomSeed(seed, max) — float in 0..max. */
+   329→function randomSeedMax(seed: number, max: number): number {
+   330→  seedr.setSeed(seedOf(seed * 99999));
+   331→  return seedr.nextFloat() * max;
+   332→}
+   333→/** Mathf.randomSeed(seed, min, max) — float in min..max. */
+   334→function randomSeedMinMax(seed: number, min: number, max: number): number {
+   335→  seedr.setSeed(seedOf(seed));
+   336→  return min + seedr.nextFloat() * (max - min);
+   337→}
+   338→/** Mathf.randomSeedRange(seed, range) — float in -range..range. */
+   339→function randomSeedRange(seed: number, range: number): number {
+   340→  seedr.setSeed(seedOf(seed * 99999));
+   341→  return range * (seedr.nextFloat() - 0.5) * 2;
+   342→}
+   343→/** Mathf.chance. */
+   344→function chance(d: number): boolean { return d >= 1 || Math.random() < d; }
+   345→
+   346→// ===========================================================================
+   347→// Angles.randLenVectors — arc port (uses its own static Rand, like Java)
+   348→// ===========================================================================
+   349→
+   350→const anglesRand = new Rand();
+   351→const anglesV = new Vec2();
+   352→
+   353→function randLenVectors(
+   354→  seed: number, amount: number, length: number, cons: (x: number, y: number) => void,
+   355→): void {
+   356→  anglesRand.setSeed(seedOf(seed));
+   357→  for (let i = 0; i < amount; i++) {
+   358→    vtrns(anglesV, anglesRand.random(360), anglesRand.random(length));
+   359→    cons(anglesV.x, anglesV.y);
+   360→  }
+   361→}
+   362→
+   363→function randLenVectorsMin(
+   364→  seed: number, amount: number, minLength: number, length: number, cons: (x: number, y: number) => void,
+   365→): void {
+   366→  anglesRand.setSeed(seedOf(seed));
+   367→  for (let i = 0; i < amount; i++) {
+   368→    vtrns(anglesV, anglesRand.random(360), minLength + anglesRand.random(length));
+   369→    cons(anglesV.x, anglesV.y);
+   370→  }
+   371→}
+   372→
+   373→function randLenVectorsAngle(
+   374→  seed: number, amount: number, length: number, angle: number, range: number,
+   375→  cons: (x: number, y: number) => void,
+   376→): void {
+   377→  anglesRand.setSeed(seedOf(seed));
+   378→  for (let i = 0; i < amount; i++) {
+   379→    vtrns(anglesV, angle + randRange(anglesRand, range), anglesRand.random(length));
+   380→    cons(anglesV.x, anglesV.y);
+   381→  }
+   382→}
+   383→
+   384→/** randLenVectors(seed, fin, amount, length, ParticleConsumer). */
+   385→function randLenVectorsFin(
+   386→  seed: number, fin: number, amount: number, length: number,
+   387→  cons: (x: number, y: number, in_: number, out: number) => void,
+   388→): void {
+   389→  anglesRand.setSeed(seedOf(seed));
+   390→  for (let i = 0; i < amount; i++) {
+   391→    const l = anglesRand.nextFloat();
+   392→    vtrns(anglesV, anglesRand.random(360), length * l * fin);
+   393→    cons(anglesV.x, anglesV.y, fin * l, (1 - fin) * l);
+   394→  }
+   395→}
+   396→
+   397→// ===========================================================================
+   398→// EffectContainer — port of Effect.EffectContainer + arc Scaled
+   399→// ===========================================================================
+   400→
+   401→/**
+   402→ * State handed to effect renderers. Field-for-field port of Java's
+   403→ * EffectContainer; the Scaled helpers are methods (see file header).
+   404→ */
+   405→export class EffectContainer {
+   406→  x = 0;
+   407→  y = 0;
+   408→  time = 0;
+   409→  lifetime = 1;
+   410→  rotation = 0;
+   411→  color: Color = Color.white;
+   412→  id = 0;
+   413→  data: any = null;
+   414→
+   415→  private innerContainer: EffectContainer | null = null;
+   416→
+   417→  set(id: number, color: Color, life: number, lifetime: number, rotation: number,
+   418→    x: number, y: number, data: any): void {
+   419→    this.x = x;
+   420→    this.y = y;
+   421→    this.color = color;
+   422→    this.time = life;
+   423→    this.lifetime = lifetime;
+   424→    this.id = id;
+   425→    this.rotation = rotation;
+   426→    this.data = data;
+   427→  }
+   428→
+   429→  /** Java `<T> T data()` — data is already untyped here. */
+   430→  dataOf<T>(): T { return this.data as T; }
+   431→
+   432→  inner(): EffectContainer {
+   433→    if (this.innerContainer === null) this.innerContainer = new EffectContainer();
+   434→    return this.innerContainer;
+   435→  }
+   436→
+   437→  /** Runs the callback with a shortened lifetime while time <= lifetime. */
+   438→  scaled(lifetime: number, cons: (e: EffectContainer) => void): void {
+   439→    if (this.time <= lifetime) {
+   440→      this.inner().set(this.id, this.color, this.time, lifetime, this.rotation, this.x, this.y, this.data);
+   441→      cons(this.inner());
+   442→    }
+   443→  }
+   444→
+   445→  // ----- Scaled (arc.math.Scaled) -----
+   446→  fin(): number;
+   447→  fin(interp: InterpFn): number;
+   448→  fin(interp?: InterpFn): number {
+   449→    const base = this.time / this.lifetime;
+   450→    return interp ? interp(base) : base;
+   451→  }
+   452→
+   453→  fout(): number;
+   454→  fout(interp: InterpFn): number;
+   455→  /** 1 to 0, ending at the specified margin. */
+   456→  fout(margin: number): number;
+   457→  fout(a?: InterpFn | number): number {
+   458→    const base = 1 - this.time / this.lifetime;
+   459→    if (typeof a === 'function') return a(base);
+   460→    if (typeof a === 'number') {
+   461→      const f = this.time / this.lifetime;
+   462→      if (f >= 1 - a) return 1 - (f - (1 - a)) / a;
+   463→      return 1;
+   464→    }
+   465→    return base;
+   466→  }
+   467→
+   468→  finpow(): number { return Interp.pow3Out(this.time / this.lifetime); }
+   469→  foutpow(): number { return 1 - Interp.pow3Out(this.time / this.lifetime); }
+   470→  finpowdown(): number { return Interp.pow3In(this.time / this.lifetime); }
+   471→  foutpowdown(): number { return 1 - Interp.pow3In(this.time / this.lifetime); }
+   472→  fslope(): number { return (0.5 - Math.abs(this.time / this.lifetime - 0.5)) * 2; }
+   473→}
+   474→
+   475→// ===========================================================================
+   476→// Effect — port of mindustry.entities.Effect
+   477→// ===========================================================================
+   478→
+   479→/** A live effect instance (Java gen EffectState). */
+   480→interface LiveEffectState {
+   481→  effect: Effect;
+   482→  x: number;
+   483→  y: number;
+   484→  rotation: number;
+   485→  color: Color;
+   486→  data: any;
+   487→  time: number;
+   488→  lifetime: number;
+   489→  id: number;
+   490→  /** startDelay ticks remaining before the effect starts. */
+   491→  delay: number;
+   492→  /** Posc-like parent (data), when effect.followParent. */
+   493→  parent: { x: number; y: number; rotation?: number } | null;
+   494→  rotWithParent: boolean;
+   495→}
+   496→
+   497→/** Maximum live effect states (oldest dropped; contract "EffectCap"). */
+   498→const maxEffectStates = 5000;
+   499→
+   500→export class Effect {
+   501→  /** All registered effects, in registration order (Java Effect.all). */
+   502→  static readonly all: Effect[] = [];
+   503→
+   504→  readonly id: number;
+   505→
+   506→  lifetime = 50;
+   507→  /** Clip size. */
+   508→  clip = 50;
+   509→  /** Time delay before the effect starts. */
+   510→  startDelay = 0;
+   511→  /** Amount added to rotation. */
+   512→  baseRotation = 0;
+   513→  /** If true, parent unit in data is followed. */
+   514→  followParent = true;
+   515→  /** If this and followParent are true, offset/rotate with parent's rotation. */
+   516→  rotWithParent = false;
+   517→  layer = Layer.effect;
+   518→  layerDuration = 0;
+   519→
+   520→  renderer: ((e: EffectContainer) => void) | null = null;
+   521→
+   522→  private initialized = false;
+   523→
+   524→  constructor();
+   525→  constructor(cons: (e: Effect) => void);
+   526→  constructor(life: number, renderer: ((e: EffectContainer) => void) | null);
+   527→  constructor(life: number, clip: number, renderer: ((e: EffectContainer) => void) | null);
+   528→  constructor(
+   529→    a?: number | ((e: Effect) => void),
+   530→    b?: number | ((e: EffectContainer) => void) | null,
+   531→    c?: ((e: EffectContainer) => void) | null,
+   532→  ) {
+   533→    this.id = Effect.all.length;
+   534→    Effect.all.push(this);
+   535→    if (typeof a === 'function') {
+   536→      // custom implementation constructor
+   537→      a(this);
+   538→    } else if (typeof a === 'number' && typeof b === 'number' && c !== undefined) {
+   539→      this.lifetime = a;
+   540→      this.clip = b;
+   541→      this.renderer = c;
+   542→    } else if (typeof a === 'number') {
+   543→      this.lifetime = a;
+   544→      this.renderer = (b as ((e: EffectContainer) => void) | null) ?? null;
+   545→    }
+   546→  }
+   547→
+   548→  // ----- fluent setters (Java) -----
+   549→
+   550→  setStartDelay(d: number): this { this.startDelay = d; return this; }
+   551→  setFollowParent(follow: boolean): this { this.followParent = follow; return this; }
+   552→  setRotWithParent(follow: boolean): this { this.rotWithParent = follow; return this; }
+   553→  setLayer(l: number): this { this.layer = l; return this; }
+   554→  setLayerDuration(l: number, duration: number): this { this.layer = l; this.layerDuration = duration; return this; }
+   555→  setBaseRotation(d: number): this { this.baseRotation = d; return this; }
+   556→
+   557→  // ----- creation (Java at()/create()) -----
+   558→
+   559→  /** Java at(...) overloads (see header for the dropped ambiguous overload). */
+   560→  at(x: number, y: number): void;
+   561→  at(x: number, y: number, rotation: number): void;
+   562→  at(x: number, y: number, rotation: number, color: Color): void;
+   563→  at(x: number, y: number, rotation: number, color: Color, data: any): void;
+   564→  at(x: number, y: number, color: Color): void;
+   565→  at(x: number, y: number, rotation: number, data: any): void;
+   566→  at(
+   567→    x: number, y: number,
+   568→    rotationOrColor?: number | Color,
+   569→    colorOrData?: Color | any,
+   570→    data?: any,
+   571→  ): void {
+   572→    let rotation = 0;
+   573→    let color = Color.white;
+   574→    let d: any = null;
+   575→    if (rotationOrColor !== undefined) {
+   576→      if (rotationOrColor instanceof Color) {
+   577→        color = rotationOrColor;
+   578→        d = colorOrData ?? null;
+   579→      } else {
+   580→        rotation = rotationOrColor;
+   581→        if (colorOrData instanceof Color) {
+   582→          color = colorOrData;
+   583→          d = data ?? null;
+   584→        } else if (colorOrData !== undefined) {
+   585→          // at(x, y, rotation, data)
+   586→          d = colorOrData;
+   587→        }
+   588→      }
+   589→    }
+   590→    this.create(x, y, rotation, color, d);
+   591→  }
+   592→
+   593→  /** Java at(Position ...) — any object with x/y (or getX/getY). */
+   594→  atPos(pos: { x?: number; y?: number; getX?: () => number; getY?: () => number },
+   595→    rotation = 0, color: Color = Color.white, data: any = null): void {
+   596→    const px = typeof pos.getX === 'function' ? pos.getX() : (pos.x ?? 0);
+   597→    const py = typeof pos.getY === 'function' ? pos.getY() : (pos.y ?? 0);
+   598→    this.create(px, py, rotation, color, data);
+   599→  }
+   600→
+   601→  shouldCreate(): boolean {
+   602→    return this !== Fx.none && effectsEnabled;
+   603→  }
+   604→
+   605→  /** Java create(x, y, rotation, color, data). */
+   606→  create(x: number, y: number, rotation = 0, color: Color = Color.white, data: any = null): void {
+   607→    if (!this.shouldCreate()) return;
+   608→
+   609→    if (!this.initialized) {
+   610→      this.initialized = true;
+   611→      this.init();
+   612→    }
+   613→
+   614→    if (this.startDelay <= 0) {
+   615→      this.add(x, y, rotation, color, data);
+   616→    } else {
+   617→      this.add(x, y, rotation, color, data, this.startDelay);
+   618→    }
+   619→  }
+   620→
+   621→  /** Static form required by the W3-P contract. */
+   622→  static create(effect: Effect, x: number, y: number, rotation = 0,
+   623→    color: Color = Color.white, data: any = null): void {
+   624→    effect.create(x, y, rotation, color, data);
+   625→  }
+   626→
+   627→  protected add(x: number, y: number, rotation: number, color: Color, data: any, delay = 0): void {
+   628→    const state: LiveEffectState = {
+   629→      effect: this,
+   630→      x, y,
+   631→      rotation: this.baseRotation + rotation,
+   632→      color: color.cpy(),
+   633→      data,
+   634→      time: 0,
+   635→      lifetime: this.lifetime,
+   636→      id: nextEffectId++,
+   637→      delay,
+   638→      parent: null,
+   639→      rotWithParent: this.rotWithParent,
+   640→    };
+   641→    if (this.followParent && isPoscLike(data)) {
+   642→      state.parent = data;
+   643→    }
+   644→    states.push(state);
+   645→    if (states.length > maxEffectStates) {
+   646→      // drop oldest (contract EffectCap)
+   647→      states.splice(0, states.length - maxEffectStates);
+   648→    }
+   649→  }
+   650→
+   651→  init(): void { /* overridable */ }
+   652→
+   653→  /** Renders through the shared container; returns the (possibly mutated) lifetime. */
+   654→  render(id: number, color: Color, life: number, lifetime: number, rotation: number,
+   655→    x: number, y: number, data: any): number {
+   656→    container.set(id, color, life, lifetime, rotation, x, y, data);
+   657→    Draw.z(this.layer);
+   658→    Draw.reset();
+   659→    this.renderContainer(container);
+   660→    Draw.reset();
+   661→    return container.lifetime;
+   662→  }
+   663→
+   664→  renderContainer(e: EffectContainer): void {
+   665→    if (this.renderer !== null) this.renderer(e);
+   666→  }
+   667→
+   668→  // ----- static registry -----
+   669→
+   670→  static get(id: number): Effect | null {
+   671→    return id >= Effect.all.length || id < 0 ? null : Effect.all[id];
+   672→  }
+   673→
+   674→  /** Number of live effect states (web-port helper for tests/monitoring). */
+   675→  static count(): number { return states.length; }
+   676→
+   677→  /** Java static clear for this effect's live states. */
+   678→  remove(): void {
+   679→    for (let i = states.length - 1; i >= 0; i--) {
+   680→      if (states[i].effect === this) states.splice(i, 1);
+   681→    }
+   682→  }
+   683→
+   684→  // ----- lifecycle -----
+   685→
+   686→  /** Advances all live effects by Time.delta (1 == one tick @60tps). */
+   687→  static update(): void {
+   688→    if (states.length === 0) return;
+   689→    const delta = Time.delta;
+   690→    for (let i = states.length - 1; i >= 0; i--) {
+   691→      const s = states[i];
+   692→      if (s.delay > 0) {
+   693→        s.delay -= delta;
+   694→        continue;
+   695→      }
+   696→      s.time += delta;
+   697→      if (s.time >= s.lifetime) {
+   698→        states.splice(i, 1);
+   699→      }
+   700→    }
+   701→  }
+   702→
+   703→  /**
+   704→   * Draws all live effects. NO-OP while `Draw.batch` is null (headless).
+   705→   * The optional batch argument is ignored — Draw.batch is the source of
+   706→   * truth (kept in the signature for the W3-P contract).
+   707→   */
+   708→  static render(_batch?: unknown): void {
+   709→    if (Draw.batch === null || states.length === 0) return;
+   710→    for (const s of states) {
+   711→      if (s.delay > 0) continue;
+   712→      if (s.parent !== null) {
+   713→        s.x = s.parent.x;
+   714→        s.y = s.parent.y;
+   715→        if (s.rotWithParent && typeof s.parent.rotation === 'number') {
+   716→          s.rotation = s.parent.rotation;
+   717→        }
+   718→      }
+   719→      s.lifetime = s.effect.render(s.id, s.color, s.time, s.lifetime, s.rotation, s.x, s.y, s.data);
+   720→    }
+   721→  }
+   722→
+   723→  /** Clears all live effect states. */
+   724→  static clear(): void {
+   725→    states.length = 0;
+   726→  }
+   727→
+   728→  /** Java static none (alias of Fx.none, assigned after Fx is declared). */
+   729→  static none: Effect = null as unknown as Effect;
+   730→
+   731→  /**
+   732→   * Registered by the renderer wave; receives (intensity, duration).
+   733→   * Distance falloff to the camera is applied by the handler once a camera
+   734→   * exists (Java Effect.shake uses Core.camera.position).
+   735→   */
+   736→  static shakeHandler: ((intensity: number, duration: number, x?: number, y?: number) => void) | null = null;
+   737→
+   738→  static shake(intensity: number, duration: number, x?: number, y?: number): void {
+   739→    if (Effect.shakeHandler === null) return;
+   740→    Effect.shakeHandler(intensity, duration, x, y);
+   741→  }
+   742→}
+   743→
+   744→/** Whether effects are created at all (Java renderer.enableEffects / headless). */
+   745→export let effectsEnabled = true;
+   746→export function setEffectsEnabled(v: boolean): void { effectsEnabled = v; }
+   747→
+   748→const states: LiveEffectState[] = [];
+   749→let nextEffectId = 1;
+   750→const container = new EffectContainer();
+   751→
+   752→function isPoscLike(data: any): boolean {
+   753→  return (
+   754→    typeof data === 'object' && data !== null && !Array.isArray(data) &&
+   755→    typeof data.x === 'number' && typeof data.y === 'number'
+   756→  );
+   757→}
+   758→
+   759→// ===========================================================================
+   760→// Drawf — minimal port of mindustry.graphics.Drawf
+   761→// ===========================================================================
+   762→
+   763→export const Drawf = {
+   764→  /** Drawf.tri — filled triangle pointing at `rotation`. */
+   765→  tri(x: number, y: number, width: number, length: number, rotation: number): void {
+   766→    const fx = trnsx(rotation, length);
+   767→    const fy = trnsy(rotation, length);
+   768→    const rx = trnsx(rotation - 90, width / 2);
+   769→    const ry = trnsy(rotation - 90, width / 2);
+   770→    Fill.tri(x + rx, y + ry, x + fx, y + fy, x - rx, y - ry);
+   771→  },
+   772→
+   773→  /** Drawf.light — no-op hook until the light renderer exists. */
+   774→  light(_x: number, _y: number, _radius: number, _color: Color, _opacity: number): void { /* no-op */ },
+   775→
+   776→  /** Drawf.light(x1, y1, x2, y2, stroke, tint, alpha) — no-op hook. */
+   777→  lightLine(
+   778→    _x: number, _y: number, _x2: number, _y2: number,
+   779→    _stroke: number, _tint: Color, _alpha: number,
+   780→  ): void { /* no-op */ },
+   781→
+   782→  /** Drawf.shadow — soft dark circle (alpha 0.4 * alpha, like Java). */
+   783→  shadow(x: number, y: number, rad: number, alpha = 1): void {
+   784→    Draw.color(0, 0, 0, 0.4 * alpha);
+   785→    Fill.circle(x, y, rad);
+   786→    Draw.color();
+   787→  },
+   788→
+   789→  /** Drawf.squareShadow. */
+   790→  squareShadow(x: number, y: number, rad: number, alpha = 1): void {
+   791→    Draw.color(0, 0, 0, 0.4 * alpha);
+   792→    Fill.rect(x, y, rad * Draw.xscl, rad * Draw.yscl);
+   793→    Draw.color();
+   794→  },
+   795→
+   796→  /** Drawf.square — rotated filled square outline helper (used by later waves). */
+   797→  square(x: number, y: number, size: number, rotation = 0, color: Color = Color.white): void {
+   798→    Draw.color(color);
+   799→    Fill.squareRot(x, y, size, rotation);
+   800→    Draw.color();
+   801→  },
+   802→};
+   803→
+   804→// ===========================================================================
+   805→// Fx — port of mindustry.content.Fx (simple Draw-based effects)
+   806→// ===========================================================================
+   807→
+   808→/** helper: block fullIcon region name. */
+   809→function blockIcon(block: { icon?: () => string; fullIcon?: string }): string {
+   810→  return block.fullIcon ?? block.icon?.() ?? '';
+   811→}
+   812→/** helper: unlockable-content fullIcon region name. */
+   813→function contentIcon(c: { fullIcon?: string; icon?: () => string }): string {
+   814→  return c.fullIcon ?? (typeof c.icon === 'function' ? c.icon() : '') ?? '';
+   815→}
+   816→/** helper: liquid color with fallback (Liquids.load() may not have run). */
+   817→function liquidColor(l: { color?: Color } | null | undefined, fallback: Color): Color {
+   818→  return l && l.color ? l.color : fallback;
+   819→}
+   820→/** helper: position x/y (Java Position). */
+   821→function posX(p: any): number { return typeof p?.getX === 'function' ? p.getX() : (p?.x ?? 0); }
+   822→function posY(p: any): number { return typeof p?.getY === 'function' ? p.getY() : (p?.y ?? 0); }
+   823→/** helper: unit hitSize (field or method). */
+   824→function hitSizeOf(u: any): number {
+   825→  if (u == null) return 8;
+   826→  if (typeof u.hitSize === 'function') return u.hitSize();
+   827→  return typeof u.hitSize === 'number' ? u.hitSize : 8;
+   828→}
+   829→
+   830→/**
+   831→ * mindustry.content.Fx — every simple Draw-based effect from Fx.java.
+   832→ * Complex/unported systems fall back to no-op renderers (see file header).
+   833→ */
+   834→export const Fx = {
+   835→
+   836→  // -----------------------------------------------------------------------
+   837→  none: new Effect(0, 0, null),
+   838→
+   839→  // trailFade: DEVIGATION (needs Trail) — no-op fallback
+   840→  trailFade: new Effect(400, null),
+   841→
+   842→  blockCrash: new Effect(90, (e) => {
+   843→    const block = e.data;
+   844→    if (block == null || typeof block.size !== 'number') return;
+   845→
+   846→    Draw.alpha(e.fin() + 0.5);
+   847→    const offset = Mathf.lerp(0, 180, e.fout());
+   848→    Draw.color(0, 0, 0, 0.44);
+   849→    Draw.rect(blockIcon(block), e.x - offset * 4, e.y, block.size * 8, block.size * 8);
+   850→    Draw.color(Color.white);
+   851→    Draw.rect(blockIcon(block), e.x + offset, e.y + offset * 5, block.size * 8, block.size * 8);
+   852→  }),
+   853→
+   854→  unitSpawn: new Effect(30, (e) => {
+   855→    const unit = e.data;
+   856→    if (unit == null) return;
+   857→
+   858→    const region = contentIcon(unit);
+   859→    const scl = 1 + e.fout() * 2; // region.scl() folded into xscl (see header)
+   860→
+   861→    Draw.alpha(e.fout());
+   862→    Draw.mixcol(Color.white, e.fin());
+   863→    Draw.rect(region, e.x, e.y, 180);
+   864→
+   865→    Draw.reset();
+   866→
+   867→    Draw.alpha(e.fin());
+   868→    Draw.xscl = scl;
+   869→    Draw.yscl = scl;
+   870→    Draw.rect(region, e.x, e.y, e.rotation - 90);
+   871→    Draw.xscl = 1;
+   872→    Draw.yscl = 1;
+   873→  }),
+   874→
+   875→  unitCapKill: new Effect(80, (e) => {
+   876→    Draw.color(Color.scarlet);
+   877→    Draw.alpha(e.fout(Interp.pow4Out));
+   878→
+   879→    const size = 10 + e.fout(Interp.pow10In) * 25;
+   880→    Draw.rect('warning', e.x, e.y, size, size);
+   881→  }),
+   882→
+   883→  unitEnvKill: new Effect(80, (e) => {
+   884→    Draw.color(Color.scarlet);
+   885→    Draw.alpha(e.fout(Interp.pow4Out));
+   886→
+   887→    const size = 10 + e.fout(Interp.pow10In) * 25;
+   888→    Draw.rect('cancel', e.x, e.y, size, size);
+   889→  }),
+   890→
+   891→  unitControl: new Effect(30, (e) => {
+   892→    const select = e.data;
+   893→    if (select == null || typeof select.x !== 'number') return;
+   894→    // DEVIGATION: BlockUnitc branch omitted (no block-units yet)
+   895→
+   896→    Draw.mixcol(Pal.accent, 1);
+   897→    Draw.alpha(e.fout());
+   898→    Draw.rect(contentIcon(select.type ?? select), select.x, select.y, select.rotation - 90);
+   899→    Draw.alpha(1);
+   900→    Lines.stroke(e.fslope());
+   901→    Lines.squareRot(select.x, select.y, e.fout() * hitSizeOf(select) * 2, 45);
+   902→    Lines.stroke(e.fslope() * 2);
+   903→    Lines.squareRot(select.x, select.y, e.fout() * hitSizeOf(select) * 3, 45);
+   904→    Draw.reset();
+   905→  }),
+   906→
+   907→  unitDespawn: new Effect(100, (e) => {
+   908→    const select = e.data;
+   909→    if (select == null || select.type == null) return;
+   910→
+   911→    const scl = e.fout(Interp.pow2Out);
+   912→    const p = Draw.scl;
+   913→    Draw.scl *= scl;
+   914→
+   915→    Draw.mixcol(Pal.accent, 1);
+   916→    Draw.rect(contentIcon(select.type), select.x, select.y, select.rotation - 90);
+   917→    Draw.reset();
+   918→
+   919→    Draw.scl = p;
+   920→  }),
+   921→
+   922→  unitSpirit: new Effect(17, (e) => {
+   923→    const to = e.data;
+   924→    if (to == null) return;
+   925→
+   926→    Draw.color(Pal.accent);
+   927→
+   928→    Tmp.v1.set(e.x, e.y);
+   929→    Tmp.v2.set(posX(to), posY(to));
+   930→    lerpVec(Tmp.v1, Tmp.v2, e.fin(), Interp.pow2In);
+   931→    const x = Tmp.v1.x, y = Tmp.v1.y;
+   932→    const size = 2.5 * e.fin();
+   933→
+   934→    Fill.squareRot(x, y, 1.5 * size, 45);
+   935→
+   936→    Tmp.v1.set(e.x, e.y);
+   937→    lerpVec(Tmp.v1, Tmp.v2, e.fin(), Interp.pow5In);
+   938→    Fill.squareRot(Tmp.v1.x, Tmp.v1.y, size, 45);
+   939→  }),
+   940→
+   941→  itemTransfer: new Effect(12, (e) => {
+   942→    const to = e.data;
+   943→    if (to == null) return;
+   944→    Tmp.v1.set(e.x, e.y);
+   945→    Tmp.v2.set(posX(to), posY(to));
+   946→    lerpVec(Tmp.v1, Tmp.v2, e.fin(), Interp.pow3);
+   947→    // perpendicular offset (Java: nor().rotate90(1).scl(rand * fslope * 10))
+   948→    Tmp.v2.sub(e.x, e.y).nor().rotate(90).scl(randomSeedRange(e.id, 1) * e.fslope() * 10);
+   949→    Tmp.v1.addv(Tmp.v2);
+   950→    const x = Tmp.v1.x, y = Tmp.v1.y;
+   951→    const size = 1;
+   952→
+   953→    Draw.color(Pal.accent);
+   954→    Fill.circle(x, y, e.fslope() * 3 * size);
+   955→
+   956→    Draw.color(e.color);
+   957→    Fill.circle(x, y, e.fslope() * 1.5 * size);
+   958→  }),
+   959→
+   960→  pointBeam: new Effect(25, 300, (e) => {
+   961→    const pos = e.data;
+   962→    if (pos == null) return;
+   963→
+   964→    Draw.color(e.color, e.fout());
+   965→    Lines.stroke(1.5);
+   966→    Lines.line(e.x, e.y, posX(pos), posY(pos));
+   967→    Drawf.lightLine(e.x, e.y, posX(pos), posY(pos), 20, e.color, 0.6 * e.fout());
+   968→  }),
+   969→
+   970→  pointHit: new Effect(8, (e) => {
+   971→    Draw.colorLerp(Color.white, e.color, e.fin());
+   972→    Lines.stroke(e.fout() + 0.2);
+   973→    Lines.circle(e.x, e.y, e.fin() * 6);
+   974→  }),
+   975→
+   976→  hitScepterSecondary: new Effect(8, (e) => {
+   977→    fxRand.setSeed(seedOf(e.id));
+   978→
+   979→    for (const i of SIGNS) {
+   980→      Draw.colorLerp(Pal.bulletYellow, Pal.bulletYellowBack, e.fout() * 1.2);
+   981→      Drawf.tri(e.x, e.y, e.fout() * 0.2 + 2, 5 + 30 * e.fout(), e.rotation + 155 * i);
+   982→    }
+   983→
+   984→    for (let s = 0; s < fxRand.random(1, 5); s++) {
+   985→      const stroke = fxRand.random(e.fin() * 0.5, e.fin());
+   986→      const angle = fxRand.random(e.rotation - 20, e.rotation + 20);
+   987→      vtrns(Tmp.v1, angle, fxRand.random(2, 40) * e.fin());
+   988→      Draw.alpha(e.fout() * fxRand.random(0.4, 2));
+   989→
+   990→      Draw.colorLerp(Pal.surge, Color.white, e.fin() * 0.8);
+   991→      Lines.stroke(stroke * 1.5 * e.fin() + 0.2);
+   992→      Lines.lineAngle(e.x + Tmp.v1.x, e.y + Tmp.v1.y, angle, fxRand.random(3, 9) + 1.5 * e.fin());
+   993→    }
+   994→  }).setLayer(Layer.bullet - 1),
+   995→
+   996→  lightning: new Effect(10, 500, (e) => {
+   997→    const lines = e.data;
+   998→    if (!Array.isArray(lines)) return;
+   999→
+  1000→    Lines.stroke(3 * e.fout());
+  1001→    Draw.colorLerp(e.color, Color.white, e.fin());
+  1002→
+  1003→    for (let i = 0; i < lines.length - 1; i++) {
+  1004→      const cur = lines[i];
+  1005→      const next = lines[i + 1];
+  1006→      Lines.lineCap(cur.x, cur.y, next.x, next.y, false);
+  1007→    }
+  1008→
+  1009→    for (const p of lines) {
+  1010→      Fill.circle(p.x, p.y, Lines.getStroke() / 2);
+  1011→    }
+  1012→  }),
+  1013→
+  1014→  coreBuildShockwave: new Effect(120, (e) => {
+  1015→    e.lifetime = e.rotation;
+  1016→
+  1017→    Draw.color(Pal.command);
+  1018→    Lines.stroke(e.fout(Interp.pow5Out) * 4);
+  1019→    Lines.circle(e.x, e.y, e.fin() * e.rotation * 2);
+  1020→  }),
+  1021→
+  1022→  coreBuildBlock: new Effect(80, (e) => {
+  1023→    const block = e.data;
+  1024→    if (block == null) return;
+  1025→
+  1026→    Draw.mixcol(Pal.accent, 1);
+  1027→    Draw.alpha(e.fout());
+  1028→    Draw.rect(blockIcon(block), e.x, e.y);
+  1029→  }).setLayer(Layer.turret - 5),
+  1030→
+  1031→  pointShockwave: new Effect(20, (e) => {
+  1032→    Draw.color(e.color);
+  1033→    Lines.stroke(e.fout() * 2);
+  1034→    Lines.circle(e.x, e.y, e.finpow() * e.rotation);
+  1035→    randLenVectors(e.id + 1, 8, 1 + 23 * e.finpow(), (x, y) =>
+  1036→      Lines.lineAngle(e.x + x, e.y + y, Mathf.angleDeg(x, y), 1 + e.fout() * 3));
+  1037→  }),
+  1038→
+  1039→  moveCommand: new Effect(20, (e) => {
+  1040→    Draw.color(Pal.command);
+  1041→    Lines.stroke(e.fout() * 5);
+  1042→    Lines.circle(e.x, e.y, 6 + e.fin() * 2);
+  1043→  }).setLayer(Layer.overlayUI),
+  1044→
+  1045→  attackCommand: new Effect(20, (e) => {
+  1046→    Draw.color(Pal.remove);
+  1047→    Lines.stroke(e.fout() * 5);
+  1048→    Lines.poly(e.x, e.y, 4, 7 + e.fin() * 2);
+  1049→  }).setLayer(Layer.overlayUI),
+  1050→
+  1051→  commandSend: new Effect(28, (e) => {
+  1052→    Draw.color(Pal.command);
+  1053→    Lines.stroke(e.fout() * 2);
+  1054→    Lines.circle(e.x, e.y, 4 + e.finpow() * e.rotation);
+  1055→  }),
+  1056→
+  1057→  upgradeCore: new Effect(120, (e) => {
+  1058→    const block = e.data;
+  1059→    if (block == null) return;
+  1060→
+  1061→    Draw.mixcol(Tmp.c1.setc(Color.white).lerp(Pal.accent, e.fin()), 1);
+  1062→    Draw.alpha(e.fout());
+  1063→    Draw.rect(blockIcon(block), e.x, e.y);
+  1064→  }).setLayer(Layer.turret - 5),
+  1065→
+  1066→  upgradeCoreBloom: new Effect(80, (e) => {
+  1067→    Draw.color(Pal.accent);
+  1068→    Lines.stroke(4 * e.fout());
+  1069→    Lines.square(e.x, e.y, tilesize / 2 * e.rotation + 2);
+  1070→  }),
+  1071→
+  1072→  placeBlock: new Effect(16, (e) => {
+  1073→    Draw.color(Pal.accent);
+  1074→    Lines.stroke(3 - e.fin() * 2);
+  1075→    Lines.square(e.x, e.y, tilesize / 2 * e.rotation + e.fin() * 3);
+  1076→  }),
+  1077→
+  1078→  coreLaunchConstruct: new Effect(35, (e) => {
+  1079→    Draw.color(Pal.accent);
+  1080→    Lines.stroke(4 - e.fin() * 3);
+  1081→    Lines.square(e.x, e.y, tilesize / 2 * e.rotation * 1.2 + e.fin() * 5);
+  1082→
+  1083→    randLenVectors(e.id, 5 + Math.trunc(e.rotation * 5), e.rotation * 3 + (tilesize * e.rotation) * e.finpow() * 1.5, (x, y) => {
+  1084→      Lines.lineAngle(e.x + x, e.y + y, Mathf.angleDeg(x, y), 1 + e.fout() * (4 + e.rotation));
+  1085→    });
+  1086→  }),
+  1087→
+  1088→  tapBlock: new Effect(12, (e) => {
+  1089→    Draw.color(Pal.accent);
+  1090→    Lines.stroke(3 - e.fin() * 2);
+  1091→    Lines.circle(e.x, e.y, 4 + (tilesize / 1.5 * e.rotation) * e.fin());
+  1092→  }),
+  1093→
+  1094→  breakBlock: new Effect(12, (e) => {
+  1095→    Draw.color(Pal.remove);
+  1096→    Lines.stroke(3 - e.fin() * 2);
+  1097→    Lines.square(e.x, e.y, tilesize / 2 * e.rotation + e.fin() * 3);
+  1098→
+  1099→    randLenVectors(e.id, 3 + Math.trunc(e.rotation * 3), e.rotation * 2 + (tilesize * e.rotation) * e.finpow(), (x, y) => {
+  1100→      Fill.square(e.x + x, e.y + y, 1 + e.fout() * (3 + e.rotation));
+  1101→    });
+  1102→  }),
+  1103→
+  1104→  // payloadDeposit: DEVIGATION (needs YeetData + payload blocks) — no-op fallback
+  1105→  payloadDeposit: new Effect(30, null),
+  1106→
+  1107→  select: new Effect(23, (e) => {
+  1108→    Draw.color(Pal.accent);
+  1109→    Lines.stroke(e.fout() * 3);
+  1110→    Lines.circle(e.x, e.y, 3 + e.fin() * 14);
+  1111→  }),
+  1112→
+  1113→  smoke: new Effect(100, (e) => {
+  1114→    Draw.colorLerp(Color.gray, Pal.darkishGray, e.fin());
+  1115→    Fill.circle(e.x, e.y, (7 - e.fin() * 7) / 2);
+  1116→  }),
+  1117→
+  1118→  fallSmoke: new Effect(110, (e) => {
+  1119→    Draw.colorLerp(Color.gray, Color.darkGray, e.rotation);
+  1120→    Fill.circle(e.x, e.y, e.fout() * 3.5);
+  1121→  }),
+  1122→
+  1123→  unitWreck: new Effect(200, (e) => {
+  1124→    const reg = e.data; // region NAME string (web port) or {name}
+  1125→    const regionName = typeof reg === 'string' ? reg : reg?.name;
+  1126→    if (!regionName) return;
+  1127→
+  1128→    Draw.mixcol(Pal.rubble, 1);
+  1129→
+  1130→    const vel = e.fin(Interp.pow5Out) * 2 * randomSeedMax(e.id, 1);
+  1131→    const totalRot = randomSeedMinMax(e.id + 1, 0, 10);
+  1132→    vtrns(Tmp.v1, randomSeedMinMax(e.id + 2, 0, 360), vel);
+  1133→
+  1134→    Draw.z(Mathf.lerp(Layer.flyingUnitLow, Layer.debris, e.fin()));
+  1135→    Draw.alpha(e.fout(Interp.pow5Out));
+  1136→
+  1137→    Draw.rect(regionName, e.x + Tmp.v1.x, e.y + Tmp.v1.y, e.rotation - 90 + totalRot * e.fin(Interp.pow5Out));
+  1138→  }),
+  1139→
+  1140→  rocketSmoke: new Effect(120, (e) => {
+  1141→    Draw.color(Color.gray);
+  1142→    Draw.alpha(Mathf.clamp(e.fout() * 1.6 - Interp.pow3In(e.rotation) * 1.2, 0, 1));
+  1143→    Fill.circle(e.x, e.y, (1 + 6 * e.rotation) - e.fin() * 2);
+  1144→  }),
+  1145→
+  1146→  rocketSmokeLarge: new Effect(220, (e) => {
+  1147→    Draw.color(Color.gray);
+  1148→    Draw.alpha(Mathf.clamp(e.fout() * 1.6 - Interp.pow3In(e.rotation) * 1.2, 0, 1));
+  1149→    Fill.circle(e.x, e.y, (1 + 6 * e.rotation * 1.3) - e.fin() * 2);
+  1150→  }),
+  1151→
+  1152→  magmasmoke: new Effect(110, (e) => {
+  1153→    Draw.color(Color.gray);
+  1154→    Fill.circle(e.x, e.y, e.fslope() * 6);
+  1155→  }),
+  1156→
+  1157→  spawn: new Effect(30, (e) => {
+  1158→    Lines.stroke(2 * e.fout());
+  1159→    Draw.color(Pal.accent);
+  1160→    Lines.poly(e.x, e.y, 4, 5 + e.fin() * 12);
+  1161→  }),
+  1162→
+  1163→  unitAssemble: new Effect(70, (e) => {
+  1164→    const type = e.data;
+  1165→    if (type == null) return;
+  1166→
+  1167→    Draw.alpha(e.fout());
+  1168→    Draw.mixcol(Pal.accent, e.fout());
+  1169→    Draw.rect(contentIcon(type), e.x, e.y, e.rotation);
+  1170→  }).setLayer(Layer.flyingUnit + 5),
+  1171→
+  1172→  padlaunch: new Effect(10, (e) => {
+  1173→    Lines.stroke(4 * e.fout());
+  1174→    Draw.color(Pal.accent);
+  1175→    Lines.poly(e.x, e.y, 4, 5 + e.fin() * 60);
+  1176→  }),
+  1177→
+  1178→  breakProp: new Effect(23, (e) => {
+  1179→    const scl = Math.max(e.rotation, 1);
+  1180→    Draw.color(Tmp.c1.setc(e.color).mulFloat(1.1));
+  1181→    randLenVectors(e.id, 6, 19 * e.finpow() * scl, (x, y) => {
+  1182→      Fill.circle(e.x + x, e.y + y, e.fout() * 3.5 * scl + 0.3);
+  1183→    });
+  1184→  }).setLayer(Layer.debris),
+  1185→
+  1186→  unitDrop: new Effect(30, (e) => {
+  1187→    Draw.color(Pal.lightishGray);
+  1188→    randLenVectors(e.id, 9, 3 + 20 * e.finpow(), (x, y) => {
+  1189→      Fill.circle(e.x + x, e.y + y, e.fout() * 4 + 0.4);
+  1190→    });
+  1191→  }).setLayer(Layer.debris),
+  1192→
+  1193→  unitLand: new Effect(30, (e) => {
+  1194→    Draw.color(Tmp.c1.setc(e.color).mulFloat(1.1));
+  1195→    randLenVectors(e.id, 6, 17 * e.finpow(), (x, y) => {
+  1196→      Fill.circle(e.x + x, e.y + y, e.fout() * 4 + 0.3);
+  1197→    });
+  1198→  }).setLayer(Layer.debris),
+  1199→
+  1200→  unitDust: new Effect(30, (e) => {
+  1201→    Draw.color(Tmp.c1.setc(e.color).mulFloat(1.3));
+  1202→    randLenVectorsAngle(e.id, 3, 8 * e.finpow(), e.rotation, 30, (x, y) => {
+  1203→      Fill.circle(e.x + x, e.y + y, e.fout() * 3 + 0.3);
+  1204→    });
+  1205→  }).setLayer(Layer.debris),
+  1206→
+  1207→  unitLandSmall: new Effect(30, (e) => {
+  1208→    Draw.color(Tmp.c1.setc(e.color).mulFloat(1.1));
+  1209→    randLenVectors(e.id, Math.trunc(6 * e.rotation), 12 * e.finpow() * e.rotation, (x, y) => {
+  1210→      Fill.circle(e.x + x, e.y + y, e.fout() * 3 + 0.1);
+  1211→    });
+  1212→  }).setLayer(Layer.debris),
+  1213→
+  1214→  unitPickup: new Effect(18, (e) => {
+  1215→    Draw.color(Pal.lightishGray);
+  1216→    Lines.stroke(e.fin() * 2);
+  1217→    Lines.poly(e.x, e.y, 4, 13 * e.fout());
+  1218→  }).setLayer(Layer.debris),
+  1219→
+  1220→  crawlDust: new Effect(35, (e) => {
+  1221→    Draw.color(Tmp.c1.setc(e.color).mulFloat(1.6));
+  1222→    randLenVectors(e.id, 2, 10 * e.finpow(), (x, y) => {
+  1223→      Fill.circle(e.x + x, e.y + y, e.fslope() * 4 + 0.3);
+  1224→    });
+  1225→  }).setLayer(Layer.debris),
+  1226→
+  1227→  landShock: new Effect(12, (e) => {
+  1228→    Draw.color(Pal.lancerLaser);
+  1229→    Lines.stroke(e.fout() * 3);
+  1230→    Lines.poly(e.x, e.y, 12, 20 * e.fout());
+  1231→  }).setLayer(Layer.debris),
+  1232→
+  1233→  pickup: new Effect(18, (e) => {
+  1234→    Draw.color(Pal.lightishGray);
+  1235→    Lines.stroke(e.fout() * 2);
+  1236→    Lines.spikes(e.x, e.y, 1 + e.fin() * 6, e.fout() * 4, 6);
+  1237→  }),
+  1238→
+  1239→  sparkExplosion: new Effect(30, 160, (e) => {
+  1240→    Draw.color(e.color);
+  1241→    Lines.stroke(e.fout() * 3);
+  1242→    const circleRad = 6 + e.finpow() * e.rotation;
+  1243→    Lines.circle(e.x, e.y, circleRad);
+  1244→
+  1245→    fxRand.setSeed(seedOf(e.id));
+  1246→    for (let i = 0; i < 16; i++) {
+  1247→      const angle = fxRand.random(360);
+  1248→      const lenRand = fxRand.random(0.5, 1);
+  1249→      Lines.lineAngleOffset(e.x, e.y, angle, e.foutpow() * e.rotation * 0.8 * fxRand.random(0.6, 1) + 2,
+  1250→        e.finpow() * e.rotation * 1.2 * lenRand + 6);
+  1251→    }
+  1252→  }),
+  1253→
+  1254→  titanExplosion: new Effect(30, 160, (e) => {
+  1255→    Draw.color(e.color);
+  1256→    Lines.stroke(e.fout() * 3);
+  1257→    const circleRad = 6 + e.finpow() * 60;
+  1258→    Lines.circle(e.x, e.y, circleRad);
+  1259→
+  1260→    fxRand.setSeed(seedOf(e.id));
+  1261→    for (let i = 0; i < 16; i++) {
+  1262→      const angle = fxRand.random(360);
+  1263→      const lenRand = fxRand.random(0.5, 1);
+  1264→      Lines.lineAngleOffset(e.x, e.y, angle, e.foutpow() * 50 * fxRand.random(0.6, 1) + 2, e.finpow() * 70 * lenRand + 6);
+  1265→    }
+  1266→  }),
+  1267→
+  1268→  titanExplosionLarge: new Effect(45, 220, (e) => {
+  1269→    Draw.color(e.color);
+  1270→    Lines.stroke(e.fout() * 3);
+  1271→    const circleRad = 6 + e.finpow() * 110;
+  1272→    Lines.circle(e.x, e.y, circleRad);
+  1273→
+  1274→    fxRand.setSeed(seedOf(e.id));
+  1275→    for (let i = 0; i < 21; i++) {
+  1276→      const angle = fxRand.random(360);
+  1277→      const lenRand = fxRand.random(0.5, 1);
+  1278→      Lines.lineAngleOffset(e.x, e.y, angle, e.foutpow() * 50 * fxRand.random(0.6, 1) + 2, e.finpow() * 100 * lenRand + 6);
+  1279→    }
+  1280→  }),
+  1281→
+  1282→  titanExplosionSmall: new Effect(22, 120, (e) => {
+  1283→    Draw.color(e.color);
+  1284→    Lines.stroke(e.fout() * 3);
+  1285→    const circleRad = 6 + e.finpow() * 45;
+  1286→    Lines.circle(e.x, e.y, circleRad);
+  1287→
+  1288→    fxRand.setSeed(seedOf(e.id));
+  1289→    for (let i = 0; i < 12; i++) {
+  1290→      const angle = fxRand.random(360);
+  1291→      const lenRand = fxRand.random(0.5, 1);
+  1292→      Lines.lineAngleOffset(e.x, e.y, angle, e.foutpow() * 50 * fxRand.random(0.6, 1) + 2, e.finpow() * 50 * lenRand + 6);
+  1293→    }
+  1294→  }),
+  1295→
+  1296→  titanExplosionFrag: new Effect(20, 50, (e) => {
+  1297→    Draw.color(e.color);
+  1298→    Lines.stroke(e.fout() * 2);
+  1299→    const circleRad = 6 + e.finpow() * 20;
+  1300→    Lines.circle(e.x, e.y, circleRad);
+  1301→
+  1302→    fxRand.setSeed(seedOf(e.id));
+  1303→    for (let i = 0; i < 8; i++) {
+  1304→      const angle = fxRand.random(360);
+  1305→      const lenRand = fxRand.random(0.5, 1);
+  1306→      vtrns(Tmp.v1, angle, circleRad);
+  1307→
+  1308→      for (const s of SIGNS) {
+  1309→        Drawf.tri(e.x + Tmp.v1.x, e.y + Tmp.v1.y, e.foutpow() * 15, e.fout() * 20 * lenRand + 6, angle + 90 + s * 90);
+  1310→      }
+  1311→    }
+  1312→  }),
+  1313→
+  1314→  titanSmoke: new Effect(300, 300, (b) => {
+  1315→    const intensity = 3;
+  1316→
+  1317→    Draw.color(b.color, 0.7);
+  1318→    for (let i = 0; i < 4; i++) {
+  1319→      fxRand.setSeed(seedOf(b.id * 2 + i));
+  1320→      const lenScl = fxRand.random(0.5, 1);
+  1321→      const fi = i;
+  1322→      b.scaled(b.lifetime * lenScl, (e) => {
+  1323→        randLenVectorsFin(e.id + fi - 1, e.fin(Interp.pow10Out), Math.trunc(2.9 * intensity), 22 * intensity, (x, y) => {
+  1324→          const fout = e.fout(Interp.pow5Out) * fxRand.random(0.5, 1);
+  1325→          const rad = fout * ((2 + intensity) * 2.35);
+  1326→
+  1327→          Fill.circle(e.x + x, e.y + y, rad);
+  1328→          Drawf.light(e.x + x, e.y + y, rad * 2.5, b.color, 0.5);
+  1329→        });
+  1330→      });
+  1331→    }
+  1332→  }),
+  1333→
+  1334→  titanSmokeLarge: new Effect(400, 400, (b) => {
+  1335→    const intensity = 4;
+  1336→
+  1337→    Draw.color(b.color, 0.65);
+  1338→    for (let i = 0; i < 4; i++) {
+  1339→      fxRand.setSeed(seedOf(b.id * 2 + i));
+  1340→      const lenScl = fxRand.random(0.5, 1);
+  1341→      const fi = i;
+  1342→      b.scaled(b.lifetime * lenScl, (e) => {
+  1343→        randLenVectorsFin(e.id + fi - 1, e.fin(Interp.pow10Out), Math.trunc(2.9 * intensity), 26 * intensity, (x, y) => {
+  1344→          const fout = e.fout(Interp.pow5Out) * fxRand.random(0.5, 1);
+  1345→          const rad = fout * ((2 + intensity) * 2.35);
+  1346→
+  1347→          Fill.circle(e.x + x, e.y + y, rad);
+  1348→          Drawf.light(e.x + x, e.y + y, rad * 2.5, b.color, 0.5);
+  1349→        });
+  1350→      });
+  1351→    }
+  1352→  }),
+  1353→
+  1354→  titanSmokeSmall: new Effect(200, 200, (b) => {
+  1355→    const intensity = 2.5;
+  1356→
+  1357→    Draw.color(b.color, 0.7);
+  1358→    for (let i = 0; i < 4; i++) {
+  1359→      fxRand.setSeed(seedOf(b.id * 2 + i));
+  1360→      const lenScl = fxRand.random(0.5, 1);
+  1361→      const fi = i;
+  1362→      b.scaled(b.lifetime * lenScl, (e) => {
+  1363→        randLenVectorsFin(e.id + fi - 1, e.fin(Interp.pow10Out), Math.trunc(2.9 * intensity), 18 * intensity, (x, y) => {
+  1364→          const fout = e.fout(Interp.pow5Out) * fxRand.random(0.5, 1);
+  1365→          const rad = fout * ((2 + intensity) * 2.35);
+  1366→
+  1367→          Fill.circle(e.x + x, e.y + y, rad);
+  1368→          Drawf.light(e.x + x, e.y + y, rad * 2.5, b.color, 0.5);
+  1369→        });
+  1370→      });
+  1371→    }
+  1372→  }),
+  1373→
+  1374→  coreExplosion: new Effect(55, 240, (e) => {
+  1375→    Draw.color(e.color);
+  1376→    Lines.stroke(e.fout() * 4);
+  1377→    const circleRad = 6 + e.finpow() * 120;
+  1378→    Lines.circle(e.x, e.y, circleRad);
+  1379→
+  1380→    Lines.stroke(e.fout() * 2.5);
+  1381→
+  1382→    fxRand.setSeed(seedOf(e.id));
+  1383→    for (let i = 0; i < 30; i++) {
+  1384→      const angle = fxRand.random(360);
+  1385→      const lenRand = fxRand.random(0.5, 1);
+  1386→      Lines.lineAngleOffset(e.x, e.y, angle, e.foutpow() * 50 * fxRand.random(0.6, 1) + 2, e.finpow() * 100 * lenRand + 6);
+  1387→    }
+  1388→
+  1389→    Lines.stroke(e.fout() * 2);
+  1390→
+  1391→    for (let i = 0; i < 30; i++) {
+  1392→      const angle = fxRand.random(360);
+  1393→      const lenRand = fxRand.random(0.5, 1);
+  1394→      const speed = fxRand.random(0.6, 1);
+  1395→      let fin = e.finpow() / fxRand.random(0.3, 1);
+  1396→      const fout = 1 - fin;
+  1397→
+  1398→      if (fin < 1) {
+  1399→        Lines.stroke(fout * 2);
+  1400→        Lines.lineAngleOffset(e.x, e.y, angle, Interp.pow3Out(Math.min(fin, 1)) * 80 * speed + 2, fin * 100 * lenRand + 6);
+  1401→      }
+  1402→    }
+  1403→  }),
+  1404→
+  1405→  smokeAoeCloud: new Effect(60 * 3, 250, (e) => {
+  1406→    Draw.color(e.color, 0.65);
+  1407→
+  1408→    randLenVectors(e.id, 80, 90, (x, y) => {
+  1409→      Fill.circle(e.x + x, e.y + y, 6 * Mathf.clamp(e.fin() / 0.1, 0, 1) * Mathf.clamp(e.fout() / 0.1, 0, 1));
+  1410→    });
+  1411→  }),
+  1412→
+  1413→  missileTrailSmoke: new Effect(180, 300, (b) => {
+  1414→    const intensity = 2;
+  1415→
+  1416→    Draw.color(b.color, 0.7);
+  1417→    for (let i = 0; i < 4; i++) {
+  1418→      fxRand.setSeed(seedOf(b.id * 2 + i));
+  1419→      const lenScl = fxRand.random(0.5, 1);
+  1420→      const fi = i;
+  1421→      b.scaled(b.lifetime * lenScl, (e) => {
+  1422→        randLenVectorsFin(e.id + fi - 1, e.fin(Interp.pow10Out), Math.trunc(2.9 * intensity), 13 * intensity, (x, y) => {
+  1423→          const fout = e.fout(Interp.pow5Out) * fxRand.random(0.5, 1);
+  1424→          const rad = fout * ((2 + intensity) * 2.35);
+  1425→
+  1426→          Fill.circle(e.x + x, e.y + y, rad);
+  1427→          Drawf.light(e.x + x, e.y + y, rad * 2.5, b.color, 0.5);
+  1428→        });
+  1429→      });
+  1430→    }
+  1431→  }).setLayer(Layer.bullet - 1),
+  1432→
+  1433→  missileTrailSmokeSmall: new Effect(120, 200, (b) => {
+  1434→    const intensity = 1.3;
+  1435→
+  1436→    Draw.color(b.color, 0.7);
+  1437→    for (let i = 0; i < 3; i++) {
+  1438→      fxRand.setSeed(seedOf(b.id * 2 + i));
+  1439→      const lenScl = fxRand.random(0.5, 1);
+  1440→      const fi = i;
+  1441→      b.scaled(b.lifetime * lenScl, (e) => {
+  1442→        randLenVectorsFin(e.id + fi - 1, e.fin(Interp.pow10Out), Math.trunc(2.9 * intensity), 13 * intensity, (x, y) => {
+  1443→          const fout = e.fout(Interp.pow5Out) * fxRand.random(0.5, 1);
+  1444→          const rad = fout * ((2 + intensity) * 2.35);
+  1445→
+  1446→          Fill.circle(e.x + x, e.y + y, rad);
+  1447→          Drawf.light(e.x + x, e.y + y, rad * 2.5, b.color, 0.5);
+  1448→        });
+  1449→      });
+  1450→    }
+  1451→  }).setLayer(Layer.bullet - 1),
+  1452→
+  1453→  neoplasmSplat: new Effect(400, 300, (b) => {
+  1454→    const intensity = 3;
+  1455→
+  1456→    Draw.color(Pal.neoplasm1);
+  1457→    for (let i = 0; i < 4; i++) {
+  1458→      fxRand.setSeed(seedOf(b.id * 2 + i));
+  1459→      const lenScl = fxRand.random(0.5, 1);
+  1460→      const fi = i;
+  1461→      b.scaled(b.lifetime * lenScl, (e) => {
+  1462→        randLenVectorsFin(e.id + fi - 1, e.fin(Interp.pow10Out), Math.trunc(5 * intensity), 22 * intensity, (x, y) => {
+  1463→          const fout = e.fout(Interp.pow5Out) * fxRand.random(0.5, 1);
+  1464→          const rad = fout * ((2 + intensity) * 1.35);
+  1465→
+  1466→          Fill.circle(e.x + x, e.y + y, rad);
+  1467→          Drawf.light(e.x + x, e.y + y, rad * 2.5, b.color, 0.5);
+  1468→        });
+  1469→      });
+  1470→    }
+  1471→  }).setLayer(Layer.bullet - 2),
+  1472→
+  1473→  scatheExplosion: new Effect(60, 160, (e) => {
+  1474→    Draw.color(e.color);
+  1475→    Lines.stroke(e.fout() * 5);
+  1476→    const circleRad = 6 + e.finpow() * 60;
+  1477→    Lines.circle(e.x, e.y, circleRad);
+  1478→
+  1479→    fxRand.setSeed(seedOf(e.id));
+  1480→    for (let i = 0; i < 16; i++) {
+  1481→      const angle = fxRand.random(360);
+  1482→      const lenRand = fxRand.random(0.5, 1);
+  1483→      vtrns(Tmp.v1, angle, circleRad);
+  1484→
+  1485→      for (const s of SIGNS) {
+  1486→        Drawf.tri(e.x + Tmp.v1.x, e.y + Tmp.v1.y, e.foutpow() * 40, e.fout() * 30 * lenRand + 6, angle + 90 + s * 90);
+  1487→      }
+  1488→    }
+  1489→  }),
+  1490→
+  1491→  scatheExplosionSmall: new Effect(40, 160, (e) => {
+  1492→    Draw.color(e.color);
+  1493→    Lines.stroke(e.fout() * 4);
+  1494→    const circleRad = 6 + e.finpow() * 40;
+  1495→    Lines.circle(e.x, e.y, circleRad);
+  1496→
+  1497→    fxRand.setSeed(seedOf(e.id));
+  1498→    for (let i = 0; i < 16; i++) {
+  1499→      const angle = fxRand.random(360);
+  1500→      const lenRand = fxRand.random(0.5, 1);
+  1501→      vtrns(Tmp.v1, angle, circleRad);
+  1502→
+  1503→      for (const s of SIGNS) {
+  1504→        Drawf.tri(e.x + Tmp.v1.x, e.y + Tmp.v1.y, e.foutpow() * 30, e.fout() * 25 * lenRand + 6, angle + 90 + s * 90);
+  1505→      }
+  1506→    }
+  1507→  }),
+  1508→
+  1509→  scatheLight: new Effect(60, 160, (e) => {
+  1510→    const circleRad = 6 + e.finpow() * 60;
+  1511→
+  1512→    Draw.color(e.color, e.foutpow());
+  1513→    Fill.circle(e.x, e.y, circleRad);
+  1514→  }).setLayer(Layer.bullet + 2),
+  1515→
+  1516→  scatheLightSmall: new Effect(60, 160, (e) => {
+  1517→    const circleRad = 6 + e.finpow() * 40;
+  1518→
+  1519→    Draw.color(e.color, e.foutpow());
+  1520→    Fill.circle(e.x, e.y, circleRad);
+  1521→  }).setLayer(Layer.bullet + 2),
+  1522→
+  1523→  titanLightSmall: new Effect(40, 100, (e) => {
+  1524→    const circleRad = 6 + e.finpow() * 20;
+  1525→
+  1526→    Draw.color(e.color, e.foutpow());
+  1527→    Fill.circle(e.x, e.y, circleRad);
+  1528→  }).setLayer(Layer.bullet + 2),
+  1529→
+  1530→  scatheSlash: new Effect(40, 160, (e) => {
+  1531→    Draw.color(e.color);
+  1532→    for (const s of SIGNS) {
+  1533→      Drawf.tri(e.x, e.y, e.fout() * 25, e.foutpow() * 66 + 6, e.rotation + s * 90);
+  1534→    }
+  1535→  }),
+  1536→
+  1537→  dynamicSpikes: new Effect(40, 100, (e) => {
+  1538→    Draw.color(e.color);
+  1539→    Lines.stroke(e.fout() * 2);
+  1540→    const circleRad = 4 + e.finpow() * e.rotation;
+  1541→    Lines.circle(e.x, e.y, circleRad);
+  1542→
+  1543→    for (let i = 0; i < 4; i++) {
+  1544→      Drawf.tri(e.x, e.y, 6, e.rotation * 1.5 * e.fout(), i * 90);
+  1545→    }
+  1546→
+  1547→    Draw.color();
+  1548→    for (let i = 0; i < 4; i++) {
+  1549→      Drawf.tri(e.x, e.y, 3, e.rotation * 1.45 / 3 * e.fout(), i * 90);
+  1550→    }
+  1551→
+  1552→    Drawf.light(e.x, e.y, circleRad * 1.6, Pal.heal, e.fout());
+  1553→  }),
+  1554→
+  1555→  greenBomb: new Effect(40, 100, (e) => {
+  1556→    Draw.color(Pal.heal);
+  1557→    Lines.stroke(e.fout() * 2);
+  1558→    const circleRad = 4 + e.finpow() * 65;
+  1559→    Lines.circle(e.x, e.y, circleRad);
+  1560→
+  1561→    Draw.color(Pal.heal);
+  1562→    for (let i = 0; i < 4; i++) {
+  1563→      Drawf.tri(e.x, e.y, 6, 100 * e.fout(), i * 90);
+  1564→    }
+  1565→
+  1566→    Draw.color();
+  1567→    for (let i = 0; i < 4; i++) {
+  1568→      Drawf.tri(e.x, e.y, 3, 35 * e.fout(), i * 90);
+  1569→    }
+  1570→
+  1571→    Drawf.light(e.x, e.y, circleRad * 1.6, Pal.heal, e.fout());
+  1572→  }),
+  1573→
+  1574→  greenLaserCharge: new Effect(80, 100, (e) => {
+  1575→    Draw.color(Pal.heal);
+  1576→    Lines.stroke(e.fin() * 2);
+  1577→    Lines.circle(e.x, e.y, 4 + e.fout() * 100);
+  1578→
+  1579→    Fill.circle(e.x, e.y, e.fin() * 20);
+  1580→
+  1581→    randLenVectors(e.id, 20, 40 * e.fout(), (x, y) => {
+  1582→      Fill.circle(e.x + x, e.y + y, e.fin() * 5);
+  1583→      Drawf.light(e.x + x, e.y + y, e.fin() * 15, Pal.heal, 0.7);
+  1584→    });
+  1585→
+  1586→    Draw.color();
+  1587→
+  1588→    Fill.circle(e.x, e.y, e.fin() * 10);
+  1589→    Drawf.light(e.x, e.y, e.fin() * 20, Pal.heal, 0.7);
+  1590→  }).setFollowParent(true).setRotWithParent(true),
+  1591→
+  1592→  greenLaserChargeSmall: new Effect(40, 100, (e) => {
+  1593→    Draw.color(Pal.heal);
+  1594→    Lines.stroke(e.fin() * 2);
+  1595→    Lines.circle(e.x, e.y, e.fout() * 50);
+  1596→  }).setFollowParent(true).setRotWithParent(true),
+  1597→
+  1598→  greenCloud: new Effect(80, (e) => {
+  1599→    Draw.color(Pal.heal);
+  1600→    randLenVectorsFin(e.id, e.fin(), 7, 9, (x, y, _fin, fout) => {
+  1601→      Fill.circle(e.x + x, e.y + y, 5 * fout);
+  1602→    });
+  1603→  }),
+  1604→
+  1605→  healWaveDynamic: new Effect(22, (e) => {
+  1606→    Draw.color(Pal.heal);
+  1607→    Lines.stroke(e.fout() * 2);
+  1608→    Lines.circle(e.x, e.y, 4 + e.finpow() * e.rotation);
+  1609→  }),
+  1610→
+  1611→  healWave: new Effect(22, (e) => {
+  1612→    Draw.color(Pal.heal);
+  1613→    Lines.stroke(e.fout() * 2);
+  1614→    Lines.circle(e.x, e.y, 4 + e.finpow() * 60);
+  1615→  }),
+  1616→
+  1617→  heal: new Effect(11, (e) => {
+  1618→    Draw.color(Pal.heal);
+  1619→    Lines.stroke(e.fout() * 2);
+  1620→    Lines.circle(e.x, e.y, 2 + e.finpow() * 7);
+  1621→  }),
+  1622→
+  1623→  dynamicWave: new Effect(22, (e) => {
+  1624→    Draw.color(e.color, 0.7);
+  1625→    Lines.stroke(e.fout() * 2);
+  1626→    Lines.circle(e.x, e.y, 4 + e.finpow() * e.rotation);
+  1627→  }),
+  1628→
+  1629→  shieldWave: new Effect(22, (e) => {
+  1630→    Draw.color(e.color, 0.7);
+  1631→    Lines.stroke(e.fout() * 2);
+  1632→    Lines.circle(e.x, e.y, 4 + e.finpow() * 60);
+  1633→  }),
+  1634→
+  1635→  shieldApply: new Effect(11, (e) => {
+  1636→    Draw.color(e.color, 0.7);
+  1637→    Lines.stroke(e.fout() * 2);
+  1638→    Lines.circle(e.x, e.y, 2 + e.finpow() * 7);
+  1639→  }),
+  1640→
+  1641→  disperseTrail: new Effect(13, (e) => {
+  1642→    Draw.colorLerp(Color.white, e.color, e.fin());
+  1643→    Lines.stroke(0.6 + e.fout() * 1.7);
+  1644→    fxRand.setSeed(seedOf(e.id));
+  1645→
+  1646→    for (let i = 0; i < 2; i++) {
+  1647→      const rot = e.rotation + randRange(fxRand, 15) + 180;
+  1648→      vtrns(fxV, rot, fxRand.random(e.fin() * 27));
+  1649→      Lines.lineAngle(e.x + fxV.x, e.y + fxV.y, rot, e.fout() * fxRand.random(2, 7) + 1.5);
+  1650→    }
+  1651→  }),
+  1652→
+  1653→  hitBulletSmall: new Effect(14, (e) => {
+  1654→    Draw.colorLerp(Color.white, Pal.lightOrange, e.fin());
+  1655→
+  1656→    e.scaled(7, (s) => {
+  1657→      Lines.stroke(0.5 + s.fout());
+  1658→      Lines.circle(e.x, e.y, s.fin() * 5);
+  1659→    });
+  1660→
+  1661→    Lines.stroke(0.5 + e.fout());
+  1662→
+  1663→    randLenVectors(e.id, 5, e.fin() * 15, (x, y) => {
+  1664→      const ang = Mathf.angleDeg(x, y);
+  1665→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 3 + 1);
+  1666→    });
+  1667→
+  1668→    Drawf.light(e.x, e.y, 20, Pal.lightOrange, 0.6 * e.fout());
+  1669→  }),
+  1670→
+  1671→  hitBulletColor: new Effect(14, (e) => {
+  1672→    Draw.colorLerp(Color.white, e.color, e.fin());
+  1673→
+  1674→    e.scaled(7, (s) => {
+  1675→      Lines.stroke(0.5 + s.fout());
+  1676→      Lines.circle(e.x, e.y, s.fin() * 5);
+  1677→    });
+  1678→
+  1679→    Lines.stroke(0.5 + e.fout());
+  1680→
+  1681→    randLenVectors(e.id, 5, e.fin() * 15, (x, y) => {
+  1682→      const ang = Mathf.angleDeg(x, y);
+  1683→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 3 + 1);
+  1684→    });
+  1685→
+  1686→    Drawf.light(e.x, e.y, 20, e.color, 0.6 * e.fout());
+  1687→  }),
+  1688→
+  1689→  hitSquaresColor: new Effect(14, (e) => {
+  1690→    Draw.colorLerp(Color.white, e.color, e.fin());
+  1691→
+  1692→    e.scaled(7, (s) => {
+  1693→      Lines.stroke(0.5 + s.fout());
+  1694→      Lines.circle(e.x, e.y, s.fin() * 5);
+  1695→    });
+  1696→
+  1697→    Lines.stroke(0.5 + e.fout());
+  1698→
+  1699→    randLenVectors(e.id, 5, e.fin() * 17, (x, y) => {
+  1700→      const ang = Mathf.angleDeg(x, y);
+  1701→      Fill.squareRot(e.x + x, e.y + y, e.fout() * 3.2, ang);
+  1702→    });
+  1703→
+  1704→    Drawf.light(e.x, e.y, 20, e.color, 0.6 * e.fout());
+  1705→  }),
+  1706→
+  1707→  squareWaveEffect: new Effect(14, 40, (e) => {
+  1708→    fxRand.setSeed(seedOf(e.id));
+  1709→    Draw.colorLerp(Color.white, e.color, fxRand.random(0.8, 1.5) * e.fin());
+  1710→    Lines.stroke(fxRand.random(0.4, 0.8) + e.fout() * 2);
+  1711→    const rot = fxRand.random(45, 180) * e.fin();
+  1712→    const rotation = fxRand.random(0, 1) > 0.5 ? rot : -rot;
+  1713→    Lines.squareRot(e.x, e.y, e.fin() * fxRand.random(4, 11) + 4, e.rotation + fxRand.random(360) + rotation);
+  1714→    Drawf.light(e.x, e.y, 23, e.color, e.fout() * 0.7);
+  1715→  }),
+  1716→
+  1717→  hitFuse: new Effect(14, (e) => {
+  1718→    Draw.colorLerp(Color.white, Pal.surge, e.fin());
+  1719→
+  1720→    e.scaled(7, (s) => {
+  1721→      Lines.stroke(0.5 + s.fout());
+  1722→      Lines.circle(e.x, e.y, s.fin() * 7);
+  1723→    });
+  1724→
+  1725→    Lines.stroke(0.5 + e.fout());
+  1726→
+  1727→    randLenVectors(e.id, 6, e.fin() * 15, (x, y) => {
+  1728→      const ang = Mathf.angleDeg(x, y);
+  1729→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 3 + 1);
+  1730→    });
+  1731→  }),
+  1732→
+  1733→  hitBulletBig: new Effect(13, (e) => {
+  1734→    Draw.colorLerp(Color.white, Pal.lightOrange, e.fin());
+  1735→    Lines.stroke(0.5 + e.fout() * 1.5);
+  1736→
+  1737→    randLenVectorsAngle(e.id, 8, e.finpow() * 30, e.rotation, 50, (x, y) => {
+  1738→      const ang = Mathf.angleDeg(x, y);
+  1739→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1.5);
+  1740→    });
+  1741→  }),
+  1742→
+  1743→  hitFlameSmall: new Effect(14, (e) => {
+  1744→    Draw.colorLerp(Pal.lightFlame, Pal.darkFlame, e.fin());
+  1745→    Lines.stroke(0.5 + e.fout());
+  1746→
+  1747→    randLenVectorsAngle(e.id, 2, 1 + e.fin() * 15, e.rotation, 50, (x, y) => {
+  1748→      const ang = Mathf.angleDeg(x, y);
+  1749→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 3 + 1);
+  1750→    });
+  1751→  }),
+  1752→
+  1753→  hitFlamePlasma: new Effect(14, (e) => {
+  1754→    Draw.colorLerp(Color.white, Pal.heal, e.fin());
+  1755→    Lines.stroke(0.5 + e.fout());
+  1756→
+  1757→    randLenVectorsAngle(e.id, 2, 1 + e.fin() * 15, e.rotation, 50, (x, y) => {
+  1758→      const ang = Mathf.angleDeg(x, y);
+  1759→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 3 + 1);
+  1760→    });
+  1761→  }),
+  1762→
+  1763→  hitLiquid: new Effect(16, (e) => {
+  1764→    Draw.color(e.color);
+  1765→
+  1766→    randLenVectorsAngle(e.id, 5, 1 + e.fin() * 15, e.rotation, 60, (x, y) => {
+  1767→      Fill.circle(e.x + x, e.y + y, e.fout() * 2);
+  1768→    });
+  1769→  }),
+  1770→
+  1771→  hitLaserBlast: new Effect(12, (e) => {
+  1772→    Draw.color(e.color);
+  1773→    Lines.stroke(e.fout() * 1.5);
+  1774→
+  1775→    randLenVectors(e.id, 8, e.finpow() * 17, (x, y) => {
+  1776→      const ang = Mathf.angleDeg(x, y);
+  1777→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1);
+  1778→    });
+  1779→  }),
+  1780→
+  1781→  hitEmpSpark: new Effect(40, (e) => {
+  1782→    Draw.color(Pal.heal);
+  1783→    Lines.stroke(e.fout() * 1.6);
+  1784→
+  1785→    randLenVectorsAngle(e.id, 18, e.finpow() * 27, e.rotation, 360, (x, y) => {
+  1786→      const ang = Mathf.angleDeg(x, y);
+  1787→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 6 + 1);
+  1788→    });
+  1789→  }),
+  1790→
+  1791→  hitLancer: new Effect(12, (e) => {
+  1792→    Draw.color(Color.white);
+  1793→    Lines.stroke(e.fout() * 1.5);
+  1794→
+  1795→    randLenVectors(e.id, 8, e.finpow() * 17, (x, y) => {
+  1796→      const ang = Mathf.angleDeg(x, y);
+  1797→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1);
+  1798→    });
+  1799→  }),
+  1800→
+  1801→  hitLancerLow: new Effect(12, (e) => {
+  1802→    Draw.color(Color.white);
+  1803→    Lines.stroke(e.fout() * 1.5);
+  1804→
+  1805→    randLenVectors(e.id, 4, e.finpow() * 17, (x, y) => {
+  1806→      const ang = Mathf.angleDeg(x, y);
+  1807→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1);
+  1808→    });
+  1809→  }),
+  1810→
+  1811→  hitBeam: new Effect(12, (e) => {
+  1812→    Draw.color(e.color);
+  1813→    Lines.stroke(e.fout() * 2);
+  1814→
+  1815→    randLenVectors(e.id, 6, e.finpow() * 18, (x, y) => {
+  1816→      const ang = Mathf.angleDeg(x, y);
+  1817→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1);
+  1818→    });
+  1819→  }),
+  1820→
+  1821→  hitFlameBeam: new Effect(19, (e) => {
+  1822→    Draw.color(e.color);
+  1823→
+  1824→    randLenVectors(e.id, 7, e.finpow() * 11, (x, y) => {
+  1825→      Fill.circle(e.x + x, e.y + y, e.fout() * 2 + 0.5);
+  1826→    });
+  1827→  }),
+  1828→
+  1829→  hitMeltdown: new Effect(12, (e) => {
+  1830→    Draw.color(Pal.meltdownHit);
+  1831→    Lines.stroke(e.fout() * 2);
+  1832→
+  1833→    randLenVectors(e.id, 6, e.finpow() * 18, (x, y) => {
+  1834→      const ang = Mathf.angleDeg(x, y);
+  1835→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1);
+  1836→    });
+  1837→  }),
+  1838→
+  1839→  hitMeltHeal: new Effect(12, (e) => {
+  1840→    Draw.color(Pal.heal);
+  1841→    Lines.stroke(e.fout() * 2);
+  1842→
+  1843→    randLenVectors(e.id, 6, e.finpow() * 18, (x, y) => {
+  1844→      const ang = Mathf.angleDeg(x, y);
+  1845→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 4 + 1);
+  1846→    });
+  1847→  }),
+  1848→
+  1849→  instBomb: new Effect(15, 100, (e) => {
+  1850→    Draw.color(Pal.bulletYellowBack);
+  1851→    Lines.stroke(e.fout() * 4);
+  1852→    Lines.circle(e.x, e.y, 4 + e.finpow() * 20);
+  1853→
+  1854→    for (let i = 0; i < 4; i++) {
+  1855→      Drawf.tri(e.x, e.y, 6, 80 * e.fout(), i * 90 + 45);
+  1856→    }
+  1857→
+  1858→    Draw.color();
+  1859→    for (let i = 0; i < 4; i++) {
+  1860→      Drawf.tri(e.x, e.y, 3, 30 * e.fout(), i * 90 + 45);
+  1861→    }
+  1862→
+  1863→    Drawf.light(e.x, e.y, 150, Pal.bulletYellowBack, 0.9 * e.fout());
+  1864→  }),
+  1865→
+  1866→  instTrail: new Effect(30, (e) => {
+  1867→    for (let i = 0; i < 2; i++) {
+  1868→      Draw.color(i === 0 ? Pal.bulletYellowBack : Pal.bulletYellow);
+  1869→
+  1870→      const m = i === 0 ? 1 : 0.5;
+  1871→
+  1872→      const rot = e.rotation + 180;
+  1873→      const w = 15 * e.fout() * m;
+  1874→      Drawf.tri(e.x, e.y, w, (30 + randomSeedRange(e.id, 15)) * m, rot);
+  1875→      Drawf.tri(e.x, e.y, w, 10 * m, rot + 180);
+  1876→    }
+  1877→
+  1878→    Drawf.light(e.x, e.y, 60, Pal.bulletYellowBack, 0.6 * e.fout());
+  1879→  }),
+  1880→
+  1881→  instShoot: new Effect(24, (e) => {
+  1882→    e.scaled(10, (b) => {
+  1883→      Draw.colorLerp(Color.white, Pal.bulletYellowBack, b.fin());
+  1884→      Lines.stroke(b.fout() * 3 + 0.2);
+  1885→      Lines.circle(b.x, b.y, b.fin() * 50);
+  1886→    });
+  1887→
+  1888→    Draw.color(Pal.bulletYellowBack);
+  1889→
+  1890→    for (const i of SIGNS) {
+  1891→      Drawf.tri(e.x, e.y, 13 * e.fout(), 85, e.rotation + 90 * i);
+  1892→      Drawf.tri(e.x, e.y, 13 * e.fout(), 50, e.rotation + 20 * i);
+  1893→    }
+  1894→
+  1895→    Drawf.light(e.x, e.y, 180, Pal.bulletYellowBack, 0.9 * e.fout());
+  1896→  }),
+  1897→
+  1898→  instHit: new Effect(20, 200, (e) => {
+  1899→    Draw.color(Pal.bulletYellowBack);
+  1900→
+  1901→    for (let i = 0; i < 2; i++) {
+  1902→      Draw.color(i === 0 ? Pal.bulletYellowBack : Pal.bulletYellow);
+  1903→
+  1904→      const m = i === 0 ? 1 : 0.5;
+  1905→
+  1906→      for (let j = 0; j < 5; j++) {
+  1907→        const rot = e.rotation + randomSeedRange(e.id + j, 50);
+  1908→        const w = 23 * e.fout() * m;
+  1909→        Drawf.tri(e.x, e.y, w, (80 + randomSeedRange(e.id + j, 40)) * m, rot);
+  1910→        Drawf.tri(e.x, e.y, w, 20 * m, rot + 180);
+  1911→      }
+  1912→    }
+  1913→
+  1914→    e.scaled(10, (c) => {
+  1915→      Draw.color(Pal.bulletYellow);
+  1916→      Lines.stroke(c.fout() * 2 + 0.2);
+  1917→      Lines.circle(e.x, e.y, c.fin() * 30);
+  1918→    });
+  1919→
+  1920→    e.scaled(12, (c) => {
+  1921→      Draw.color(Pal.bulletYellowBack);
+  1922→      randLenVectorsAngle(e.id, 25, 5 + e.fin() * 80, e.rotation, 60, (x, y) => {
+  1923→        Fill.squareRot(e.x + x, e.y + y, c.fout() * 3, 45);
+  1924→      });
+  1925→    });
+  1926→  }),
+  1927→
+  1928→  hitLaser: new Effect(8, (e) => {
+  1929→    Draw.colorLerp(Color.white, Pal.heal, e.fin());
+  1930→    Lines.stroke(0.5 + e.fout());
+  1931→    Lines.circle(e.x, e.y, e.fin() * 5);
+  1932→
+  1933→    Drawf.light(e.x, e.y, 23, Pal.heal, e.fout() * 0.7);
+  1934→  }),
+  1935→
+  1936→  hitLaserColor: new Effect(8, (e) => {
+  1937→    Draw.colorLerp(Color.white, e.color, e.fin());
+  1938→    Lines.stroke(0.5 + e.fout());
+  1939→    Lines.circle(e.x, e.y, e.fin() * 5);
+  1940→
+  1941→    Drawf.light(e.x, e.y, 23, e.color, e.fout() * 0.7);
+  1942→  }),
+  1943→
+  1944→  despawn: new Effect(12, (e) => {
+  1945→    Draw.colorLerp(Pal.lighterOrange, Color.gray, e.fin());
+  1946→    Lines.stroke(e.fout());
+  1947→
+  1948→    randLenVectorsAngle(e.id, 7, e.fin() * 7, e.rotation, 40, (x, y) => {
+  1949→      const ang = Mathf.angleDeg(x, y);
+  1950→      Lines.lineAngle(e.x + x, e.y + y, ang, e.fout() * 2 + 1);
+  1951→    });
+  1952→  }),
+  1953→
+  1954→  // airBubble: DEVIGATION (needs renderer.bubbles regions) — no-op fallback
+  1955→  airBubble: new Effect(100, null).setLayer(Layer.flyingUnitLow + 1),
+  1956→
+  1957→  flakExplosion: new Effect(20, (e) => {
+  1958→    Draw.color(Pal.bulletYellow);
+  1959→
+  1960→    e.scaled(6, (i) => {
+  1961→      Lines.stroke(3 * i.fout());
+  1962→      Lines.circle(e.x, e.y, 3 + i.fin() * 10);
+  1963→    });
+  1964→
+  1965→    Draw.color(Color.gray);
+  1966→
+  1967→    randLenVectors(e.id, 5, 2 + 23 * e.finpow(), (x, y) => {
+  1968→      Fill.circle(e.x + x, e.y + y, e.fout() * 3 + 0.5);
+  1969→    });
+  1970→
+  1971→    Draw.color(Pal.lighterOrange);
+  1972→    Lines.stroke(e.fout());
+  1973→
+  1974→    randLenVectors(e.id + 1, 4, 1 + 23 * e.finpow(), (x, y) => {
+  1975→      Lines.lineAngle(e.x + x, e.y + y, Mathf.angleDeg(x, y), 1 + e.fout() * 3);
+  1976→    });
+  1977→
+  1978→    Drawf.light(e.x, e.y, 50, Pal.lighterOrange, 0.8 * e.fout());
+  1979→  }),
+  1980→
+  1981→  plasticExplosion: new Effect(24, (e) => {
+  1982→    Draw.color(Pal.plastaniumFront);
+  1983→
+  1984→    e.scaled(7, (i) => {
+  1985→      Lines.stroke(3 * i.fout());
+  1986→      Lines.circle(e.x, e.y, 3 + i.fin() * 24);
+  1987→    });
+  1988→
+  1989→    Draw.color(Color.gray);
+  1990→
+  1991→    randLenVectors(e.id, 7, 2 + 28 * e.finpow(), (x, y) => {
+  1992→      Fill.circle(e.x + x, e.y + y, e.fout() * 4 + 0.5);
+  1993→    });
+  1994→
+  1995→    Draw.color(Pal.plastaniumBack);
+  1996→    Lines.stroke(e.fout());
+  1997→
+  1998→    randLenVectors(e.id + 1, 4, 1 + 25 * e.finpow(), (x, y) => {
+  1999→      Lines.lineAngle(e.x + x, e.y + y, Mathf.angleDeg(x, y), 1 + e.fout() * 3);
+  2000→    });
+
+[showing lines 1-2000 of 3814; use offset=2001 with limit to continue reading]

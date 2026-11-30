@@ -16,7 +16,7 @@ import type { Drawable } from './drawable';
 import { ColorDrawable, TextureRegionDrawable } from './drawable';
 import { Color } from '../graphics/color';
 import { TextureRegion } from '../graphics/region';
-import { Draw, Fill, ScissorStack } from '../graphics/batch';
+import { Draw, ScissorStack } from '../graphics/batch';
 import type { SpriteBatch } from '../graphics/batch';
 import type { Font } from '../graphics/font';
 import { Core } from '../../core';
@@ -205,19 +205,26 @@ export class Label extends Element {
       return;
     }
     this.withScale(() => {
+      let lines: string[];
       if (this.wrap && this.ellipsisStr == null) {
         let width = this.getWidth();
         if (this.style?.background != null) {
           width -= this.style.background.getLeftWidth() + this.style.background.getRightWidth();
         }
-        const lines = wrapText(font, this.textStr, width);
-        this.prefW = Math.max(...lines.map((l) => font.getWidth(l)), 0);
-        this.prefH = lines.length * font.lineHeight;
+        lines = wrapText(font, this.textStr, width);
       } else {
-        const lines = this.textStr.split('\n');
-        this.prefW = Math.max(...lines.map((l) => font.getWidth(l)), 0);
-        this.prefH = lines.length * font.lineHeight;
+        lines = this.textStr.split('\n');
       }
+      let w = 0;
+      for (const l of lines) w = Math.max(w, font.getWidth(l));
+      this.prefW = w;
+      // arc: prefSize.y = GlyphLayout.height = capHeight + (lines-1)*lineHeight
+      // (data metrics are already font-scaled inside withScale); prefHeight
+      // then subtracts descent*2 — arc's descent is negative, so it ADDS
+      // 2*descent in this y-down port (Label.java L247-255 + GlyphLayout L302).
+      this.prefH = font.capHeight
+        + Math.max(0, lines.length - 1) * font.lineHeight
+        + 2 * font.data.descent;
     });
   }
 
@@ -248,8 +255,11 @@ export class Label extends Element {
       if (wrap) {
         this.layoutLines = wrapText(font, this.textStr, width);
       } else {
-        this.layoutLines = this.textStr.split('\n').map((l) =>
-          applyEllipsis(font, l, width, this.ellipsisStr ?? ''));
+        // arc: ellipsis == null lays the full text out (may overflow); only
+        // an explicit ellipsis truncates to the label width.
+        this.layoutLines = this.ellipsisStr != null
+          ? this.textStr.split('\n').map((l) => applyEllipsis(font, l, width, this.ellipsisStr!))
+          : this.textStr.split('\n');
       }
     });
   }
@@ -259,10 +269,10 @@ export class Label extends Element {
     const font = this.style?.font;
     if (this.style?.background != null) {
       const c = Draw.getColor();
-      tmpColor.set(this.color.r * c.r, this.color.g * c.g, this.color.b * c.b, this.color.a * c.a * this.parentAlpha / (c.a === 0 ? 1 : 1));
       Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
       this.style.background.draw(batch, this.x, this.y, this.width, this.height);
       Draw.color(c);
+      void tmpColor;
     }
     if (!font || this.layoutLines.length === 0) return;
 
@@ -280,24 +290,44 @@ export class Label extends Element {
       height -= background.getTopHeight() + background.getBottomHeight();
     }
 
-    const lineH = font.lineHeight * this.fontScaleY;
-    const textHeight = this.layoutLines.length * lineH;
-
-    // vertical block alignment (y-down: top = small y)
-    if ((this.labelAlign & Align.top) !== 0) y += 0;
-    else if ((this.labelAlign & Align.bottom) !== 0) y += height - textHeight;
-    else y += (height - textHeight) / 2;
-
-    const ox = this.x + x;
-    const capY = font.capHeight * this.fontScaleY;
-
+    // arc Label.layout() with the font scale applied (withScale scales the
+    // data metrics, so font.capHeight/lineHeight/descent below are scaled).
+    // Font.draw's y is the CAP-LINE (top of capitals) — the same convention
+    // as arc's FontCache (cache y = cap-line: +ascent in addText is cancelled
+    // by the negated glyph yoffsets).
     this.withScale(() => {
+      const lineH = font.lineHeight;
+      const multi = this.wrap || this.textStr.includes('\n');
+      // arc GlyphLayout.height = capHeight + (lines-1)*lineHeight
+      const textHeight = multi
+        ? font.capHeight + Math.max(0, this.layoutLines.length - 1) * lineH
+        : font.capHeight;
+
+      // vertical block alignment (y-down: top = small y; arc flips descent).
+      // Center aligns the CAP box (arc Label.java L198-207 — no descent term).
+      if ((this.labelAlign & Align.top) !== 0) y += font.data.descent;
+      else if ((this.labelAlign & Align.bottom) !== 0) y += height - textHeight - font.data.descent;
+      else y += (height - textHeight) / 2;
+
+      // horizontal: align the text block per labelAlign (multi-line only)
+      let blockWidth = width;
+      if (multi) {
+        let textWidth = 0;
+        for (const line of this.layoutLines) textWidth = Math.max(textWidth, font.getWidth(line));
+        blockWidth = Math.max(1, textWidth);
+        if ((this.labelAlign & Align.left) === 0) {
+          if ((this.labelAlign & Align.right) !== 0) x += width - textWidth;
+          else x += (width - textWidth) / 2;
+        }
+      }
+
+      const ox = this.x + x;
       for (const line of this.layoutLines) {
-        // horizontal line alignment
+        // horizontal line alignment within the text block
         let lx = ox;
-        if ((this.lineAlign & Align.right) !== 0) lx += width - font.getWidth(line);
-        else if ((this.lineAlign & Align.left) === 0) lx += (width - font.getWidth(line)) / 2;
-        font.draw(line, lx, this.y + y + capY, tmpColor);
+        if ((this.lineAlign & Align.right) !== 0) lx += blockWidth - font.getWidth(line);
+        else if ((this.lineAlign & Align.left) === 0) lx += (blockWidth - font.getWidth(line)) / 2;
+        font.draw(line, lx, this.y + y, tmpColor);
         y += lineH;
       }
     });
@@ -799,24 +829,26 @@ export class ImageButton extends Button {
   declare style: ImageButtonStyle | null;
 
   constructor(icon?: Drawable | TextureRegion | string | null, style?: ImageButtonStyle) {
-    const resolved = style ?? sceneStyle<ImageButtonStyle>('imageButton') ?? new ImageButtonStyle();
-    let iconDrawable: Drawable | null = null;
-    if (typeof icon === 'string') {
-      const region = Core.atlas?.find(icon) ?? null;
-      iconDrawable = region ? new TextureRegionDrawable(region) : null;
-    } else if (icon instanceof TextureRegion) {
-      iconDrawable = new TextureRegionDrawable(icon);
-    } else if (icon != null) {
-      iconDrawable = icon;
-      const s = ImageButtonStyle.from(resolved);
-      s.imageUp = icon;
-      Object.assign(resolved, s);
+    // Java ImageButton(Drawable, ImageButtonStyle): super(new ImageButtonStyle(stylen))
+    // then style.imageUp = icon — the passed style is COPIED, never mutated.
+    // Shared styles (Styles.selecti/clearTogglei/...) must stay pristine or every
+    // button built with one draws the LAST icon (build-bar placeholder bug).
+    const base = style ?? sceneStyle<ImageButtonStyle>('imageButton') ?? new ImageButtonStyle();
+    const resolved = ImageButtonStyle.from(base);
+    if (icon != null) {
+      if (typeof icon === 'string') {
+        const region = Core.atlas?.find(icon) ?? null;
+        if (region != null) resolved.imageUp = new TextureRegionDrawable(region);
+      } else if (icon instanceof TextureRegion) {
+        resolved.imageUp = new TextureRegionDrawable(icon);
+      } else {
+        resolved.imageUp = icon;
+      }
     }
     super(resolved);
     this.style = resolved;
     let upRegion: TextureRegion | null = null;
     if (resolved.imageUp instanceof TextureRegionDrawable) upRegion = resolved.imageUp.getRegion();
-    else if (iconDrawable instanceof TextureRegionDrawable) upRegion = iconDrawable.getRegion();
     const white = Core.atlas?.find(Core.atlas?.has('whiteui') ? 'whiteui' : 'white') ?? null;
     this.imageWidget = new Image(upRegion ?? white, 'fit');
     this.add(this.imageWidget);
@@ -1376,7 +1408,7 @@ export class TextField extends Element {
       s.fontColor = Color.white;
       return s;
     })();
-    this.textHeight = this.style.font ? this.style.font.capHeight : 16;
+    this.textHeight = TextField.textHeightOf(this.style.font);
     this.initialize();
     this.setText(text);
     this.setSize(this.getPrefWidth(), this.getPrefHeight());
@@ -1411,8 +1443,17 @@ export class TextField extends Element {
   setStyle(style: TextFieldStyle): void {
     if (style == null) throw new Error('style cannot be null.');
     this.style = style;
-    this.textHeight = style.font ? style.font.capHeight : 16;
+    this.textHeight = TextField.textHeightOf(style.font);
     this.invalidateHierarchy();
+  }
+
+  /**
+   * arc TextField L228: textHeight = capHeight - descent*2 (arc descent is
+   * negative; this port's font.data.descent is the positive distance below
+   * the baseline, so the arc formula becomes capHeight + 2*descent).
+   */
+  protected static textHeightOf(font: Font | null): number {
+    return font ? font.capHeight + 2 * font.data.descent : 16;
   }
 
   // -- hidden DOM input for IME / native text editing ----------------------
@@ -1645,12 +1686,13 @@ export class TextField extends Element {
     if (this.displayText.length === 0) {
       if (!focused && this.messageText != null) {
         const messageColor = this.style.messageFontColor ?? Color.gray;
+        // font.draw y = cap-line (arc: y + textY where textY is the cap-line)
         font.draw(this.messageText, this.x + bgLeftWidth + this.textOffset,
-          textTop + font.capHeight, messageColor);
+          textTop + font.data.descent, messageColor);
       }
     } else {
-      font.draw(this.displayText, this.x + bgLeftWidth + this.textOffset, textTop + font.capHeight,
-        fontColor ?? Color.white);
+      font.draw(this.displayText, this.x + bgLeftWidth + this.textOffset,
+        textTop + font.data.descent, fontColor ?? Color.white);
     }
 
     if (focused && !this.disabledFlag) {
@@ -1664,7 +1706,12 @@ export class TextField extends Element {
     Draw.color(prev);
   }
 
-  /** y-down: distance from element top to the text's top edge. */
+  /**
+   * y-down: top of the text selection/cursor box = cap-line - descent.
+   * The cap-line (font.draw y) is at getTextTop() + descent; the box spans
+   * [cap-line - descent, cap-line + capHeight + descent] exactly like arc's
+   * drawSelection/drawCursor (TextField.java L374-402, y-up).
+   */
   protected getTextTop(): number {
     const background = this.getBackgroundDrawable();
     let top = (this.getHeight() - this.textHeight) / 2;
@@ -2190,6 +2237,13 @@ export class ScrollPane extends Table {
     this.touchable = 'childrenOnly';
     this.setWidget(widget ?? null);
     this.setSize(150, 150);
+    // Java: arc/scene/ui/ScrollPane.java L75 — setTransform(true): the whole
+    // pane (background, widget content AND scrollbars) draws in LOCAL space
+    // under a pushed batch transform (draw() applies it below). Without it the
+    // local-space scrollbar bounds (vScrollBounds etc.) rendered at
+    // stage-(0,0)-based coordinates — the build-menu knob sliced through the
+    // top-left wave pane as a 12px dark band.
+    this.setTransform(true);
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
@@ -2251,8 +2305,9 @@ export class ScrollPane extends Table {
   }
 
   requestScroll(): void {
-    const scene = this.getScene();
-    if (scene != null && scene.getScrollFocus() == null) scene.setScrollFocus(this);
+    // arc Element.requestScroll — unconditional
+    const scene = Core.scene ?? this.getScene();
+    scene?.setScrollFocus(this);
   }
 
   protected resetFade(): void {
@@ -2430,8 +2485,11 @@ export class ScrollPane extends Table {
       this.maxY -= scrollbarHeight;
       this.maxX -= scrollbarWidth;
     }
+    // arc ScrollPane.layout L481-482: only X is clamped here; the Y clamp is
+    // commented out upstream (amountY is left alone until act()'s overscroll
+    // spring-back / clampScroll handles it).
     this.scrollXFn(Mathf.clamp(this.amountX, 0, this.maxX));
-    this.scrollYFn(Mathf.clamp(this.amountY, 0, this.maxY));
+    // this.scrollYFn(Mathf.clamp(this.amountY, 0, this.maxY));
 
     if (this.scrollX && hScrollKnob != null) {
       const hScrollHeight = hScrollKnob.getMinHeight();
@@ -2473,6 +2531,20 @@ export class ScrollPane extends Table {
     if (this.widget == null) return;
     this.validate();
 
+    // Java: arc ScrollPane.draw L543 — "Setup transform for this group":
+    // applyTransform(computeTransform()) ... resetTransform() at L623. All
+    // draws below (background, widget, scrollbars) are in the pane's LOCAL
+    // space; the transform maps them to the pane's stage position.
+    this.applyTransform(batch);
+    try {
+      this.drawPane(batch);
+    } finally {
+      this.resetTransform(batch);
+    }
+  }
+
+  /** arc ScrollPane.draw body (L545-621) — must run under applyTransform. */
+  private drawPane(batch: SpriteBatch): void {
     if (this.scrollX) {
       this.hKnobBounds.x = this.hScrollBounds.x + Math.trunc((this.hScrollBounds.width - this.hKnobBounds.width) * this.getVisualScrollPercentX());
     }
@@ -2480,13 +2552,37 @@ export class ScrollPane extends Table {
       this.vKnobBounds.y = this.vScrollBounds.y + Math.trunc((this.vScrollBounds.height - this.vKnobBounds.height) * this.getVisualScrollPercentY());
     }
 
-    // widget position (y-down)
+    // widget position (y-down). Java (y-up) is
+    //   y -= scrollY ? (maxY - visualAmountY) : maxY
+    // with the widget bottom anchored at the area bottom; flipping the axis
+    // for y-down anchors the widget TOP at the area TOP, so:
+    //   amountY = 0  ->  widget.y = areaY   (first row fully visible)
+    //   amountY = maxY -> widget.y = areaY - maxY (last row at the bottom)
+    // (maxY is 0 whenever !scrollY, mirroring the Java no-op branch.)
     let y = this.widgetAreaBounds.y;
     if (!this.scrollY) y -= this.maxY;
-    else y -= this.maxY - this.visualAmountY;
+    else y -= this.visualAmountY;
 
     let x = this.widgetAreaBounds.x;
     if (this.scrollX) x -= this.visualAmountX;
+
+    // arc ScrollPane.draw L563-577: with non-fading bars drawn ON TOP of the
+    // content, the widget is shifted so the end-of-scroll row is not hidden
+    // under the bar (y-up "+= bar" = y-down "-= bar"; never set by Mindustry).
+    if (!this.fadeScrollBars && this.scrollbarsOnTop) {
+      if (this.scrollX && this.hScrollOnBottom) {
+        let scrollbarHeight = 0;
+        if (this.style.hScrollKnob != null) scrollbarHeight = this.style.hScrollKnob.getMinHeight();
+        if (this.style.hScroll != null) scrollbarHeight = Math.max(scrollbarHeight, this.style.hScroll.getMinHeight());
+        y -= scrollbarHeight;
+      }
+      if (this.scrollY && !this.vScrollOnRight) {
+        let scrollbarWidth = 0;
+        if (this.style.vScrollKnob != null) scrollbarWidth = this.style.vScrollKnob.getMinWidth();
+        if (this.style.vScroll != null) scrollbarWidth = Math.max(scrollbarWidth, this.style.vScroll.getMinWidth());
+        x += scrollbarWidth;
+      }
+    }
 
     this.widget.setPosition(x, y);
 
@@ -2518,46 +2614,29 @@ export class ScrollPane extends Table {
       ScissorStack.pop();
     }
 
-    // scrollbars
-    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+    // scrollbars — drawn on top, with the fade alpha applied to the color
+    // (arc ScrollPane.draw: color.a * parentAlpha * Interp.fade.apply(fadeAlpha / fadeAlphaSeconds))
+    const fadeT = this.fadeAlpha / this.fadeAlphaSeconds;
+    const fadeMul = fadeT * fadeT * fadeT * (fadeT * (fadeT * 6 - 15) + 10); // Interp.fade (smootherstep)
+    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha * fadeMul);
     const style = this.style;
     if (this.scrollX && this.scrollY && style.corner != null) {
       style.corner.draw(batch, this.hScrollBounds.x + this.hScrollBounds.width, this.hScrollBounds.y,
         this.vScrollBounds.width, this.vScrollBounds.y);
     }
+    // arc draws NOTHING when the knob style is null (no invented fallback
+    // bar — the old port-only gray overlay was the "plain gray rectangle
+    // overlapping content" defect; ScrollPane.java L601-613).
     if (this.scrollX) {
       if (style.hScroll != null) style.hScroll.draw(batch, this.hScrollBounds.x, this.hScrollBounds.y, this.hScrollBounds.width, this.hScrollBounds.height);
       if (style.hScrollKnob != null) style.hScrollKnob.draw(batch, this.hKnobBounds.x, this.hKnobBounds.y, this.hKnobBounds.width, this.hKnobBounds.height);
-      else this.drawFallbackBar(batch, false);
     }
     if (this.scrollY) {
       if (style.vScroll != null) style.vScroll.draw(batch, this.vScrollBounds.x, this.vScrollBounds.y, this.vScrollBounds.width, this.vScrollBounds.height);
       if (style.vScrollKnob != null) style.vScrollKnob.draw(batch, this.vKnobBounds.x, this.vKnobBounds.y, this.vKnobBounds.width, this.vKnobBounds.height);
-      else this.drawFallbackBar(batch, true);
     }
 
     Draw.color(prev);
-  }
-
-  /** thin semi-transparent bar shown while scrolling when no knob style */
-  protected drawFallbackBar(batch: SpriteBatch, vertical: boolean): void {
-    if (this.draggingPointer == null && this.flingTimer <= 0 && this.fadeDelay <= 0) return;
-    const prev = Draw.getColor();
-    if (vertical) {
-      const w = 3;
-      const x = this.getWidth() - w;
-      Draw.color(prev.r, prev.g, prev.b, prev.a * 0.4);
-      Fill.crect(x, this.vScrollBounds.y, w, this.vScrollBounds.height);
-      Fill.crect(x, this.vKnobBounds.y, w, Math.max(12, this.vKnobBounds.height));
-    } else {
-      const h = 3;
-      const y = this.getHeight() - h;
-      Draw.color(prev.r, prev.g, prev.b, prev.a * 0.4);
-      Fill.crect(this.hScrollBounds.x, y, this.hScrollBounds.width, h);
-      Fill.crect(this.hKnobBounds.x, y, Math.max(12, this.hKnobBounds.width), h);
-    }
-    Draw.color(prev);
-    void batch;
   }
 
   getPrefWidth(): number {
@@ -2913,10 +2992,12 @@ export function installWidgetFactories(): void {
     if (a != null && typeof a === 'object' && 'draw' in (a as object)) {
       const icon = a as Drawable;
       if (b instanceof ImageButtonStyle) {
+        // arc Table.button(icon, style, [isize,] listener): resizeImage(isize)
+        // or icon.imageSize() when no explicit size (Table.java L474-486).
         const button = new ImageButton(icon, b);
         const listener = (typeof c === 'function' ? c : d) as (() => void) | undefined;
         if (listener != null) button.clicked(listener);
-        button.resizeImage(typeof c === 'number' ? c : (b.imageUp?.imageSize?.() ?? 40));
+        button.resizeImage(typeof c === 'number' ? c : (icon.imageSize?.() ?? 40));
         return this.add(button);
       }
       const button = new ImageButton(icon);
@@ -2927,9 +3008,19 @@ export function installWidgetFactories(): void {
       }
       return this.add(button);
     }
-    // text + image [+ imagesize] + clicked
+    // text + image [+ style] + clicked — arc Table.java L536-554. (The 5-arg
+    // (text, image, style, imagesize, clicked) variant needs a wider factory
+    // signature — see the button() declaration in table.ts.)
     if (typeof a === 'string' && b != null && typeof b === 'object' && 'draw' in (b as object)) {
       const image = b as Drawable;
+      // (text, image, style, clicked) — imagesize = image.imageSize()
+      if (c instanceof TextButtonStyle && typeof d === 'function') {
+        const button = new TextButton(a, c);
+        button.add(new Image(image)).size(image.imageSize?.() ?? 40);
+        button.getCells().reverse();
+        button.clicked(d as () => void);
+        return this.add(button);
+      }
       if (typeof c === 'number' && typeof d === 'function') {
         const button = new TextButton(a);
         button.add(new Image(image)).size(c);

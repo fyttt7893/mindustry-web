@@ -22,6 +22,14 @@
  *   faithful GameOverEvent (task contract).
  * - The minimap is updated by the renderer (renderer.update() already calls
  *   minimap.update()), not by the logic tick.
+ * - beginRun forces `waveTimer = true` when waves are enabled: campaign-
+ *   authored maps (e.g. serpulo/groundZero.msav) embed `waveTimer:false` in
+ *   their rules tag. In vanilla, custom games on those maps only ever send
+ *   waves when the player presses the skip-wave HUD button (Logic gates the
+ *   countdown on `rules.waveTimer`, and the campaign re-enables it through
+ *   planet/preset rules which this port does not have). The port's play
+ *   dialog binds the wave timer to the "waves" checkbox — no separate
+ *   waveTimer control exists — so survival runs here always tick the timer.
  */
 import { Time } from '@/game/arc/util/time';
 import { Log } from '@/game/arc/util/struct';
@@ -35,7 +43,7 @@ import { Effect } from '@/game/mindustry/entities/effects';
 import { Pathfinder } from '@/game/mindustry/ai/pathfinder';
 import { PowerGraph } from '@/game/mindustry/world/power';
 import type { Building } from '@/game/mindustry/world/building';
-import { waves, updateTeamUnitStats, playWaveSpawnSound } from '@/game/mindustry/game/waves';
+import { waves, updateTeamUnitStats } from '@/game/mindustry/game/waves';
 import { control } from '@/game/mindustry/input/inputhandler';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import type { Item } from '@/game/mindustry/type/types';
@@ -81,9 +89,17 @@ class LogicImpl {
       state.teams.updateTeamStats();
       updateTeamUnitStats();
 
+      // Java: Time.update() runs inside Logic.update before the entity passes
+      // (the web launcher's rAF loop already advanced Time; headless tests call
+      // Time.update() themselves).
+
       // wave timer + runWave (GameState.update — fires WaveEvent)
       state.update();
       waves.update();
+
+      // Java: Pathfinder runs on a dedicated thread with a per-update budget;
+      // this port recomputes dirty flow fields synchronously, throttled.
+      Pathfinder.update();
 
       this.updateEntities();
 
@@ -101,24 +117,10 @@ class LogicImpl {
   // -------------------------------------------------------------------------
 
   protected updateEntities(): void {
-    // buildings (Java: Groups.build.update())
-    if (!state.isEditor) {
-      const builds = world.builds();
-      for (let i = 0; i < builds.length; i++) {
-        const build = builds[i];
-        if (build.dead || !build.added) continue;
-        guarded(build.id, () => build.update());
-      }
-
-      // power graphs (Java: Groups.powerGraph.update())
-      const graphs = new Set<PowerGraph>();
-      for (const build of world.builds()) {
-        if (build.power !== null && build.power.graph !== null) graphs.add(build.power.graph);
-      }
-      for (const graph of graphs) {
-        graph.update();
-      }
-    }
+    // Java Logic.updateEntities order: units → power graphs → buildings →
+    // bullets (+ collide) — effects are part of Java's Groups.all, running
+    // before units; the port's merged entity updates keep the same relative
+    // order and append the flat effect list at the end.
 
     // units (Java: Groups.unit.update()) — snapshot: updates can spawn/remove
     const units = Groups.unit.all.slice();
@@ -128,7 +130,27 @@ class LogicImpl {
       guarded(unit.id, () => unit.update());
     }
 
-    // bullets (Java: Groups.bullet.update() + collide())
+    if (!state.isEditor) {
+      // power graphs (Java: Groups.powerGraph.update())
+      const graphs = new Set<PowerGraph>();
+      for (const build of world.builds()) {
+        if (build.power !== null && build.power.graph !== null) graphs.add(build.power.graph);
+      }
+      for (const graph of graphs) {
+        graph.update();
+      }
+
+      // buildings (Java: Groups.build.update())
+      const builds = world.builds();
+      for (let i = 0; i < builds.length; i++) {
+        const build = builds[i];
+        if (build.dead || !build.added) continue;
+        guarded(build.id, () => build.update());
+      }
+    }
+
+    // bullets (Java: Groups.bullet.update() + collide(); collision runs inside
+    // update() here — same hitbox math, same frame)
     const bullets = Groups.bullet.all.slice();
     for (let i = 0; i < bullets.length; i++) {
       const bullet = bullets[i];
@@ -226,6 +248,12 @@ class LogicImpl {
   beginRun(map: GameMapInfo | null = null, rules: GameRules | null = null): void {
     if (rules !== null) state.rules = rules;
     if (map !== null) state.map = map;
+    // wave timer override — see the DEVIATIONS note in the header (W3-a):
+    // groundZero-style campaign maps embed waveTimer:false and would never
+    // auto-spawn enemy waves in a custom game.
+    if (state.rules.waves && !state.rules.editor) {
+      state.rules.waveTimer = true;
+    }
     state.gameOver = false;
     state.won = false;
     state.wave = 1;
@@ -243,11 +271,9 @@ class LogicImpl {
 
   /** Logic.runWave (state.runWave already routes to the WaveSpawner). */
   runWave(): void {
-    const before = state.wave;
     state.runWave();
-    if (state.wave !== before) {
-      playWaveSpawnSound();
-    }
+    // the waveSpawn sound fires from the WaveEvent listener (Java Control),
+    // see waves.ts — playing it here as well would double it.
   }
 
   /** Logic.skipWave. */
@@ -269,5 +295,9 @@ class LogicImpl {
 
 /** The Logic singleton (`Vars.logic`). */
 export const logic = new LogicImpl();
+
+// Pathfinder needs the wave spawner's spawn tiles for the default-team
+// field (Java: spawner.getSpawns()); bound once at module load.
+Pathfinder.bindSpawns(() => waves.getSpawns());
 
 export default logic;

@@ -37,8 +37,10 @@ export class WebGraphics implements GraphicsApi {
       );
     }
     this.gl = gl;
-    this.width = canvas.width;
-    this.height = canvas.height;
+    // logical size in CSS pixels — same space as input coordinates
+    // (canvas.width is the backing buffer: CSS × devicePixelRatio)
+    this.width = Math.max(1, Math.round(canvas.clientWidth || canvas.width));
+    this.height = Math.max(1, Math.round(canvas.clientHeight || canvas.height));
     return gl;
   }
 
@@ -61,7 +63,7 @@ export class WebGraphics implements GraphicsApi {
   /** Per-frame bookkeeping: store delta, update the rolling FPS counter. */
   /** Re-apply the GL viewport to the full framebuffer. Call after canvas resize / per frame. */
   applyViewport(): void {
-    if (this.canvas) {
+    if (this.canvas && this.gl) {
       this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     }
   }

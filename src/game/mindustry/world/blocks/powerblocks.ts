@@ -22,7 +22,7 @@ import { content, ContentType } from '@/game/mindustry/core/content';
 import { state } from '@/game/mindustry/core/state';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Building } from '../building';
-import type { Block } from '../block';
+import type { Block, Consume } from '../block';
 import { PowerGraph } from '../power';
 import { Geometry, Point2 } from '../tile';
 import { world } from '../world';
@@ -31,6 +31,7 @@ import {
   BehaviorBuild,
   Timers,
   canDraw,
+  randomRange,
   findRegion,
   lerpDelta,
   playSound,
@@ -63,13 +64,40 @@ export interface PowerGeneratorStats {
 /** ConsumeGenerator.java fields. */
 export interface ConsumeGeneratorStats {
   powerProduction?: number;
+  /** Java default 120 (ticks one fuel item lasts). */
   itemDuration?: number;
+  /** Java default 0.05. */
   warmupSpeed?: number;
   generateEffectRange?: number;
   effectChance?: number;
   generateEffect?: string;
+  consumeEffect?: string;
+  /** per-item itemDuration multipliers (pyratite 3x on combustion gen). */
+  itemDurationMultipliers?: Map<Item, number>;
   outputLiquid?: { liquid: Liquid; amount: number } | null;
   explodeOnFull?: boolean;
+}
+
+/** Structural view of a ConsumeItemFilter consumer (blocks-def ConsumeItemFilterDef). */
+interface ItemFilterConsumer {
+  filter: (item: Item) => boolean;
+  getConsumed?: (build: Building) => Item | null;
+}
+
+/** Java ConsumeGenerator.init(): filterItem = findConsumer(ConsumeItemFilter). */
+function filterItemOf(block: Block): ItemFilterConsumer | null {
+  for (const cons of block.consumers) {
+    if (typeof (cons as unknown as ItemFilterConsumer).filter === 'function') return cons as unknown as ItemFilterConsumer;
+  }
+  return null;
+}
+
+/** Java ConsumeGenerator.init(): filterLiquid = findConsumer(ConsumeLiquidFilter). */
+function filterLiquidOf(block: Block): Consume | null {
+  for (const cons of block.consumers) {
+    if (typeof (cons as unknown as { liquidFilter?: unknown }).liquidFilter === 'function') return cons;
+  }
+  return null;
 }
 
 /** ThermalGenerator.java fields. */
@@ -148,21 +176,19 @@ export class PowerNodeBuild extends BehaviorBuild {
     this.updatePowerGraph();
   }
 
-  /** PowerNode.getPotentialLinks (buildingTree replaced by world.builds scan). */
+  /** PowerNode.getPotentialLinks (buildingTree replaced by world.builds scan).
+   *
+   * NOTE(world.ts gap, worked around here): `world.builds()` is a cache that
+   * is only invalidated from Building.add()/remove() — blocks with
+   * update=false (battery, power node itself) are never "added", so placing
+   * them does NOT invalidate a previously-cached (possibly empty) list, and a
+   * node placed after them would see zero candidates. Java's team buildingTree
+   * is always current; invalidate the stand-in cache before scanning so
+   * autolink behaves 1:1. */
   getPotentialLinks(others: (build: Building) => void): void {
     if (!this.autolink) return;
 
-    const valid = (other: Building): boolean =>
-      other != null &&
-      other.tile !== this.tile &&
-      other.block!.connectedPower &&
-      other.power !== null &&
-      (other.block!.outputsPower || other.block!.consumesPower || isPowerNodeBlock(other.block!)) &&
-      this.overlaps(other, this.laserRange * tilesize) &&
-      other.team === this.team &&
-      !this.insulatedFrom(other) &&
-      !(other instanceof PowerNodeBuild && other.power!.links.length >= (st<PowerNodeStats>(other.block!).maxNodes ?? 3)) &&
-      !this.isAdjacent(other);
+    world.invalidateBuildCache();
 
     const tempBuilds: Building[] = [];
     const graphs = new Set<PowerGraph>();
@@ -178,6 +204,19 @@ export class PowerNodeBuild extends BehaviorBuild {
       graphs.add(this.power.graph);
     }
 
+    const valid = (other: Building): boolean =>
+      other != null &&
+      other.tile !== this.tile &&
+      other.block!.connectedPower &&
+      other.power !== null &&
+      (other.block!.outputsPower || other.block!.consumesPower || isPowerNodeBlock(other.block!)) &&
+      this.overlaps(other, this.laserRange * tilesize) &&
+      other.team === this.team &&
+      !graphs.has(other.power.graph) &&
+      !this.insulatedFrom(other) &&
+      !(other instanceof PowerNodeBuild && other.power!.links.length >= (st<PowerNodeStats>(other.block!).maxNodes ?? 3)) &&
+      !this.isAdjacent(other);
+
     for (const build of world.builds()) {
       if (build !== this && valid(build) && !tempBuilds.includes(build)) {
         tempBuilds.push(build);
@@ -192,6 +231,9 @@ export class PowerNodeBuild extends BehaviorBuild {
 
     let returned = 0;
     for (const t of tempBuilds) {
+      // Java: tempBuilds.each(valid, ...) — the graph set grows as links are
+      // made, so a second building already in a linked graph is not linked twice.
+      if (graphs.has(t.power!.graph)) continue;
       if (returned++ < this.maxNodes) {
         graphs.add(t.power!.graph);
         others(t);
@@ -491,9 +533,11 @@ export class ConsumeGeneratorBuild extends GeneratorBuild {
   warmupv = 0;
   totalTime = 0;
   efficiencyMultiplier = 1;
+  /** Java ConsumeGeneratorBuild.itemDurationMultiplier (per-fuel burn length). */
+  itemDurationMultiplier = 1;
 
   get itemDuration(): number {
-    return st<ConsumeGeneratorStats>(this.block).itemDuration ?? 70;
+    return st<ConsumeGeneratorStats>(this.block).itemDuration ?? 120;
   }
 
   /** Java ConsumeGeneratorBuild.warmup() override. */
@@ -501,22 +545,45 @@ export class ConsumeGeneratorBuild extends GeneratorBuild {
     return this.warmupv;
   }
 
+  /** Java ConsumeGeneratorBuild.updateEfficiencyMultiplier — replaces the base
+   * method entirely (efficiencyScale is not applied for consume generators):
+   * keep the last fuel's efficiency multiplier while it is still burning. */
+  updateEfficiencyMultiplier(): void {
+    const filterItem = filterItemOf(this.block);
+    const filterLiquid = filterLiquidOf(this.block);
+    if (filterItem !== null) {
+      const m = (filterItem as unknown as Consume).efficiencyMultiplier(this);
+      if (m > 0) this.efficiencyMultiplier = m;
+    } else if (filterLiquid !== null) {
+      const m = filterLiquid.efficiencyMultiplier(this);
+      if (m > 0) this.efficiencyMultiplier = m;
+    }
+  }
+
   updateTile(): void {
     const stats = st<ConsumeGeneratorStats>(this.block);
     const valid = this.efficiency > 0;
 
-    this.warmupv = lerpDelta(this.warmupv, valid ? 1 : 0, stats.warmupSpeed ?? 0.08);
+    this.warmupv = lerpDelta(this.warmupv, valid ? 1 : 0, stats.warmupSpeed ?? 0.05);
 
     this.productionEfficiency = this.efficiency * this.efficiencyMultiplier;
     this.totalTime += this.warmupv * Time.delta;
 
-    if (valid && Math.random() < Math.min((stats.effectChance ?? 0) * this.warmupv, 1) * Time.delta) {
-      runEffect(stats.generateEffect, this.x + Mathf.range(stats.generateEffectRange ?? 3), this.y + Mathf.range(stats.generateEffectRange ?? 3));
+    if (valid && (stats.effectChance ?? 0) > 0 && Math.random() < (stats.effectChance ?? 0) * Time.delta) {
+      runEffect(stats.generateEffect, this.x + randomRange(stats.generateEffectRange ?? 3), this.y + randomRange(stats.generateEffectRange ?? 3));
+    }
+
+    // make sure the multiplier doesn't change when there is nothing to consume while it's still running
+    const filterItem = filterItemOf(this.block);
+    const consumed = filterItem !== null && filterItem.getConsumed !== undefined ? filterItem.getConsumed(this) : null;
+    if (filterItem !== null && valid && stats.itemDurationMultipliers != null && stats.itemDurationMultipliers.size > 0 && consumed !== null) {
+      this.itemDurationMultiplier = stats.itemDurationMultipliers.get(consumed) ?? 1;
     }
 
     // take in items periodically
     if (this.block.hasItems && valid && this.generateTime <= 0) {
       this.consume();
+      runEffect(stats.consumeEffect, this.x + randomRange(stats.generateEffectRange ?? 3), this.y + randomRange(stats.generateEffectRange ?? 3));
       this.generateTime = 1;
     }
 
@@ -533,8 +600,9 @@ export class ConsumeGeneratorBuild extends GeneratorBuild {
       }
     }
 
-    // generation time always goes down
-    this.generateTime -= this.delta() / this.itemDuration;
+    // generation time always goes down, but only at the end so
+    // consumeTriggerValid doesn't assume fake items
+    this.generateTime -= this.delta() / (this.itemDuration * this.itemDurationMultiplier);
     if (this.generateTime < 0) this.generateTime = 0;
   }
 
@@ -559,7 +627,7 @@ export class ThermalGeneratorBuild extends GeneratorBuild {
     this.productionEfficiency = this.sum;
 
     if (this.productionEfficiency > 0.1 && Math.random() < Math.min(stats.effectChance ?? 0.06, 1) * Time.delta) {
-      runEffect(stats.generateEffect, this.x + Mathf.range(3), this.y + Mathf.range(3));
+      runEffect(stats.generateEffect, this.x + randomRange(3), this.y + randomRange(3));
     }
 
     if (stats.outputLiquid != null) {

@@ -44,26 +44,26 @@ const tilesize = Vars.tilesize;
 
 /** Conveyor.java fields. */
 export interface ConveyorStats {
-  /** items per tick * 8 world units — Conveyor.speed (0.025 for base conveyor). */
+  /** tiles per tick — Conveyor.speed (Java default 0; Blocks.java sets 0.046 etc.). */
   speed?: number;
   displayedSpeed?: number;
 }
 
-/** Router.java / Junction.java / Duct.java fields. */
+/** Router.java / Junction.java fields. */
 export interface RouterStats {
-  /** Router.speed — item launch time divisor (1 for base router). */
+  /** Router.speed — item launch time divisor (Java field default 8). */
   speed?: number;
 }
 
 export interface JunctionStats {
-  /** Junction.speed — seconds for an item to pass through. */
+  /** Junction.speed — frames for an item to pass through (Java default 26). */
   speed?: number;
-  /** Junction.capacity — items buffered per direction. */
+  /** Junction.capacity — items buffered per direction (Java default 6). */
   capacity?: number;
 }
 
 export interface DuctStats {
-  /** Duct.speed — ticks for an item to cross (2 for base duct). */
+  /** Duct.speed — ticks for an item to cross (Java default 5; Blocks.java sets 4). */
   speed?: number;
 }
 
@@ -158,7 +158,7 @@ export class ConveyorBuild extends BehaviorBuild {
   clogHeat = 0;
 
   get speed(): number {
-    return st<ConveyorStats>(this.block).speed ?? 0.025;
+    return st<ConveyorStats>(this.block).speed ?? 0;
   }
 
   updateTile(): void {
@@ -199,7 +199,7 @@ export class ConveyorBuild extends BehaviorBuild {
     }
 
     if (this.minitem < itemSpace + (this.blendbits === 1 ? 0.3 : 0)) {
-      this.clogHeat = Mathf.approachDelta(this.clogHeat, 1, 1 / 60);
+      this.clogHeat = approachDelta(this.clogHeat, 1, 1 / 60);
     } else {
       this.clogHeat = 0;
     }
@@ -296,7 +296,9 @@ export class ConveyorBuild extends BehaviorBuild {
     }
   }
 
-  /** insert an item at index, shifting the rest back (Java private add(index)). */
+  /** insert an item at index, shifting the rest back (Java private add(index)).
+   * Java never assigns lastInserted (it stays 0 — the aligned pass-through in
+   * updateTile always targets slot 0); keep that behavior exactly. */
   protected insertItem(index: number): void {
     if (this.len >= conveyorCapacity) return;
     for (let i = this.len - 1; i >= index; i--) {
@@ -305,7 +307,6 @@ export class ConveyorBuild extends BehaviorBuild {
       this.ys[i + 1] = this.ys[i];
     }
     this.len++;
-    this.lastInserted = index;
   }
 
   /** remove an item at index (Java private remove(index)). */
@@ -378,14 +379,19 @@ export class ConveyorBuild extends BehaviorBuild {
       Draw.rect(region, this.x, this.y, tilesize * this.blendsclx, tilesize * this.blendscly, this.rotation * 90);
     }
 
-    // draw the items on top
+    // draw the items on top (Java ConveyorBuild.draw: Tmp.v1.trns(rot*90, tilesize, 0),
+    // Tmp.v2.trns(rot*90, -tilesize/2, xs[i]*tilesize/2) — Vec2.trns rotates the
+    // (x, y) vector: v = (x·cos − y·sin, x·sin + y·cos))
     for (let i = 0; i < this.len; i++) {
       const item = this.ids[i];
       if (item === null) continue;
-      const v1x = trnsX(this.rotation * 90, tilesize);
-      const v1y = trnsY(this.rotation * 90, tilesize);
-      const v2x = trnsX(this.rotation * 90, -tilesize / 2) + trnsY(this.rotation * 90, this.xs[i] * (tilesize / 2));
-      const v2y = trnsY(this.rotation * 90, -tilesize / 2) - trnsX(this.rotation * 90, this.xs[i] * (tilesize / 2));
+      const a = (this.rotation * 90 * Math.PI) / 180;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const v1x = ca * tilesize;
+      const v1y = sa * tilesize;
+      const v2x = (-tilesize / 2) * ca - (this.xs[i] * (tilesize / 2)) * sa;
+      const v2y = (-tilesize / 2) * sa + (this.xs[i] * (tilesize / 2)) * ca;
       const ix = this.x + v1x * this.ys[i] + v2x;
       const iy = this.y + v1y * this.ys[i] + v2y;
       const itemRegion = findRegion(item.name);
@@ -464,13 +470,18 @@ function trnsY(angle: number, len: number): number {
 // Router (also distributor + duct-router basic behavior)
 // ===========================================================================
 
+/** Java `block instanceof Router` — only router/distributor are Router
+ * instances (duct-router is its own Block family in Java and neither a Router
+ * nor instantTransfer, so routers pass into it instantly). */
+const routerFamilyNames = new Set(['router', 'distributor']);
+
 export class RouterBuild extends BehaviorBuild {
   lastItem: Item | null = null;
   lastInput: Tile | null = null;
   time = 0;
 
   get speed(): number {
-    return st<RouterStats>(this.block).speed ?? 1;
+    return st<RouterStats>(this.block).speed ?? 8;
   }
 
   updateTile(): void {
@@ -482,7 +493,10 @@ export class RouterBuild extends BehaviorBuild {
       this.time += (1 / this.speed) * this.delta();
       const target = this.getTileTarget(this.lastItem, this.lastInput, false);
 
-      if (target !== null && (this.time >= 1 || !(target.block!.name.includes('router') || target.block!.instantTransfer))) {
+      // Java: pass instantly unless the target is another Router (router,
+      // distributor, duct-router) or an instantTransfer block (sorter/gate);
+      // router->router chains wait for `time >= 1` (1/speed ticks).
+      if (target !== null && (this.time >= 1 || !(routerFamilyNames.has(target.block!.name) || target.block!.instantTransfer))) {
         this.getTileTarget(this.lastItem, this.lastInput, true);
         target.handleItem(this, this.lastItem);
         this.items!.remove(this.lastItem, 1);
@@ -552,7 +566,10 @@ export class DirectionalItemBuffer {
   constructor(public capacity: number) {}
 
   accepts(buffer: number): boolean {
-    return this.indexes[buffer] < this.buffers[buffer].length && this.indexes[buffer] < this.capacity;
+    // Java: buffers are pre-sized to `capacity` (long[capacity]), so this is
+    // purely "items in this direction < capacity" — NOT the live array length
+    // (the port stores a compact queue, which shrinks on remove()).
+    return this.indexes[buffer] < this.capacity;
   }
 
   accept(buffer: number, item: Item): void {
@@ -613,14 +630,22 @@ export class DirectionalItemBuffer {
 }
 
 export class JunctionBuild extends BehaviorBuild {
-  buffer = new DirectionalItemBuffer(3);
+  /** Java: new DirectionalItemBuffer(capacity) — sized from the block stat
+   * (junction: 6 per side); created lazily since `block` is unset during
+   * field initialization. */
+  protected _buffer: DirectionalItemBuffer | null = null;
+
+  get buffer(): DirectionalItemBuffer {
+    if (this._buffer === null) this._buffer = new DirectionalItemBuffer(this.capacity);
+    return this._buffer;
+  }
 
   get speed(): number {
     return st<JunctionStats>(this.block).speed ?? 26;
   }
 
   get capacity(): number {
-    return st<JunctionStats>(this.block).capacity ?? 3;
+    return st<JunctionStats>(this.block).capacity ?? 6;
   }
 
   updateTile(): void {
@@ -652,13 +677,18 @@ export class JunctionBuild extends BehaviorBuild {
   }
 
   handleItem(source: Building, item: Item): void {
-    const relative = this.relativeTo(source);
+    // Java: int relative = source.relativeTo(tile) — direction of travel from
+    // the source into the junction; the item continues out the same side.
+    const relative = source.relativeTo(this);
     this.buffer.accept(relative, item);
   }
 
   acceptItem(source: Building, _item: Item): boolean {
     void _item;
-    const relative = this.relativeTo(source);
+    // Java: source.relativeTo(tile) — the direction of travel THROUGH the
+    // junction (from the source toward this tile), so buffer[rel] exits on
+    // the far side. this.relativeTo(source) would be the reverse direction.
+    const relative = source.relativeTo(this);
 
     if (relative === -1 || !this.buffer.accepts(relative)) return false;
     const to = this.nearbyRot(relative);
@@ -865,7 +895,7 @@ export class DuctBuild extends BehaviorBuild {
   next: Building | null = null;
 
   get speed(): number {
-    return st<DuctStats>(this.block).speed ?? 2;
+    return st<DuctStats>(this.block).speed ?? 5;
   }
 
   onProximityUpdate(): void {
@@ -954,7 +984,7 @@ export class DirectionBridgeBuild extends BehaviorBuild {
   }
 
   get ductSpeed(): number {
-    return st<DuctBridgeStats>(this.block).speed ?? 2;
+    return st<DuctBridgeStats>(this.block).speed ?? 5;
   }
 
   /** Java DirectionBridgeBuild.findLink — first bridge in the facing direction. */
@@ -1018,9 +1048,9 @@ export class DirectionBridgeBuild extends BehaviorBuild {
 
 /** DuctBridge.java fields (duct-bridge). */
 export interface DuctBridgeStats {
-  /** DirectionBridge.range (4). */
+  /** DirectionBridge.range (Java default 4). */
   range?: number;
-  /** DuctBridge.speed — ticks per item (2). */
+  /** DuctBridge.speed — ticks per item (Java default 5; Blocks.java sets 4). */
   speed?: number;
 }
 
@@ -1041,11 +1071,11 @@ export class ItemBridgeBuild extends BehaviorBuild {
   transportCounter = 0;
 
   get range(): number {
-    return st<ItemBridgeStats>(this.block).range ?? 3;
+    return st<ItemBridgeStats>(this.block).range ?? 0;
   }
 
   get transportTime(): number {
-    return st<ItemBridgeStats>(this.block).transportTime ?? 2;
+    return st<ItemBridgeStats>(this.block).transportTime ?? 0;
   }
 
   pickedUp(): void {
@@ -1116,7 +1146,7 @@ export class ItemBridgeBuild extends BehaviorBuild {
     }
 
     // smooth out animation, so it doesn't stop/start immediately
-    this.timeSpeed = Mathf.approachDelta(this.timeSpeed, this.wasMoved ? 1 : 0, 1 / 60);
+    this.timeSpeed = approachDelta(this.timeSpeed, this.wasMoved ? 1 : 0, 1 / 60);
 
     this.time += this.timeSpeed * this.delta();
 
@@ -1135,7 +1165,7 @@ export class ItemBridgeBuild extends BehaviorBuild {
         inc.push(pos);
       }
 
-      this.warmupv = Mathf.approachDelta(this.warmupv, this.efficiency, 1 / 30);
+      this.warmupv = approachDelta(this.warmupv, this.efficiency, 1 / 30);
       this.updateTransport(other!.build!);
     }
   }
@@ -1393,46 +1423,83 @@ export class DuctRouterBuild extends RouterBuild {
 // DuctJunction (duct-junction) — per-direction pass-through timers
 // ===========================================================================
 
-/** mindustry DuctJunction.DuctJunctionBuild — 4x (f time, s item id). */
+/**
+ * mindustry DuctJunction.DuctJunctionBuild — 4× (f time, s item id).
+ *
+ * NOTE: Java v159.7 never registers a duct-junction block (Blocks.java has no
+ * DuctJunction instantiation; Duct.junctionReplacement is commented out), so
+ * this class is intentionally UNATTACHED — it is kept 1:1 for the wave that
+ * eventually ports a mod/legacy save format that references it.
+ */
 export class DuctJunctionBuild extends BehaviorBuild {
   times: number[] = [0, 0, 0, 0];
   itemdata: (Item | null)[] = [null, null, null, null];
 
+  /** Java DuctJunction.speed = 5f; init() sets itemCapacity = 4. */
   get speed(): number {
-    return st<JunctionStats>(this.block).speed ?? 26;
+    return st<{ speed?: number }>(this.block).speed ?? 5;
   }
 
   updateTile(): void {
+    // Java: float inc = edelta() / speed * 2f;
+    const inc = (this.edelta() / this.speed) * 2;
+
     for (let i = 0; i < 4; i++) {
-      if (this.itemdata[i] !== null) {
-        this.times[i] += this.edelta();
-        const item = this.itemdata[i];
-        const dest = this.nearbyRot(i);
-        if (this.times[i] > this.speed && dest !== null && dest.team === this.team && dest.acceptItem(this, item!)) {
-          this.times[i] = 0;
-          dest.handleItem(this, item!);
-          this.itemdata[i] = null;
+      const item = this.itemdata[i];
+      if (item !== null) {
+        this.times[i] += inc;
+        if (this.times[i] >= 1 - 1 / this.speed) {
+          const next = this.nearbyRot(i);
+
+          if (next !== null && next.team === this.team && next.acceptItem(this, item)) {
+            next.handleItem(this, item);
+            this.itemdata[i] = null;
+            this.items!.remove(item, 1);
+            this.times[i] %= 1 - 1 / this.speed;
+          }
         }
+      } else {
+        this.times[i] = 0;
       }
     }
   }
 
   handleItem(source: Building, item: Item): void {
-    const relative = this.relativeTo(source);
-    if (relative === -1 || this.itemdata[relative] !== null) return;
+    const relative = source.relativeTo(this);
+    if (relative === -1) return;
     this.itemdata[relative] = item;
-    this.times[relative] = 0;
+    this.times[relative] = -1;
+    this.items!.add(item, 1);
   }
 
-  acceptItem(source: Building, item: Item): boolean {
-    void item;
-    const relative = this.relativeTo(source);
+  acceptItem(source: Building, _item: Item): boolean {
+    void _item;
+    const relative = source.relativeTo(this);
+
     if (relative === -1 || this.itemdata[relative] !== null) return false;
     const to = this.nearbyRot(relative);
     return to !== null && to.team === this.team;
   }
 
+  acceptStack(_item: Item, _amount: number, _source: unknown): number {
+    return 0;
+  }
+
+  removeStack(item: Item, amount: number): number {
+    let removed = 0;
+    for (let i = 0; i < 4 && amount > 0; i++) {
+      if (this.itemdata[i] === item) {
+        amount--;
+        removed++;
+        this.itemdata[i] = null;
+        this.items!.remove(item, 1);
+      }
+    }
+    return removed;
+  }
+
   write(write: Writes): void {
+    // Java: 4× (write.f(times[i]), TypeIO.writeItem(write, itemdata[i])) — s(id|-1).
     for (let i = 0; i < 4; i++) {
       write.f(this.times[i]);
       write.s(this.itemdata[i] === null ? -1 : this.itemdata[i]!.id);

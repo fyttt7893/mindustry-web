@@ -30,6 +30,7 @@ import {
   Env,
   TargetPriority,
 } from '../world/block';
+import type { Building } from '../world/building';
 import { Item, ItemStack, Liquid, StatusEffect } from '../type/types';
 import { content, ContentType } from '../core/content';
 import { Color } from '../../arc/graphics/color';
@@ -70,7 +71,17 @@ export interface AssemblerUnitPlan {
   requirements: PayloadStack[];
 }
 
-/** turret ammo entry — anonymous Java bullet types stored as data. */
+/** turret ammo entry — anonymous Java bullet types stored as data.
+ *
+ * Fields mirror entities/bullet/BulletType.java v159.7 (defaults in brackets):
+ * lifetime [40], speed [1], damage [1], hitSize [4], drag [0], pierceCap [-1],
+ * pierceDamageFactor [0], ammoMultiplier [2], reloadMultiplier [1],
+ * buildingDamageMultiplier [1], shieldDamageMultiplier [1], splashDamage [0],
+ * scaledSplashDamage [false], statusDuration [480], collides* [true],
+ * hittable [true], makeFire [false], fragOnHit [true], fragLifeMin [0],
+ * fragVelocityMin/Max [1], intervalBullets [0], lifeScaleRandMin/Max [1].
+ * Visual-only fields (colors, sprites, trails, sounds, layers) are omitted —
+ * see the file header. */
 export interface AmmoData {
   /** Java bullet class name, e.g. 'BasicBulletType'. */
   type: string;
@@ -89,16 +100,82 @@ export interface AmmoData {
   collidesAir?: boolean;
   collidesGround?: boolean;
   collidesTiles?: boolean;
+  /** BulletType.collides — master collision toggle [true]. */
+  collides?: boolean;
   homingPower?: number;
   homingRange?: number;
+  /** ticks before homing activates (BulletType.homingDelay). */
+  homingDelay?: number;
   knockback?: number;
   width?: number;
   height?: number;
+  /** BulletType.hitSize — bullet collision radius [4]. */
+  hitSize?: number;
+  /** whether OTHER bullets can hit this bullet [true]. */
+  hittable?: boolean;
+  /** per-tick velocity fraction lost (BulletType.drag). */
+  drag?: number;
+  /** leaves fire on hit (BulletType.makeFire). */
+  makeFire?: boolean;
   lightning?: number;
   lightningDamage?: number;
   lightningLength?: number;
+  /** extra random lightning length (BulletType.lightningLengthRand). */
+  lightningLengthRand?: number;
+  /** lightning spread cone in degrees (BulletType.lightningCone). */
+  lightningCone?: number;
   fragBullets?: number;
   fragDamage?: number;
+  /** full custom frag bullet (Java fragBullet); overrides fragDamage when set. */
+  fragBullet?: AmmoData;
+  /** whether frags spawn on hit [true]. */
+  fragOnHit?: boolean;
+  /** frag velocity scale range [1]. */
+  fragVelocityMin?: number;
+  fragVelocityMax?: number;
+  /** frag lifetime multiplier [0 -> 1? see BulletType.fragLifeMin]. */
+  fragLifeMin?: number;
+  /** per-frag spread and random spread angles [0]. */
+  fragSpread?: number;
+  fragRandomSpread?: number;
+  /** continuous-interval sub-bullet (BulletType.intervalBullet). */
+  intervalBullet?: AmmoData;
+  /** ticks between interval bullet spawns. */
+  bulletInterval?: number;
+  /** count of interval bullets per spawn [0]. */
+  intervalBullets?: number;
+  intervalAngle?: number;
+  intervalSpread?: number;
+  intervalRandomSpread?: number;
+  /** lifetime random scale range (artillery) [1]. */
+  lifeScaleRandMin?: number;
+  lifeScaleRandMax?: number;
+  /** splash radius scales with remaining lifetime (artillery) [false]. */
+  scaledSplashDamage?: boolean;
+  /** FlakBulletType proximity detonation radius. */
+  explodeRange?: number;
+  /** FlakBulletType detonation delay after entering range. */
+  explodeDelay?: number;
+  /** FlakBulletType re-check interval. */
+  flakInterval?: number;
+  /** damage retained after each pierce (BulletType.pierceDamageFactor) [0]. */
+  pierceDamageFactor?: number;
+  /** damage scales with state timescale (continuous lasers). */
+  timescaleDamage?: boolean;
+  /** incendiarism on hit (continuous lasers). */
+  incendChance?: number;
+  incendSpread?: number;
+  incendAmount?: number;
+  /** ignores armor (BulletType.pierceArmor). */
+  pierceArmor?: boolean;
+  /** velocity randomization fraction (BulletType.velocityRnd). */
+  velocityRnd?: number;
+  /** extra margin added to maxRange for chasing targets. */
+  extraRangeMargin?: number;
+  /** damage multiplier vs shields [1]. */
+  shieldDamageMultiplier?: number;
+  /** bullet disappears instantly on expiry (no despawn effects). */
+  instantDisappear?: boolean;
   hitEffect?: string;
   despawnEffect?: string;
   shootEffect?: string;
@@ -143,7 +220,10 @@ export interface ShootPatternData {
 // generic consumers missing from world/block.ts (world/consumers/*)
 // ===========================================================================
 
-/** world.consumers.ConsumeItemFilter — accepts any item matching a filter. */
+/** world.consumers.ConsumeItemFilter — accepts any item matching a filter.
+ * Behavior completed 1:1 (W3-c): trigger removes one matching item, efficiency
+ * gates on a matching item being present (or one still "burning" via
+ * consumeTriggerValid), and efficiencyMultiplier scales with the item. */
 export class ConsumeItemFilterDef extends Consume {
   constructor(public filter: (item: Item) => boolean) {
     super();
@@ -157,19 +237,112 @@ export class ConsumeItemFilterDef extends Consume {
       if (item && this.filter(item)) block.itemFilter[i] = true;
     }
   }
+
+  /** Java ConsumeItemFilter.getConsumed — first held item matching the filter (content order). */
+  getConsumed(build: Building): Item | null {
+    if (build.items === null) return null;
+    for (let i = 0; i < content.count(ContentType.item); i++) {
+      const item = content.get<Item>(ContentType.item, i);
+      if (item !== null && item !== undefined && build.items.has(item) && this.filter(item)) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  trigger(build: Building): void {
+    const item = this.getConsumed(build);
+    if (item !== null) {
+      build.items!.remove(item, 1);
+    }
+  }
+
+  efficiency(build: Building): number {
+    return build.consumeTriggerValid() || this.getConsumed(build) !== null ? 1 : 0;
+  }
+
+  efficiencyMultiplier(build: Building): number {
+    const item = this.getConsumed(build);
+    return item === null ? 0 : this.itemEfficiencyMultiplier(item);
+  }
+
+  /** overridable per-item multiplier (Java: 1). */
+  itemEfficiencyMultiplier(_item: Item): number {
+    return 1;
+  }
 }
 
 /** world.consumers.ConsumeItemFlammable — efficiency scales with flammability. */
-export function ConsumeItemFlammable(): ConsumeItemFilterDef {
-  return new ConsumeItemFilterDef((item) => item.flammability >= 0.2);
+export class ConsumeItemFlammableDef extends ConsumeItemFilterDef {
+  constructor(public minFlammability = 0.2) {
+    super((item) => item.flammability >= minFlammability);
+  }
+
+  itemEfficiencyMultiplier(item: Item): number {
+    return item.flammability;
+  }
+}
+
+export function ConsumeItemFlammable(): ConsumeItemFlammableDef {
+  return new ConsumeItemFlammableDef();
 }
 
 /** world.consumers.ConsumeItemRadioactive — efficiency scales with radioactivity. */
-export function ConsumeItemRadioactive(): ConsumeItemFilterDef {
-  return new ConsumeItemFilterDef((item) => item.radioactivity >= 0.2);
+export class ConsumeItemRadioactiveDef extends ConsumeItemFilterDef {
+  constructor(public minRadioactivity = 0.2) {
+    super((item) => item.radioactivity >= minRadioactivity);
+  }
+
+  itemEfficiencyMultiplier(item: Item): number {
+    return item.radioactivity;
+  }
 }
 
-/** world.consumers.ConsumeLiquidFilter — accepts liquids matching a filter. */
+export function ConsumeItemRadioactive(): ConsumeItemRadioactiveDef {
+  return new ConsumeItemRadioactiveDef();
+}
+
+/** world.consumers.ConsumeItemExplode — causes a block to (slowly) explode
+ * when explosive items are moved into it (combustion/steam generators).
+ * Java: filter = item.explosiveness >= threshold (default 0.5); the consumer
+ * consumes nothing — update() damages the building at ~6%/sec per point of
+ * excess explosiveness while such an item is held. */
+export class ConsumeItemExplodeDef extends ConsumeItemFilterDef {
+  /** damage per procs (Java damage = 4). */
+  damage = 4;
+  /** explosiveness at which items start counting (Java threshold = 0.5). */
+  threshold = 0.5;
+  /** chance per tick baseline (Java baseChance = 0.06). */
+  baseChance = 0.06;
+
+  constructor(threshold = 0.5) {
+    super((item) => item.explosiveness >= threshold);
+    this.threshold = threshold;
+  }
+
+  /** Java ConsumeItemExplode consumes nothing. */
+  trigger(_build: Building): void {}
+
+  /** Java override: empty apply() — does NOT set item filters. */
+  apply(_block: Block): void {}
+
+  efficiency(_build: Building): number {
+    return 1;
+  }
+
+  /** Java update(): random damage while an explosive item is held. */
+  updateConsumer(build: Building): void {
+    const item = this.getConsumed(build);
+    if (item === null) return;
+    // Java: Mathf.chance(delta * baseChance * Mathf.clamp(explosiveness - threshold))
+    const chance = build.delta() * this.baseChance * Math.min(Math.max(item.explosiveness - this.threshold, 0), 1);
+    if (Math.random() < chance) build.damage(this.damage);
+  }
+}
+
+/** world.consumers.ConsumeLiquidFilter — accepts liquids matching a filter.
+ * Behavior completed 1:1 (W3-c): consumes/removes the current or first
+ * matching liquid each tick; efficiency gates on its presence. */
 export class ConsumeLiquidFilterDef extends ConsumeLiquidBase {
   constructor(public liquidFilter: (liquid: Liquid) => boolean, amount: number) {
     super(amount);
@@ -181,6 +354,46 @@ export class ConsumeLiquidFilterDef extends ConsumeLiquidBase {
       const l = content.get<Liquid>(ContentType.liquid, i);
       if (l && this.liquidFilter(l)) block.liquidFilter[i] = true;
     }
+  }
+
+  /** Java ConsumeLiquidFilter.getConsumed — current liquid if it matches, else first held match. */
+  getConsumed(build: Building): Liquid | null {
+    if (build.liquids === null) return null;
+    const current = build.liquids.current();
+    if (this.liquidFilter(current) && build.liquids.currentAmount() > 0) {
+      return current;
+    }
+    for (let i = 0; i < content.count(ContentType.liquid); i++) {
+      const l = content.get<Liquid>(ContentType.liquid, i);
+      if (l !== null && l !== undefined && this.liquidFilter(l) && build.liquids.get(l) > 0) {
+        return l;
+      }
+    }
+    return null;
+  }
+
+  updateConsumer(build: Building): void {
+    const liq = this.getConsumed(build);
+    if (liq !== null) {
+      build.liquids!.remove(liq, this.amount * build.edelta() * this.multiplier(build));
+    }
+  }
+
+  efficiency(build: Building): number {
+    const liq = this.getConsumed(build);
+    const ed = build.edelta();
+    if (ed <= 0.00000001) return 0;
+    return liq !== null ? Math.min(build.liquids!.get(liq) / (this.amount * ed * this.multiplier(build)), 1) : 0;
+  }
+
+  efficiencyMultiplier(build: Building): number {
+    const liq = this.getConsumed(build);
+    return liq === null ? 0 : this.liquidEfficiencyMultiplier(liq);
+  }
+
+  /** overridable per-liquid multiplier (Java: 1). */
+  liquidEfficiencyMultiplier(_liquid: Liquid): number {
+    return 1;
   }
 
   consumes(liquid: Liquid): boolean {

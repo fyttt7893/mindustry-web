@@ -26,7 +26,7 @@ import {
   isRanged, isSenseable, isTeamc, isUnit, isWeather, lAccessValueOf, lLocateValueOf,
   lMarkerControlValueOf, logicOpValueOf, logicRuleValueOf, logicVars, lUnitControlValueOf,
   messageTypeValueOf, noSensed, noneSound, packDraw, packSignDraw, printObj, queryShapeValueOf,
-  queryTypeValueOf, radarSortValueOf, radarTargetValueOf, tileLayerValueOf, toDoubleBitsf,
+  queryTypeValueOf, radarSortValueOf, radarTargetValueOf, rangeOf, tileLayerValueOf, toDoubleBitsf,
 } from './logic';
 
 //region ------------------------------------------------------------------ module env binding
@@ -388,8 +388,11 @@ export class UnitControlI implements LInstruction {
 
   /** Checks if a unit is valid for logic AI control, and returns the controller. */
   static checkLogicAI(exec: LExecutor, unitObj: unknown): LogicAI | null {
+    // Java: unit.controller().isLogicControllable() — the units wave exposes the controller()
+    // API; units whose controller is not (yet) a controller object cannot be logic-driven.
     if (isUnit(unitObj) && unitObj.isValid() && exec.unit?.obj() === unitObj &&
-      (unitObj.team === exec.team || exec.privileged) && unitObj.controller().isLogicControllable()) {
+      (unitObj.team === exec.team || exec.privileged) &&
+      typeof unitObj.controller === 'function' && unitObj.controller().isLogicControllable()) {
       const cur = unitObj.controller();
       if (isLogicAI(cur)) {
         cur.controller = exec.thisv?.building() ?? null;
@@ -692,7 +695,12 @@ export class ControlI implements LInstruction {
         if (this.p1?.bool()) {
           b.noSleep();
         } else {
-          b.lastDisabler = (exec.build as unknown as BuildingLike | null) ?? null;
+          // Java: b.lastDisabler = exec.build (the processor Building itself). Our exec.build is
+          // a view object, so resolve the real processor from @this when it is a building.
+          const disabler = exec.thisv != null && exec.thisv.isobj && isBuilding(exec.thisv.objval)
+            ? exec.thisv.objval
+            : (exec.build as unknown as BuildingLike | null);
+          b.lastDisabler = disabler ?? null;
         }
       }
 
@@ -827,7 +835,7 @@ export class RadarI implements LInstruction {
     if (isRanged(base) && (exec.privileged || base.team === exec.team) &&
       ((isBuilding(base) && (!(base.block.privileged ?? false) || exec.privileged)) ||
         (ai = UnitControlI.checkLogicAI(exec, base)) != null)) { // must be a building or a controllable unit
-      const range = base.range();
+      const range = rangeOf(base) ?? 0;
 
       let targeted: UnitLike | null;
 
@@ -1663,8 +1671,10 @@ export class ApplyEffectI implements LInstruction {
     const status: StatusEffectLike | null = env.statusEffects.get(this.effect) ?? null;
     if (isUnit(u) && status != null) {
       if (this.clear) {
-        u.unapply(status);
-      } else {
+        // Java: u.unapply(status) — guarded until the units wave exposes the full Unit API.
+        const un = u as { unapply?: (s: StatusEffectLike) => void };
+        if (typeof un.unapply === 'function') un.unapply.call(u, status);
+      } else if (typeof u.apply === 'function') {
         u.apply(status, (this.duration?.numf() ?? 0) * 60);
       }
     }

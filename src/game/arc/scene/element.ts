@@ -150,6 +150,9 @@ export class InputListener implements EventListener {
 /** arc.scene.event.ClickListener */
 export class ClickListener extends InputListener {
   static visualPressedDuration = 0.1;
+  /** Global hook run on every click before the listener callback (arc:
+   *  Mindustry binds the UI button click sound here — UI.java:149). */
+  static clicked: () => void = () => { /* no-op */ };
 
   protected tapSquareSize = 14;
   protected touchDownX = -1;
@@ -195,6 +198,7 @@ export class ClickListener extends InputListener {
           if (time - this.lastTapTime > this.tapCountInterval) this.tapCount = 0;
           this.tapCount++;
           this.lastTapTime = time;
+          ClickListener.clicked();
           this.clicked(event, x, y);
         }
       }
@@ -352,6 +356,9 @@ export class Element {
   cullable = true;
   /** simple visibility provider (arc Boolp visibility) */
   visibility: (() => boolean) | null = null;
+  /** dynamic touchability provider (arc Prov<Touchable> touchablility,
+   *  evaluated every act() — field name kept 1:1 with arc, sic) */
+  touchablility: (() => Touchable) | null = null;
   translation = new Vec2();
   /** convenience disabled flag (arc uses Disableable; Mindustry reads this) */
   disabled = false;
@@ -378,6 +385,9 @@ export class Element {
 
   act(delta: number): void {
     void delta;
+    // arc Element.act: touchability provider is re-evaluated every frame,
+    // then the update runnable runs.
+    if (this.touchablility != null) this.touchable = this.touchablility();
     if (this.updateFn != null) this.updateFn();
   }
 
@@ -403,7 +413,12 @@ export class Element {
   }
 
   requestKeyboard(): void { Core.scene?.setKeyboardFocus(this); }
-  requestScroll(): void { Core.scene?.setScrollFocus(this); }
+
+  /** arc: sets scroll focus unconditionally (no null check). */
+  requestScroll(): void {
+    const scene = Core.scene ?? this.getScene();
+    scene?.setScrollFocus(this);
+  }
 
   /** Fire an event: capture from root, then target, then bubble to ancestors. Returns cancelled. */
   fire(event: SceneEvent): boolean {
@@ -751,12 +766,23 @@ export class Element {
   clipBegin(x?: number, y?: number, width?: number, height?: number): boolean {
     if (x === undefined || y === undefined || width === undefined || height === undefined) {
       if (this.width <= 0 || this.height <= 0) return false;
-      const p = this.localToStageCoordinates(new Vec2(0, 0));
-      return ScissorStack.push(p.x, p.y, this.width, this.height);
+      return this.clipRectStage(0, 0, this.width, this.height);
     }
     if (width <= 0 || height <= 0) return false;
-    const p = this.localToStageCoordinates(new Vec2(x, y));
-    return ScissorStack.push(p.x, p.y, width, height);
+    return this.clipRectStage(x, y, width, height);
+  }
+
+  /**
+   * Pushes a scissor for a local-space rect: both corners are transformed to
+   * stage coordinates (so rotation/scale/translation of the element and its
+   * ancestors shape the rect — the arc stage.calculateScissors equivalent;
+   * the result is an axis-aligned box, valid for unrotated chains).
+   */
+  private clipRectStage(x: number, y: number, width: number, height: number): boolean {
+    const p1 = this.localToStageCoordinates(new Vec2(x, y));
+    const p2 = this.localToStageCoordinates(new Vec2(x + width, y + height));
+    const minX = Math.min(p1.x, p2.x), minY = Math.min(p1.y, p2.y);
+    return ScissorStack.push(minX, minY, Math.abs(p2.x - p1.x), Math.abs(p2.y - p1.y));
   }
 
   clipEnd(): void { ScissorStack.pop(); }
@@ -1013,10 +1039,9 @@ export class Element {
   /** arc-visibleBool alias. */
   visibleBool(b: boolean | (() => boolean)): this { return this.setVisible(b); }
 
-  /** Sets a dynamic touchability provider. */
+  /** Sets a dynamic touchability provider (arc: touchable(Prov<Touchable>)). */
   touchability(p: () => Touchable): void {
-    // evaluated each act via update
-    this.update(() => { this.touchable = p(); });
+    this.touchablility = p;
   }
 
   tooltip(text: string): this {
@@ -1121,9 +1146,9 @@ export class Group extends Element implements Cullable {
     }
   }
 
-  private overlapsCull(area: Rect, child: Element): boolean {
-    return child.x <= area.x + area.width && child.y <= area.y + area.height &&
-      child.x + child.width >= area.x && child.y + child.height >= area.y;
+  private overlapsCull(area: Rect, child: Element, offX = 0, offY = 0): boolean {
+    return child.x + offX <= area.x + area.width && child.y + offY <= area.y + area.height &&
+      child.x + offX + child.width >= area.x && child.y + offY + child.height >= area.y;
   }
 
   protected applyTransform(batch: SpriteBatch): void {
@@ -1144,9 +1169,14 @@ export class Group extends Element implements Cullable {
   hit(x: number, y: number, touchable: boolean): Element | null {
     if (touchable && this.touchable === 'disabled') return null;
     const point = new Vec2();
+    const cullingArea = this.cullingArea;
     for (let i = this.children.length - 1; i >= 0; i--) {
       const child = this.children[i];
-      if (!child.visible) continue;
+      // arc skips culled children during hit testing too (culling rect is
+      // tested against the child's translated position — Group.java:198)
+      if (!child.visible
+        || (child.cullable && cullingArea != null
+          && !this.overlapsCull(cullingArea, child, child.translation.x, child.translation.y))) continue;
       point.set(x, y);
       child.parentToLocalCoordinates(point);
       const hit = child.hit(point.x, point.y, touchable);

@@ -33,17 +33,27 @@
  *   `setRotation(angle)`; the plain `rotation` FIELD is the cached rotation.
  * - Bullet-vs-unit collision is checked inside Bullet.update() (Java performs it
  *   in the async physics pass after updates). Same hitbox math, same outcome.
+ * - `aimTile` (Java BulletComp transient field) tracks the tile the bullet was
+ *   aimed at: checkUnderBuild lets bullets pass over `underBullets` blocks
+ *   (conveyors, conduits...) unless directly aimed at them, and homing
+ *   missiles prefer the aimed building. Java's ally-homing branch of
+ *   updateHoming (heals()) is not ported (no ally query).
  * - Building bullet damage lives here as `Damage.buildCollision()` (Java
  *   BuildingComp.collision) because world/building.ts's collide() is a no-op
  *   stub owned by another wave.
- * - Fires (incend), puddles and lightning visuals are no-op TODO hooks.
+ * - Fires (incend), puddles and lightning VISUAL rendering are no-op TODO
+ *   hooks; lightning DAMAGE is real (createLightningBolt spawns per-step
+ *   damageLightning bullets exactly like Java Lightning.createLightningInternal).
  * - `Pal` subset exported from this file (full Pal is the graphics wave's).
  */
 import { Color } from '../../arc/graphics/color';
 import { Vec2 } from '../../arc/util/math';
 import { Time } from '../../arc/util/time';
+import { Reads, Writes } from '../../arc/util/io';
 import { Interval, Building } from '../world/building';
 import { World, world } from '../world/world';
+import { Point2 } from '../world/tile';
+import type { Tile } from '../world/tile';
 import { Content, ContentType, content } from '../core/content';
 import { Events, UnitDamageEvent, UnitBulletDestroyEvent, BuildingBulletDestroyEvent } from '../core/events';
 import { state } from '../core/state';
@@ -53,6 +63,8 @@ import type { Liquid, StatusEffect } from '../type/types';
 import { StatusEffects } from '../content/statuses';
 import { Liquids } from '../content/liquids';
 import { Groups, Angles2 } from './groups';
+import { Fx } from './effects';
+import { writeObject, readObject } from '../io/typeio';
 import type { Unit } from './unit';
 
 // ---------------------------------------------------------------------------
@@ -160,6 +172,113 @@ function isDead(o: BulletOwner): boolean {
 }
 function killOwner(o: BulletOwner): void {
   (o as unknown as { kill: () => void }).kill();
+}
+
+// ---------------------------------------------------------------------------
+// Lightning (mindustry.entities.Lightning — bullet-carrying port)
+// ---------------------------------------------------------------------------
+
+/** Structural lightning hitter (Java Lightning.create(Bullet, ...) form). */
+export interface LightningHitter {
+  team: Team;
+  damageMultiplier(): number;
+  type: { collidesAir: boolean; collidesGround: boolean };
+}
+
+/** Java Lightning.hitRange / maxChain. */
+const LightningHitRange = 30;
+const LightningMaxChain = 8;
+
+/** arc Mathf.range(v) — random in [-v, v] (unseeded; see file header). */
+function lightningRange(amount: number): number {
+  return Math.random() * amount * 2 - amount;
+}
+
+/**
+ * Java Lightning.createLightningInternal — spawns one `hitCreate` bullet per
+ * bolt step (the damage carrier; Java passes the hitter as its data), chains
+ * to the furthest enemy unit in a Lightning.hitRange-square, snaps at
+ * insulated enemy buildings and ends with the Fx.lightning visual.
+ *
+ * DEVIATION: Java seeds a Rand per bolt (lastSeed++); this port uses
+ * Math.random — the seeded values only shape the visual bolt path (and thus
+ * the exact per-step positions), never the damage math.
+ */
+export function createLightningBolt(
+  hitter: LightningHitter | null,
+  hitCreate: BulletType | null,
+  team: Team,
+  color: Color,
+  damage: number,
+  x: number,
+  y: number,
+  rotation: number,
+  length: number,
+): void {
+  const hit = new Set<number>();
+  const lines: Vec2[] = [];
+  const mult = hitter != null ? hitter.damageMultiplier() : 1;
+  let bx = x;
+  let by = y;
+  let rot = rotation;
+
+  for (let i = 0; i < length / 2; i++) {
+    // Java: hitCreate.create(null, team, x, y, rotation, damage * mult, 1, 1, hitter)
+    if (hitCreate != null) {
+      hitCreate.createFull(null, null, team, bx, by, rot, damage * mult, 1, 1, hitter, -1, -1, null);
+    }
+    lines.push(new Vec2(bx + lightningRange(3), by + lightningRange(3)));
+
+    if (lines.length > 1) {
+      // snap to insulated enemy buildings
+      const from = lines[lines.length - 2];
+      const to = lines[lines.length - 1];
+      let snapped = false;
+      World.raycastEach(
+        World.toTile(from.x), World.toTile(from.y), World.toTile(to.x), World.toTile(to.y),
+        (wx, wy) => {
+          const tile = world.tile(wx, wy);
+          if (tile != null && tile.build !== null && tile.build.isInsulated() && tile.team() !== team) {
+            lines[lines.length - 1].set(wx * Vars.tilesize, wy * Vars.tilesize);
+            snapped = true;
+            return true;
+          }
+          return false;
+        },
+      );
+      if (snapped) break;
+    }
+
+    // chain to the furthest enemy in a hitRange-square (Geometry.findFurthest)
+    let furthest: Unit | null = null;
+    let furthestDst = -1;
+    if (hit.size < LightningMaxChain) {
+      const half = LightningHitRange / 2;
+      for (const u of Groups.unit.all) {
+        if (u.team === team || hit.has(u.id)) continue;
+        if (hitter != null && !u.checkTarget(hitter.type.collidesAir, hitter.type.collidesGround)) continue;
+        const dx = u.x - bx, dy = u.y - by;
+        if (Math.abs(dx) > half || Math.abs(dy) > half) continue;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > furthestDst) {
+          furthestDst = d2;
+          furthest = u;
+        }
+      }
+    }
+
+    if (furthest !== null) {
+      hit.add(furthest.id);
+      bx = furthest.x;
+      by = furthest.y;
+    } else {
+      rot += lightningRange(20);
+      bx += Angles2.trnsx(rot, LightningHitRange / 2);
+      by += Angles2.trnsy(rot, LightningHitRange / 2);
+    }
+  }
+
+  Fx.lightning.at(bx, by, rot, color, lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -597,13 +716,22 @@ export abstract class BulletType extends Content {
     this.updateBulletInterval(b);
   }
 
+  /** Java updateHoming: the aimed building (aimTile.build) takes priority, then
+   *  the closest enemy unit (Java Units.closestTarget also scans enemy buildings
+   *  via the team building tree — not ported; the aimTile covers the aimed case). */
   protected updateHoming(b: Bullet): void {
     if (this.homingPower > 0.0001 && b.time >= this.homingDelay) {
       const realAimX = b.aimX < 0 ? b.x : b.aimX;
       const realAimY = b.aimY < 0 ? b.y : b.aimY;
 
-      const target = Groups.unit.closestEnemy(b.team, realAimX, realAimY, this.homingRange,
-        (e) => e.checkTarget(this.collidesAir, this.collidesGround) && !b.hasCollided(e.id));
+      let target: { x: number; y: number; id: number } | null = null;
+      const aimBuild = b.aimTile != null ? b.aimTile.build : null;
+      if (aimBuild != null && aimBuild.team !== b.team && this.collidesGround && !b.hasCollided(aimBuild.id)) {
+        target = aimBuild;
+      } else {
+        target = Groups.unit.closestEnemy(b.team, realAimX, realAimY, this.homingRange,
+          (e) => e.checkTarget(this.collidesAir, this.collidesGround) && !b.hasCollided(e.id));
+      }
 
       if (target != null) {
         vecSetAngle(b.vel, Angles2.moveToward(b.rotationValue(), Angles2.angle(b.x, b.y, target.x, target.y), this.homingPower * Time.delta * 50));
@@ -642,7 +770,18 @@ export abstract class BulletType extends Content {
       this.createFrags(b, x, y);
     }
     this.createSplashDamage(b, x, y);
-    // lightning damage: TODO (effects wave)
+
+    // Java hit(): lightning bolts on impact (Lightning.create(b, ...))
+    if (this.lightning > 0) {
+      const hitCreate = this.lightningType ?? Bullets.damageLightning ?? null;
+      for (let i = 0; i < this.lightning; i++) {
+        createLightningBolt(b, hitCreate, b.team, this.lightningColor,
+          this.lightningDamage < 0 ? this.damage : this.lightningDamage,
+          b.x, b.y,
+          b.rotationValue() + Mathfrandom(this.lightningCone / 2) + this.lightningAngle,
+          this.lightningLength + Mathfrandom(this.lightningLengthRand));
+      }
+    }
   }
 
   /** Java createSplashDamage(Bullet b, float x, float y). */
@@ -798,7 +937,7 @@ export abstract class BulletType extends Content {
     owner: BulletOwner | null, shooter: BulletOwner | null, team: Team,
     x: number, y: number, angle: number, damage: number, velocityScl: number,
     lifetimeScl: number, data: unknown, aimX: number, aimY: number,
-    _target: Unit | Building | null,
+    target: Unit | Building | null,
   ): Bullet | null {
     angle += this.angleOffset + Mathfrandom(this.randomAngleOffset);
 
@@ -828,6 +967,9 @@ export abstract class BulletType extends Content {
     bullet.time = 0;
     bullet.originX = x;
     bullet.originY = y;
+    if (!(aimX === -1 && aimY === -1)) {
+      bullet.aimTile = isBuilding(target) && target.tile != null ? target.tile : world.tileWorld(aimX, aimY);
+    }
     bullet.aimX = aimX;
     bullet.aimY = aimY;
     bullet.initVel(angle, this.speed * velocityScl *
@@ -1455,6 +1597,21 @@ export class LightningBulletType extends BulletType {
     return (this.lightningLength + this.lightningLengthRand / 2) * 6;
   }
 
+  /** Java LightningBulletType.init(Bullet) — Lightning.create(b, ...). */
+  override initBullet(b: Bullet): void {
+    super.initBullet(b);
+    createLightningBolt(
+      b,
+      this.lightningType ?? Bullets.damageLightning ?? null,
+      b.team,
+      this.lightningColor,
+      this.damage,
+      b.x, b.y,
+      b.rotationValue(),
+      this.lightningLength + Mathfrandom(this.lightningLengthRand),
+    );
+  }
+
   override estimateDPS(): number {
     return super.estimateDPS() * Math.max(this.lightningLength / 10, 1);
   }
@@ -1588,6 +1745,42 @@ export class SpaceLiquidBulletType extends BulletType {
   }
 }
 
+/** arc math.geom.Geometry.d4 (unit-square offsets). */
+const D4 = [
+  { x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 },
+];
+
+/** Whether a segment intersects an axis-aligned rectangle (slab test). */
+function segmentIntersectsRect(x1: number, y1: number, x2: number, y2: number, rx: number, ry: number, rw: number, rh: number): boolean {
+  return raycastRect(x1, y1, x2, y2, rx, ry, rw, rh) !== null;
+}
+
+/**
+ * arc math.geom.Geometry.raycastRect — the first segment/rectangle
+ * intersection point (entry), or null when the segment misses.
+ */
+function raycastRect(x1: number, y1: number, x2: number, y2: number, rx: number, ry: number, rw: number, rh: number): { x: number; y: number } | null {
+  const dx = x2 - x1, dy = y2 - y1;
+  let tMin = 0, tMax = 1;
+
+  for (let axis = 0; axis < 2; axis++) {
+    const p = axis === 0 ? x1 : y1;
+    const d = axis === 0 ? dx : dy;
+    const lo = axis === 0 ? rx : ry;
+    const hi = lo + (axis === 0 ? rw : rh);
+    if (Math.abs(d) < 1e-9) {
+      if (p < lo || p > hi) return null;
+    } else {
+      let t1 = (lo - p) / d, t2 = (hi - p) / d;
+      if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) return null;
+    }
+  }
+  return { x: x1 + dx * tMin, y: y1 + dy * tMin };
+}
+
 // ---------------------------------------------------------------------------
 // Damage (mindustry.entities.Damage — subset used by bullets)
 // ---------------------------------------------------------------------------
@@ -1705,49 +1898,170 @@ export const Damage = {
   },
 
   /**
-   * Line collision for rail/continuous bullets (Damage.collideLine, simplified
-   * step-march): walks the segment in order of distance, damaging enemy
-   * buildings and units, honoring pierce bookkeeping on the bullet.
+   * Java Damage.findLaserLength — clamps the beam length at the first
+   * laser-absorbing enemy building.
    */
-  collideLine(bullet: Bullet, team: Team, x: number, y: number, angle: number, length: number, _large = false, laser = true, pierceCap = -1): number {
-    const step = 4;
-    const type = bullet.type;
+  findLaserLength(b: Bullet, length: number): number {
+    const ex = Angles2.trnsx(b.rotationValue(), length, b.x);
+    const ey = Angles2.trnsy(b.rotationValue(), length, b.y);
+    const found: { x: number; y: number }[] = [];
+    World.raycastEach(
+      World.toTile(b.x), World.toTile(b.y), World.toTile(ex), World.toTile(ey),
+      (wx, wy) => {
+        const tile = world.tile(wx, wy);
+        if (tile != null && tile.build !== null && tile.team() !== b.team && tile.build.absorbLasers()) {
+          found.push({ x: wx * Vars.tilesize, y: wy * Vars.tilesize });
+          return true;
+        }
+        return false;
+      },
+    );
+    return found.length > 0 ? Math.max(6, Angles2.dst(b.x, b.y, found[0].x, found[0].y)) : length;
+  },
+
+  /**
+   * Java Damage.findPierceLength — the beam length limited to the pierceCap'th
+   * obstruction (buildings via tile raycast + units via segment/hitbox tests).
+   */
+  findPierceLength(b: Bullet, pierceCap: number, laser: boolean, length: number): number {
+    const angle = b.rotationValue();
+    const ex = Angles2.trnsx(angle, length, b.x);
+    const ey = Angles2.trnsy(angle, length, b.y);
+
+    let maxDst = Infinity;
+    const distances: number[] = [];
+
+    if (b.type.collidesGround && b.type.collidesTiles) {
+      World.raycastEach(
+        World.toTile(b.x), World.toTile(b.y), World.toTile(ex), World.toTile(ey),
+        (wx, wy) => {
+          const build = world.build(wx, wy);
+          if (build != null && build.team !== b.team && build.collide(b) && b.checkUnderBuild(build, wx * Vars.tilesize, wy * Vars.tilesize)) {
+            distances.push(Angles2.dst(b.x, b.y, build.x, build.y));
+
+            if (laser && build.absorbLasers()) {
+              maxDst = Math.min(maxDst, Angles2.dst(b.x, b.y, build.x, build.y));
+              return true;
+            }
+          }
+          return false;
+        },
+      );
+    }
+
+    for (const u of Groups.unit.all) {
+      if (u.team === b.team || !u.checkTarget(b.type.collidesAir, b.type.collidesGround) || !u.hittable()) continue;
+      if (segmentIntersectsRect(b.x, b.y, ex, ey, u.x - u.hitSize / 2, u.y - u.hitSize / 2, u.hitSize, u.hitSize)) {
+        distances.push(Angles2.dst(b.x, b.y, u.x, u.y));
+      }
+    }
+
+    distances.sort((a, c) => a - c);
+    return Math.min(
+      distances.length < pierceCap || pierceCap <= 0 ? length : Math.max(6, distances[pierceCap - 1]),
+      maxDst,
+    );
+  },
+
+  /** Java Damage.findLength. */
+  findLength(b: Bullet, length: number, laser: boolean, pierceCap: number): number {
+    if (pierceCap > 0) {
+      return Damage.findPierceLength(b, pierceCap, laser, length);
+    } else if (laser) {
+      return Damage.findLaserLength(b, length);
+    }
+    return length;
+  },
+
+  /**
+   * Java Damage.collideLine (faithful port): collects every building and unit
+   * hit by the segment (buildings via tile raycast — with the `large` d4
+   * neighbor expansion — and units via segment-vs-grown-hitbox tests), sorts
+   * them by distance and applies damage in order. NOTE: unlike the physics
+   * pass, there is NO per-bullet collision memory here — every call damages
+   * everything along the line again (continuous beams tick this every
+   * damageInterval); the per-call `collidedBlocks` set only dedupes buildings
+   * within one sweep.
+   */
+  collideLine(bullet: Bullet, team: Team, x: number, y: number, angle: number, length: number, large = false, laser = true, pierceCap = -1): number {
+    length = Damage.findLength(bullet, length, laser, pierceCap);
     bullet.fdata = length;
 
-    for (let d = 0; d <= length; d += step) {
-      const px = Angles2.trnsx(angle, d, x);
-      const py = Angles2.trnsy(angle, d, y);
+    const x2 = Angles2.trnsx(angle, length, x);
+    const y2 = Angles2.trnsy(angle, length, y);
+    const type = bullet.type;
 
-      if (type.collidesGround && type.collidesTiles) {
-        const build = world.buildWorld(px, py);
-        if (build != null && build.team !== team && !bullet.hasCollided(build.id) && !build.dead &&
-          type.testCollision(bullet, build)) {
-          const health = build.health;
-          Damage.buildCollision(build, bullet);
-          type.hitBullet(bullet, px, py);
-          type.hitTile(bullet, build, px, py, health, false);
-          bullet.collided.push(build.id);
+    interface LineHit { x: number; y: number; target: Unit | Building }
+    const collided: LineHit[] = [];
+    const collidedBlocks = new Set<number>();
 
-          const stop = !type.pierceBuilding ||
-            (type.removeAfterPierce && bullet.damage <= 0) ||
-            (pierceCap > 0 && bullet.collided.length >= pierceCap);
-          if (stop) {
-            if (type.removeAfterPierce && bullet.damage <= 0) {
-              bullet.hit = true;
-              bullet.remove();
+    if (type.collidesGround && type.collidesTiles) {
+      World.raycastEachWorld(x, y, x2, y2, (cx, cy) => {
+        const tile = world.build(cx, cy);
+        const blocks = tile != null && tile.collide(bullet) && bullet.checkUnderBuild(tile, cx * Vars.tilesize, cy * Vars.tilesize)
+          && ((tile.team !== team && tile.collide(bullet)) || type.testCollision(bullet, tile))
+          && !collidedBlocks.has(tile.pos());
+        if (blocks) {
+          collidedBlocks.add(tile.pos());
+          collided.push({ x: cx * Vars.tilesize, y: cy * Vars.tilesize, target: tile });
+
+          // largeHit: also damage (and heal) the 4 neighboring buildings of
+          // big blocks — Java quirk: the neighbor hit x is p.x + cx*ts (NOT
+          // (p.x + cx)*ts), kept verbatim.
+          for (const p of D4) {
+            const nx = p.x + cx, ny = p.y + cy;
+            const other = world.tile(nx, ny);
+            if (other !== null && (large || segmentIntersectsRect(x, y, x2, y2, nx * Vars.tilesize, ny * Vars.tilesize, Vars.tilesize, Vars.tilesize))) {
+              const build = other.build;
+              if (build != null && bullet.checkUnderBuild(build, cx * Vars.tilesize, cy * Vars.tilesize) && !collidedBlocks.has(build.pos())) {
+                collidedBlocks.add(build.pos());
+                collided.push({ x: p.x + cx * Vars.tilesize, y: (p.y + cy) * Vars.tilesize, target: build });
+              }
             }
-            return d;
           }
         }
-      }
+        return false;
+      });
+    }
 
-      // unit near this point
-      const unit = Groups.unit.closestEnemy(team, px, py, 8, (u) => u.hittable() && !bullet.hasCollided(u.id));
-      if (unit != null && Angles2.dst(px, py, unit.x, unit.y) < unit.hitSize / 2 + 4) {
-        bullet.collisionUnit(unit, unit.x, unit.y);
-        if (!bullet.added) return d;
-        if (pierceCap > 0 && bullet.collided.length >= pierceCap) return d;
-        if (bullet.damage <= 0 && type.removeAfterPierce) return d;
+    // Java: rect = segment bounds grown by expand(3)*2; unit hitboxes grown by 6
+    const minX = Math.min(x, x2) - 6, maxX = Math.max(x, x2) + 6;
+    const minY = Math.min(y, y2) - 6, maxY = Math.max(y, y2) + 6;
+    for (const u of Groups.unit.all) {
+      if (u.team === team || !u.checkTarget(type.collidesAir, type.collidesGround) || !u.hittable()) continue;
+      if (u.x < minX || u.x > maxX || u.y < minY || u.y > maxY) continue;
+      const half = u.hitSize / 2 + 6;
+      const hit = raycastRect(x, y, x2, y2, u.x - half, u.y - half, half * 2, half * 2);
+      if (hit !== null) {
+        collided.push({ x: hit.x, y: hit.y, target: u });
+      }
+    }
+
+    // nearest-first application (Java: collided.sort(c -> hitter.dst2(c.x, c.y)))
+    collided.sort((a, b) => Angles2.dist2(bullet.x, bullet.y, a.x, a.y) - Angles2.dist2(bullet.x, bullet.y, b.x, b.y));
+
+    let count = 0;
+    for (const c of collided) {
+      if (bullet.damage > 0 && (pierceCap <= 0 || count < pierceCap)) {
+        if (!isBuilding(c.target)) {
+          const u = c.target as Unit;
+          bullet.collisionUnit(u, c.x, c.y);
+          count++;
+        } else {
+          const tile = c.target as Building;
+          const health = tile.health;
+
+          if (tile.team !== team && tile.collide(bullet)) {
+            Damage.buildCollision(tile, bullet);
+            type.hitBullet(bullet, c.x, c.y);
+            count++;
+          }
+
+          // try to heal the tile
+          if (type.testCollision(bullet, tile)) {
+            type.hitTile(bullet, tile, c.x, c.y, health, false);
+          }
+        }
       }
     }
 
@@ -1755,11 +2069,14 @@ export const Damage = {
   },
 
   /**
-   * Laser collision (Damage.collideLaser): returns the effective beam length,
-   * damaging everything along the way; stops at laser-absorbing buildings.
+   * Laser collision (Java Damage.collideLaser): pierce-limited length +
+   * collideLine; the resulting length is stored in the bullet's fdata.
    */
-  collideLaser(bullet: Bullet, length: number, _largeHit = false, laserAbsorb = true, pierceCap = -1): number {
-    return Damage.collideLine(bullet, bullet.team, bullet.x, bullet.y, bullet.rotationValue(), length, _largeHit, laserAbsorb, pierceCap);
+  collideLaser(bullet: Bullet, length: number, largeHit = false, laserAbsorb = true, pierceCap = -1): number {
+    const resultLength = Damage.findPierceLength(bullet, pierceCap, laserAbsorb, length);
+    Damage.collideLine(bullet, bullet.team, bullet.x, bullet.y, bullet.rotationValue(), resultLength, largeHit, laserAbsorb, pierceCap);
+    bullet.fdata = resultLength;
+    return resultLength;
   },
 
   /**
@@ -1818,6 +2135,8 @@ export class Bullet {
   originY = 0;
   aimX = -1;
   aimY = -1;
+  /** Java BulletComp.aimTile — the tile this bullet was aimed at (checkUnderBuild + homing). */
+  aimTile: Tile | null = null;
 
   /** Misc float data (flak priming, rail/sap/laser length...). */
   fdata = 0;
@@ -1955,6 +2274,7 @@ export class Bullet {
   /** Java BulletComp.collides(Hitboxc) — unit variant. */
   collidesUnit(other: Unit): boolean {
     return this.type.collides &&
+      !other.dead &&
       other.team !== this.team &&
       other.checkTarget(this.type.collidesAir, this.type.collidesGround) &&
       !(this.type.pierce && this.hasCollided(other.id));
@@ -2010,8 +2330,10 @@ export class Bullet {
         }
       }
 
-      if (build != null && this.added && this.checkUnderBuild(build) &&
+      if (build != null && this.added && this.checkUnderBuild(build, x * Vars.tilesize, y * Vars.tilesize) &&
         !build.dead && (this.type.collidesTeam || build.team !== this.team) &&
+        this.type.testCollision(this, build) &&
+        build.collide(this) &&
         !(this.type.pierceBuilding && this.hasCollided(build.id))) {
 
         let doRemove = false;
@@ -2057,12 +2379,18 @@ export class Bullet {
     }
   }
 
-  /** Java BulletComp.checkUnderBuild (simplified: no aimTile tracking yet). */
-  private checkUnderBuild(build: Building): boolean {
+  /** Java BulletComp.checkUnderBuild — under-bullet blocks (conveyors, conduits)
+   *  are only hit when aimed at directly, when the type allows it, by ally fire,
+   *  by a piercing bullet that overshot the aim tile, or when there is no aim. */
+  checkUnderBuild(build: Building, x = this.x, y = this.y): boolean {
     return (
       !build.block!.underBullets ||
-      (this.aimX === -1 && this.aimY === -1) ||
-      build.team === this.team
+      (this.aimTile != null && this.aimTile.build === build) ||
+      this.type.hitUnder ||
+      build.team === this.team ||
+      (this.type.pierce && this.aimTile != null &&
+        Angles2.dst(x, y, this.originX, this.originY) > Angles2.dst(this.aimTile.x * Vars.tilesize, this.aimTile.y * Vars.tilesize, this.originX, this.originY) + 2) ||
+      (this.aimX === -1 && this.aimY === -1)
     );
   }
 
@@ -2089,6 +2417,113 @@ export class Bullet {
   toString(): string {
     return `Bullet#${this.id} (${this.x}, ${this.y})`;
   }
+
+  // -- save serialization (generated Bullet.write/read — entity IO wave) ------
+  // Java's Bullet entity is @EntityDef(serialize = false) — desktop saves NEVER
+  // contain bullets (SaveVersion.writeWorldEntities skips non-serializing
+  // entities) — so the web port defines this rev-2 chunk itself to keep
+  // in-flight bullets across saves. Field order follows the same codegen rule
+  // as units: alphabetical, TypeIO writers (BulletComp rev 2). Serialized by
+  // io/entityio.ts (classId 255).
+
+  /** Entity revision this write() emits (BulletComp rev 2, v159.7). */
+  static readonly saveRevision = 2;
+
+  /**
+   * Owner entity id read from the save, pending resolution (bullets are read
+   * before cross-entity references can be resolved — the Java
+   * UnitTetherComp.spawnerUnitId pattern). entityio's afterReadAll pass
+   * resolves it and resets this to -1.
+   */
+  savedOwnerId = -1;
+
+  /** Java generated Bullet.write — rev-2 field order, TypeIO writer semantics. */
+  write(write: Writes): void {
+    write.s(Bullet.saveRevision);
+
+    // collided: IntSeq — TypeIO.writeIntSeq (int size + int ids)
+    write.i(this.collided.length);
+    for (const id of this.collided) write.i(id);
+
+    write.f(this.damage);
+
+    // data: Object — TypeIO.writeObject; exotic holders (lightning hitters,
+    // live bullets) have no save representation and are stored as null
+    if (isSavableBulletData(this.data)) writeObject(write, this.data);
+    else writeObject(write, null);
+
+    write.f(this.fdata);
+    write.f(this.lifetime);
+
+    // owner: TypeIO.writeEntity — int id (-1 = none), resolved after the load
+    const ownerId = (this.owner as { id?: unknown } | null)?.id;
+    write.i(typeof ownerId === 'number' ? ownerId : -1);
+
+    write.f(this.rotation);
+    write.b(this.team.id);
+    write.f(this.time);
+
+    // type: Content (BulletType) — short id
+    write.s(this.type.id);
+
+    // vel: Vec2 (TypeIO.writeVec2 — never null)
+    write.f(this.vel.x);
+    write.f(this.vel.y);
+
+    write.f(this.x);
+    write.f(this.y);
+  }
+
+  /** Java generated Bullet.read — rev-2 field order, TypeIO reader semantics. */
+  read(read: Reads): void {
+    const rev = read.s();
+    if (rev !== Bullet.saveRevision) {
+      throw new Error(`Unknown bullet revision ${rev} (expected ${Bullet.saveRevision})`);
+    }
+
+    this.collided.length = 0;
+    const collidedCount = read.i();
+    for (let i = 0; i < collidedCount; i++) this.collided.push(read.i());
+
+    this.damage = read.f();
+    this.data = readObject(read);
+    this.fdata = read.f();
+    this.lifetime = read.f();
+    this.savedOwnerId = read.i();
+    this.rotation = read.f();
+    this.team = Team.get(read.b());
+    this.time = read.f();
+
+    const typeId = read.s();
+    const type = content.get<BulletType>(ContentType.bullet, typeId);
+    if (type == null) throw new Error(`Unknown bullet type id ${typeId} in save`);
+    this.type = type;
+
+    this.vel.x = read.f();
+    this.vel.y = read.f();
+    this.x = read.f();
+    this.y = read.f();
+
+    // HitboxComp transients — snap to the loaded position like a fresh spawn
+    this.lastX = this.x;
+    this.lastY = this.y;
+    this.justSpawned = true;
+  }
+}
+
+/**
+ * Whether TypeIO.writeObject can represent this bullet `data` (anything else
+ * would throw mid-write and kill the whole save). Unknown holders become null
+ * on load — a documented, lossy-but-safe deviation.
+ */
+function isSavableBulletData(data: unknown): boolean {
+  if (data == null) return true;
+  const t = typeof data;
+  if (t === 'number' || t === 'bigint' || t === 'string' || t === 'boolean') return true;
+  if (data instanceof Content || data instanceof Team || data instanceof Point2 || data instanceof Vec2) return true;
+  if (data instanceof Uint8Array) return true;
+  if (Array.isArray(data)) return data.every(isSavableBulletData);
+  return false;
 }
 
 // ---------------------------------------------------------------------------

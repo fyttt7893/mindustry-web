@@ -1,0 +1,1616 @@
+     1→/**
+     2→ * dialogs-schematics.ts — SchematicsDialog port (v159.7).
+     3→ *
+     4→ * Java reference: mindustry/core/src/mindustry/ui/dialogs/SchematicsDialog.java
+     5→ *   - "@schematics" dialog, setup() layout: search field row (zoom icon +
+     6→ *     TextField with "@schematic.search" message), tags row ("@schematic.tags"
+     7→ *     + noBarPane of toggle buttons + pencilSmall edit button, 42f tall), and
+     8→ *     the schematic grid pane — empty → "@none" ("@none.found" with an active
+     9→ *     filter). Cards (L149-206): 50f icon-button row (info/upload/pencil/trash)
+    10→ *     above a 200f stack of SchematicImage + name overlay (black3,
+    11→ *     outlineLabel, ellipsis), flati style with up=Tex.pane.
+    12→ *   - buttons: "@back" + "@schematic.import" (download icon).
+    13→ *   - showImport(): "@editor.import" — Tex.button table with "@load.clipboard"
+    14→ *     / "@import.file" flatt buttons (280x60, 12f left margin).
+    15→ *   - showExport(): "@editor.export" — "@copy.clipboard" / "@export.file".
+    16→ *   - showEdit(): fill-parent dialog, tags + name + description fields.
+    17→ *   - SchematicInfoDialog: "[schematic] name" title, info line, tags,
+    18→ *     requirements, power balance, description; back/export/edit buttons.
+    19→ *   - show(): desktop focuses the search field.
+    20→ *
+    21→ * Web-port equivalents for the desktop-only features (W8-I1a):
+    22→ * - Schematics.read/readBase64 → full .msch parser here (zlib inflate via
+    23→ *   arc/util/inflate, Java-UTF tags, block-name dictionary with
+    24→ *   SaveFileReader.mapFallback, TypeIO-style tagged tile configs honoring the
+    25→ *   "contentMap" mapper). Schematics.write → zlib deflate (CompressionStream,
+    26→ *   stored-block fallback from arc/util/inflate).
+    27→ * - Clipboard import reads navigator.clipboard (async on web); when the read
+    28→ *   is blocked/empty a paste dialog with a text field is shown instead
+    29→ *   (Java reads Core.app.getClipboardText() synchronously).
+    30→ * - File import uses a hidden <input type=file accept=".msch" multiple>
+    31→ *   (Java FileChooser.open("msch").submitMulti).
+    32→ * - Export to file downloads a Blob URL .msch; export to clipboard writes
+    33→ *   base64 via navigator.clipboard (manual-copy fallback dialog).
+    34→ * - The schematic store persists to Core.settings ("schematics" base64 list +
+    35→ *   "schematic-tags"), the localStorage equivalent of schematicDirectory.
+    36→ * - Previews are drawn live by SchematicImage (block-*-full atlas regions +
+    37→ *   mirrored black shadow + tiled schematic-background.png), not baked into
+    38→ *   frame buffers (Java Schematics.getBuffer L200-291).
+    39→ * - The chat-key confirm binding (Binding.chat → useSchematic) is omitted
+    40→ *   (no keybind framework). Clicking a card opens its info dialog — the
+    41→ *   in-world useSchematic placement is not ported yet (inputhandler.ts note).
+    42→ */
+    43→import { Core } from '@/game/core';
+    44→import { Table } from '@/game/arc/scene/table';
+    45→import type { Cell } from '@/game/arc/scene/table';
+    46→import { Element } from '@/game/arc/scene/element';
+    47→import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
+    48→import { Button, ImageButtonStyle, Label, TextField, TextButton } from '@/game/arc/scene/widgets';
+    49→import type { TextButtonStyle } from '@/game/arc/scene/widgets';
+    50→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    51→import type { Drawable } from '@/game/arc/scene/drawable';
+    52→import { Color } from '@/game/arc/graphics/color';
+    53→import { Align } from '@/game/arc/graphics/font';
+    54→import { Draw, Fill } from '@/game/arc/graphics/batch';
+    55→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    56→import { Texture } from '@/game/arc/graphics/texture';
+    57→import { TextureRegion } from '@/game/arc/graphics/region';
+    58→import { Scl } from '@/game/arc/util/math';
+    59→import { Time } from '@/game/arc/util/time';
+    60→import { ByteBuf, base64Decode, base64Encode, readUTFBytes, writeUTFBytes } from '@/game/arc/util/io';
+    61→import { inflateSync, deflateStoredSync } from '@/game/arc/util/inflate';
+    62→import { deflate } from '@/game/arc/util/deflate';
+    63→import { KeyCode } from '@/game/arc/input/input';
+    64→import { content, ContentType, Content } from '@/game/mindustry/core/content';
+    65→import { state } from '@/game/mindustry/core/state';
+    66→import { mapFallback, wrapBytes } from '@/game/mindustry/io/saveio';
+    67→import type { Item } from '@/game/mindustry/type/types';
+    68→import type { Block } from '@/game/mindustry/world/block';
+    69→import { Point2 } from '@/game/mindustry/world/tile';
+    70→import {
+    71→  ItemBridgeBlock, ItemSourceBlock, LightBlockDef, LiquidSourceBlock, MassDriverBlock,
+    72→  PowerGeneratorBlock, SorterBlock, UnloaderBlock,
+    73→} from '@/game/mindustry/content/blocks-def';
+    74→import { Styles, Pal } from './styles';
+    75→import { Icon, Iconc } from './icons';
+    76→
+    77→// ---------------------------------------------------------------------------
+    78→// localized text helpers (local copies — this module must not import ui.ts)
+    79→// ---------------------------------------------------------------------------
+    80→
+    81→function bundleGet(key: string, def?: string): string {
+    82→  const b = Core.bundle;
+    83→  if (b == null) return def ?? key;
+    84→  return b.has(key) ? b.get(key) : (def ?? key);
+    85→}
+    86→
+    87→function bundleFormat(key: string, args: (string | number)[]): string {
+    88→  const b = Core.bundle;
+    89→  if (b == null) return key;
+    90→  if (!b.has(key)) return key;
+    91→  return b.get(key, args);
+    92→}
+    93→
+    94→/** Local UI.showInfo — centered text + OK. */
+    95→function showInfo(info: string): void {
+    96→  const dialog = new Dialog('');
+    97→  const cell = dialog.cont.margin(15).add(info).width(400).wrap();
+    98→  (cell.get() as Label).setAlignment(Align.center, Align.center);
+    99→  dialog.cont.button(bundleGet('ok'), () => dialog.hide()).size(110, 50).pad(4);
+   100→  dialog.closeOnBack();
+   101→  dialog.show();
+   102→}
+   103→
+   104→/** Local UI.showException — error text + OK (Java ShowExceptionDialog, trimmed). */
+   105→function showException(error: unknown): void {
+   106→  const message = error instanceof Error ? error.message : String(error);
+   107→  showInfo(`[scarlet]${message}[]`);
+   108→}
+   109→
+   110→/** Local UI.showConfirm — title/text + Cancel/OK. */
+   111→function showConfirm(title: string, text: string, onConfirmed: () => void): void {
+   112→  const dialog = new Dialog(title);
+   113→  const cell = dialog.cont.margin(15).add(text).width(420).wrap();
+   114→  (cell.get() as Label).setAlignment(Align.center, Align.center);
+   115→  dialog.cont.button(bundleGet('cancel'), () => dialog.hide()).size(130, 54).pad(4);
+   116→  dialog.cont.button(bundleGet('ok'), () => {
+   117→    dialog.hide();
+   118→    onConfirmed();
+   119→  }).size(130, 54).pad(4);
+   120→  dialog.closeOnBack();
+   121→  dialog.show();
+   122→}
+   123→
+   124→/**
+   125→ * Local UI.showTextInput (desktop branch, UI.java L328-350): title dialog,
+   126→ * description text, 330x50 field, Cancel/OK (120x54).
+   127→ */
+   128→function showTextInput(titleText: string, text: string, def: string, confirmed: (text: string) => void): void {
+   129→  const dialog = new Dialog(titleText);
+   130→  dialog.cont.margin(30).add(text).padRight(6);
+   131→  const field = new TextField(def);
+   132→  dialog.cont.add(field).size(330, 50).padTop(8);
+   133→  dialog.cont.row();
+   134→  dialog.cont.button(bundleGet('cancel'), () => dialog.hide()).size(120, 54).pad(4);
+   135→  dialog.cont.button(bundleGet('ok'), () => {
+   136→    dialog.hide();
+   137→    confirmed(field.getText());
+   138→  }).size(120, 54).pad(4);
+   139→  dialog.closeOnBack();
+   140→  dialog.show();
+   141→  Core.scene?.setKeyboardFocus(field);
+   142→}
+   143→
+   144→/** Local UI.showInfoFade — fading label at the top of the screen. */
+   145→function showInfoFade(info: string, duration = 7): void {
+   146→  const table = new Table();
+   147→  table.touchable = 'disabled';
+   148→  table.setFillParent(true);
+   149→  let life = duration;
+   150→  table.update(() => {
+   151→    life -= Time.delta / 60;
+   152→    table.color.a = Math.max(0, Math.min(1, life / (duration * 0.15)));
+   153→    if (life <= 0) table.remove();
+   154→  });
+   155→  const label = new Label(info, Styles.outlineLabel ?? undefined);
+   156→  table.top().add(label).padTop(10);
+   157→  Core.scene?.add(table);
+   158→}
+   159→
+   160→/** arc Table.button(text, image, style, clicked) — typed-overload helper. */
+   161→function textIconButton(
+   162→  table: Table, text: string, image: Drawable, style: TextButtonStyle, clicked: () => void,
+   163→): Cell<TextButton> {
+   164→  return (table as unknown as {
+   165→    button(t: string, i: Drawable, s: TextButtonStyle, c: () => void): Cell<TextButton>;
+   166→  }).button(text, image, style, clicked);
+   167→}
+   168→
+   169→// ---------------------------------------------------------------------------
+   170→// web platform helpers (W8-I1a)
+   171→// ---------------------------------------------------------------------------
+   172→
+   173→/** FileChooser.open(ext).submitMulti — hidden <input type=file> equivalent. */
+   174→function pickFiles(accept: string, multiple: boolean, onPicked: (files: File[]) => void): void {
+   175→  if (typeof document === 'undefined') return;
+   176→  const input = document.createElement('input');
+   177→  input.type = 'file';
+   178→  input.accept = accept;
+   179→  input.multiple = multiple;
+   180→  input.style.display = 'none';
+   181→  const cleanup = (): void => input.remove();
+   182→  input.addEventListener('change', () => {
+   183→    onPicked(Array.from(input.files ?? []));
+   184→    cleanup();
+   185→  });
+   186→  input.addEventListener('cancel', cleanup);
+   187→  document.body.appendChild(input);
+   188→  input.click();
+   189→}
+   190→
+   191→/** Downloads bytes as a file (FileChooser.export / Fi.write equivalent). */
+   192→function downloadBytes(filename: string, bytes: Uint8Array, mime: string): void {
+   193→  if (typeof document === 'undefined') return;
+   194→  const blob = new Blob([bytes as BlobPart], { type: mime });
+   195→  const url = URL.createObjectURL(blob);
+   196→  const a = document.createElement('a');
+   197→  a.href = url;
+   198→  a.download = filename;
+   199→  document.body.appendChild(a);
+   200→  a.click();
+   201→  a.remove();
+   202→  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+   203→}
+   204→
+   205→/** Java Strings.sanitizeFilename — [^a-zA-Z0-9._-] → '_'. */
+   206→function sanitizeFilename(name: string): string {
+   207→  return name.replaceAll(/[^a-zA-Z0-9._-]/g, '_');
+   208→}
+   209→
+   210→/** Java Strings.autoFixed(v, 2). */
+   211→function autoFixed(v: number): string {
+   212→  return (Math.round(v * 100) / 100).toString();
+   213→}
+   214→
+   215→// ---------------------------------------------------------------------------
+   216→// schematic format I/O (Schematics.java read/write, L570-696)
+   217→// ---------------------------------------------------------------------------
+   218→
+   219→/** Java Schematics.header / version / limitSchematicSize / padding. */
+   220→const SCHEMATIC_HEADER = 'msch';
+   221→const SCHEMATIC_VERSION = 1;
+   222→const SCHEMATIC_LIMIT = 128;
+   223→const SCHEMATIC_PADDING = 2;
+   224→
+   225→/** Java Vars.schematicBaseStart (base64 of the "msch" header + version). */
+   226→const SCHEMATIC_BASE_START = 'bXNjaA';
+   227→
+   228→/** Java Vars.schematicExtension. */
+   229→const SCHEMATIC_EXTENSION = 'msch';
+   230→
+   231→/** ContentType.all (mindustry.ctype.ContentType order). */
+   232→const ContentTypeAll: ContentType[] = [
+   233→  ContentType.item, ContentType.block, ContentType.mech_UNUSED, ContentType.bullet,
+   234→  ContentType.liquid, ContentType.status, ContentType.unit, ContentType.weather,
+   235→  ContentType.effect_UNUSED, ContentType.sector, ContentType.loadout_UNUSED,
+   236→  ContentType.typeid_UNUSED, ContentType.error, ContentType.planet,
+   237→  ContentType.ammo_UNUSED, ContentType.team, ContentType.unitCommand, ContentType.unitStance,
+   238→];
+   239→
+   240→/**
+   241→ * TypeIO.writeObject/readObject tile configs as tagged objects — exact
+   242→ * round-trip of the Java type codes (mindustry.io.TypeIO L42-160). Content
+   243→ * entries keep the source ids and resolve through the schematic's
+   244→ * "contentMap" tag when present (Schematics.read L592-606).
+   245→ */
+   246→type SchemConfig =
+   247→  | { k: 0 }
+   248→  | { k: 1; v: number }
+   249→  | { k: 2; v: bigint }
+   250→  | { k: 3; v: number }
+   251→  | { k: 4; v: string | null }
+   252→  | { k: 5; ct: number; id: number; ref: Content | null }
+   253→  | { k: 6; v: number[] }
+   254→  | { k: 7; x: number; y: number }
+   255→  | { k: 8; v: number[] }
+   256→  | { k: 9; ct: number; id: number; ref: Content | null }
+   257→  | { k: 10; v: boolean }
+   258→  | { k: 11; v: number }
+   259→  | { k: 12; pos: number }
+   260→  | { k: 13; ord: number }
+   261→  | { k: 14; v: Uint8Array }
+   262→  | { k: 15 }
+   263→  | { k: 16; v: boolean[] }
+   264→  | { k: 17; id: number }
+   265→  | { k: 18; v: number[] }
+   266→  | { k: 19; x: number; y: number }
+   267→  | { k: 20; id: number }
+   268→  | { k: 21; v: number[] }
+   269→  | { k: 22; v: SchemConfig[] }
+   270→  | { k: 23; id: number };
+   271→
+   272→/** contentMap mapper: contentType ordinal → (saved id → live content). */
+   273→type ContentMapper = Map<number, Map<number, Content | null>>;
+   274→
+   275→function buildContentMapper(json: string | undefined): ContentMapper {
+   276→  const out: ContentMapper = new Map();
+   277→  if (json == null) return out;
+   278→  try {
+   279→    const parsed = JSON.parse(json) as Record<string, Record<string, number>>;
+   280→    for (const ctKey of Object.keys(parsed)) {
+   281→      const ct = Number(ctKey);
+   282→      const inner = new Map<number, Content | null>();
+   283→      for (const name of Object.keys(parsed[ctKey])) {
+   284→        const c = content.getByName(ContentTypeAll[ct] ?? ContentType.error, name);
+   285→        inner.set(parsed[ctKey][name], c);
+   286→      }
+   287→      out.set(ct, inner);
+   288→    }
+   289→  } catch {
+   290→    // Java: "this should not fail" — tolerate a bad contentMap
+   291→  }
+   292→  return out;
+   293→}
+   294→
+   295→/** TypeIO.readObject(read, false, mapper) — tagged variant. */
+   296→function readSchemConfig(buf: ByteBuf, mapper: ContentMapper): SchemConfig {
+   297→  const type = buf.readByte();
+   298→  switch (type) {
+   299→    case 0: return { k: 0 };
+   300→    case 1: return { k: 1, v: buf.readInt() };
+   301→    case 2: return { k: 2, v: buf.readLong() };
+   302→    case 3: return { k: 3, v: buf.readFloat() };
+   303→    case 4: return { k: 4, v: buf.readByte() !== 0 ? readUTFBytes(buf) : null };
+   304→    case 5: {
+   305→      const ct = buf.readByte();
+   306→      const id = buf.readShort();
+   307→      const ref = mapper.get(ct)?.get(id)
+   308→        ?? content.get(ContentTypeAll[ct] ?? ContentType.error, id) ?? null;
+   309→      return { k: 5, ct, id, ref };
+   310→    }
+   311→    case 6: {
+   312→      const len = buf.readShort();
+   313→      const v: number[] = [];
+   314→      for (let i = 0; i < len; i++) v.push(buf.readInt());
+   315→      return { k: 6, v };
+   316→    }
+   317→    case 7: return { k: 7, x: buf.readInt(), y: buf.readInt() };
+   318→    case 8: {
+   319→      const len = buf.readByte() & 0xff;
+   320→      const v: number[] = [];
+   321→      for (let i = 0; i < len; i++) v.push(buf.readInt());
+   322→      return { k: 8, v };
+   323→    }
+   324→    case 9: {
+   325→      const ct = buf.readByte();
+   326→      const id = buf.readShort();
+   327→      return { k: 9, ct, id, ref: content.get(ContentTypeAll[ct] ?? ContentType.error, id) ?? null };
+   328→    }
+   329→    case 10: return { k: 10, v: buf.readBool() };
+   330→    case 11: return { k: 11, v: buf.readDouble() };
+   331→    case 12: return { k: 12, pos: buf.readInt() };
+   332→    case 13: return { k: 13, ord: buf.readShort() };
+   333→    case 14: {
+   334→      const len = buf.readInt();
+   335→      if (len > 40_000) throw new Error(`Invalid array size: ${len}`);
+   336→      return { k: 14, v: buf.readBytes(len) };
+   337→    }
+   338→    case 15: {
+   339→      buf.readByte();
+   340→      return { k: 15 };
+   341→    }
+   342→    case 16: {
+   343→      const len = buf.readInt();
+   344→      const v: boolean[] = [];
+   345→      for (let i = 0; i < len; i++) v.push(buf.readBool());
+   346→      return { k: 16, v };
+   347→    }
+   348→    case 17: return { k: 17, id: buf.readInt() };
+   349→    case 18: {
+   350→      const len = buf.readShort();
+   351→      const v: number[] = [];
+   352→      for (let i = 0; i < len * 2; i++) v.push(buf.readFloat());
+   353→      return { k: 18, v };
+   354→    }
+   355→    case 19: return { k: 19, x: buf.readFloat(), y: buf.readFloat() };
+   356→    case 20: return { k: 20, id: buf.readByte() & 0xff };
+   357→    case 21: {
+   358→      const len = buf.readShort();
+   359→      const v: number[] = [];
+   360→      for (let i = 0; i < len; i++) v.push(buf.readInt());
+   361→      return { k: 21, v };
+   362→    }
+   363→    case 22: {
+   364→      const len = buf.readInt();
+   365→      const v: SchemConfig[] = [];
+   366→      for (let i = 0; i < len; i++) v.push(readSchemConfig(buf, mapper));
+   367→      return { k: 22, v };
+   368→    }
+   369→    case 23: return { k: 23, id: buf.readShort() & 0xffff };
+   370→    default: throw new Error(`Unknown object type: ${type}`);
+   371→  }
+   372→}
+   373→
+   374→/** TypeIO.writeObject — tagged variant. */
+   375→function writeSchemConfig(buf: ByteBuf, c: SchemConfig): void {
+   376→  switch (c.k) {
+   377→    case 0: buf.writeByte(0); break;
+   378→    case 1: buf.writeByte(1); buf.writeInt(c.v); break;
+   379→    case 2: buf.writeByte(2); buf.writeLong(c.v); break;
+   380→    case 3: buf.writeByte(3); buf.writeFloat(c.v); break;
+   381→    case 4:
+   382→      buf.writeByte(4);
+   383→      if (c.v != null) {
+   384→        buf.writeByte(1);
+   385→        writeUTFBytes(buf, c.v);
+   386→      } else {
+   387→        buf.writeByte(0);
+   388→      }
+   389→      break;
+   390→    case 5:
+   391→    case 9: {
+   392→      buf.writeByte(c.k);
+   393→      if (c.ref != null) {
+   394→        buf.writeByte(c.ref.contentType);
+   395→        buf.writeShort(c.ref.id);
+   396→      } else {
+   397→        buf.writeByte(c.ct);
+   398→        buf.writeShort(c.id);
+   399→      }
+   400→      break;
+   401→    }
+   402→    case 6: {
+   403→      buf.writeByte(6);
+   404→      buf.writeShort(c.v.length);
+   405→      for (const n of c.v) buf.writeInt(n);
+   406→      break;
+   407→    }
+   408→    case 7: buf.writeByte(7); buf.writeInt(c.x); buf.writeInt(c.y); break;
+   409→    case 8: {
+   410→      buf.writeByte(8);
+   411→      buf.writeByte(c.v.length);
+   412→      for (const n of c.v) buf.writeInt(n);
+   413→      break;
+   414→    }
+   415→    case 10: buf.writeByte(10); buf.writeBool(c.v); break;
+   416→    case 11: buf.writeByte(11); buf.writeDouble(c.v); break;
+   417→    case 12: buf.writeByte(12); buf.writeInt(c.pos); break;
+   418→    case 13: buf.writeByte(13); buf.writeShort(c.ord); break;
+   419→    case 14: buf.writeByte(14); buf.writeInt(c.v.length); buf.writeBytes(c.v); break;
+   420→    case 15: buf.writeByte(15); buf.writeByte(0); break;
+   421→    case 16: {
+   422→      buf.writeByte(16);
+   423→      buf.writeInt(c.v.length);
+   424→      for (const b of c.v) buf.writeBool(b);
+   425→      break;
+   426→    }
+   427→    case 17: buf.writeByte(17); buf.writeInt(c.id); break;
+   428→    case 18: {
+   429→      buf.writeByte(18);
+   430→      buf.writeShort(c.v.length / 2);
+   431→      for (const n of c.v) buf.writeFloat(n);
+   432→      break;
+   433→    }
+   434→    case 19: buf.writeByte(19); buf.writeFloat(c.x); buf.writeFloat(c.y); break;
+   435→    case 20: buf.writeByte(20); buf.writeByte(c.id); break;
+   436→    case 21: {
+   437→      buf.writeByte(21);
+   438→      buf.writeShort(c.v.length);
+   439→      for (const n of c.v) buf.writeInt(n);
+   440→      break;
+   441→    }
+   442→    case 22: {
+   443→      buf.writeByte(22);
+   444→      buf.writeInt(c.v.length);
+   445→      for (const o of c.v) writeSchemConfig(buf, o);
+   446→      break;
+   447→    }
+   448→    case 23: buf.writeByte(23); buf.writeShort(c.id); break;
+   449→  }
+   450→}
+   451→
+   452→/** Java Schematics.mapConfig — legacy v0 integer configs (L699-706). */
+   453→function mapConfigVer0(block: Block, value: number, position: number): SchemConfig {
+   454→  if (block instanceof SorterBlock || block instanceof UnloaderBlock || block instanceof ItemSourceBlock) {
+   455→    const item = content.byType(ContentType.item)[value] as Item | undefined;
+   456→    return item != null ? { k: 5, ct: ContentType.item, id: item.id, ref: item } : { k: 0 };
+   457→  }
+   458→  if (block instanceof LiquidSourceBlock) {
+   459→    const liquid = content.byType(ContentType.liquid)[value] ?? null;
+   460→    return liquid != null ? { k: 5, ct: ContentType.liquid, id: liquid.id, ref: liquid } : { k: 0 };
+   461→  }
+   462→  if (block instanceof MassDriverBlock || block instanceof ItemBridgeBlock) {
+   463→    const link = Point2.unpack(value);
+   464→    return { k: 7, x: link.x - Point2.x(position), y: link.y - Point2.y(position) };
+   465→  }
+   466→  if (block instanceof LightBlockDef) return { k: 1, v: value };
+   467→  return { k: 0 };
+   468→}
+   469→
+   470→/** mindustry.game.Schematic (subset). */
+   471→export class Schematic {
+   472→  tiles: { block: Block; x: number; y: number; config: SchemConfig; rotation: number }[] = [];
+   473→  tags = new Map<string, string>();
+   474→  labels: string[] = [];
+   475→  width = 0;
+   476→  height = 0;
+   477→  /** Import source file name (Java Schematic.file). */
+   478→  file: string | null = null;
+   479→
+   480→  name(): string {
+   481→    return this.tags.get('name') ?? 'unknown';
+   482→  }
+   483→
+   484→  description(): string {
+   485→    return this.tags.get('description') ?? '';
+   486→  }
+   487→
+   488→  /** Schematic.requirements() — summed block requirements. */
+   489→  requirements(): { item: Item; amount: number }[] {
+   490→    const map = new Map<Item, number>();
+   491→    for (const t of this.tiles) {
+   492→      for (const stack of t.block.requirements) {
+   493→        map.set(stack.item, (map.get(stack.item) ?? 0) + stack.amount);
+   494→      }
+   495→    }
+   496→    return [...map.entries()].map(([item, amount]) => ({ item, amount }));
+   497→  }
+   498→
+   499→  /** Schematic.powerConsumption(). */
+   500→  powerConsumption(): number {
+   501→    let sum = 0;
+   502→    for (const t of this.tiles) sum += t.block.consPower != null ? t.block.consPower.usage : 0;
+   503→    return sum;
+   504→  }
+   505→
+   506→  /** Schematic.powerProduction(). */
+   507→  powerProduction(): number {
+   508→    let sum = 0;
+   509→    for (const t of this.tiles) {
+   510→      if (t.block instanceof PowerGeneratorBlock) sum += t.block.powerProduction;
+   511→    }
+   512→    return sum;
+   513→  }
+   514→}
+   515→
+   516→/** Schematics.read(byte[]) (L570-644). Throws on invalid input. */
+   517→export function readSchematicBytes(bytes: Uint8Array): Schematic {
+   518→  if (bytes.length < 6) throw new Error('Not a schematic file (missing header).');
+   519→  for (let i = 0; i < SCHEMATIC_HEADER.length; i++) {
+   520→    if (bytes[i] !== SCHEMATIC_HEADER.charCodeAt(i)) {
+   521→      throw new Error('Not a schematic file (missing header).');
+   522→    }
+   523→  }
+   524→  const ver = bytes[4];
+   525→  if (ver > SCHEMATIC_VERSION) {
+   526→    throw new Error(`Unknown version: ${ver} (are you trying to load a schematic from a newer version of the game?)`);
+   527→  }
+   528→  const data = inflateSync(bytes.subarray(5));
+   529→  const buf = wrapBytes(data);
+   530→
+   531→  const width = buf.readShort();
+   532→  const height = buf.readShort();
+   533→  if (width > SCHEMATIC_LIMIT || height > SCHEMATIC_LIMIT) {
+   534→    throw new Error(`Invalid schematic: Too large (max possible size is ${SCHEMATIC_LIMIT}x${SCHEMATIC_LIMIT})`);
+   535→  }
+   536→
+   537→  const schem = new Schematic();
+   538→  schem.width = width;
+   539→  schem.height = height;
+   540→
+   541→  const tagCount = buf.readByte() & 0xff;
+   542→  for (let i = 0; i < tagCount; i++) {
+   543→    schem.tags.set(readUTFBytes(buf), readUTFBytes(buf));
+   544→  }
+   545→
+   546→  const mapper = buildContentMapper(schem.tags.get('contentMap'));
+   547→
+   548→  try {
+   549→    schem.labels = JSON.parse(schem.tags.get('labels') ?? '[]') as string[];
+   550→  } catch {
+   551→    schem.labels = [];
+   552→  }
+   553→
+   554→  const blockCount = buf.readByte() & 0xff;
+   555→  const blocks: (Block | null)[] = [];
+   556→  for (let i = 0; i < blockCount; i++) {
+   557→    const name = readUTFBytes(buf);
+   558→    blocks.push(content.getByName(ContentType.block, mapFallback(name)));
+   559→  }
+   560→
+   561→  const total = buf.readInt();
+   562→  if (total > SCHEMATIC_LIMIT * SCHEMATIC_LIMIT) throw new Error('Invalid schematic: Too many blocks.');
+   563→
+   564→  for (let i = 0; i < total; i++) {
+   565→    const block = blocks[buf.readByte() & 0xff] ?? null;
+   566→    const position = buf.readInt();
+   567→    const config = ver === 0
+   568→      ? mapConfigVer0(block ?? ({ size: 1 } as unknown as Block), buf.readInt(), position)
+   569→      : readSchemConfig(buf, mapper);
+   570→    const rotation = buf.readByte() & 0xff;
+   571→    // Java: null / LegacyBlock entries become air and are dropped
+   572→    if (block != null && block.name !== 'air' && !block.name.startsWith('legacy-')) {
+   573→      schem.tiles.push({ block, x: Point2.x(position), y: Point2.y(position), config, rotation });
+   574→    }
+   575→  }
+   576→  return schem;
+   577→}
+   578→
+   579→/** Schematics.readBase64 (L553). */
+   580→export function readSchematicBase64(text: string): Schematic {
+   581→  return readSchematicBytes(base64Decode(text.trim()));
+   582→}
+   583→
+   584→/**
+   585→ * Schematics.write (L650-696) — zlib deflate is async in browsers
+   586→ * (CompressionStream); falls back to stored-block zlib (arc deflateStoredSync).
+   587→ */
+   588→export async function writeSchematicBytes(schem: Schematic): Promise<Uint8Array> {
+   589→  const buf = new ByteBuf(256);
+   590→  buf.writeShort(schem.width);
+   591→  buf.writeShort(schem.height);
+   592→
+   593→  // Java regenerates the labels + contentMap tags on every write
+   594→  schem.tags.set('labels', JSON.stringify(schem.labels));
+   595→  const contentMap: Record<string, Record<string, number>> = {};
+   596→  for (const t of schem.tiles) {
+   597→    if (t.config != null && (t.config.k === 5 || t.config.k === 9) && t.config.ref != null) {
+   598→      const ct = String(t.config.ref.contentType);
+   599→      (contentMap[ct] ??= {})[t.config.ref.name] = t.config.ref.id;
+   600→    }
+   601→  }
+   602→  schem.tags.set('contentMap', JSON.stringify(contentMap));
+   603→
+   604→  buf.writeByte(schem.tags.size);
+   605→  for (const [key, value] of schem.tags) {
+   606→    writeUTFBytes(buf, key);
+   607→    writeUTFBytes(buf, value);
+   608→  }
+   609→
+   610→  // ordered unique block dictionary (Java OrderedSet)
+   611→  const blocks: Block[] = [];
+   612→  for (const t of schem.tiles) {
+   613→    if (!blocks.includes(t.block)) blocks.push(t.block);
+   614→  }
+   615→  buf.writeByte(blocks.length);
+   616→  for (const b of blocks) writeUTFBytes(buf, b.name);
+   617→
+   618→  buf.writeInt(schem.tiles.length);
+   619→  for (const t of schem.tiles) {
+   620→    buf.writeByte(blocks.indexOf(t.block));
+   621→    buf.writeInt(Point2.pack(t.x, t.y));
+   622→    writeSchemConfig(buf, t.config ?? { k: 0 });
+   623→    buf.writeByte(t.rotation);
+   624→  }
+   625→
+   626→  let compressed: Uint8Array;
+   627→  try {
+   628→    compressed = await deflate(buf.bytes);
+   629→  } catch {
+   630→    compressed = deflateStoredSync(buf.bytes);
+   631→  }
+   632→  const out = new Uint8Array(5 + compressed.length);
+   633→  for (let i = 0; i < 4; i++) out[i] = SCHEMATIC_HEADER.charCodeAt(i);
+   634→  out[4] = SCHEMATIC_VERSION;
+   635→  out.set(compressed, 5);
+   636→  return out;
+   637→}
+   638→
+   639→/** Schematics.writeBase64 (L451-458). */
+   640→export async function writeSchematicBase64(schem: Schematic): Promise<string> {
+   641→  return base64Encode(await writeSchematicBytes(schem));
+   642→}
+   643→
+   644→// ---------------------------------------------------------------------------
+   645→// schematic store (Java schematics.all()/add()/remove() + schematicDirectory)
+   646→// ---------------------------------------------------------------------------
+   647→
+   648→interface PersistedSchematic {
+   649→  name: string;
+   650→  base64: string;
+   651→}
+   652→
+   653→let persistToken = 0;
+   654→
+   655→const schematicsStore = {
+   656→  all: [] as Schematic[],
+   657→  tags: [] as string[],
+   658→  loaded: false,
+   659→
+   660→  /** Java Schematics.load() — reads the persisted schematics once. */
+   661→  ensureLoaded(): void {
+   662→    if (this.loaded) return;
+   663→    this.loaded = true;
+   664→    const settings = Core.settings;
+   665→    if (settings == null) return;
+   666→    this.tags = settings.getJson<string[]>('schematic-tags', []);
+   667→    const persisted = settings.getJson<PersistedSchematic[]>('schematics', []);
+   668→    for (const entry of persisted) {
+   669→      try {
+   670→        const s = readSchematicBase64(entry.base64);
+   671→        s.file = `${sanitizeFilename(s.name())}.${SCHEMATIC_EXTENSION}`;
+   672→        this.all.push(s);
+   673→      } catch {
+   674→        // skip corrupted entries
+   675→      }
+   676→    }
+   677→    this.sortAll();
+   678→  },
+   679→
+   680→  /** Java all.sort() — by name. */
+   681→  sortAll(): void {
+   682→    this.all.sort((a, b) => a.name().localeCompare(b.name()));
+   683→  },
+   684→
+   685→  /** Java Schematics.add (L359) minus loadout handling. */
+   686→  add(s: Schematic): void {
+   687→    this.ensureLoaded();
+   688→    this.all.push(s);
+   689→    this.sortAll();
+   690→    this.persist();
+   691→  },
+   692→
+   693→  /** Java Schematics.remove (L374). */
+   694→  remove(s: Schematic): void {
+   695→    this.ensureLoaded();
+   696→    const idx = this.all.indexOf(s);
+   697→    if (idx >= 0) this.all.splice(idx, 1);
+   698→    this.persist();
+   699→  },
+   700→
+   701→  /** Persists to Core.settings (the localStorage schematicDirectory). */
+   702→  persist(): void {
+   703→    const token = ++persistToken;
+   704→    void Promise.all(this.all.map(async (s) => ({ name: s.name(), base64: await writeSchematicBase64(s) })))
+   705→      .then((entries) => {
+   706→        if (token !== persistToken) return;
+   707→        Core.settings?.putJson('schematics', entries);
+   708→        Core.settings?.putJson('schematic-tags', this.tags);
+   709→      })
+   710→      .catch(() => { /* persistence is best-effort */ });
+   711→  },
+   712→};
+   713→
+   714→// ---------------------------------------------------------------------------
+   715→// SchematicImage (Java SchematicsDialog.SchematicImage) — live-drawn preview
+   716→// ---------------------------------------------------------------------------
+   717→
+   718→/** Loaded schematic-background.png (Java Core.assets "sprites/schematic-background"). */
+   719→let schematicBgRegion: TextureRegion | null = null;
+   720→let schematicBgRequested = false;
+   721→
+   722→function requestSchematicBackground(): void {
+   723→  if (schematicBgRequested || schematicBgRegion != null) return;
+   724→  const gl = Draw.batch?.gl;
+   725→  if (gl == null) return;
+   726→  schematicBgRequested = true;
+   727→  void fetch('/assets/sprites/schematic-background.png')
+   728→    .then((res) => (res.ok ? res.blob() : null))
+   729→    .then(async (blob) => {
+   730→      if (blob == null) return;
+   731→      const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+   732→      const tex = Texture.fromImage(gl.raw, bmp, { minFilter: 'nearest', magFilter: 'nearest' });
+   733→      bmp.close();
+   734→      const region = new TextureRegion();
+   735→      region.texture = tex;
+   736→      region.u = 0; region.v = 0; region.u2 = 1; region.v2 = 1;
+   737→      region.width = tex.width; region.height = tex.height;
+   738→      schematicBgRegion = region;
+   739→    })
+   740→    .catch(() => { /* checkerboard fallback stays */ });
+   741→}
+   742→
+   743→/**
+   744→ * SchematicImage — draws the tiled background, the mirrored black shadow
+   745→ * layer and each block's fullIcon scaled to fit (Java draw() +
+   746→ * Schematics.getBuffer). Web-port deviation: drawn live instead of into a
+   747→ * frame buffer; block configs are not drawn on top (drawPlanConfigTop).
+   748→ */
+   749→class SchematicImage extends Element {
+   750→  /** Java SchematicImage.scaling — background cell size in px. */
+   751→  scaling = 16;
+   752→
+   753→  constructor(private readonly schem: Schematic) {
+   754→    super();
+   755→  }
+   756→
+   757→  draw(batch: SpriteBatch): void {
+   758→    this.validate();
+   759→    const w = this.width;
+   760→    const h = this.height;
+   761→    if (w <= 0 || h <= 0) return;
+   762→    requestSchematicBackground();
+   763→    const prev = Draw.getColor();
+   764→
+   765→    // background (Java L744-752): schematic-background tiled at `scaling`
+   766→    Draw.color(1, 1, 1, this.parentAlpha);
+   767→    const bg = schematicBgRegion;
+   768→    if (bg != null) {
+   769→      for (let y = 0; y < h; y += this.scaling) {
+   770→        const cellH = Math.min(this.scaling, h - y);
+   771→        for (let x = 0; x < w; x += this.scaling) {
+   772→          batch.draw(bg, this.x + x, this.y + y, Math.min(this.scaling, w - x), cellH);
+   773→        }
+   774→      }
+   775→    } else {
+   776→      // light-gray checkerboard fallback
+   777→      for (let y = 0; y < h; y += this.scaling) {
+   778→        for (let x = 0; x < w; x += this.scaling) {
+   779→          const light = (Math.trunc(x / this.scaling) + Math.trunc(y / this.scaling)) % 2 === 0;
+   780→          Draw.color(light ? 0.82 : 0.72, light ? 0.82 : 0.72, light ? 0.82 : 0.72, this.parentAlpha);
+   781→          Fill.rect(this.x + x + this.scaling / 2, this.y + y + this.scaling / 2, this.scaling, this.scaling);
+   782→        }
+   783→      }
+   784→    }
+   785→
+   786→    const pad = SCHEMATIC_PADDING;
+   787→    const cell = Math.min(w / (this.schem.width + pad), h / (this.schem.height + pad));
+   788→    const pw = (this.schem.width + pad) * cell;
+   789→    const ph = (this.schem.height + pad) * cell;
+   790→    const px = this.x + (w - pw) / 2;
+   791→    const py = this.y + (h - ph) / 2;
+   792→
+   793→    // shadow layer (Java L220-247): black silhouette, drawn vertically flipped
+   794→    Draw.color(0, 0, 0, this.parentAlpha);
+   795→    for (const t of this.schem.tiles) {
+   796→      const size = t.block.size;
+   797→      const bx = t.x - Math.trunc((size - 1) / 2) + pad / 2;
+   798→      const by = t.y - Math.trunc((size - 1) / 2) + pad / 2;
+   799→      const sy = this.schem.height + pad - by - size;
+   800→      Fill.rect(px + (bx + size / 2) * cell, py + (sy + size / 2) * cell, size * cell, size * cell);
+   801→    }
+   802→
+   803→    // blocks (Java L250-273: drawPlanRegion per tile)
+   804→    Draw.color(1, 1, 1, this.parentAlpha);
+   805→    for (const t of this.schem.tiles) {
+   806→      const region = Core.atlas?.opt(`block-${t.block.name}-full`);
+   807→      if (region == null) continue;
+   808→      const size = t.block.size;
+   809→      const bx = t.x - Math.trunc((size - 1) / 2) + 1.5;
+   810→      const by = t.y - Math.trunc((size - 1) / 2) + 1.5;
+   811→      const sw = size * cell;
+   812→      batch.draw(region, px + bx * cell, py + by * cell, sw, sw, sw / 2, sw / 2, t.rotation * 90);
+   813→    }
+   814→
+   815→    // border (Java L760-764) — accent while the card is hovered
+   816→    const card = this.parent?.parent;
+   817→    const hovered = card instanceof Button && card.isOver();
+   818→    const border = hovered ? Pal.accent : Pal.gray;
+   819→    Draw.color(border.r, border.g, border.b, this.parentAlpha);
+   820→    const b = Scl.scl(4);
+   821→    Fill.rect(this.x + w / 2, this.y - b / 2, w + b * 2, b);
+   822→    Fill.rect(this.x + w / 2, this.y + h + b / 2, w + b * 2, b);
+   823→    Fill.rect(this.x - b / 2, this.y + h / 2, b, h + b * 2);
+   824→    Fill.rect(this.x + w + b / 2, this.y + h / 2, b, h + b * 2);
+   825→
+   826→    Draw.color(prev);
+   827→  }
+   828→}
+   829→
+   830→// ---------------------------------------------------------------------------
+   831→// SchematicsDialog
+   832→// ---------------------------------------------------------------------------
+   833→
+   834→/** Java SchematicsDialog.tagh. */
+   835→const TAGH = 42;
+   836→
+   837→/** Java Vars iconMed (8*4). */
+   838→const ICON_MED = 32;
+   839→
+   840→/** Java Pal.remove / Pal.powerLight (local — Pal subset in styles.ts). */
+   841→const PAL_REMOVE = new Color().setHex('#e55454');
+   842→const PAL_POWER_LIGHT = new Color().setHex('#fbd367');
+   843→
+   844→/** Guards the card click when a child button was just pressed (Java childrenPressed()). */
+   845→let cardChildClickedAt = 0;
+   846→
+   847→/** Item uiIcon region (blockconfig.ts chain, trimmed to items). */
+   848→function itemIconRegion(item: Item): TextureRegion | null {
+   849→  const atlas = Core.atlas;
+   850→  if (atlas == null) return null;
+   851→  return atlas.opt(`item-${item.name}-ui`) ?? atlas.opt(`item-${item.name}-full`) ?? atlas.opt(item.name);
+   852→}
+   853→
+   854→/**
+   855→ * SchematicsDialog.buildTags (L617-698) — schematic tag chips (remove on
+   856→ * cancelSmall) + addSmall button that opens the add-tag picker. Shared by
+   857→ * showEdit and SchematicInfoDialog.
+   858→ */
+   859→function buildSchematicTags(
+   860→  s: Schematic, table: Table, withName: boolean, onChanged: () => void,
+   861→): void {
+   862→  table.clearChildren();
+   863→
+   864→  // sort by order in the global tag array (Java L625)
+   865→  s.labels.sort((a, b) => {
+   866→    const ia = schematicsStore.tags.indexOf(a);
+   867→    const ib = schematicsStore.tags.indexOf(b);
+   868→    return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+   869→  });
+   870→
+   871→  if (withName) table.add(bundleGet('schematic.tags')).padRight(4);
+   872→
+   873→  table.pane((p) => {
+   874→    p.left();
+   875→    p.defaults().pad(3).height(TAGH);
+   876→    for (const tag of [...s.labels]) {
+   877→      p.table(Styles.button, (i) => {
+   878→        i.add(tag).padRight(4).height(TAGH).labelAlign(Align.center);
+   879→        i.button(Icon.cancelSmall, Styles.emptyi, 32, () => {
+   880→          s.labels.splice(s.labels.indexOf(tag), 1);
+   881→          schematicsStore.persist();
+   882→          buildSchematicTags(s, table, withName, onChanged);
+   883→          onChanged();
+   884→        }).size(TAGH).padRight(-9).padLeft(-9);
+   885→      });
+   886→    }
+   887→  }).fillX().left().height(TAGH).scrollY(false);
+   888→
+   889→  table.button(Icon.addSmall, Styles.emptyi, 32, () => {
+   890→    const addDialog = new BaseDialog(bundleGet('schematic.addtag'), Styles.defaultDialog ?? undefined);
+   891→    addDialog.addCloseButton();
+   892→    addDialog.cont.pane((p) => {
+   893→      p.defaults().fillX().left();
+   894→      for (const tag of [...schematicsStore.tags]) {
+   895→        if (s.labels.includes(tag)) continue;
+   896→        const b = p.button(tag, Styles.flatt as TextButtonStyle, () => {
+   897→          s.labels.push(tag);
+   898→          schematicsStore.persist();
+   899→          buildSchematicTags(s, table, withName, onChanged);
+   900→          onChanged();
+   901→          addDialog.hide();
+   902→        }).height(TAGH).pad(2).get() as TextButton;
+   903→        b.getLabel().setWrap(false);
+   904→      }
+   905→      p.row();
+   906→      p.table((v) => {
+   907→        v.left().defaults().fillX().height(TAGH).pad(2);
+   908→        v.button(bundleGet('schematic.texttag'), Icon.add, () => {
+   909→          showTextInput(bundleGet('schematic.addtag'), '', '', (out) => {
+   910→            if (schematicsStore.tags.includes(out)) {
+   911→              showInfo(bundleGet('schematic.tagexists'));
+   912→            } else {
+   913→              schematicsStore.tags.push(out);
+   914→              schematicsStore.persist();
+   915→              s.labels.push(out);
+   916→              buildSchematicTags(s, table, withName, onChanged);
+   917→              onChanged();
+   918→            }
+   919→          });
+   920→        });
+   921→      });
+   922→    }).scrollX(false);
+   923→    addDialog.show();
+   924→  }).size(TAGH).tooltip(bundleGet('schematic.addtag'));
+   925→}
+   926→
+   927→class SchematicsDialogImpl extends BaseDialog {
+   928→  private search = '';
+   929→  private searchField: TextField;
+   930→  /** [icon chars ignored] — Java regex of symbols dropped from the search. */
+   931→  private ignoreSymbols = /[`~!@#$%^&*()\-_=+{}|;:'",<.>/?]/g;
+   932→  private selectedTags: string[] = [];
+   933→  private checkedTags = false;
+   934→  private rebuildPane: () => void = () => { /* set in setup() */ };
+   935→  private rebuildTags: () => void = () => { /* set in setup() */ };
+   936→  private info: SchematicInfoDialog | null = null;
+   937→
+   938→  constructor() {
+   939→    super(bundleGet('schematics', 'Schematics'), Styles.defaultDialog ?? undefined);
+   940→
+   941→    this.searchField = new TextField('');
+   942→    this.searchField.setMessageText(bundleGet('schematic.search'));
+   943→    this.searchField.changed(() => {
+   944→      this.search = this.searchField.getText();
+   945→      this.rebuildPane();
+   946→    });
+   947→    // Java: right-click on the search field clears it
+   948→    this.searchField.clicked(KeyCode.mouseRight, () => {
+   949→      if (this.search.length > 0) {
+   950→        this.search = '';
+   951→        this.searchField.setText('');
+   952→        this.rebuildPane();
+   953→      }
+   954→    });
+   955→
+   956→    // Java: shouldPause = true (menu-only here, nothing to pause)
+   957→    this.addCloseButton();
+   958→    this.buttons.button(bundleGet('schematic.import'), Icon.download, () => this.showImport());
+   959→    this.makeButtonOverlay();
+   960→
+   961→    this.shown(() => {
+   962→      this.search = '';
+   963→      this.searchField.setText('');
+   964→      this.setup();
+   965→    });
+   966→    this.resized(() => this.setup());
+   967→  }
+   968→
+   969→  /** SchematicsDialog.show() — desktop focuses the search field. */
+   970→  show(): Dialog {
+   971→    super.show();
+   972→    const scene = Core.scene;
+   973→    if (scene != null && this.searchField != null) {
+   974→      scene.setKeyboardFocus(this.searchField);
+   975→    }
+   976→    return this;
+   977→  }
+   978→
+   979→  /** SchematicsDialog.setup(). */
+   980→  setup(): void {
+   981→    schematicsStore.ensureLoaded();
+   982→    if (!this.checkedTags) {
+   983→      this.checkTags();
+   984→      this.checkedTags = true;
+   985→    }
+   986→
+   987→    this.cont.top();
+   988→    this.cont.clearChildren();
+   989→
+   990→    // search row
+   991→    this.cont.table((s) => {
+   992→      s.left();
+   993→      s.image(Icon.zoom);
+   994→      s.add(this.searchField).growX();
+   995→    }).fillX().padBottom(4);
+   996→
+   997→    this.cont.row();
+   998→
+   999→    // tags row: label + tag toggle pane + edit button
+  1000→    this.cont.table((inTable) => {
+  1001→      inTable.left();
+  1002→      inTable.add(bundleGet('schematic.tags')).padRight(4);
+  1003→
+  1004→      // tags (no scroll bar)
+  1005→      inTable.pane(Styles.noBarPane, (t) => {
+  1006→        this.rebuildTags = () => {
+  1007→          t.clearChildren();
+  1008→          t.left();
+  1009→          t.defaults().pad(2).height(TAGH);
+  1010→          for (const tag of schematicsStore.tags) {
+  1011→            const cell = t.button(tag, Styles.togglet as TextButtonStyle, () => {
+  1012→              const idx = this.selectedTags.indexOf(tag);
+  1013→              if (idx >= 0) this.selectedTags.splice(idx, 1);
+  1014→              else this.selectedTags.push(tag);
+  1015→              this.rebuildPane();
+  1016→            }).checked(this.selectedTags.includes(tag));
+  1017→            (cell.get() as TextButton).getLabel().setWrap(false);
+  1018→          }
+  1019→        };
+  1020→        this.rebuildTags();
+  1021→      }).fillX().height(TAGH).scrollY(false);
+  1022→
+  1023→      inTable.button(Icon.pencilSmall, () => this.showAllTags()).size(TAGH).pad(2)
+  1024→        .tooltip(bundleGet('schematic.edittags'));
+  1025→    }).height(TAGH).fillX();
+  1026→
+  1027→    this.cont.row();
+  1028→
+  1029→    // schematic grid
+  1030→    this.cont.pane((t) => {
+  1031→      t.top();
+  1032→      this.rebuildPane = () => {
+  1033→        const cols = Math.max(Math.trunc((Core.graphics?.width ?? 800) / Scl.sclx(230)), 1);
+  1034→        t.clearChildren();
+  1035→
+  1036→        let i = 0;
+  1037→        const searchString = this.search.toLowerCase().replaceAll(this.ignoreSymbols, '');
+  1038→        let noneFound = true;
+  1039→
+  1040→        for (const s of schematicsStore.all) {
+  1041→          // make sure *tags* fit
+  1042→          if (this.selectedTags.length > 0 && !this.selectedTags.every((tag) => s.labels.includes(tag))) continue;
+  1043→          // make sure search fits
+  1044→          if (searchString.length > 0
+  1045→            && !s.name().toLowerCase().replaceAll(this.ignoreSymbols, '').includes(searchString)) continue;
+  1046→          noneFound = false;
+  1047→
+  1048→          // Java L201: sel.getStyle().up = Tex.pane (per-card style copy)
+  1049→          const cardStyle = ImageButtonStyle.from(Styles.flati as ImageButtonStyle);
+  1050→          cardStyle.up = Styles.pane;
+  1051→
+  1052→          t.button((b: Button) => {
+  1053→            b.top();
+  1054→            b.margin(0);
+  1055→            b.table((buttons) => {
+  1056→              buttons.left();
+  1057→              buttons.defaults().size(50);
+  1058→
+  1059→              const style = Styles.emptyi;
+  1060→              buttons.button(Icon.info, style, 32, () => {
+  1061→                cardChildClickedAt = performance.now();
+  1062→                this.showInfo(s);
+  1063→              }).tooltip(bundleGet('info.title'));
+  1064→              buttons.button(Icon.upload, style, 32, () => {
+  1065→                cardChildClickedAt = performance.now();
+  1066→                this.showExport(s);
+  1067→              }).tooltip(bundleGet('editor.export'));
+  1068→              buttons.button(Icon.pencil, style, 32, () => {
+  1069→                cardChildClickedAt = performance.now();
+  1070→                this.showEdit(s);
+  1071→              }).tooltip(bundleGet('schematic.edit'));
+  1072→              buttons.button(Icon.trash, style, 32, () => {
+  1073→                cardChildClickedAt = performance.now();
+  1074→                showConfirm(bundleGet('confirm'), bundleGet('schematic.delete.confirm'), () => {
+  1075→                  schematicsStore.remove(s);
+  1076→                  this.rebuildPane();
+  1077→                });
+  1078→              }).tooltip(bundleGet('save.delete'));
+  1079→            }).growX().height(50);
+  1080→            b.row();
+  1081→
+  1082→            // preview + name overlay (Java stack, L179-186)
+  1083→            const nameTable = new Table();
+  1084→            nameTable.top();
+  1085→            nameTable.table(Styles.black3, (c) => {
+  1086→              const label = new Label(s.name(), Styles.outlineLabel ?? undefined);
+  1087→              label.setEllipsis(true);
+  1088→              label.setAlignment(Align.center);
+  1089→              c.add(label).top().growX().maxWidth(Scl.sclx(200 - 8));
+  1090→            }).growX().margin(1).pad(4).maxWidth(Scl.sclx(200 - 8)).padBottom(0);
+  1091→
+  1092→            b.stack(new SchematicImage(s), nameTable).size(200);
+  1093→          }, cardStyle, () => {
+  1094→            // Java L187-199: childrenPressed() guard + click → info/use
+  1095→            if (performance.now() - cardChildClickedAt < 100) return;
+  1096→            if (!state.isMenu && !state.rules.schematicsAllowed) {
+  1097→              showInfo(bundleGet('schematic.disabled'));
+  1098→            } else {
+  1099→              // useSchematic (in-world placement) is not ported — show info
+  1100→              this.showInfo(s);
+  1101→            }
+  1102→          }).pad(4);
+  1103→
+  1104→          if (++i % cols === 0) t.row();
+  1105→        }
+  1106→
+  1107→        if (noneFound) {
+  1108→          if (searchString.length > 0 || this.selectedTags.length > 0) {
+  1109→            t.add(bundleGet('none.found'));
+  1110→          } else {
+  1111→            t.add(bundleGet('none')).color(Color.lightGray);
+  1112→          }
+  1113→        }
+  1114→      };
+  1115→      this.rebuildPane();
+  1116→    }).grow().scrollX(false);
+  1117→  }
+  1118→
+  1119→  /** SchematicsDialog.checkTags() — merges schematic labels into the tag list. */
+  1120→  private checkTags(): void {
+  1121→    for (const s of schematicsStore.all) {
+  1122→      for (const tag of s.labels) {
+  1123→        if (!schematicsStore.tags.includes(tag)) schematicsStore.tags.push(tag);
+  1124→      }
+  1125→    }
+  1126→    schematicsStore.persist();
+  1127→  }
+  1128→
+  1129→  /** checkTags(s) — adds one schematic's new labels (Java L383). */
+  1130→  private checkSchematicTags(s: Schematic): void {
+  1131→    let any = false;
+  1132→    for (const tag of s.labels) {
+  1133→      if (!schematicsStore.tags.includes(tag)) {
+  1134→        schematicsStore.tags.push(tag);
+  1135→        any = true;
+  1136→      }
+  1137→    }
+  1138→    if (any) this.rebuildTags();
+  1139→  }
+  1140→
+  1141→  /** SchematicsDialog.showImport() — clipboard/file import, 1:1 chrome. */
+  1142→  showImport(): void {
+  1143→    const dialog = new BaseDialog(bundleGet('editor.import'), Styles.defaultDialog ?? undefined);
+  1144→    dialog.cont.pane((p) => {
+  1145→      p.margin(10);
+  1146→      p.table(Styles.button, (t) => {
+  1147→        const style = Styles.flatt as TextButtonStyle;
+  1148→        t.defaults().size(280, 60).left();
+  1149→        t.row();
+  1150→
+  1151→        // Java: Schematics.readBase64(Core.app.getClipboardText()) — web port:
+  1152→        // async clipboard read with a paste-dialog fallback
+  1153→        textIconButton(t, bundleGet('load.clipboard'), Icon.copy, style, () => {
+  1154→          dialog.hide();
+  1155→          this.importFromClipboard();
+  1156→        }).marginLeft(12);
+  1157→
+  1158→        t.row();
+  1159→
+  1160→        // Java: FileChooser.open(schematicExtension) → Schematics.read(file)
+  1161→        textIconButton(t, bundleGet('import.file'), Icon.download, style, () => {
+  1162→          dialog.hide();
+  1163→          pickFiles(`.${SCHEMATIC_EXTENSION}`, true, (files) => this.importFiles(files));
+  1164→        }).marginLeft(12);
+  1165→      });
+  1166→    });
+  1167→
+  1168→    dialog.addCloseButton();
+  1169→    dialog.show();
+  1170→  }
+  1171→
+  1172→  /** Clipboard import (Java readBase64(getClipboardText())). */
+  1173→  private importFromClipboard(): void {
+  1174→    const read = typeof navigator !== 'undefined' ? navigator.clipboard?.readText?.() : undefined;
+  1175→    if (read == null) {
+  1176→      this.showPasteDialog('');
+  1177→      return;
+  1178→    }
+  1179→    void read
+  1180→      .then((text) => {
+  1181→        if (typeof text === 'string' && text.trim().startsWith(SCHEMATIC_BASE_START)) {
+  1182→          this.importBase64(text);
+  1183→        } else {
+  1184→          this.showPasteDialog(typeof text === 'string' ? text.trim() : '');
+  1185→        }
+  1186→      })
+  1187→      .catch(() => this.showPasteDialog(''));
+  1188→  }
+  1189→
+  1190→  /** Paste dialog — web replacement for the synchronous clipboard read. */
+  1191→  private showPasteDialog(prefill: string): void {
+  1192→    const dialog = new BaseDialog(bundleGet('load.clipboard'), Styles.defaultDialog ?? undefined);
+  1193→    const field = new TextField(prefill);
+  1194→    field.setMessageText(`${SCHEMATIC_BASE_START}...`);
+  1195→    dialog.cont.add(field).width(500).height(56).pad(10);
+  1196→    dialog.cont.row();
+  1197→    dialog.buttons.defaults().size(150, 54).pad(4);
+  1198→    dialog.buttons.button(bundleGet('ok'), Icon.ok, () => {
+  1199→      const text = field.getText().trim();
+  1200→      dialog.hide();
+  1201→      if (text.length > 0) this.importBase64(text);
+  1202→    }).disabled(() => !field.getText().trim().startsWith(SCHEMATIC_BASE_START));
+  1203→    dialog.buttons.button(bundleGet('cancel'), Icon.cancel, () => dialog.hide());
+  1204→    dialog.closeOnBack();
+  1205→    dialog.show();
+  1206→    Core.scene?.setKeyboardFocus(field);
+  1207→  }
+  1208→
+  1209→  /** Imports a base64 schematic (Java importAndShow flow). */
+  1210→  private importBase64(text: string): void {
+  1211→    try {
+  1212→      const s = readSchematicBase64(text);
+  1213→      // Java: s.removeSteamID() — the web port never has steam ids
+  1214→      schematicsStore.add(s);
+  1215→      this.checkSchematicTags(s);
+  1216→      this.setup();
+  1217→      showInfoFade(bundleGet('schematic.saved'));
+  1218→      this.showInfo(s);
+  1219→    } catch (e) {
+  1220→      showException(e);
+  1221→    }
+  1222→  }
+  1223→
+  1224→  /** Imports .msch files (Java FileChooser submitMulti flow). */
+  1225→  private importFiles(files: File[]): void {
+  1226→    let last: Schematic | null = null;
+  1227→    const next = (idx: number): void => {
+  1228→      if (idx >= files.length) {
+  1229→        this.setup();
+  1230→        if (last != null) this.showInfo(last);
+  1231→        return;
+  1232→      }
+  1233→      const file = files[idx];
+  1234→      void file.arrayBuffer()
+  1235→        .then((buffer) => {
+  1236→          const s = readSchematicBytes(new Uint8Array(buffer));
+  1237→          s.file = file.name;
+  1238→          // Java read(Fi): missing name tag → file name
+  1239→          if (s.name() === 'unknown') s.tags.set('name', file.name.replace(/\.[^.]*$/, ''));
+  1240→          schematicsStore.add(s);
+  1241→          this.checkSchematicTags(s);
+  1242→          last = s;
+  1243→        })
+  1244→        .catch((e: unknown) => showException(e))
+  1245→        .then(() => next(idx + 1));
+  1246→    };
+  1247→    next(0);
+  1248→  }
+  1249→
+  1250→  /** SchematicsDialog.showInfo → SchematicInfoDialog.show (L774-843). */
+  1251→  showInfo(s: Schematic): void {
+  1252→    if (this.info == null) this.info = new SchematicInfoDialog();
+  1253→    this.info.showSchematic(s, this, () => this.rebuildPane());
+  1254→  }
+  1255→
+  1256→  /** SchematicsDialog.showExport() (L299-327). */
+  1257→  showExport(s: Schematic): void {
+  1258→    const dialog = new BaseDialog(bundleGet('editor.export'), Styles.defaultDialog ?? undefined);
+  1259→    dialog.cont.pane((p) => {
+  1260→      p.margin(10);
+  1261→      p.table(Styles.button, (t) => {
+  1262→        const style = Styles.flatt as TextButtonStyle;
+  1263→        t.defaults().size(280, 60).left();
+  1264→
+  1265→        // Java: Core.app.setClipboardText(schematics.writeBase64(s))
+  1266→        textIconButton(t, bundleGet('copy.clipboard'), Icon.copy, style, () => {
+  1267→          dialog.hide();
+  1268→          void writeSchematicBase64(s)
+  1269→            .then((base64) => {
+  1270→              const write = navigator.clipboard?.writeText?.(base64);
+  1271→              if (write != null) {
+  1272→                void write
+  1273→                  .then(() => showInfoFade(bundleGet('copied')))
+  1274→                  .catch(() => this.showManualCopyDialog(base64));
+  1275→              } else {
+  1276→                this.showManualCopyDialog(base64);
+  1277→              }
+  1278→            })
+  1279→            .catch((e: unknown) => showException(e));
+  1280→        }).marginLeft(12);
+  1281→
+  1282→        t.row();
+  1283→
+  1284→        // Java: FileChooser.export(name, "msch", file -> Schematics.write(s, file))
+  1285→        textIconButton(t, bundleGet('export.file'), Icon.export, style, () => {
+  1286→          dialog.hide();
+  1287→          void writeSchematicBytes(s)
+  1288→            .then((bytes) => {
+  1289→              downloadBytes(`${sanitizeFilename(s.name())}.${SCHEMATIC_EXTENSION}`, bytes, 'application/octet-stream');
+  1290→              showInfoFade(bundleGet('schematic.saved'));
+  1291→            })
+  1292→            .catch((e: unknown) => showException(e));
+  1293→        }).marginLeft(12);
+  1294→      });
+  1295→    });
+  1296→
+  1297→    dialog.addCloseButton();
+  1298→    dialog.show();
+  1299→  }
+  1300→
+  1301→  /** Fallback when the async clipboard write is blocked — manual copy dialog. */
+  1302→  private showManualCopyDialog(base64: string): void {
+  1303→    const dialog = new BaseDialog(bundleGet('copy.clipboard'), Styles.defaultDialog ?? undefined);
+  1304→    const field = new TextField(base64);
+  1305→    dialog.cont.add(field).width(560).height(56).pad(10);
+  1306→    dialog.cont.row();
+  1307→    dialog.cont.button(bundleGet('ok'), () => dialog.hide()).size(150, 54).pad(4);
+  1308→    dialog.closeOnBack();
+  1309→    dialog.show();
+  1310→    Core.scene?.setKeyboardFocus(field);
+  1311→  }
+  1312→
+  1313→  /** SchematicsDialog.showEdit() (L329-365). */
+  1314→  showEdit(s: Schematic): void {
+  1315→    const dialog = new BaseDialog(bundleGet('schematic.edit'), Styles.defaultDialog ?? undefined);
+  1316→    dialog.setFillParent(true);
+  1317→    dialog.addCloseListener();
+  1318→
+  1319→    dialog.cont.margin(30);
+  1320→
+  1321→    dialog.cont.add(bundleGet('schematic.tags')).padRight(6);
+  1322→    const tagsTable = new Table();
+  1323→    dialog.cont.add(tagsTable).maxWidth(400).fillX().left().row();
+  1324→    buildSchematicTags(s, tagsTable, false, () => this.rebuildPane());
+  1325→
+  1326→    dialog.cont.add(bundleGet('name')).padRight(6);
+  1327→    const nameField = new TextField(s.name());
+  1328→    dialog.cont.add(nameField).size(400, 55).left();
+  1329→
+  1330→    dialog.cont.row();
+  1331→
+  1332→    dialog.cont.add(bundleGet('editor.description')).padRight(6);
+  1333→    const descField = new TextField(s.description());
+  1334→    dialog.cont.add(descField).size(400, 55).left().padTop(8);
+  1335→
+  1336→    dialog.cont.row();
+  1337→
+  1338→    dialog.buttons.defaults().size(210, 64).pad(4);
+  1339→    dialog.buttons.button(bundleGet('ok'), Icon.ok, () => {
+  1340→      s.tags.set('name', nameField.getText());
+  1341→      s.tags.set('description', descField.getText());
+  1342→      schematicsStore.persist();
+  1343→      dialog.hide();
+  1344→      this.rebuildPane();
+  1345→    }).disabled(() => nameField.getText().length === 0);
+  1346→    dialog.buttons.button(bundleGet('cancel'), Icon.cancel, () => dialog.hide());
+  1347→
+  1348→    dialog.show();
+  1349→  }
+  1350→
+  1351→  /** SchematicsDialog.showAllTags() — tag manager (persisted tags). */
+  1352→  showAllTags(): void {
+  1353→    const dialog = new BaseDialog(bundleGet('schematic.edittags'), Styles.defaultDialog ?? undefined);
+  1354→    dialog.addCloseButton();
+  1355→
+  1356→    let rebuild: () => void = () => { /* set below */ };
+  1357→
+  1358→    dialog.cont.pane((p) => {
+  1359→      rebuild = () => {
+  1360→        p.clearChildren();
+  1361→        p.margin(12).defaults().fillX().left();
+  1362→
+  1363→        // tag cards (Java builds these from `tags`)
+  1364→        for (const tag of [...schematicsStore.tags]) {
+  1365→          const next = new Table(Styles.whiteui);
+  1366→          next.setColor(Pal.gray);
+  1367→          next.margin(5);
+  1368→
+  1369→          // move up / move down
+  1370→          next.table((move) => {
+  1371→            move.button(Icon.upOpen, Styles.emptyi, 32, () => {
+  1372→              const idx = schematicsStore.tags.indexOf(tag);
+  1373→              if (idx > 0) {
+  1374→                const tmp = schematicsStore.tags[idx - 1];
+  1375→                schematicsStore.tags[idx - 1] = schematicsStore.tags[idx];
+  1376→                schematicsStore.tags[idx] = tmp;
+  1377→                schematicsStore.persist();
+  1378→                rebuild();
+  1379→              }
+  1380→            }).size(40).tooltip(bundleGet('editor.moveup')).row();
+  1381→            move.button(Icon.downOpen, Styles.emptyi, 32, () => {
+  1382→              const idx = schematicsStore.tags.indexOf(tag);
+  1383→              if (idx < schematicsStore.tags.length - 1) {
+  1384→                const tmp = schematicsStore.tags[idx + 1];
+  1385→                schematicsStore.tags[idx + 1] = schematicsStore.tags[idx];
+  1386→                schematicsStore.tags[idx] = tmp;
+  1387→                schematicsStore.persist();
+  1388→                rebuild();
+  1389→              }
+  1390→            }).size(40).tooltip(bundleGet('editor.movedown'));
+  1391→          }).fillY();
+  1392→
+  1393→          // name + tagged count
+  1394→          next.table((t) => {
+  1395→            t.add(tag).left().row();
+  1396→            const tagged = schematicsStore.all.filter((s) => s.labels.includes(tag)).length;
+  1397→            t.add(bundleFormat('schematic.tagged', [tagged])).left().color(Color.lightGray);
+  1398→          }).growX().fillY();
+  1399→
+  1400→          // rename / delete
+  1401→          next.table((b) => {
+  1402→            b.margin(2);
+  1403→            b.button(Icon.pencil, Styles.emptyi, 32, () => {
+  1404→              showTextInput(bundleGet('schematic.renametag'), bundleGet('name'), tag, (result) => {
+  1405→                if (result === tag) return;
+  1406→                if (schematicsStore.tags.includes(result)) {
+  1407→                  showInfo(bundleGet('schematic.tagexists'));
+  1408→                } else {
+  1409→                  const selIdx = this.selectedTags.indexOf(tag);
+  1410→                  if (selIdx >= 0) this.selectedTags[selIdx] = result;
+  1411→                  for (const s of schematicsStore.all) {
+  1412→                    const li = s.labels.indexOf(tag);
+  1413→                    if (li >= 0) s.labels[li] = result;
+  1414→                  }
+  1415→                  schematicsStore.tags[schematicsStore.tags.indexOf(tag)] = result;
+  1416→                  schematicsStore.persist();
+  1417→                  this.rebuildTags();
+  1418→                  this.rebuildPane();
+  1419→                  rebuild();
+  1420→                }
+  1421→              });
+  1422→            }).size(40).tooltip(bundleGet('schematic.renametag')).row();
+  1423→            b.button(Icon.trash, Styles.emptyi, 32, () => {
+  1424→              showConfirm(bundleGet('confirm'), bundleGet('schematic.tagdelconfirm'), () => {
+  1425→                const selIdx = this.selectedTags.indexOf(tag);
+  1426→                if (selIdx >= 0) this.selectedTags.splice(selIdx, 1);
+  1427→                for (const s of schematicsStore.all) {
+  1428→                  const li = s.labels.indexOf(tag);
+  1429→                  if (li >= 0) s.labels.splice(li, 1);
+  1430→                }
+  1431→                schematicsStore.tags.splice(schematicsStore.tags.indexOf(tag), 1);
+  1432→                schematicsStore.persist();
+  1433→                this.rebuildTags();
+  1434→                this.rebuildPane();
+  1435→                rebuild();
+  1436→              });
+  1437→            }).size(40).tooltip(bundleGet('save.delete'));
+  1438→          }).fillY();
+  1439→
+  1440→          p.add(next).minWidth(210).pad(4).row();
+  1441→        }
+  1442→
+  1443→        // new tag buttons
+  1444→        p.table((t) => {
+  1445→          t.left();
+  1446→          t.defaults().fillX().height(TAGH).pad(2);
+  1447→          const textCell = t.button(bundleGet('schematic.texttag'), Icon.add, () => this.showNewTag(() => {
+  1448→            this.rebuildTags();
+  1449→            rebuild();
+  1450→          }));
+  1451→          (textCell.get() as TextButton).getLabel().setWrap(false);
+  1452→          (textCell.get() as TextButton).getLabelCell()?.padLeft(5);
+  1453→
+  1454→          const iconCell = t.button(bundleGet('schematic.icontag'), Icon.add, () => this.showNewIconTag(() => {
+  1455→            this.rebuildTags();
+  1456→            rebuild();
+  1457→          }));
+  1458→          (iconCell.get() as TextButton).getLabel().setWrap(false);
+  1459→          (iconCell.get() as TextButton).getLabelCell()?.padLeft(5);
+  1460→        });
+  1461→      };
+  1462→      rebuild();
+  1463→    }).scrollX(false);
+  1464→
+  1465→    dialog.show();
+  1466→  }
+  1467→
+  1468→  /** SchematicsDialog.showNewTag(). */
+  1469→  private showNewTag(result: (tag: string) => void): void {
+  1470→    showTextInput(bundleGet('schematic.addtag'), '', '', (out) => {
+  1471→      if (schematicsStore.tags.includes(out)) {
+  1472→        showInfo(bundleGet('schematic.tagexists'));
+  1473→      } else {
+  1474→        schematicsStore.tags.push(out);
+  1475→        schematicsStore.persist();
+  1476→        this.rebuildTags();
+  1477→        this.rebuildPane();
+  1478→        result(out);
+  1479→      }
+  1480→    });
+  1481→  }
+  1482→
+  1483→  /** SchematicsDialog.showNewIconTag() — full-screen icon picker. */
+  1484→  private showNewIconTag(cons: (tag: string) => void): void {
+  1485→    const dialog = new Dialog('');
+  1486→    dialog.closeOnBack();
+  1487→    dialog.setFillParent(true);
+  1488→
+  1489→    dialog.cont.pane((t) => {
+  1490→      t.clearChildren();
+  1491→      t.marginRight(19).marginLeft(12);
+  1492→      t.defaults().size(48);
+  1493→
+  1494→      const cols = Math.min(20, Math.trunc((Core.graphics?.width ?? 800) / Scl.sclx(52)));
+  1495→
+  1496→      let i = 0;
+  1497→      // Java iterates `accessibleIcons` (a curated subset) — the port iterates
+  1498→      // every registered icon glyph (visually identical grid, uncured set)
+  1499→      for (const [name, code] of Iconc.codes) {
+  1500→        const out = String.fromCharCode(code);
+  1501→        if (schematicsStore.tags.includes(out)) continue;
+  1502→        void name;
+  1503→
+  1504→        t.button(Icon.icons.get(name) ?? Icon.none, Styles.flati, ICON_MED, () => {
+  1505→          this.tagsChanged();
+  1506→          cons(out);
+  1507→          dialog.hide();
+  1508→        });
+  1509→
+  1510→        if (++i % cols === 0) t.row();
+  1511→      }
+  1512→    }).scrollX(false);
+  1513→
+  1514→    dialog.buttons.button(bundleGet('back'), Icon.left, () => dialog.hide()).size(210, 64);
+  1515→    dialog.show();
+  1516→  }
+  1517→
+  1518→  /** tagsChanged() (Java L396-403) — rebuild + persist. */
+  1519→  private tagsChanged(): void {
+  1520→    this.rebuildTags();
+  1521→    if (this.selectedTags.length > 0) this.rebuildPane();
+  1522→  }
+  1523→}
+  1524→
+  1525→// ---------------------------------------------------------------------------
+  1526→// SchematicInfoDialog (Java SchematicsDialog.SchematicInfoDialog)
+  1527→// ---------------------------------------------------------------------------
+  1528→
+  1529→class SchematicInfoDialog extends BaseDialog {
+  1530→  constructor() {
+  1531→    super('');
+  1532→    this.setFillParent(true);
+  1533→    this.addCloseListener();
+  1534→  }
+  1535→
+  1536→  /** SchematicInfoDialog.show(Schematic) (L782-842). */
+  1537→  showSchematic(schem: Schematic, owner: SchematicsDialogImpl, rebuildPane: () => void): void {
+  1538→    this.cont.clearChildren();
+  1539→    this.title.setText(`[${bundleGet('schematic')}] ${schem.name()}`);
+  1540→
+  1541→    const inner = new Table();
+  1542→
+  1543→    const infoCell = inner.add(bundleFormat('schematic.info', [schem.width, schem.height, schem.tiles.length]));
+  1544→    (infoCell.get() as Label).setColor(Color.lightGray);
+  1545→    inner.row();
+  1546→
+  1547→    // tags
+  1548→    const tagsTable = new Table();
+  1549→    inner.add(tagsTable).fillX().pad(6);
+  1550→    inner.row();
+  1551→
+  1552→    // preview
+  1553→    inner.add(new SchematicImage(schem)).maxWidth(800).maxHeight(800).row();
+  1554→
+  1555→    // requirements (Java: menu → plain lightgray amounts)
+  1556→    const reqs = schem.requirements();
+  1557→    if (reqs.length > 0) {
+  1558→      inner.table((r) => {
+  1559→        let i = 0;
+  1560→        for (const stack of reqs) {
+  1561→          const region = itemIconRegion(stack.item);
+  1562→          r.image(region != null ? new TextureRegionDrawable(region) : Icon.none).left().size(ICON_MED);
+  1563→          r.add(`[lightgray]${stack.amount}[]`).padLeft(2).left().padRight(4);
+  1564→
+  1565→          if (++i % 4 === 0) r.row();
+  1566→        }
+  1567→      }).pad(6).row();
+  1568→    }
+  1569→
+  1570→    // power balance (Java L808-825)
+  1571→    const cons = schem.powerConsumption() * 60;
+  1572→    const prod = schem.powerProduction() * 60;
+  1573→    if (cons !== 0 || prod !== 0) {
+  1574→      inner.table((t) => {
+  1575→        if (prod !== 0) {
+  1576→          t.image(Icon.powerSmall).color(PAL_POWER_LIGHT).padRight(3);
+  1577→          t.add(`+${autoFixed(prod)}`).color(PAL_POWER_LIGHT).left();
+  1578→          if (cons !== 0) t.add().width(15);
+  1579→        }
+  1580→        if (cons !== 0) {
+  1581→          t.image(Icon.powerSmall).color(PAL_REMOVE).padRight(3);
+  1582→          t.add(`-${autoFixed(cons)}`).color(PAL_REMOVE).left();
+  1583→        }
+  1584→      }).row();
+  1585→    }
+  1586→
+  1587→    if (schem.description().length > 0) {
+  1588→      inner.add(`[lightgray]${schem.description()}`)
+  1589→        .wrap().padTop(20).growX().maxWidth(500).padLeft(8).padRight(8).row();
+  1590→    }
+  1591→
+  1592→    // tags row (needs the store + rebuild callback)
+  1593→    buildSchematicTags(schem, tagsTable, true, rebuildPane);
+  1594→
+  1595→    this.cont.pane((p) => {
+  1596→      p.add(inner).growX();
+  1597→    }).grow().scrollX(false).scrollY(true);
+  1598→
+  1599→    this.buttons.clearChildren();
+  1600→    this.buttons.defaults().size(210, 64);
+  1601→    this.buttons.button(bundleGet('back'), Icon.left, () => this.hide());
+  1602→    this.buttons.button(bundleGet('editor.export'), Icon.upload, () => owner.showExport(schem));
+  1603→    this.buttons.button(bundleGet('edit'), Icon.edit, () => owner.showEdit(schem));
+  1604→
+  1605→    this.show();
+  1606→  }
+  1607→}
+  1608→
+  1609→let schematicsInstance: SchematicsDialogImpl | null = null;
+  1610→
+  1611→/** The SchematicsDialog factory (ui.schematics — SchematicsDialog.java). */
+  1612→export function schematicsDialog(): BaseDialog {
+  1613→  if (schematicsInstance == null) schematicsInstance = new SchematicsDialogImpl();
+  1614→  return schematicsInstance;
+  1615→}
+  1616→

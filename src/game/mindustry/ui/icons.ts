@@ -1280,6 +1280,38 @@ class GlyphDrawable extends BaseDrawable {
     Draw.rect(tmpRegion, cx + g.width / 2, cy + g.height / 2, g.width, g.height);
     Draw.color(cur);
   }
+
+  /**
+   * Rotated/scaled draw (Image with rotation, e.g. the build-bar rotate button
+   * arrow) — Java Fonts.getGlyph's anonymous TextureRegionDrawable override,
+   * verbatim: the glyph is drawn at its NATURAL size × scale, centered in the
+   * (already scale-multiplied) box, with the rotation origin at the glyph's
+   * half size — never stretched to the cell (that was the "oversized icon"
+   * bug: the cell w/h was used instead of g.width/g.height).
+   */
+  drawTransformed(_batch: SpriteBatch, x: number, y: number, _originX: number, _originY: number,
+    width: number, height: number, scaleX: number, scaleY: number, rotation: number): void {
+    const g = this.glyph;
+    if (g.texture == null) return;
+    tmpRegion.texture = g.texture;
+    tmpRegion.u = g.u; tmpRegion.v = g.v; tmpRegion.u2 = g.u2; tmpRegion.v2 = g.v2;
+    tmpRegion.width = g.width; tmpRegion.height = g.height;
+
+    const cur = Draw.getColor();
+    tmpColor.set(this.tintColor.r * cur.r, this.tintColor.g * cur.g, this.tintColor.b * cur.b, this.tintColor.a * cur.a);
+    Draw.color(tmpColor);
+
+    const w = width * scaleX, h = height * scaleY;
+    let cx = x + w / 2 - g.width / 2;
+    let cy = y + h / 2 - g.height / 2;
+    cx |= 0;
+    cy |= 0;
+    // Draw.rect 7-arg: (x, y) = quad center, origin relative to the quad's
+    // first corner (arc Draw.java L389-391).
+    Draw.rect(tmpRegion, cx + g.width / 2, cy + g.height / 2,
+      g.width * scaleX, g.height * scaleY, g.width / 2, g.height / 2, rotation);
+    Draw.color(cur);
+  }
 }
 
 // ---------------------------------------------------------------------------

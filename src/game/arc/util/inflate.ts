@@ -8,7 +8,7 @@
  */
 
 class BitReader {
-  private bitPos = 0;
+  bitPos = 0;
   constructor(private readonly data: Uint8Array, private readonly base: number) {}
   bit(): number {
     const byte = this.data[this.base + (this.bitPos >>> 3)];

@@ -92,6 +92,12 @@ function applyColor(unit: Unit): void {
   Draw.mixcol(tmpColor2, Mathf.clamp(mix, 0, 1));
 }
 
+/** Java UnitType.shadowTX/TY (flying shadow offset per elevation). */
+const SHADOW_TX = -12;
+const SHADOW_TY = -13;
+/** Java Pal.shadow. */
+const PAL_SHADOW = new Color(0, 0, 0, 0.22);
+
 // ---------------------------------------------------------------------------
 // UnitRenderer implementation
 // ---------------------------------------------------------------------------
@@ -113,7 +119,7 @@ class UnitRendererImpl {
 
   // ── unit shadows (before ground units) ───────────────────────────────────
 
-  /** Java UnitType.drawShadow / drawSoftShadow for every unit. */
+  /** Java UnitType.drawShadow (flying) / Drawf.shadow (ground soft blob). */
   drawUnder(): void {
     if (!this.atlasReady()) return;
     const atlas = Core.atlas!;
@@ -124,12 +130,15 @@ class UnitRendererImpl {
       const type = unit.type;
 
       if (unit.isFlying() || type.shadowElevation > 0) {
-        // Java: shadow region offset by shadowTX/TY * elevation
-        const e = Mathf.clamp(unit.elevation, type.shadowElevation < 0 ? 0.2 : type.shadowElevation, 1);
-        if (softShadow !== null) {
-          Draw.color(0, 0, 0, 0.4);
-          const size = Math.max(unit.hitSize, 8) * 2.2 * (type.softShadowScl ?? 1);
-          Draw.rect(softShadow, unit.x + 2.5 * e, unit.y - 2.5 * e, size, size);
+        // Java UnitType.drawShadow: full body sprite, Pal.shadow tint,
+        // offset by shadowTX/TY · elevation, at min(Layer.darkness, z-1)
+        const e = Mathf.clamp(unit.elevation, type.shadowElevation < 0 ? 0.2 : type.shadowElevation, 1)
+          * type.shadowElevationScl;
+        const region = atlas.opt(type.name);
+        if (region !== null) {
+          Draw.z(Math.min(Layer.darkness, Layer.groundUnit - 1));
+          Draw.color(PAL_SHADOW);
+          Draw.rect(region, unit.x + SHADOW_TX * e, unit.y + SHADOW_TY * e, unit.rotation - 90);
           Draw.color();
         }
       } else if (type.drawSoftShadow) {
@@ -186,15 +195,21 @@ class UnitRendererImpl {
       : type.groundLayer + Mathf.clamp(type.hitSize / 4000, 0, 0.01);
     Draw.z(z);
 
-    // soft body shadow directly under the unit (Java drawSoftShadow at z-0.01)
-    const softShadow = atlas.opt('circle-shadow');
-    if (type.drawSoftShadow && softShadow !== null) {
-      Draw.z(Math.min(z - 0.01, Layer.bullet - 1));
-      Draw.color(0, 0, 0, 0.4);
-      const size = Math.max(type.hitSize, 8) * 2.2 * (type.softShadowScl ?? 1);
-      Draw.rect(softShadow, unit.x, unit.y, size, size);
-      Draw.color();
-      Draw.z(z);
+    // soft body shadow directly under the unit (Java drawSoftShadow at z-0.01):
+    // region picked by shape/size, size = max(region dims)·scl·softShadowScl·1.6
+    if (type.drawSoftShadow) {
+      const bodyRegion = atlas.opt(type.name);
+      const shadowRegion = type.squareShape
+        ? atlas.opt('square-shadow')
+        : (type.hitSize <= 10 ? atlas.opt('particle') : atlas.opt('circle-shadow'));
+      if (bodyRegion !== null && shadowRegion !== null) {
+        Draw.z(Math.min(z - 0.01, Layer.bullet - 1));
+        Draw.color(0, 0, 0, 0.4);
+        const size = Math.max(bodyRegion.width, bodyRegion.height) * Draw.scl * type.softShadowScl * 1.6;
+        Draw.rect(shadowRegion, unit.x, unit.y, size, size, unit.rotation - 90);
+        Draw.color();
+        Draw.z(z);
+      }
     }
 
     // outline under the body (Java drawOutline, z-0.02 handled by order)
@@ -205,6 +220,10 @@ class UnitRendererImpl {
       Draw.rect(outline, unit.x, unit.y, unit.rotation - 90);
       Draw.reset();
     }
+
+    // outlines of NON-top weapons, under the body (Java drawWeaponOutlines,
+    // UnitType.java L1537 — alpha/beta/gamma's small-*-weapon are top=false)
+    this.drawWeaponOutlines(unit, type);
 
     // engine flames below the body when flying (Java drawEngines)
     if (type.engines.length > 0 && (unit.isFlying() || !type.useEngineElevation)) {
@@ -218,9 +237,9 @@ class UnitRendererImpl {
       Draw.rect(body, unit.x, unit.y, unit.rotation - 90);
     }
 
-    // cell — team color (Java drawCell)
+    // cell — team color (Java drawCell; '<name>-cell' falls back to 'power-cell')
     if (type.drawCell) {
-      const cell = atlas.opt(`${type.name}-cell`);
+      const cell = atlas.opt(`${type.name}-cell`) ?? atlas.opt('power-cell');
       if (cell !== null) {
         applyColor(unit);
         Draw.color(cellColor(unit));
@@ -243,7 +262,7 @@ class UnitRendererImpl {
       }
     }
 
-    // shield bubble (Java drawShield)
+    // shield bubble (Java drawShield, UnitType.java L1641-1648)
     if (unit.shieldAlpha > 0 && type.drawShields) {
       const radius = unit.hitSize * 1.3;
       tmpColor2.setc(type.shieldColor ?? unit.team.color)
@@ -253,10 +272,9 @@ class UnitRendererImpl {
       Draw.color();
     }
 
-    // damage bar (Java BarManager — simplified single bar)
-    if (unit.damaged() && !unit.dead) {
-      this.drawHealthBar(unit);
-    }
+    // NOTE: no world-space health bar — Java UnitType.draw has none; unit
+    // health bars exist only in the hover/selection display TABLE (UnitComp
+    // .display → type.display, a scene UI element, not a world draw).
 
     Draw.reset();
     Draw.mixcol(null);
@@ -286,7 +304,85 @@ class UnitRendererImpl {
     Draw.color();
   }
 
-  /** Java Weapon.draw (region + cell + heat, recoil applied). */
+  /** Shared weapon mount position (Java Weapon.draw() L217-222):
+   *   rotation = unit.rotation - 90,
+   *   realRecoil = pow(mount.recoil, recoilPow) * recoil,
+   *   weaponRotation = rotation + (rotate ? mount.rotation : baseRotation),
+   *   wx/wy = unit.x/y + trns(rotation, x, y) + trns(weaponRotation, 0, -realRecoil).
+   *  NaN guards (see drawWeapon comment): recoil falls back to 0, rotation to
+   *  the weapon's base rotation — the values Java starts every mount at. */
+  private weaponPos(unit: Unit, weapon: Weapon, mount: WeaponMount): {
+    x: number; y: number; weaponRotation: number;
+  } {
+    const mountRecoil = Number.isFinite(mount.recoil) ? mount.recoil : 0;
+    const mountRotation = Number.isFinite(mount.rotation) ? mount.rotation : weapon.baseRotation;
+
+    const rotation = unit.rotation - 90;
+    const realRecoil = Math.pow(mountRecoil, weapon.recoilPow) * weapon.recoil;
+    const weaponRotation = rotation + (weapon.rotate ? mountRotation : weapon.baseRotation);
+    return {
+      x: unit.x + rotPointX(rotation, weapon.x, weapon.y)
+        + rotPointX(weaponRotation, 0, -realRecoil),
+      y: unit.y + rotPointY(rotation, weapon.x, weapon.y)
+        + rotPointY(weaponRotation, 0, -realRecoil),
+      weaponRotation,
+    };
+  }
+
+  /** Java Weapon.drawOutline — '<name>-outline' region at the mount position.
+   *  Called for NON-top weapons by drawWeaponOutlines (under the body) and for
+   *  top weapons inside drawWeapon (Weapon.java L228-230 + L269-283). */
+  private drawWeaponOutlineRegion(
+    unit: Unit, weapon: Weapon, mount: WeaponMount, outline: AtlasRegion,
+  ): void {
+    const p = this.weaponPos(unit, weapon, mount);
+    const prevXscl = Draw.xscl;
+    if (weapon.flipSprite) Draw.xscl = -Draw.xscl;
+    Draw.rect(outline, p.x, p.y, p.weaponRotation);
+    Draw.xscl = prevXscl;
+  }
+
+  /** Java UnitType.drawWeaponOutlines (UnitType.java L1742-1759) — outline
+   *  pass for weapons with top=false, run BEFORE engines/body so the body
+   *  covers their inner half (applyColor + applyOutlineColor + per-weapon
+   *  layerOffset, then Draw.reset()). */
+  private drawWeaponOutlines(unit: Unit, type: UnitType): void {
+    const atlas = Core.atlas!;
+    let any = false;
+    for (const mount of unit.mounts) {
+      if (!mount.weapon.top && atlas.opt(`${mount.weapon.name}-outline`) !== null) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) return;
+
+    applyColor(unit);
+    // Java applyOutlineColor: colorLerp(Draw.getColor(), outlineColor, 1)
+    Draw.colorLerp(Draw.getColor(), type.outlineColor, 1);
+
+    for (const mount of unit.mounts) {
+      const weapon = mount.weapon;
+      if (weapon.top) continue;
+      const outline = atlas.opt(`${weapon.name}-outline`);
+      if (outline === null) continue;
+
+      const z = Draw.z();
+      Draw.z(z + (weapon.layerOffset ?? 0));
+      this.drawWeaponOutlineRegion(unit, weapon, mount, outline);
+      Draw.z(z);
+    }
+    Draw.reset();
+  }
+
+  /** Java Weapon.draw (region + cell + heat, recoil applied).
+   *  Java: mindustry/type/Weapon.java draw() (v159.7) — mount.recoil /
+   *  mount.rotation are always finite there. The port's content/units.ts
+   *  Weapon.update calls the arc-port Mathf.approachDelta WITHOUT its alpha
+   *  argument (arc/util/math.ts takes 4 args), which yields NaN recoil
+   *  (W8-D2 cross-task #2: "752 NaN draws/min"). Guard the values here so the
+   *  batch never receives non-finite vertices; the root fix belongs in
+   *  content/units.ts (pass Time.delta as the alpha argument). */
   private drawWeapon(unit: Unit, type: UnitType, mount: WeaponMount): void {
     const atlas = Core.atlas!;
     const weapon: Weapon = mount.weapon;
@@ -294,13 +390,10 @@ class UnitRendererImpl {
     const z = Draw.z();
     Draw.z(z + (weapon.layerOffset ?? 0));
 
-    const rotation = unit.rotation - 90;
-    const realRecoil = Math.pow(mount.recoil, weapon.recoilPow) * weapon.recoil;
-    const weaponRotation = rotation + (weapon.rotate ? mount.rotation : weapon.baseRotation);
-    const wx = unit.x + rotPointX(rotation, weapon.x, weapon.y)
-      + rotPointX(weaponRotation, 0, -realRecoil);
-    const wy = unit.y + rotPointY(rotation, weapon.x, weapon.y)
-      + rotPointY(weaponRotation, 0, -realRecoil);
+    const pos = this.weaponPos(unit, weapon, mount);
+    const wx = pos.x;
+    const wy = pos.y;
+    const weaponRotation = pos.weaponRotation;
 
     if (weapon.shadow > 0) {
       Drawf.shadow(wx, wy, weapon.shadow);
@@ -333,11 +426,15 @@ class UnitRendererImpl {
       Draw.color();
     }
 
-    // heat glow (additive)
+    // heat glow — Java Weapon.draw L261-266 draws the heat region with
+    // Draw.blend(Blending.additive) = (GL_SRC_ALPHA, GL_ONE), then restores
+    // normal blending (arc Blending.additive / Draw.blend()).
     const heatRegion = atlas.opt(`${weapon.name}-heat`);
     if (heatRegion !== null && mount.heat > 0) {
       Draw.color(weapon.heatColor, Mathf.clamp(mount.heat, 0, 1));
+      Draw.batch!.setBlendFunc(0x0302, 0x0001);
       Draw.rect(heatRegion, wx, wy, weaponRotation);
+      Draw.batch!.blend();
       Draw.color();
     }
 
@@ -352,20 +449,6 @@ class UnitRendererImpl {
       this.drawWeapon(unit, type, mount);
     }
     Draw.reset();
-  }
-
-  /** Java BarManager unit bar (health, red → green when healing). */
-  private drawHealthBar(unit: Unit): void {
-    const f = Mathf.clamp(unit.maxHealth > 0 ? unit.health / unit.maxHealth : 1, 0, 1);
-    const width = Math.max(unit.hitSize * 2, 12);
-    const y = unit.y + unit.hitSize + 3;
-
-    Draw.z(Layer.overlayUI + 1);
-    Draw.color(0, 0, 0, 0.6);
-    Fill.crect(unit.x - width / 2 - 1, y - 1, width + 2, 4);
-    Draw.color(unit.healTime > 0 ? Color.green : Color.scarlet);
-    Fill.crect(unit.x - width / 2, y, width * f, 2);
-    Draw.color();
   }
 
   // ── bullets ──────────────────────────────────────────────────────────────

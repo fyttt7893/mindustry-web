@@ -2,16 +2,19 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-interface BootState {
-  phase: 'booting' | 'running' | 'error';
+interface BootError {
   message: string;
-  frac: number;
-  error?: string;
+  error: string;
 }
 
+/**
+ * Mindustry Web entry — mirrors the desktop launcher: the page is just a black
+ * window with the game canvas. The boot/loading animation (LoadRenderer) is
+ * rendered on the canvas itself by bootGame; no HTML overlay.
+ */
 export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [state, setState] = useState<BootState>({ phase: 'booting', message: 'Starting...', frac: 0 });
+  const [error, setError] = useState<BootError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -21,20 +24,13 @@ export default function Home() {
     import('@/game/boot/launcher')
       .then(({ bootGame }) => {
         if (cancelled) return;
-        return bootGame(canvas, (msg, frac) => {
-          if (!cancelled) setState({ phase: 'booting', message: msg, frac });
-        });
-      })
-      .then(() => {
-        if (!cancelled) setState({ phase: 'running', message: '', frac: 1 });
+        return bootGame(canvas);
       })
       .catch((err: unknown) => {
         console.error('[boot] failed:', err);
         if (!cancelled) {
-          setState({
-            phase: 'error',
+          setError({
             message: 'Failed to start',
-            frac: 1,
             error: err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err),
           });
         }
@@ -63,40 +59,7 @@ export default function Home() {
         tabIndex={0}
       />
 
-      {state.phase === 'booting' && (
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            background: '#000',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: '14px',
-            color: '#dcdcdc',
-            fontFamily: 'Segoe UI, Arial, sans-serif',
-            zIndex: 10,
-            transition: 'opacity 0.4s',
-          }}
-        >
-          <div style={{ fontSize: 28, letterSpacing: 2, color: '#ffd37f', fontWeight: 700 }}>MINDUSTRY</div>
-          <div style={{ fontSize: 13, color: '#8aa' }}>v159.7 &middot; Web Port</div>
-          <div style={{ width: 280, height: 12, border: '1px solid #454545', background: '#111', padding: 2 }}>
-            <div
-              style={{
-                width: `${Math.round(state.frac * 100)}%`,
-                height: '100%',
-                background: '#ffd37f',
-                transition: 'width 0.15s',
-              }}
-            />
-          </div>
-          <div style={{ fontSize: 14 }}>{state.message}...</div>
-        </div>
-      )}
-
-      {state.phase === 'error' && (
+      {error && (
         <div
           style={{
             position: 'absolute',
@@ -127,7 +90,7 @@ export default function Home() {
               whiteSpace: 'pre-wrap',
             }}
           >
-            {state.error}
+            {error.error}
           </pre>
           <button
             onClick={reload}

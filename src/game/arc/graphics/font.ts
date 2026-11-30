@@ -20,14 +20,25 @@
  * ascenders) — the y-down equivalent of arc's negative yoffset in y-up space.
  * Arc Label positions text the same way ("y += textHeight" then draw).
  *
- * ─── Rasterization ───────────────────────────────────────────────────────────
+ * ─── Rasterization (matches FreeTypeFontGenerator pixel math) ────────────────
  * Each codepoint is rasterized on first use (CJK included, cached forever) into
- * a shared PixmapPacker page (1024x1024) through a canvas 2D context:
- *   ctx.font = `${size}px face, fallback1, ...`
- *   textBaseline = 'alphabetic', white fill; optional baked outline
- *   (strokeText with lineWidth = 2*outline BEFORE fillText — Mindustry's
- *   FreeType border equivalent) and optional baked shadow (drawn first,
- *   offset by shadowOffsetY, in shadowColor — Fonts.java's def font params).
+ * a shared PixmapPacker page (1024x1024) through a canvas 2D scratch surface:
+ *   ctx.font = `${size}px face, fallback1, ...`, textBaseline 'alphabetic'
+ * and then post-processed per-pixel exactly like the Java original:
+ *   - glyph alpha = coverage^gamma (gamma 1.8, FreeType Bitmap.getPixmap —
+ *     FreeTypeFontParameter.gamma default),
+ *   - main glyph composited over itself/border/shadow TWICE
+ *     (FreeTypeFontParameter.renderCount default 2) → a' = a + a*(1-a),
+ *   - border (outline font) = stroked silhouette in borderColor, gamma'd
+ *     (borderGamma 1.8), drawn under the main glyph (Pixmap.blend = OVER),
+ *   - shadow (def font) = main silhouette in shadowColor, offset
+ *     shadowOffsetY px down (darkGray/2px, Fonts.java fontParameter),
+ *   - exact per-glyph advances/metrics from FONT_METRICS (FreeType 2.14.3,
+ *     autoMedium hinting = FT_LOAD_FORCE_AUTOHINT|TARGET_NORMAL — see below).
+ * Glyph quads are emitted at Math.round'ed positions/sizes (arc FontCache
+ * integer=true — FreeType fonts are constructed with integer positions in
+ * FreeTypeFontGenerator.generateFont) so texels land on whole pixels with the
+ * linear/linear filtering Mindustry uses (magFilter/minFilter = linear).
  * Pages upload to GL textures via initGL(gl) and re-upload when dirty
  * (whole-page texImage2D with UNPACK_FLIP_Y_WEBGL, matching region.ts UVs).
  *
@@ -215,6 +226,142 @@ export interface FontOptions {
   shadowColor?: string;
   /** additional CSS font families tried per-glyph (icon font merge, CJK) */
   fallbackFaces?: string[];
+  /**
+   * arc Font "integer positions" — round glyph quad x/y/width/height to whole
+   * pixels when emitting (arc constructs FreeType fonts with integer=true).
+   * Default true.
+   */
+  integer?: boolean;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Exact FreeType metrics (replaces FreeType's runtime numbers)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Mindustry rasterizes its fonts through arc's FreeTypeFontGenerator with
+ * hinting = autoMedium (FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_NORMAL),
+ * size scaled by Scl, and every metric routed through arc's
+ * `FreeType.toInt(v) = ((v + 63) & -64) >> 6` (ceil of the 26.6 value).
+ * The table below was extracted from the exact font files in
+ * public/assets/fonts with the identical algorithm (freetype-py / FreeType
+ * 2.13.2; arc bundles 2.14.3 — metric selection is unchanged between the
+ * two: font.woff/monospace.woff/icon.ttf set OS/2 USE_TYPO_METRICS, so
+ * ascent/descent/height come from the sTypo* fields; tech/logic use hhea).
+ *
+ * Fields (px, unscaled): ascent/descent = FT_Size_Metrics (descension
+ * negative), lineHeight = FT height, capInk = hinted 'M' outline height
+ * (Java capChars[0] — BEFORE the `+ abs(shadowOffsetY)` adjustment, which is
+ * font-instance specific and applied in measureMetrics), xHeight = hinted
+ * 'x' height (icon.ttf: its only xChar is U+F15C), spaceXadvance = hinted
+ * advance of ' ' (icon.ttf: notdef, per Java's loadChar behavior), adv =
+ * hinted per-glyph advances "cp a advance" (only truly mapped codepoints —
+ * Java createGlyph drops getCharIndex()==0).
+ */
+interface ExactFontMetrics {
+  ascent: number;
+  descent: number;
+  lineHeight: number;
+  capInk: number;
+  xHeight: number;
+  spaceXadvance: number;
+  adv: string;
+}
+
+/** parsed adv string → (codepoint → advance px) */
+interface ParsedExactMetrics extends Omit<ExactFontMetrics, 'adv'> {
+  advances: Map<number, number>;
+}
+
+const EXACT_METRICS_RAW: Record<string, Record<number, ExactFontMetrics>> = {
+  'mindustry-font': { 18: { ascent: 16, descent: -3, lineHeight: 20, capInk: 13, xHeight: 10, spaceXadvance: 6, adv: '32a6 33a5 34a7 35a13 36a10 37a16 38a12 39a4 40a8 41a8 42a10 43a10 44a4 45a10 46a4 47a12 48a17 49a7 50a13 51a13 52a14 53a13 54a13 55a12 56a13 57a13 58a4 59a5 60a9 61a10 62a9 63a12 64a12 65a15 66a14 67a13 68a14 69a13 70a13 71a14 72a15 73a5 74a14 75a14 76a13 77a17 78a15 79a15 80a14 81a15 82a14 83a14 84a14 85a15 86a14 87a18 88a14 89a14 90a13 91a7 92a12 93a6 94a9 95a12 96a10 97a12 98a12 99a11 100a12 101a12 102a10 103a12 104a12 105a4 106a4 107a12 108a6 109a15 110a12 111a12 112a12 113a12 114a10 115a11 116a11 117a12 118a12 119a16 120a13 121a12 122a11 123a8 124a4 125a8 126a11' } },
+  'mindustry-mono': { 16: { ascent: 15, descent: -5, lineHeight: 20, capInk: 11, xHeight: 9, spaceXadvance: 10, adv: '32a10 33a10 34a10 35a10 36a10 37a10 38a10 39a10 40a10 41a10 42a10 43a10 44a10 45a10 46a10 47a10 48a10 49a10 50a10 51a10 52a10 53a10 54a10 55a10 56a10 57a10 58a10 59a10 60a10 61a10 62a10 63a10 64a10 65a10 66a10 67a10 68a10 69a10 70a10 71a10 72a10 73a10 74a10 75a10 76a10 77a10 78a10 79a10 80a10 81a10 82a10 83a10 84a10 85a10 86a10 87a10 88a10 89a10 90a10 91a10 92a10 93a10 94a10 95a10 96a10 97a10 98a10 99a10 100a10 101a10 102a10 103a10 104a10 105a10 106a10 107a10 108a10 109a10 110a10 111a10 112a10 113a10 114a10 115a10 116a10 117a10 118a10 119a10 120a10 121a10 122a10 123a10 124a10 125a10 126a10' } },
+  'mindustry-icon': {
+    30: { ascent: 26, descent: -5, lineHeight: 33, capInk: 0, xHeight: 31, spaceXadvance: 30, adv: '9888a27 59392a30 59393a27 59394a26 59395a26 59396a28 59397a28 59398a17 59399a31 59400a31 59401a26 59402a26 59403a25 59404a13 59405a26 59406a30 59407a25 59408a22 59409a29 59410a30 59411a25 59412a30 59413a24 59414a30 59415a30 59416a29 59417a25 59418a31 59419a27 59420a30 59421a28 59422a27 59423a19 59424a28 59425a26 59426a39 59427a19 59428a30 59429a21 59430a30 59431a25 59432a32 59433a16 59434a42 59435a30 59436a30 59437a24 59438a32 59439a26 59440a33 59441a32 59442a31 59443a30 59444a36 59445a25 59446a25 59447a26 59448a34 59449a19 59450a15 59451a22 59452a31 59453a26 59454a28 59455a28 59456a31 59457a31 59458a15 59459a28 59460a26 59461a28 59468a30 59469a30 59474a26 59475a30 59483a27 59484a30 59485a33 59486a27 59487a30 59489a37 59492a30 59493a30 59495a30 59496a30 59497a30 59498a30 59499a28 59500a30 59501a38 59502a30 59503a25 59504a30 59505a27 59506a30 59507a30 59508a28 59509a30 59510a25 59511a30 59512a33 59513a30 59515a30 59516a30 59517a24 59530a30 59531a40 59532a30 59533a27 59534a48 59535a40 61481a27 61616a24 61672a30 61677a32 61678a32 61686a26 61716a28 61717a32 61728a28 61737a11 61741a32 61787a26 61788a26 61825a26 61893a26 61894a26 61895a26 61896a26 61897a26 62016a39 62017a39 62018a39 62019a39 62020a39 62081a30 62208a26 62216a37' },
+    48: { ascent: 41, descent: -8, lineHeight: 52, capInk: 0, xHeight: 49, spaceXadvance: 48, adv: '9888a44 59392a48 59393a43 59394a41 59395a41 59396a45 59397a45 59398a28 59399a50 59400a50 59401a42 59402a41 59403a40 59404a21 59405a42 59406a48 59407a40 59408a35 59409a46 59410a48 59411a40 59412a48 59413a38 59414a48 59415a48 59416a47 59417a40 59418a50 59419a44 59420a48 59421a45 59422a43 59423a31 59424a45 59425a41 59426a63 59427a30 59428a48 59429a34 59430a48 59431a40 59432a51 59433a25 59434a67 59435a48 59436a48 59437a38 59438a51 59439a41 59440a53 59441a51 59442a50 59443a48 59444a58 59445a40 59446a40 59447a41 59448a55 59449a31 59450a25 59451a35 59452a50 59453a42 59454a45 59455a45 59456a50 59457a50 59458a24 59459a45 59460a41 59461a44 59468a48 59469a48 59474a41 59475a48 59483a44 59484a48 59485a52 59486a43 59487a48 59489a59 59492a48 59493a48 59495a48 59496a48 59497a48 59498a48 59499a44 59500a48 59501a60 59502a48 59503a40 59504a48 59505a43 59506a48 59507a48 59508a45 59509a48 59510a40 59511a48 59512a53 59513a48 59515a48 59516a48 59517a38 59530a48 59531a64 59532a48 59533a44 59534a77 59535a64 61481a44 61616a38 61672a48 61677a51 61678a51 61686a41 61716a45 61717a51 61728a45 61737a17 61741a51 61787a41 61788a41 61825a41 61893a41 61894a41 61895a41 61896a41 61897a41 62016a62 62017a62 62018a62 62019a62 62020a62 62081a48 62208a41 62216a59' },
+  },
+  'mindustry-tech': { 18: { ascent: 14, descent: 0, lineHeight: 14, capInk: 14, xHeight: 14, spaceXadvance: 9, adv: '32a9 33a5 34a10 35a24 36a21 37a21 38a24 39a5 40a10 41a10 42a15 43a23 44a5 45a24 46a5 47a20 48a23 49a13 50a23 51a23 52a23 53a23 54a23 55a23 56a24 57a24 58a5 59a5 60a14 61a24 62a14 63a23 64a44 65a23 66a23 67a24 68a23 69a23 70a23 71a24 72a23 73a5 74a23 75a24 76a23 77a24 78a23 79a23 80a23 81a23 82a23 83a20 84a23 85a23 86a20 87a23 88a24 89a23 90a20 91a10 92a20 93a10 94a20 95a24 96a14 97a23 98a23 99a24 100a23 101a23 102a23 103a24 104a23 105a5 106a23 107a24 108a23 109a23 110a23 111a23 112a23 113a23 114a23 115a20 116a24 117a23 118a20 119a24 120a24 121a23 122a20 123a11 124a5 125a11 126a15' } },
+  'mindustry-logic': { 16: { ascent: 10, descent: -4, lineHeight: 13, capInk: 8, xHeight: 6, spaceXadvance: 7, adv: '32a7 33a7 34a7 35a7 36a7 37a7 38a7 39a7 40a7 41a7 42a7 43a7 44a7 45a7 46a7 47a7 48a7 49a7 50a7 51a7 52a7 53a7 54a7 55a7 56a7 57a7 58a7 59a7 60a7 61a7 62a7 63a7 64a7 65a7 66a7 67a7 68a7 69a7 70a7 71a7 72a7 73a7 74a7 75a7 76a7 77a7 78a7 79a7 80a7 81a7 82a7 83a7 84a7 85a7 86a7 87a7 88a7 89a7 90a7 91a7 92a7 93a7 94a7 95a7 96a7 97a7 98a7 99a7 100a7 101a7 102a7 103a7 104a7 105a7 106a7 107a7 108a7 109a7 110a7 111a7 112a7 113a7 114a7 115a7 116a7 117a7 118a7 119a7 120a7 121a7 122a7 123a7 124a7 125a7 126a7' } },
+};
+
+const exactMetricsCache = new Map<string, ParsedExactMetrics | null>();
+
+/** Looks up (and lazily parses) the exact metrics for family+size. */
+function getExactMetrics(family: string, size: number): ParsedExactMetrics | null {
+  const key = `${family}@${size}`;
+  const cached = exactMetricsCache.get(key);
+  if (cached !== undefined) return cached;
+  const raw = EXACT_METRICS_RAW[family]?.[size] ?? null;
+  if (raw == null) {
+    exactMetricsCache.set(key, null);
+    return null;
+  }
+  const advances = new Map<number, number>();
+  for (const token of raw.adv.split(' ')) {
+    const a = token.indexOf('a');
+    if (a <= 0) continue;
+    advances.set(parseInt(token.slice(0, a), 10), parseInt(token.slice(a + 1), 10));
+  }
+  const parsed: ParsedExactMetrics = {
+    ascent: raw.ascent, descent: raw.descent, lineHeight: raw.lineHeight,
+    capInk: raw.capInk, xHeight: raw.xHeight, spaceXadvance: raw.spaceXadvance,
+    advances,
+  };
+  exactMetricsCache.set(key, parsed);
+  return parsed;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FreeType pixel-math helpers (getPixmap gamma, renderCount=2, Pixmap.blend)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** FreeTypeFontParameter.gamma / borderGamma default. */
+const FONT_GAMMA = 1.8;
+
+/** alpha LUT: (int)(255 * (c/255)^gamma) — FreeType.Bitmap.getPixmap. */
+const GAMMA_LUT = new Uint8Array(256);
+for (let c = 0; c < 256; c++) {
+  GAMMA_LUT[c] = Math.floor(255 * Math.pow(c / 255, FONT_GAMMA));
+}
+
+/** arc Pixmap.blend alpha: srcA + dstA*(1 - srcA/255), integer math. */
+function blendAlpha(srcA: number, dstA: number): number {
+  return srcA + Math.floor(dstA * (255 - srcA) / 255);
+}
+
+/** '#rrggbb' / '#rrggbbaa' → [r,g,b,a∈0..1] (fallback darkGray). */
+function parseCssColor(css: string): [number, number, number, number] {
+  const m = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(css.trim());
+  if (!m) return [63, 63, 63, 1];
+  const r = parseInt(m[1].slice(0, 2), 16);
+  const g = parseInt(m[1].slice(2, 4), 16);
+  const b = parseInt(m[1].slice(4, 6), 16);
+  const a = m[2] ? parseInt(m[2], 16) / 255 : 1;
+  return [r, g, b, a];
+}
+
+/** Reusable scratch surface for coverage rasterization (alpha-only reads). */
+let scratchCanvas: HTMLCanvasElement | OffscreenCanvas | null = null;
+let scratchCtx: PackerContext2D | null = null;
+let scratchW = 0;
+let scratchH = 0;
+function getScratch(w: number, h: number): PackerContext2D {
+  if (scratchCtx && scratchW >= w && scratchH >= h) return scratchCtx;
+  const sw = Math.max(w, scratchW, 64);
+  const sh = Math.max(h, scratchH, 64);
+  if (typeof OffscreenCanvas !== 'undefined') {
+    scratchCanvas = new OffscreenCanvas(sw, sh);
+    scratchCtx = (scratchCanvas as OffscreenCanvas).getContext('2d', { willReadFrequently: true })!;
+  } else if (typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    c.width = sw; c.height = sh;
+    scratchCanvas = c;
+    scratchCtx = c.getContext('2d', { willReadFrequently: true })!;
+  } else {
+    throw new Error('Font: no canvas 2D context available for glyph rasterization');
+  }
+  scratchW = sw; scratchH = sh;
+  return scratchCtx;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -270,6 +417,12 @@ export class Font {
   readonly color = new Color(1, 1, 1, 1);
   /** true when this font bakes an outline/shadow into its glyphs */
   readonly hasOutline: boolean;
+  /**
+   * arc Font integer positions (default true — FreeType fonts are built with
+   * integer=true in FreeTypeFontGenerator.generateFont): glyph quad x/y/w/h
+   * are Math.round'ed at emit so linear filtering never resamples texels.
+   */
+  integer: boolean;
 
   readonly faceName: string;
   readonly size: number;
@@ -278,6 +431,8 @@ export class Font {
   protected readonly shadowOffset: number;
   protected readonly shadowColor: string;
   protected readonly fallbackFaces: string[];
+  /** exact FreeType metrics for (faceName, size), when known */
+  protected readonly exact: ParsedExactMetrics | null;
 
   protected packer = new PixmapPacker(1024, 1024);
   protected pageTextures: (Texture | null)[] = [];
@@ -294,7 +449,9 @@ export class Font {
     this.shadowOffset = opts?.shadowOffset ?? 0;
     this.shadowColor = opts?.shadowColor ?? '#3f3f3f';
     this.fallbackFaces = opts?.fallbackFaces ?? [];
+    this.integer = opts?.integer ?? true;
     this.hasOutline = this.outline > 0;
+    this.exact = getExactMetrics(faceName, size);
     this.data = new FontData();
     this.buildCssFont();
     this.measureMetrics();
@@ -319,37 +476,65 @@ export class Font {
     this.cssFont = `${this.size}px ${list}`;
   }
 
-  /** (Re)measures font metrics with the current css font (call after the face loads). */
+  /** (Re)measures font metrics (call after the face loads); re-rasterizes glyphs. */
   refreshMetrics(): void {
     this.measureMetrics();
     this.data.glyphs.clear();
     this.precacheCommon();
   }
 
+  /**
+   * Measures font metrics for the current css font.
+   *
+   * When the (family, size) pair is one of Mindustry's fonts, the numbers come
+   * from FONT_METRICS — the exact FreeType values the Java client computes
+   * (see EXACT_METRICS_RAW docs). Otherwise canvas metrics approximate them
+   * with FreeType-style rounding (ceil, arc FreeType.toInt semantics).
+   *
+   * capHeight follows FreeTypeFontGenerator:
+   *   capHeight = hinted 'M' height + abs(shadowOffsetY)
+   * (the shadow case pushes the ink 2px below the cap line — verified against
+   * FontCache.addText + createGlyph yoffset math).
+   */
   protected measureMetrics(): void {
+    const shadow = this.shadowOffset > 0 ? Math.round(Math.abs(this.shadowOffset)) : 0;
+    const ex = this.exact;
+    if (ex != null) {
+      this.data.capHeight = ex.capInk + shadow;
+      this.data.ascent = ex.ascent - this.data.capHeight; // arc: ascent -= capHeight
+      this.data.descent = Math.abs(ex.descent);           // y-down: below baseline
+      this.data.lineHeight = ex.lineHeight;
+      this.data.down = ex.lineHeight;                     // y-down: -lineHeight in arc
+      this.data.spaceXadvance = ex.spaceXadvance;
+      this.data.xHeight = ex.xHeight;
+      return;
+    }
     const ctx = getMeasureContext();
     const prev = ctx.font;
     ctx.font = this.cssFont;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
     try {
-      const mH = ctx.measureText('H');
+      const mM = ctx.measureText('M'); // arc capChars[0]
       const mG = ctx.measureText('Mg');
-      const capH = Math.ceil(mH.actualBoundingBoxAscent || mG.actualBoundingBoxAscent || this.size * 0.7);
+      const capH = Math.ceil(mM.actualBoundingBoxAscent || (mG as TextMetrics).actualBoundingBoxAscent || this.size * 0.7);
       const fba = (mG as TextMetrics).fontBoundingBoxAscent ?? capH * 1.35;
       const fbd = (mG as TextMetrics).fontBoundingBoxDescent ?? Math.ceil(mG.actualBoundingBoxDescent || this.size * 0.22);
-      const ascent = Math.max(fba, capH);
-      const descent = Math.max(1, fbd);
-      this.data.capHeight = capH;
-      this.data.ascent = ascent;
-      this.data.descent = descent;
-      this.data.lineHeight = Math.max(capH + 2, Math.ceil(ascent + descent));
+      this.data.capHeight = capH + shadow;
+      this.data.ascent = Math.ceil(fba) - this.data.capHeight;
+      this.data.descent = Math.max(1, Math.ceil(fbd));
+      this.data.lineHeight = Math.ceil(fba + fbd);
       this.data.down = this.data.lineHeight;
       this.data.spaceXadvance = Math.max(1, Math.ceil(ctx.measureText(' ').width || this.size * 0.28));
       this.data.xHeight = Math.ceil(ctx.measureText('x').actualBoundingBoxAscent || this.size * 0.45);
     } finally {
       ctx.font = prev;
     }
+  }
+
+  /** Exact hinted advance for a codepoint, or null when not in the table. */
+  protected exactAdvance(cp: number): number | null {
+    return this.exact?.advances.get(cp) ?? null;
   }
 
   /** Rasterizes the common ASCII set so early frames don't rasterize mid-draw. */
@@ -360,8 +545,18 @@ export class Font {
   get capHeight(): number { return this.data.capHeight; }
   get lineHeight(): number { return this.data.lineHeight; }
   get spaceXadvance(): number { return this.data.spaceXadvance; }
+  get xHeight(): number { return this.data.xHeight; }
+  /** arc Font.getAscent — distance from the cap line to the top of the ascent. */
+  get ascent(): number { return this.data.ascent; }
+  /** distance from the baseline to the lowest glyph extent (|arc descent|). */
+  get descent(): number { return this.data.descent; }
   getScaleX(): number { return this.data.scaleX; }
   getScaleY(): number { return this.data.scaleY; }
+
+  /** arc Font.setUseIntegerPositions. */
+  setUseIntegerPositions(use: boolean): void { this.integer = use; }
+  /** arc Font.usesIntegerPositions. */
+  usesIntegerPositions(): boolean { return this.integer; }
 
   /** arc Font.setScale — affects metrics and drawing. */
   setScale(scale: number): this {
@@ -395,7 +590,7 @@ export class Font {
       if (ch === ' ' || ch === '\t' || ch === '\u00a0') {
         const advance = ch === '\t'
           ? Math.ceil(this.data.spaceXadvance * 4)
-          : Math.ceil(m.width || this.data.spaceXadvance);
+          : this.exactAdvance(cp) ?? Math.ceil(m.width || this.data.spaceXadvance);
         glyph = blankGlyph(cp, advance);
         glyph.fixedWidth = ch === '\t';
         this.data.glyphs.set(cp, glyph);
@@ -416,7 +611,7 @@ export class Font {
       let srcW = boxRight - boxLeft;
       let srcH = boxBottom - boxTop;
       if (srcW <= 0 || srcH <= 0) {
-        glyph = blankGlyph(cp, Math.ceil(m.width || 1));
+        glyph = blankGlyph(cp, this.exactAdvance(cp) ?? Math.ceil(m.width || 1));
         this.data.glyphs.set(cp, glyph);
         return glyph;
       }
@@ -426,28 +621,7 @@ export class Font {
       }
 
       const region = this.packer.pack(srcW, srcH);
-      this.packer.drawTo(region, (pctx: PackerContext2D, x: number, y: number) => {
-        pctx.save();
-        // pen origin inside the packed box
-        pctx.translate(x - boxLeft, y - boxTop);
-        pctx.font = this.cssFont;
-        pctx.textAlign = 'left';
-        pctx.textBaseline = 'alphabetic';
-        if (this.shadowOffset > 0) {
-          pctx.fillStyle = this.shadowColor;
-          pctx.fillText(ch, 0, this.shadowOffset);
-        }
-        if (this.outline > 0) {
-          pctx.strokeStyle = this.outlineColor;
-          pctx.lineWidth = this.outline * 2;
-          pctx.lineJoin = 'round';
-          pctx.miterLimit = 2;
-          pctx.strokeText(ch, 0, 0);
-        }
-        pctx.fillStyle = '#ffffff';
-        pctx.fillText(ch, 0, 0);
-        pctx.restore();
-      });
+      this.rasterizePixels(region, ch, boxLeft, boxTop, srcW, srcH);
 
       const pageImage = this.packer.pageImages[region.page];
       const pageW = pageImage ? pageImage.width : this.packer.pageWidth;
@@ -459,7 +633,9 @@ export class Font {
         srcX: region.x, srcY: region.y, srcW, srcH,
         xoffset: boxLeft,
         yoffset: this.data.capHeight + boxTop,
-        xadvance: Math.ceil(m.width || 1),
+        // arc: xadvance = FreeType.toInt(hinted advance) (+ borderWidth + spaceX,
+        // which cancel out for Mindustry's outline font and are 0 elsewhere)
+        xadvance: this.exactAdvance(cp) ?? Math.ceil(m.width || 1),
         width: srcW, height: srcH,
         u: region.x / pageW,
         u2: (region.x + srcW) / pageW,
@@ -476,6 +652,131 @@ export class Font {
     return glyph;
   }
 
+  /**
+   * Renders the glyph pixels into `region` of the packer page, replicating
+   * FreeTypeFontGenerator.createGlyph's pixmap pipeline exactly:
+   *
+   *   main   = Bitmap.getPixmap(color, gamma=1.8)   alpha = 255*(cov/255)^1.8
+   *   border = stroked silhouette, gamma'd, UNDER main
+   *   shadow = composite silhouette in shadowColor, offset +shadowOffsetY
+   *   main is composited over the layer below renderCount (2) times:
+   *     (M over M) over L  — Porter-Duff OVER is associative, so the doubled
+   *     main D = (color, a + a*(1-a)) over the lower layer L is exact.
+   *
+   * Compositing uses arc Pixmap.blend's integer straight-alpha OVER math.
+   * Output is written un-premultiplied via putImageData (raw replacement).
+   */
+  protected rasterizePixels(
+    region: { page: number; x: number; y: number },
+    ch: string, boxLeft: number, boxTop: number, srcW: number, srcH: number,
+  ): void {
+    const sctx = getScratch(srcW, srcH);
+    sctx.clearRect(0, 0, srcW, srcH);
+    sctx.save();
+    sctx.translate(-boxLeft, -boxTop);
+    sctx.font = this.cssFont;
+    sctx.textAlign = 'left';
+    sctx.textBaseline = 'alphabetic';
+
+    // border coverage (outline fonts): white stroke on transparent, alpha only
+    let borderCov: Uint8ClampedArray | null = null;
+    if (this.outline > 0) {
+      sctx.strokeStyle = '#ffffff';
+      sctx.lineWidth = this.outline * 2; // canvas strokes center on the path
+      sctx.lineJoin = 'round';
+      sctx.miterLimit = 2;
+      sctx.strokeText(ch, 0, 0);
+      borderCov = sctx.getImageData(0, 0, srcW, srcH).data;
+      sctx.clearRect(0, 0, srcW, srcH);
+    }
+    // main glyph coverage: white fill on transparent (alpha = AA coverage)
+    sctx.fillStyle = '#ffffff';
+    sctx.fillText(ch, 0, 0);
+    const mainCov = sctx.getImageData(0, 0, srcW, srcH).data;
+    sctx.restore();
+
+    const hasBorder = borderCov != null;
+    const [br, bgc, bbc, ba] = parseCssColor(this.outlineColor);
+    const [src, sgc, sbc, sa] = parseCssColor(this.shadowColor);
+    const shadowOff = this.shadowOffset > 0 ? Math.round(this.shadowOffset) : 0;
+    const n = srcW * srcH;
+
+    // per-pixel alphas: gA = gamma'd main, bA = gamma'd border,
+    // aC1 = single main-over-border composite (the shadow's source),
+    // dMain = double-rendered main (M over M)
+    const gA = new Uint16Array(n);
+    const bA = hasBorder ? new Uint16Array(n) : null;
+    const aC1 = new Uint16Array(n);
+    for (let i = 0; i < n; i++) {
+      const g = GAMMA_LUT[mainCov[i * 4 + 3]];
+      gA[i] = g;
+      const b = hasBorder ? Math.floor(GAMMA_LUT[borderCov![i * 4 + 3]] * ba) : 0;
+      if (bA) bA[i] = b;
+      aC1[i] = hasBorder ? blendAlpha(g, b) : g;
+    }
+
+    // layer = D over (border): D = (white, dMain) — M over M
+    // rgbL/aL follow Pixmap.blend with src = D, dst = border
+    const out = new ImageData(srcW, srcH);
+    const dst = out.data;
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const i = y * srcW + x;
+        const dMain = blendAlpha(gA[i], gA[i]); // renderCount = 2
+        let aL: number, rL: number, gL: number, bL: number;
+        if (hasBorder) {
+          const b = bA![i];
+          const dstW = Math.floor(b * (255 - dMain) / 255);
+          aL = dMain + dstW;
+          if (aL <= 0) continue;
+          rL = Math.floor((255 * dMain + br * dstW) / aL);
+          gL = Math.floor((255 * dMain + bgc * dstW) / aL);
+          bL = Math.floor((255 * dMain + bbc * dstW) / aL);
+        } else {
+          aL = dMain;
+          rL = 255; gL = 255; bL = 255;
+          if (aL <= 0) {
+            // no glyph here — the shadow may still cover this pixel
+            if (shadowOff <= 0 || y < shadowOff) continue;
+          }
+        }
+
+        let aF = aL, rF = rL, gF = gL, bF = bL;
+        if (shadowOff > 0 && hasBorder) {
+          // Java: the bordered composite itself is drawn over the shadow
+          // pixmap renderCount (2) times → C1 over C1 (RGB unchanged)
+          aF = blendAlpha(aL, aL);
+        }
+        if (shadowOff > 0 && y >= shadowOff) {
+          // shadow source alpha = the (pre-shadow) composite alpha of the
+          // pixel shadowOffsetY above, times shadowColor.a
+          const sSrc = aC1[i - shadowOff * srcW];
+          if (sSrc > 0) {
+            const sAA = Math.floor(sSrc * sa);
+            const dstW = Math.floor(sAA * (255 - aF) / 255);
+            const a2 = aF + dstW;
+            if (a2 > 0) {
+              rF = Math.floor((rL * aF + src * dstW) / a2);
+              gF = Math.floor((gL * aF + sgc * dstW) / a2);
+              bF = Math.floor((bL * aF + sbc * dstW) / a2);
+              aF = a2;
+            }
+          }
+        }
+
+        const o = i * 4;
+        dst[o] = rF;
+        dst[o + 1] = gF;
+        dst[o + 2] = bF;
+        dst[o + 3] = aF;
+      }
+    }
+
+    const pageCtx = this.packer.getPageImage(region.page).getContext('2d') as PackerContext2D;
+    pageCtx.putImageData(out, region.x, region.y);
+    this.packer.pageDirty[region.page] = true;
+  }
+
   glyphFor(cp: number): Glyph | null {
     return this.data.getGlyph(cp);
   }
@@ -484,6 +785,15 @@ export class Font {
 
   /** Creates GL textures for the packer pages and uploads dirty pages. */
   initGL(gl: GL): void {
+    // GL context change (Fast Refresh swapped the canvas): glyph pages bound
+    // to the dead context are unusable on the new one — rebuild them.
+    if (this.pageTextures.length > 0 && this.pageTextures[0]?.glContext !== gl.raw) {
+      for (const t of this.pageTextures) {
+        try { t?.dispose(); } catch { /* dead context — ignore */ }
+      }
+      this.pageTextures = [];
+      for (let i = 0; i < this.packer.pageCount; i++) this.packer.pageDirty[i] = true;
+    }
     this.glRef = gl;
     for (let i = 0; i < this.packer.pageCount; i++) {
       if (!this.pageTextures[i]) {
@@ -777,8 +1087,11 @@ export class Font {
         : prev.fixedWidth ? prev.xadvance * sx : (prev.width + prev.xoffset) * sx;
       const lineWidth = pen + lastVisual;
 
+      // arc GlyphLayout: alignment applies whenever halign != left — with
+      // targetWidth 0 (no wrap), center shifts each line by -lineWidth/2 and
+      // right by -lineWidth, so the text is centered/right-aligned around x.
       let shift = 0;
-      if ((align & Align.left) === 0 && wrapWidth > 0) {
+      if ((align & Align.left) === 0) {
         shift = wrapWidth - lineWidth;
         if ((align & Align.right) === 0) shift /= 2; // center
       }

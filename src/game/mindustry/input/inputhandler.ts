@@ -41,6 +41,13 @@
  * - ESC only cancels placement/breaking/command mode — the pause menu is
  *   owned by the HUD fragment (hud.ts handles the menu binding).
  * - Schematic selection/flips are not ported (schematics wave).
+ * - R quick-rotates a placed block directly (Java: R held + scroll notch —
+ *   DesktopInput.java:894); plain scroll rotates the ghost, like Java.
+ * - Line placement follows InputHandler.iterateLine: straight lines by
+ *   default, L-Ctrl (Binding.diagonalPlacement) for diagonal placement with
+ *   A* conveyor pathfinding ("conveyorpathfinding" default on) and
+ *   Bresenham no-diagonal lines for everything else; the first scroll notch
+ *   during a dragged line locks its rotation (overrideLineRotation).
  */
 import { Core } from '@/game/core';
 import { KeyCode } from '@/game/arc/input/input';
@@ -54,9 +61,11 @@ import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { world, World } from '@/game/mindustry/world/world';
-import type { Tile, FloorBlock } from '@/game/mindustry/world/tile';
-import { Geometry } from '@/game/mindustry/world/tile';
+import type { FloorBlock } from '@/game/mindustry/world/tile';
+import { Geometry, Point2, Tile } from '@/game/mindustry/world/tile';
+import { ConveyorBuild, DuctBuild } from '@/game/mindustry/world/blocks/distribution';
 import { Blocks } from '@/game/mindustry/content/blocks';
+import { Liquids } from '@/game/mindustry/content/liquids';
 import { BuildVisibility } from '@/game/mindustry/world/block';
 import type { Block } from '@/game/mindustry/world/block';
 import type { Building } from '@/game/mindustry/world/building';
@@ -67,6 +76,7 @@ import type { Unit } from '@/game/mindustry/entities/unit';
 import { Fx, Pal } from '@/game/mindustry/entities/effects';
 import { findRegion } from '@/game/mindustry/world/blocks/behavior-bridge';
 import { renderer } from '@/game/mindustry/graphics/renderer';
+import { blockConfig } from '@/game/mindustry/ui/blockconfig';
 import { bindControl } from '@/game/mindustry/core/game';
 
 const tilesize = Vars.tilesize;
@@ -131,6 +141,13 @@ export class BuildPlan {
     return world.tile(this.x, this.y);
   }
 }
+
+/** A point on the placement line with its rotation. */
+type LinePoint = {
+  x: number;
+  y: number;
+  rotation: number;
+};
 
 // ---------------------------------------------------------------------------
 // InputHandler + DesktopInput
@@ -385,8 +402,14 @@ class InputHandlerImpl {
     // build plans progress (Java: the player unit's BuilderComp)
     this.updateBuildPlans();
 
-    // validate selected units (Java removes invalid ones)
-    this.selectedUnits = this.selectedUnits.filter((u) => u.isValid() && u.team === Vars.player.team);
+    // validate selected units (Java removes invalid ones) — filter IN PLACE:
+    // `control.selectedUnits` exports this exact array reference
+    for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
+      const u = this.selectedUnits[i];
+      if (!u.isValid() || u.team !== Vars.player.team) {
+        this.selectedUnits.splice(i, 1);
+      }
+    }
   }
 
   // -- mouse handling (DesktopInput.pollInputPlayer subset) -------------------
@@ -408,7 +431,10 @@ class InputHandlerImpl {
     const unit = this.playerUnit();
 
     if (this.mode === PlaceMode.placing && this.isPlacing() && this.selectX !== -1 &&
-      (cursorX !== this.lastLineX || cursorY !== this.lastLineY || input.keyTap(KeyCode.mouseLeft))) {
+      (cursorX !== this.lastLineX || cursorY !== this.lastLineY ||
+        input.keyTap(KeyCode.mouseLeft) ||
+        // Java DesktopInput:676 — a diagonal-placement key tap/release re-does the line
+        input.keyTap(KeyCode.controlLeft) || input.keyRelease(KeyCode.controlLeft))) {
       this.updateLinePlans();
       this.lastLineX = cursorX;
       this.lastLineY = cursorY;
@@ -419,6 +445,7 @@ class InputHandlerImpl {
       if (input.keyDown(KeyCode.mouseRight)) {
         // both buttons: cancel (Java DesktopInput line 699)
         this.mode = PlaceMode.none;
+        this.overrideLineRotation = false;
       } else if (this.isPlacing()) {
         // begin line placement
         this.selectX = cursorX;
@@ -450,6 +477,7 @@ class InputHandlerImpl {
       }
       this.selectX = -1;
       this.selectY = -1;
+      this.overrideLineRotation = false;
 
       if (this.commandRect) {
         this.selectUnitsRect();
@@ -663,6 +691,9 @@ class InputHandlerImpl {
 
     if (!type.requiresWater && !this.contactsShallows(tile.x, tile.y, type) && !type.placeableLiquid) return false;
 
+    // check limits for non-AI teams (Java validPlaceIgnoreUnits)
+    if (type.isOverPlacementLimit(team)) return false;
+
     const offsetx = -Math.trunc((type.size - 1) / 2);
     const offsety = -Math.trunc((type.size - 1) / 2);
 
@@ -680,13 +711,42 @@ class InputHandlerImpl {
           (type === check.block && check.build !== null && rotation === check.build.rotation && type.rotate) || // same block, same rotation
           !check.interactable(team) || // cannot interact
           (!check.floor.placeableOn && !type.ignoreBuildDarkness) || // solid floor
-          !(type.canReplace(check.block) || (check.build !== null && check.build.canBeReplaced(type)) || check.block.isAir() || check.block.alwaysReplace) // no replacement
+          !(type.canReplace(check.block) || (check.build !== null && check.build.canBeReplaced(type)) || check.block.isAir() || check.block.alwaysReplace) || // no replacement
+          (type.requiresWater && (check.floor as FloorBlock).liquidDrop !== Liquids.water) // requires water but none found
         ) {
           return false;
         }
       }
     }
 
+    // Java Build.validPlace = validPlaceIgnoreUnits && checkNoUnitOverlap
+    if (!this.checkNoUnitOverlap(type, x, y)) return false;
+
+    return true;
+  }
+
+  /**
+   * Build.checkNoUnitOverlap + Units.anyEntities(ground) + Hitboxc.hitboxTile:
+   * solid placements are blocked by grounded, non-leg units standing on them
+   * (a unit's "tile" hitbox is min(hitSize * 0.66, 7.8) wide).
+   */
+  private checkNoUnitOverlap(type: Block, x: number, y: number): boolean {
+    if (!type.solid && !type.solidifes) return true;
+
+    const bx = x * tilesize + type.offset - (type.size * tilesize) / 2;
+    const by = y * tilesize + type.offset - (type.size * tilesize) / 2;
+    const bw = type.size * tilesize;
+    const bh = type.size * tilesize;
+
+    for (const u of Groups.unit.all) {
+      if (u.dead || !u.added) continue;
+      // Java anyEntityLambda: (isGrounded() && !type.allowLegStep) == ground
+      if (!(u.isGrounded() && u.type != null && !u.type.allowLegStep)) continue;
+      const size = Math.min(u.hitSize * 0.66, 7.8);
+      const hx = u.x - size / 2;
+      const hy = u.y - size / 2;
+      if (hx < bx + bw && hx + size > bx && hy < by + bh && hy + size > by) return false;
+    }
     return true;
   }
 
@@ -722,7 +782,25 @@ class InputHandlerImpl {
       tile.interactable(Vars.player.team);
   }
 
-  // -- line placement (Placement.normalizeLine + updateLine) ------------------
+  // -- line placement (Placement + InputHandler.iterateLine) ------------------
+  //
+  // Java updateLine → iterateLine (InputHandler.java:2428):
+  //  - diagonal (Binding.diagonalPlacement = L-Ctrl) + block.allowDiagonal:
+  //    Placement.upgradeLine (existing conveyor/duct chain) or
+  //    Placement.pathfindLine (A* for conveyorPlacement blocks with the
+  //    "conveyorpathfinding" setting on — default TRUE; Bresenham2
+  //    lineNoDiagonal otherwise),
+  //  - allowRectanglePlacement → Placement.normalizeRectangle,
+  //  - else Placement.normalizeLine (dominant axis straight line).
+  //  - per-point rotation faces the NEXT point; the last point of a conveyor
+  //    line keeps the previous direction; when the line end is a chained
+  //    building whose predecessor is not chained, the end takes that
+  //    building's rotation (endRotation).
+  //  - overrideLineRotation (set by scrolling while a line is dragged,
+  //    DesktopInput.java:758) freezes the whole line to `this.rotation`.
+
+  /** InputHandler.overrideLineRotation (DesktopInput scroll-during-line lock). */
+  private overrideLineRotation = false;
 
   private updateLinePlans(): void {
     this.linePlans.length = 0;
@@ -730,43 +808,335 @@ class InputHandlerImpl {
     const cursorX = this.cursorTileX();
     const cursorY = this.cursorTileY();
 
-    const dx = this.selectX - cursorX;
-    const dy = this.selectY - cursorY;
-    const points: { x: number; y: number }[] = [];
+    for (const l of this.iterateLine(this.selectX, this.selectY, cursorX, cursorY)) {
+      const plan = new BuildPlan(l.x, l.y, l.rotation, this.block, this.block.nextConfig());
+      this.linePlans.push(plan);
+      // Java updateLine: rotation follows the last placed line piece
+      this.rotation = l.rotation;
+    }
+  }
 
-    // Placement.normalizeLine: dominant axis only
-    if (Math.abs(dx) > Math.abs(dy)) {
-      const sign = dx === 0 ? 0 : dx > 0 ? 1 : -1;
-      for (let i = 0; i <= Math.abs(dx); i++) {
-        points.push({ x: cursorX + i * sign, y: this.selectY });
+  /** InputHandler.iterateLine. */
+  private iterateLine(startX: number, startY: number, endX: number, endY: number): LinePoint[] {
+    const block = this.block;
+    const input = Core.input;
+    let diagonal = input !== null && input.keyDown(KeyCode.controlLeft);
+    if (block !== null && block.swapDiagonalPlacement) diagonal = !diagonal;
+
+    let endRotation = -1;
+    const startBuild = world.build(startX, startY);
+    const endBuild = world.build(endX, endY);
+
+    let points: { x: number; y: number }[];
+    if (diagonal && (block === null || block.allowDiagonal)) {
+      // Placement.upgradeLine: drag along an existing conveyor/duct chain
+      const chainedStart = startBuild !== null && this.chainNext(startBuild) !== null;
+      if (
+        block !== null && chainedStart && endBuild !== null && this.chainNext(endBuild) !== null &&
+        endBuild.tile !== null && startBuild!.tile !== null &&
+        block.canReplace(endBuild.block!) && block.canReplace(startBuild!.block!)
+      ) {
+        points = this.upgradeLine(startX, startY, endX, endY);
+      } else {
+        points = this.pathfindLine(block !== null && block.conveyorPlacement, startX, startY, endX, endY);
+      }
+    } else if (block !== null && block.allowRectanglePlacement) {
+      points = this.normalizeRectangle(startX, startY, endX, endY, block.size);
+    } else {
+      points = this.normalizeLine(startX, startY, endX, endY);
+    }
+
+    if (points.length > 1 && endBuild !== null && this.chainNext(endBuild) !== null) {
+      const secondToLast = points[points.length - 2];
+      const prevBuild = world.build(secondToLast.x, secondToLast.y);
+      if (prevBuild === null || this.chainNext(prevBuild) === null) {
+        endRotation = endBuild.rotation;
+      }
+    }
+
+    const angle = Angles2.angle(startX, startY, endX, endY);
+    let baseRotation = this.rotation;
+    if (!this.overrideLineRotation || diagonal) {
+      baseRotation = (startX === endX && startY === endY) ? this.rotation : Math.trunc((angle + 45) / 90) % 4;
+    }
+
+    const out: LinePoint[] = [];
+    // last placed point's coverage rect (multiblock de-overlap, Java Tmp.r3)
+    let lastX = -1, lastY = -1, lastW = 0, lastH = 0;
+
+    for (let i = 0; i < points.length; i++) {
+      const point = points[i];
+
+      if (block !== null) {
+        const s = block.size * tilesize;
+        const px = point.x * tilesize + block.offset - s / 2;
+        const py = point.y * tilesize + block.offset - s / 2;
+        if (px < lastX + lastW && px + s > lastX && py < lastY + lastH && py + s > lastY) {
+          continue; // overlaps a previously placed line piece
+        }
+        lastX = px; lastY = py; lastW = s; lastH = s;
+      }
+
+      const next = i === points.length - 1 ? null : points[i + 1];
+      let rotation = baseRotation;
+      if ((!this.overrideLineRotation || diagonal) && !(block !== null && block.ignoreLineRotation)) {
+        let result = baseRotation;
+        if (next !== null) {
+          result = Tile.relativeToCoords(point.x, point.y, next.x, next.y);
+        } else if (endRotation !== -1) {
+          result = endRotation;
+        } else if (block !== null && block.conveyorPlacement && i > 0) {
+          const prev = points[i - 1];
+          result = Tile.relativeToCoords(prev.x, prev.y, point.x, point.y);
+        }
+        if (result !== -1) rotation = result;
+      } else {
+        rotation = this.rotation;
+      }
+
+      out.push({ x: point.x, y: point.y, rotation });
+    }
+    return out;
+  }
+
+  /** Placement.normalizeLine — two points into one straight line, no diagonals. */
+  private normalizeLine(startX: number, startY: number, endX: number, endY: number): { x: number; y: number }[] {
+    const points: { x: number; y: number }[] = [];
+    if (Math.abs(startX - endX) > Math.abs(startY - endY)) {
+      const sign = Mathf.signum(endX - startX);
+      for (let i = 0; i <= Math.abs(startX - endX); i++) {
+        points.push({ x: startX + i * sign, y: startY });
       }
     } else {
-      const sign = dy === 0 ? 0 : dy > 0 ? 1 : -1;
-      for (let i = 0; i <= Math.abs(dy); i++) {
-        points.push({ x: this.selectX, y: cursorY + i * sign });
+      const sign = Mathf.signum(endY - startY);
+      for (let i = 0; i <= Math.abs(startY - endY); i++) {
+        points.push({ x: startX, y: startY + i * sign });
+      }
+    }
+    return points;
+  }
+
+  /** Placement.normalizeRectangle. */
+  private normalizeRectangle(startX: number, startY: number, endX: number, endY: number, blockSize: number): { x: number; y: number }[] {
+    const points: { x: number; y: number }[] = [];
+    const minX = Math.min(startX, endX), minY = Math.min(startY, endY);
+    const maxX = Math.max(startX, endX), maxY = Math.max(startY, endY);
+
+    for (let y = 0; y <= maxY - minY; y += blockSize) {
+      for (let x = 0; x <= maxX - minX; x += blockSize) {
+        points.push({ x: startX + x * Mathf.signum(endX - startX), y: startY + y * Mathf.signum(endY - startY) });
+      }
+    }
+    return points;
+  }
+
+  /** Placement.pathfindLine — A* for conveyors (setting on), Bresenham no-diagonal otherwise. */
+  private pathfindLine(conveyors: boolean, startX: number, startY: number, endX: number, endY: number): { x: number; y: number }[] {
+    // "conveyorpathfinding" defaults to true (SettingsMenuDialog.checkPref)
+    const conveyorPathfinding = true;
+    if (conveyors && conveyorPathfinding) {
+      const found = this.astar(startX, startY, endX, endY);
+      if (found !== null) return found;
+      return this.normalizeLine(startX, startY, endX, endY);
+    }
+    return this.lineNoDiagonal(startX, startY, endX, endY);
+  }
+
+  /** Bresenham2.lineNoDiagonal (arc) — orthogonal staircase line. */
+  private lineNoDiagonal(startX: number, startY: number, endX: number, endY: number): { x: number; y: number }[] {
+    const points: { x: number; y: number }[] = [];
+    const xDist = Math.abs(endX - startX);
+    const yDist = -Math.abs(endY - startY);
+    const xStep = startX < endX ? 1 : -1;
+    const yStep = startY < endY ? 1 : -1;
+    let error = xDist + yDist;
+    let x = startX, y = startY;
+
+    points.push({ x, y });
+    while (x !== endX || y !== endY) {
+      if (2 * error - yDist > xDist - 2 * error) {
+        error += yDist;
+        x += xStep;
+      } else {
+        error += xDist;
+        y += yStep;
+      }
+      points.push({ x, y });
+    }
+    return points;
+  }
+
+  /** Placement.upgradeLine — follow an existing chained conveyor/duct line. */
+  private upgradeLine(startX: number, startY: number, endX: number, endY: number): { x: number; y: number }[] {
+    const points: { x: number; y: number }[] = [];
+    let build = world.build(startX, startY);
+    points.push({ x: startX, y: startY });
+    const closed = new Set<number>();
+    while (
+      build !== null && this.chainNext(build) !== null && build.tile !== null &&
+      (build.tile.x !== endX || build.tile.y !== endY) && !closed.has(build.id)
+    ) {
+      closed.add(build.id);
+      build = this.chainNext(build);
+      if (build === null || build.tile === null) break;
+      points.push({ x: build.tile.x, y: build.tile.y });
+      if (points.length > 500) break;
+    }
+    if (build === null || build.tile === null || build.tile.x !== endX || build.tile.y !== endY) {
+      return this.pathfindLine(true, startX, startY, endX, endY);
+    }
+    return points;
+  }
+
+  /** ChainedBuilding.next() — the chained continuation of a conveyor/duct. */
+  private chainNext(build: Building | null): Building | null {
+    if (build instanceof ConveyorBuild) return build.nextc;
+    if (build instanceof DuctBuild) {
+      return build.next instanceof DuctBuild && build.next.team === build.team ? build.next : null;
+    }
+    return null;
+  }
+
+  /** Placement.tileHeuristic. */
+  private astarTileHeuristic(tile: Tile, other: Tile, parents: Map<number, number>): number {
+    const block = this.block;
+    const otherBlock = other.block;
+    const floor = other.floor as FloorBlock;
+    if ((!otherBlock.alwaysReplace && !(block !== null && block.canReplace(otherBlock))) || floor.isDeep?.() === true) {
+      return 20;
+    }
+    const parentPos = parents.get(tile.pos());
+    if (parentPos !== undefined) {
+      const prev = world.tile(parentPos);
+      if (prev !== null && Tile.relativeToCoords(tile.x, tile.y, prev.x, prev.y) !== Tile.relativeToCoords(other.x, other.y, tile.x, tile.y)) {
+        return 8;
+      }
+    }
+    return 1;
+  }
+
+  /** Placement.validNode. */
+  private astarValidNode(other: Tile): boolean {
+    const block = this.block;
+    if (block !== null && block.canReplace(other.block)) return true;
+    return other.block.alwaysReplace;
+  }
+
+  /** Placement.astar — A* over tiles with the conveyor heuristics; null = no path. */
+  private astar(startX: number, startY: number, endX: number, endY: number): { x: number; y: number }[] | null {
+    const start = world.tile(startX, startY);
+    const end = world.tile(endX, endY);
+    if (start === end || start === null || end === null) return null;
+
+    const nodeLimit = 1000;
+    const costs = new Map<number, number>();
+    const parents = new Map<number, number>();
+    const closed = new Set<number>();
+
+    // binary min-heap of (pos, f) — f is fixed at insertion (costs never mutate)
+    const heap: { pos: number; f: number }[] = [];
+    const push = (pos: number, f: number): void => {
+      heap.push({ pos, f });
+      let i = heap.length - 1;
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (heap[p].f <= heap[i].f) break;
+        [heap[p], heap[i]] = [heap[i], heap[p]];
+        i = p;
+      }
+    };
+    const pop = (): { pos: number; f: number } | undefined => {
+      if (heap.length === 0) return undefined;
+      const top = heap[0];
+      const last = heap.pop()!;
+      if (heap.length > 0) {
+        heap[0] = last;
+        let i = 0;
+        for (;;) {
+          const l = 2 * i + 1, r = 2 * i + 2;
+          let m = i;
+          if (l < heap.length && heap[l].f < heap[m].f) m = l;
+          if (r < heap.length && heap[r].f < heap[m].f) m = r;
+          if (m === i) break;
+          [heap[m], heap[i]] = [heap[i], heap[m]];
+          i = m;
+        }
+      }
+      return top;
+    };
+
+    const h = (t: Tile): number => Math.abs(t.x - end.x) + Math.abs(t.y - end.y);
+    push(start.pos(), h(start));
+
+    let found = false;
+    let totalNodes = 0;
+    let endPos = -1;
+    while (heap.length > 0 && totalNodes++ < nodeLimit) {
+      const next = pop()!;
+      const npos = next.pos;
+      const baseCost = costs.get(npos) ?? 0;
+      const ntile = world.tile(npos);
+      if (ntile === end) {
+        found = true;
+        endPos = npos;
+        break;
+      }
+      closed.add(npos);
+      if (ntile === null) continue;
+      for (const point of Geometry.d4) {
+        const newx = ntile.x + point.x, newy = ntile.y + point.y;
+        const child = world.tile(newx, newy);
+        if (child !== null && this.astarValidNode(child)) {
+          if (!closed.has(child.pos())) {
+            closed.add(child.pos());
+            parents.set(child.pos(), npos);
+            costs.set(child.pos(), this.astarTileHeuristic(ntile, child, parents) + baseCost);
+            push(child.pos(), (costs.get(child.pos()) ?? 0) + h(child));
+          }
+        }
       }
     }
 
-    const angle = Angles2.angle(this.selectX, this.selectY, cursorX, cursorY);
-    const baseRotation = (this.selectX === cursorX && this.selectY === cursorY)
-      ? this.rotation
-      : Math.trunc((angle + 45) / 90) % 4;
+    if (!found) return null;
 
-    for (const p of points) {
-      this.linePlans.push(new BuildPlan(p.x, p.y, baseRotation, this.block));
+    const points: { x: number; y: number }[] = [];
+    points.push({ x: endX, y: endY });
+    let currentPos = endPos;
+    let total = 0;
+    while (currentPos !== start.pos() && total++ < nodeLimit) {
+      const parentPos = parents.get(currentPos);
+      if (parentPos === undefined) return null;
+      points.push({ x: Point2.x(parentPos), y: Point2.y(parentPos) });
+      currentPos = parentPos;
     }
-    this.rotation = baseRotation;
+    points.reverse();
+    return points;
   }
 
   private flushLinePlans(): void {
-    for (const plan of this.linePlans) {
+    // Java DesktopInput: shift (boost) held on release → flushPlansReverse
+    const input = Core.input;
+    const reverse = input !== null && input.keyDown(KeyCode.shiftLeft);
+    const plans = reverse ? [...this.linePlans].reverse() : this.linePlans;
+    for (const plan of plans) {
       this.placeAt(plan.x, plan.y, plan.block, plan.rotation);
     }
   }
 
   // -- remove selection (InputHandler.removeSelection) -------------------------
 
+  /** InputHandler.maxLength — the break-selection rectangle is clamped to this. */
+  private static readonly maxLength = 100;
+
+  /** Placement.normalizeArea (snap=false): clamp the drag to maxLength per axis. */
+  private clampSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number): { x1: number; y1: number; x2: number; y2: number } {
+    if (Math.abs(x2 - x1) > maxLength) x2 = Mathf.signum(x2 - x1) * maxLength + x1;
+    if (Math.abs(y2 - y1) > maxLength) y2 = Mathf.signum(y2 - y1) * maxLength + y1;
+    return { x1, y1, x2, y2 };
+  }
+
   removeSelection(x1: number, y1: number, x2: number, y2: number): void {
+    ({ x1, y1, x2, y2 } = this.clampSelection(x1, y1, x2, y2, InputHandlerImpl.maxLength));
     const minX = Math.min(x1, x2);
     const maxX = Math.max(x1, x2);
     const minY = Math.min(y1, y2);
@@ -828,7 +1198,8 @@ class InputHandlerImpl {
           Events.fire(new BlockBuildBeginEvent(tile, team, null, true));
           plan.initialized = true;
         }
-        const amount = (1 / Math.max(plan.block.buildTime, 1)) * state.rules.buildSpeed(team);
+        // Java BuilderComp: bs = 1 / (buildTime * rules.buildCostMultiplier) * buildSpeed
+        const amount = (1 / Math.max(plan.block.buildTime * state.rules.buildCostMultiplier, 1)) * state.rules.buildSpeed(team);
         this.deconstructPlan(plan, core, amount);
       } else {
         if (!plan.initialized) {
@@ -847,7 +1218,7 @@ class InputHandlerImpl {
           Events.fire(new BlockBuildBeginEvent(tile, team, null, false));
           plan.initialized = true;
         }
-        const amount = (1 / Math.max(plan.block.buildTime, 1)) * state.rules.buildSpeed(team);
+        const amount = (1 / Math.max(plan.block.buildTime * state.rules.buildCostMultiplier, 1)) * state.rules.buildSpeed(team);
         this.constructPlan(plan, core, amount);
       }
 
@@ -986,6 +1357,13 @@ class InputHandlerImpl {
     if (tile === null) return;
 
     tile.setBlock(block, team, plan.rotation);
+    // Java: ConstructBlock.constructed -> Call.constructFinish -> build.placed()
+    // (+ playerPlaced(config) when the last builder is the local player) —
+    // this drives PowerNode auto-linking, core registration hooks, etc.
+    if (tile.build !== null) {
+      tile.build.placed();
+      tile.build.playerPlaced(plan.config);
+    }
     Events.fire(new BlockBuildEndEvent(tile, null, team, false, plan.config));
     state.stats.placedBlockCount[block.name] = (state.stats.placedBlockCount[block.name] ?? 0) + 1;
     state.stats.buildingsBuilt++;
@@ -1026,13 +1404,27 @@ class InputHandlerImpl {
 
   // -- tile tap (InputHandler.tileTapped subset) -------------------------------
 
-  /** @return whether the tap was consumed (a building was tapped). */
+  /**
+   * @return whether the tap was consumed (an interactable building was
+   * tapped). Java tileTapped: only buildings the player's team can interact
+   * with can be configured/selected; tapping anything else falls through to
+   * shooting.
+   */
   private tileTapped(build: Building | null): boolean {
-    if (build === null) {
+    if (build === null || !build.interactable(Vars.player.team)) {
       this.selected = null;
+      blockConfig.hideConfig();
       return false;
     }
     this.selected = build;
+    // Java tileTapped → InputHandler.buildUI: configurable buildings open the
+    // BlockConfigFragment (showConfig calls configTapped — switches toggle there).
+    if (build.block?.configurable) {
+      blockConfig.showConfig(build);
+    } else {
+      blockConfig.hideConfig();
+      build.tapped();
+    }
     return true;
   }
 
@@ -1206,9 +1598,26 @@ class InputHandlerImpl {
       const scene = Core.scene;
       if (scene !== null && scene.hasDialog()) return;
 
+      const input = Core.input;
       const delta = e.deltaY > 0 ? -1 : 1; // Java axisTap(scroll): up = +1
       if (this.isPlacing() && this.block !== null && this.block.rotate) {
         this.rotation = Mathf.mod(this.rotation + delta, 4);
+
+        // Java DesktopInput:758-765 — the first scroll notch during a dragged
+        // line locks the line rotation (to the drag direction); further notches
+        // rotate the whole line manually. Reset when the line is released.
+        const cursorX = this.cursorTileX();
+        const cursorY = this.cursorTileY();
+        if (
+          this.mode === PlaceMode.placing && !this.overrideLineRotation &&
+          !(input !== null && input.keyDown(KeyCode.controlLeft)) &&
+          (this.selectX !== cursorX || this.selectY !== cursorY)
+        ) {
+          const angle = Angles2.angle(this.selectX, this.selectY, cursorX, cursorY);
+          this.rotation = Math.trunc((angle + 45) / 90) % 4;
+          this.overrideLineRotation = true;
+        }
+
         this.updateLinePlans();
       } else {
         renderer.zoomBy(delta > 0 ? 1.25 : 0.8);
@@ -1338,6 +1747,7 @@ class InputHandlerImpl {
 
   /** DesktopInput.drawBreakSelection — red rects over the drag area. */
   drawBreakSelection(x1: number, y1: number, x2: number, y2: number): void {
+    ({ x1, y1, x2, y2 } = this.clampSelection(x1, y1, x2, y2, InputHandlerImpl.maxLength));
     const minX = Math.min(x1, x2);
     const minY = Math.min(y1, y2);
     const maxX = Math.max(x1, x2);

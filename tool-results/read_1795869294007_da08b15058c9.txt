@@ -1,0 +1,1340 @@
+     1→/**
+     2→ * SaveIO — port of mindustry.io.{SaveIO, SaveFileReader, SaveVersion} plus the
+     3→ * v13 version class (mindustry.io.versions.Save13) from Mindustry v159.7.
+     4→ *
+     5→ * FILE FORMAT (verified byte-exact against real v159.7 assets):
+     6→ *   file          = zlib("MSAV" + int32 version + SaveVersion payload)
+     7→ *   SaveVersion   = region("meta") [v>=12: region("patches")] region("content")
+     8→ *                   region("map") region("entities") [v>=8: region("markers")]
+     9→ *                   region("custom")
+    10→ *   region        = int32 length + payload bytes
+    11→ *   meta          = StringMap (short size + (utf key, utf value)*)
+    12→ *   patches (v13) = int32 patchFormatVersion(2) + int32 assetCount(0 when none)
+    13→ *   content       = byte mappableCount + (byte contentTypeOrdinal, short count,
+    14→ *                   utf names...)*
+    15→ *   map           = short width, short height, floor/overlay RLE pass,
+    16→ *                   block pass with optional building chunks
+    17→ *   entities      = short customIdMapCount + (short id, utf name)*,
+    18→ *                   teamBlocks, world entities
+    19→ *   markers       = UBJson map ("{}" = 0x7B 0x7D when empty)
+    20→ *   custom        = int32 chunkCount(0)
+    21→ *
+    22→ * Deviations from Java (documented):
+    23→ * - All IO is synchronous over in-memory ByteBufs; the zlib wrap (deflate/
+    24→ *   inflate via CompressionStream) is async at the SaveIO API boundary.
+    25→ * - Chunks are read by copying their bytes into a bounded buffer instead of
+    26→ *   sharing the stream (over-reads become impossible; under-reads in regions
+    27→ *   are still detected, matching Java's counter check).
+    28→ * - World entities (units/bullets/puddles) are serialized through the
+    29→ *   `WorldEntityIO` hook — the entities wave registers it. Without it, the
+    30→ *   entities region is written with a count of 0 (valid format; desktop
+    31→ *   reads it as "no entities").
+    32→ * - Markers are always written empty ("{}") and discarded on load.
+    33→ * - MapMarkers/UBJson, campaign sector info, data patches (asset embedding)
+    34→ *   and control groups are not tracked; defaults matching the Java "empty"
+    35→ *   output are written instead.
+    36→ */
+    37→import {
+    38→  ByteBuf,
+    39→  Reads,
+    40→  Writes,
+    41→  readUTFBytes,
+    42→  writeUTFBytes,
+    43→} from '@/game/arc/util/io';
+    44→import { deflate, inflate } from '@/game/arc/util/deflate';
+    45→import { Fi } from '@/game/arc/files/fi';
+    46→import { Time } from '@/game/arc/util/time';
+    47→import {
+    48→  Content,
+    49→  ContentType,
+    50→  ContentTypeAll,
+    51→  MappableContent,
+    52→  content,
+    53→} from '@/game/mindustry/core/content';
+    54→import { Vars, Version } from '@/game/mindustry/core/vars';
+    55→import {
+    56→  GameMapInfo,
+    57→  GameRules,
+    58→  GameStats,
+    59→  parseArcJson,
+    60→  state,
+    61→} from '@/game/mindustry/core/state';
+    62→import { Events, SaveLoadEvent, SaveWriteEvent } from '@/game/mindustry/core/events';
+    63→import { WorldContext, world } from '@/game/mindustry/world/world';
+    64→import { Point2 } from '@/game/mindustry/world/tile';
+    65→import { BlockPlan, Team } from '@/game/mindustry/core/teams';
+    66→import type { Block } from '@/game/mindustry/world/block';
+    67→import { writeObject, readObject } from './typeio';
+    68→
+    69→// ===========================================================================
+    70→// SaveFileReader — fallback names + chunk/region/string-map IO
+    71→// ===========================================================================
+    72→
+    73→/** Legacy block name -> modern name (SaveFileReader.fallback, full table). */
+    74→export const fallback = new Map<string, string>([
+    75→  ['dart-mech-pad', 'legacy-mech-pad'],
+    76→  ['dart-ship-pad', 'legacy-mech-pad'],
+    77→  ['javelin-ship-pad', 'legacy-mech-pad'],
+    78→  ['trident-ship-pad', 'legacy-mech-pad'],
+    79→  ['glaive-ship-pad', 'legacy-mech-pad'],
+    80→  ['alpha-mech-pad', 'legacy-mech-pad'],
+    81→  ['tau-mech-pad', 'legacy-mech-pad'],
+    82→  ['omega-mech-pad', 'legacy-mech-pad'],
+    83→  ['delta-mech-pad', 'legacy-mech-pad'],
+    84→
+    85→  ['draug-factory', 'legacy-unit-factory'],
+    86→  ['spirit-factory', 'legacy-unit-factory'],
+    87→  ['phantom-factory', 'legacy-unit-factory'],
+    88→  ['wraith-factory', 'legacy-unit-factory'],
+    89→  ['ghoul-factory', 'legacy-unit-factory-air'],
+    90→  ['revenant-factory', 'legacy-unit-factory-air'],
+    91→  ['dagger-factory', 'legacy-unit-factory'],
+    92→  ['crawler-factory', 'legacy-unit-factory'],
+    93→  ['titan-factory', 'legacy-unit-factory-ground'],
+    94→  ['fortress-factory', 'legacy-unit-factory-ground'],
+    95→
+    96→  ['mass-conveyor', 'payload-conveyor'],
+    97→  ['vestige', 'scepter'],
+    98→  ['turbine-generator', 'steam-generator'],
+    99→
+   100→  ['rocks', 'stone-wall'],
+   101→  ['sporerocks', 'spore-wall'],
+   102→  ['icerocks', 'ice-wall'],
+   103→  ['dunerocks', 'dune-wall'],
+   104→  ['sandrocks', 'sand-wall'],
+   105→  ['shalerocks', 'shale-wall'],
+   106→  ['snowrocks', 'snow-wall'],
+   107→  ['saltrocks', 'salt-wall'],
+   108→  ['dirtwall', 'dirt-wall'],
+   109→
+   110→  ['ignarock', 'basalt'],
+   111→  ['holostone', 'dacite'],
+   112→  ['holostone-wall', 'dacite-wall'],
+   113→  ['rock', 'boulder'],
+   114→  ['snowrock', 'snow-boulder'],
+   115→  ['cliffs', 'stone-wall'],
+   116→  ['craters', 'crater-stone'],
+   117→  ['deepwater', 'deep-water'],
+   118→  ['water', 'shallow-water'],
+   119→  ['sand', 'sand-floor'],
+   120→  ['slag', 'molten-slag'],
+   121→
+   122→  ['cryofluidmixer', 'cryofluid-mixer'],
+   123→  ['block-forge', 'constructor'],
+   124→  ['block-unloader', 'payload-unloader'],
+   125→  ['block-loader', 'payload-loader'],
+   126→  ['thermal-pump', 'impulse-pump'],
+   127→  ['alloy-smelter', 'surge-smelter'],
+   128→  ['steam-vent', 'rhyolite-vent'],
+   129→  ['fabricator', 'tank-fabricator'],
+   130→  ['basic-reconstructor', 'refabricator'],
+   131→]);
+   132→
+   133→/** SaveFileReader.modContentNameMap. */
+   134→export const modContentNameMap = new Map<string, string>([
+   135→  ['craters', 'crater-stone'],
+   136→  ['deepwater', 'deep-water'],
+   137→  ['water', 'shallow-water'],
+   138→  ['slag', 'molten-slag'],
+   139→]);
+   140→
+   141→export function mapFallback(name: string): string {
+   142→  return fallback.get(name) ?? name;
+   143→}
+   144→
+   145→/** Wraps existing bytes in a ByteBuf positioned at 0 (io.ts has no wrap API). */
+   146→export function wrapBytes(bytes: Uint8Array): ByteBuf {
+   147→  const buf = new ByteBuf(bytes.length || 1);
+   148→  buf.writeBytes(bytes);
+   149→  return buf;
+   150→}
+   151→
+   152→/** SaveFileReader.writeChunk — int length prefix + buffered payload. */
+   153→export function writeChunk(output: ByteBuf, runner: (writes: Writes) => void): void {
+   154→  const buffer = new ByteBuf(256);
+   155→  runner(new Writes(buffer));
+   156→  const bytes = buffer.bytes;
+   157→  output.writeInt(bytes.length);
+   158→  output.writeBytes(bytes);
+   159→}
+   160→
+   161→/** SaveFileReader.readChunk — the runner reads from a bounded copy. */
+   162→export function readChunk(input: ByteBuf, runner: (data: ByteBuf, length: number) => void): number {
+   163→  const length = input.readInt();
+   164→  runner(wrapBytes(input.readBytes(length)), length);
+   165→  return length;
+   166→}
+   167→
+   168→/** SaveFileReader.readChunkReads — chunk as a Reads view. */
+   169→export function readChunkReads(input: ByteBuf, runner: (reads: Reads, length: number) => void): number {
+   170→  return readChunk(input, (data, length) => runner(new Reads(data), length));
+   171→}
+   172→
+   173→/** SaveFileReader.skipChunk. */
+   174→export function skipChunk(input: ByteBuf): number {
+   175→  const length = input.readInt();
+   176→  input.pos += length;
+   177→  return length;
+   178→}
+   179→
+   180→/** SaveFileReader.writeStringMap. */
+   181→export function writeStringMap(stream: ByteBuf, map: Map<string, string>): void {
+   182→  stream.writeShort(map.size);
+   183→  for (const [key, value] of map) {
+   184→    writeUTFBytes(stream, key);
+   185→    writeUTFBytes(stream, value);
+   186→  }
+   187→}
+   188→
+   189→/** SaveFileReader.readStringMap. */
+   190→export function readStringMap(stream: ByteBuf): Map<string, string> {
+   191→  const map = new Map<string, string>();
+   192→  const size = stream.readShort();
+   193→  for (let i = 0; i < size; i++) {
+   194→    map.set(readUTFBytes(stream), readUTFBytes(stream));
+   195→  }
+   196→  return map;
+   197→}
+   198→
+   199→/** SaveFileReader.writeRegion. */
+   200→export function writeRegion(name: string, stream: ByteBuf, cons: (out: ByteBuf) => void): void {
+   201→  try {
+   202→    writeChunk(stream, (writes) => cons(writes.output));
+   203→  } catch (e) {
+   204→    throw new Error(`Error writing region "${name}": ${e instanceof Error ? e.message : String(e)}`);
+   205→  }
+   206→}
+   207→
+   208→/**
+   209→ * SaveFileReader.readRegion. The consumer receives the region payload in a
+   210→ * bounded buffer and must consume all of it (mirrors Java's counter check).
+   211→ */
+   212→export function readRegion(name: string, stream: ByteBuf, cons: (input: ByteBuf, length: number) => void): number {
+   213→  let length = 0;
+   214→  try {
+   215→    length = readChunk(stream, (input, len) => {
+   216→      cons(input, len);
+   217→      if (input.remaining !== 0) {
+   218→        throw new Error(`read length mismatch. Expected: ${len}; Actual: ${len - input.remaining}`);
+   219→      }
+   220→    });
+   221→  } catch (e) {
+   222→    throw new Error(`Error reading region "${name}": ${e instanceof Error ? e.message : String(e)}`);
+   223→  }
+   224→  return length;
+   225→}
+   226→
+   227→// ===========================================================================
+   228→// value formatting (Java String.valueOf semantics for meta tags)
+   229→// ===========================================================================
+   230→
+   231→/** Java Float.toString / Double.toString: integral values always get ".0". */
+   232→export function javaFloatString(v: number): string {
+   233→  if (!Number.isFinite(v)) return String(v);
+   234→  const s = String(v);
+   235→  return s.includes('.') || s.includes('e') || s.includes('E') ? s : `${s}.0`;
+   236→}
+   237→
+   238→function stringMapGet(map: Map<string, string>, key: string, def: string): string {
+   239→  const v = map.get(key);
+   240→  return v === undefined ? def : v;
+   241→}
+   242→
+   243→// ===========================================================================
+   244→// entity IO hooks (entities wave)
+   245→// ===========================================================================
+   246→
+   247→/** One serializable world entity (units etc; Java Entityc.serialize()). */
+   248→export interface SaveEntityWriter {
+   249→  classId(): number;
+   250→  id(): number;
+   251→  beforeWrite(): void;
+   252→  write(write: Writes): void;
+   253→}
+   254→
+   255→/** Entity reader/creator: reads one entity body (classId + id already consumed). */
+   256→export type SaveEntityReader = (id: number, read: Reads) => void;
+   257→
+   258→/** Registered by the entities wave (Groups + EntityMapping stand-in). */
+   259→export interface WorldEntityIO {
+   260→  /** Java EntityMapping.idMap: classId -> reader (null = unknown/skip). */
+   261→  idMap: (SaveEntityReader | null)[];
+   262→  /** Java EntityMapping.map(name): custom name -> reader. */
+   263→  mapByName(name: string): SaveEntityReader | null;
+   264→  /** Entities to write, in Java order (Groups.all serialize() then Groups.unit). */
+   265→  entities(): SaveEntityWriter[];
+   266→  /** Java Entityc.afterReadAll over all groups. */
+   267→  afterReadAll(): void;
+   268→}
+   269→
+   270→let worldEntityIO: WorldEntityIO | null = null;
+   271→
+   272→/** Entities wave entry point: registers unit/bullet/puddle save IO. */
+   273→export function registerWorldEntityIO(io: WorldEntityIO): void {
+   274→  worldEntityIO = io;
+   275→}
+   276→
+   277→// ===========================================================================
+   278→// SaveVersion
+   279→// ===========================================================================
+   280→
+   281→export interface SaveOptions {
+   282→  embedAssets: boolean;
+   283→  extraTags: Map<string, string> | null;
+   284→}
+   285→
+   286→export function defaultSaveOptions(): SaveOptions {
+   287→  return { embedAssets: false, extraTags: null };
+   288→}
+   289→
+   290→/** SaveReadState. */
+   291→export class SaveReadState {
+   292→  ruleString: string | null = null;
+   293→  constructor(public context: WorldContext) {}
+   294→}
+   295→
+   296→/** Names from a save's content header that failed to resolve (diagnostics). */
+   297→export const unresolvedContentNames: { type: number; name: string }[] = [];
+   298→
+   299→/** DataPatcher.patchFormatVersion. */
+   300→export const patchFormatVersion = 2;
+   301→
+   302→/** Total playtime tracking for the meta tag (control.saves stand-in). */
+   303→let playtimeAccumMs = 0;
+   304→export function addPlaytime(ms: number): void {
+   305→  playtimeAccumMs += ms;
+   306→}
+   307→export function getTotalPlaytime(): number {
+   308→  return playtimeAccumMs;
+   309→}
+   310→
+   311→export abstract class SaveVersion {
+   312→  constructor(public readonly version: number) {}
+   313→
+   314→  /** SaveVersion.getMeta — reads the meta region only. */
+   315→  getMeta(stream: ByteBuf): Map<string, string> {
+   316→    stream.readInt(); // length of data, doesn't matter here
+   317→    return readStringMap(stream);
+   318→  }
+   319→
+   320→  read(stream: ByteBuf, saveState: SaveReadState): void {
+   321→    readRegion('meta', stream, (input) => this.readMeta(input, saveState));
+   322→    if (this.version >= 12) readRegion('patches', stream, (input) => this.readDataPatches(input, saveState));
+   323→
+   324→    try {
+   325→      readRegion('content', stream, (input) => this.readContentHeader(input));
+   326→      readRegion('map', stream, (input) => this.readMap(input, saveState.context));
+   327→      readRegion('entities', stream, (input) => this.readEntities(input));
+   328→      if (this.version >= 8) readRegion('markers', stream, (input) => this.readMarkers(input));
+   329→      readRegion('custom', stream, (input) => this.readCustomChunks(input));
+   330→    } finally {
+   331→      content.setTemporaryMapper(null);
+   332→    }
+   333→  }
+   334→
+   335→  write(stream: ByteBuf, options: SaveOptions): void {
+   336→    writeRegion('meta', stream, (out) => this.writeMeta(out, options.extraTags));
+   337→    writeRegion('patches', stream, (out) => this.writeDataPatches(out, options.embedAssets));
+   338→    writeRegion('content', stream, (out) => this.writeContentHeader(out));
+   339→    writeRegion('map', stream, (out) => this.writeMap(out));
+   340→    writeRegion('entities', stream, (out) => this.writeEntities(out));
+   341→    writeRegion('markers', stream, (out) => this.writeMarkers(out));
+   342→    writeRegion('custom', stream, (out) => this.writeCustomChunks(out, false));
+   343→  }
+   344→
+   345→  // -------------------------------------------------------------------
+   346→  // meta
+   347→  // -------------------------------------------------------------------
+   348→
+   349→  writeMeta(stream: ByteBuf, tags: Map<string, string> | null): void {
+   350→    const result = new Map<string, string>();
+   351→    if (tags !== null) for (const [k, v] of tags) result.set(k, v);
+   352→
+   353→    // Java: result.merge(StringMap.of(...)) — these keys overwrite extraTags.
+   354→    const playerUnit = Vars.player.unit as { x?: number; y?: number } | null;
+   355→    const viewx = playerUnit !== null && typeof playerUnit.x === 'number' ? playerUnit.x : 0;
+   356→    const viewy = playerUnit !== null && typeof playerUnit.y === 'number' ? playerUnit.y : 0;
+   357→
+   358→    result.set('saved', String(Time.millis()));
+   359→    result.set('playtime', String(getTotalPlaytime()));
+   360→    result.set('build', String(Version.build));
+   361→    result.set('mapname', state.map.name);
+   362→    result.set('wave', String(state.wave));
+   363→    result.set('tick', javaFloatString(state.tick));
+   364→    result.set('wavetime', javaFloatString(state.wavetime));
+   365→    result.set('stats', state.stats.toJson());
+   366→    result.set('rules', state.rules.toJson());
+   367→    result.set('sectorPreset', ''); // no campaign sector in this port yet
+   368→    result.set('locales', '{}');
+   369→    result.set('mods', '[]');
+   370→    result.set('controlGroups', 'null'); // no control groups (headless/control == null path)
+   371→    result.set('width', String(world.width()));
+   372→    result.set('height', String(world.height()));
+   373→    result.set('viewpos', `(${javaFloatString(viewx)},${javaFloatString(viewy)})`);
+   374→    result.set('controlledType', 'null');
+   375→    result.set('nocores', String(state.rules.defaultTeam.cores().length === 0));
+   376→    result.set('playerteam', String(Vars.player.team.id));
+   377→    result.set('hasExternalAssets', 'false');
+   378→
+   379→    writeStringMap(stream, result);
+   380→  }
+   381→
+   382→  readMeta(stream: ByteBuf, saveState: SaveReadState): void {
+   383→    const map = readStringMap(stream);
+   384→
+   385→    state.wave = parseInt(stringMapGet(map, 'wave', '0'), 10) || 0;
+   386→    state.wavetime = parseFloat(stringMapGet(map, 'wavetime', String(state.rules.waveSpacing))) || 0;
+   387→    state.tick = parseFloat(stringMapGet(map, 'tick', '0')) || 0;
+   388→    state.stats = GameStats.fromJson(stringMapGet(map, 'stats', '{}'));
+   389→
+   390→    saveState.ruleString = stringMapGet(map, 'rules', '{}');
+   391→    if (this.version < 13) {
+   392→      this.readRules(saveState);
+   393→    }
+   394→
+   395→    // viewpos / controlledType / playerteam / controlGroups are client-only
+   396→    // camera/input state; the web port re-derives them after load.
+   397→
+   398→    const mapname = stringMapGet(map, 'mapname', 'Unknown');
+   399→    const found = saveRegistry.byName(mapname);
+   400→    state.map = found ?? { name: mapname === '' ? 'Unknown' : mapname, tags: {} };
+   401→  }
+   402→
+   403→  readRules(saveState: SaveReadState): void {
+   404→    if (saveState.ruleString === null) return;
+   405→    state.rules = GameRules.fromJson(saveState.ruleString);
+   406→    if (state.rules.spawns.length === 0) {
+   407→      state.rules.spawns = new GameRules().spawns;
+   408→    }
+   409→    // sector-based rule application: not supported yet (no campaign)
+   410→  }
+   411→
+   412→  // -------------------------------------------------------------------
+   413→  // data patches
+   414→  // -------------------------------------------------------------------
+   415→
+   416→  writeDataPatches(stream: ByteBuf, _forceEmbed: boolean): void {
+   417→    stream.writeInt(patchFormatVersion);
+   418→    stream.writeInt(0); // no assets
+   419→  }
+   420→
+   421→  /** v13 asset patches: typeId, path, embedded?; embedded = int len + bytes, else 32-byte hash. */
+   422→  readDataPatches(stream: ByteBuf, saveState: SaveReadState): void {
+   423→    stream.readInt(); // version - ignored
+   424→    const total = stream.readInt();
+   425→    for (let i = 0; i < total; i++) {
+   426→      const typeId = stream.readByte();
+   427→      if (typeId >= 6) throw new Error(`Invalid asset type ID: ${typeId}`);
+   428→      readUTFBytes(stream); // path
+   429→      const embedded = stream.readBool();
+   430→      if (embedded) {
+   431→        const len = stream.readInt();
+   432→        stream.pos += len;
+   433→      } else {
+   434→        stream.pos += 32; // sha256
+   435→      }
+   436→    }
+   437→    // patches applied to content are not supported; rules can be read now
+   438→    this.readRules(saveState);
+   439→  }
+   440→
+   441→  // -------------------------------------------------------------------
+   442→  // content header
+   443→  // -------------------------------------------------------------------
+   444→
+   445→  readContentHeader(stream: ByteBuf): void {
+   446→    const mapped = stream.readByte();
+   447→
+   448→    const map: Content[][] = [];
+   449→    unresolvedContentNames.length = 0;
+   450→
+   451→    for (let i = 0; i < mapped; i++) {
+   452→      const type = ContentTypeAll[stream.readByte()];
+   453→      const total = stream.readShort();
+   454→      const arr: Content[] = new Array(total);
+   455→      const defaults = content.byType(type);
+   456→      for (let j = 0; j < total; j++) {
+   457→        const name = readUTFBytes(stream);
+   458→        // fallback only for blocks
+   459→        const resolved = content.getByName<Content>(
+   460→          type,
+   461→          type === ContentType.block ? mapFallback(name) : name
+   462→        );
+   463→        if (resolved !== null) {
+   464→          arr[j] = resolved;
+   465→        } else {
+   466→          // Java: null entry -> getByID falls back to id-0 content of the type
+   467→          arr[j] = defaults[0];
+   468→          unresolvedContentNames.push({ type, name });
+   469→        }
+   470→      }
+   471→      map[type] = arr;
+   472→    }
+   473→
+   474→    content.setTemporaryMapper(map);
+   475→  }
+   476→
+   477→  writeContentHeader(stream: ByteBuf): void {
+   478→    let mappable = 0;
+   479→    for (const type of ContentTypeAll) {
+   480→      const arr = content.byType(type);
+   481→      if (arr.length > 0 && arr[0] instanceof MappableContent) mappable++;
+   482→    }
+   483→
+   484→    stream.writeByte(mappable);
+   485→    for (const type of ContentTypeAll) {
+   486→      const arr = content.byType(type);
+   487→      if (arr.length > 0 && arr[0] instanceof MappableContent) {
+   488→        stream.writeByte(arr[0].contentType);
+   489→        stream.writeShort(arr.length);
+   490→        for (const c of arr) {
+   491→          writeUTFBytes(stream, (c as MappableContent).name);
+   492→        }
+   493→      }
+   494→    }
+   495→  }
+   496→
+   497→  // -------------------------------------------------------------------
+   498→  // map (tiles)
+   499→  // -------------------------------------------------------------------
+   500→
+   501→  writeMap(stream: ByteBuf): void {
+   502→    const width = world.width();
+   503→    const height = world.height();
+   504→    const n = width * height;
+   505→
+   506→    // write world size
+   507→    stream.writeShort(width);
+   508→    stream.writeShort(height);
+   509→
+   510→    // floor + overlay RLE
+   511→    for (let i = 0; i < n; i++) {
+   512→      const tile = world.tiles.geti(i);
+   513→      stream.writeShort(tile.floorID);
+   514→      stream.writeShort(tile.overlayID);
+   515→      let consecutives = 0;
+   516→
+   517→      for (let j = i + 1; j < n && consecutives < 255; j++) {
+   518→        const nextTile = world.rawTile(j % width, Math.trunc(j / width));
+   519→        if (nextTile.floorID !== tile.floorID || nextTile.overlayID !== tile.overlayID) break;
+   520→        consecutives++;
+   521→      }
+   522→
+   523→      stream.writeByte(consecutives);
+   524→      i += consecutives;
+   525→    }
+   526→
+   527→    // blocks
+   528→    for (let i = 0; i < n; i++) {
+   529→      const tile = world.tiles.geti(i);
+   530→      stream.writeShort(tile.blockID);
+   531→
+   532→      const savedata = tile.shouldSaveData();
+   533→
+   534→      // bit 1 = building, bit 3 = savedata
+   535→      const packed = (tile.build !== null ? 1 : 0) | (savedata ? 4 : 0);
+   536→      stream.writeByte(packed);
+   537→
+   538→      if (savedata) {
+   539→        // the 'extra data' format: 7 bytes of tile data
+   540→        stream.writeByte(tile.data);
+   541→        stream.writeByte(tile.floorData);
+   542→        stream.writeByte(tile.overlayData);
+   543→        stream.writeInt(tile.extraData);
+   544→      }
+   545→
+   546→      // only write the entity for multiblocks once - in the center
+   547→      if (tile.build !== null) {
+   548→        if (tile.isCenter()) {
+   549→          stream.writeBool(true);
+   550→          const build = tile.build;
+   551→          writeChunk(stream, (out) => {
+   552→            out.b(build.version());
+   553→            build.writeAll(out);
+   554→          });
+   555→        } else {
+   556→          stream.writeBool(false);
+   557→        }
+   558→      } else if (!savedata) {
+   559→        // consecutive non-entity blocks without custom data
+   560→        let consecutives = 0;
+   561→        for (let j = i + 1; j < n && consecutives < 255; j++) {
+   562→          const nextTile = world.rawTile(j % width, Math.trunc(j / width));
+   563→          if (nextTile.blockID !== tile.blockID || savedata !== nextTile.shouldSaveData()) break;
+   564→          consecutives++;
+   565→        }
+   566→        stream.writeByte(consecutives);
+   567→        i += consecutives;
+   568→      }
+   569→    }
+   570→  }
+   571→
+   572→  readMap(stream: ByteBuf, context: WorldContext): void {
+   573→    const width = stream.readUShort();
+   574→    const height = stream.readUShort();
+   575→    const n = width * height;
+   576→
+   577→    const generating = context.isGenerating();
+   578→    if (!generating) context.begin();
+   579→    try {
+   580→      context.resize(width, height);
+   581→
+   582→      // read floor and create tiles first
+   583→      for (let i = 0; i < n; i++) {
+   584→        const x = i % width;
+   585→        const y = Math.trunc(i / width);
+   586→        let floorid = stream.readShort();
+   587→        const oreid = stream.readShort();
+   588→        const consecutives = stream.readByte();
+   589→        if (content.get<Block>(ContentType.block, floorid) === airBlock()) {
+   590→          const stone = content.getByName<Block>(ContentType.block, 'stone');
+   591→          if (stone !== null) floorid = stone.id;
+   592→        }
+   593→
+   594→        context.create(x, y, floorid, oreid, 0);
+   595→
+   596→        for (let j = i + 1; j < i + 1 + consecutives; j++) {
+   597→          context.create(j % width, Math.trunc(j / width), floorid, oreid, 0);
+   598→        }
+   599→
+   600→        i += consecutives;
+   601→      }
+   602→
+   603→      // read blocks
+   604→      for (let i = 0; i < n; i++) {
+   605→        let block = content.get<Block>(ContentType.block, stream.readShort());
+   606→        const tile = context.tile(i);
+   607→        if (block === undefined) block = airBlock();
+   608→        let isCenter = true;
+   609→        const packedCheck = stream.readByte();
+   610→        const hadEntity = (packedCheck & 1) !== 0;
+   611→        const hadData = (packedCheck & 4) !== 0;
+   612→
+   613→        let data = 0;
+   614→        let floorData = 0;
+   615→        let overlayData = 0;
+   616→        let extraData = 0;
+   617→
+   618→        if (hadData) {
+   619→          data = stream.readByte();
+   620→          floorData = stream.readByte();
+   621→          overlayData = stream.readByte();
+   622→          extraData = stream.readInt();
+   623→        }
+   624→
+   625→        if (hadEntity) {
+   626→          isCenter = stream.readBool();
+   627→        }
+   628→
+   629→        // set block only if this is the center; otherwise, it's handled elsewhere
+   630→        if (isCenter) {
+   631→          tile.setBlock(block);
+   632→          if (tile.build !== null) tile.build.enabled = true;
+   633→        }
+   634→
+   635→        // must be assigned after setBlock, because that can reset data
+   636→        if (hadData) {
+   637→          tile.data = data;
+   638→          tile.floorData = floorData;
+   639→          tile.overlayData = overlayData;
+   640→          tile.extraData = extraData;
+   641→          context.onReadTileData?.();
+   642→        }
+   643→
+   644→        if (hadEntity) {
+   645→          if (isCenter) {
+   646→            // only read entity for center blocks
+   647→            if (block.hasBuilding()) {
+   648→              try {
+   649→                readChunkReads(stream, (input) => {
+   650→                  const revision = input.b();
+   651→                  tile.build!.readAll(input, revision);
+   652→                });
+   653→              } catch (e) {
+   654→                throw new Error(`Failed to read tile entity of block: ${block.name}: ${(e as Error).message}`);
+   655→              }
+   656→            } else {
+   657→              // skip the entity region, as the entity and its IO code are now gone
+   658→              skipChunk(stream);
+   659→            }
+   660→          }
+   661→        } else if (!hadData) {
+   662→          // never read consecutive blocks if there's data
+   663→          const consecutives = stream.readByte();
+   664→          for (let j = i + 1; j < i + 1 + consecutives; j++) {
+   665→            context.tile(j).setBlock(block);
+   666→          }
+   667→          i += consecutives;
+   668→        }
+   669→      }
+   670→    } finally {
+   671→      if (!generating) context.end();
+   672→    }
+   673→  }
+   674→
+   675→  // -------------------------------------------------------------------
+   676→  // entities
+   677→  // -------------------------------------------------------------------
+   678→
+   679→  writeEntities(stream: ByteBuf): void {
+   680→    this.writeEntityMapping(stream);
+   681→    this.writeTeamBlocks(stream);
+   682→    this.writeWorldEntities(stream);
+   683→  }
+   684→
+   685→  writeEntityMapping(stream: ByteBuf): void {
+   686→    // EntityMapping.customIdMap is empty without mods
+   687→    stream.writeShort(0);
+   688→  }
+   689→
+   690→  writeTeamBlocks(stream: ByteBuf): void {
+   691→    // write team data with entities
+   692→    const data = [...state.teams.getActive()];
+   693→    if (!data.some((d) => d.team === Team.sharded)) {
+   694→      data.push(Team.sharded.data());
+   695→    }
+   696→
+   697→    const writes = new Writes(stream);
+   698→
+   699→    stream.writeInt(data.length);
+   700→    for (const team of data) {
+   701→      stream.writeInt(team.team.id);
+   702→      stream.writeInt(team.plans.length);
+   703→      for (const plan of team.plans) {
+   704→        stream.writeShort(plan.x);
+   705→        stream.writeShort(plan.y);
+   706→        stream.writeShort(plan.rotation);
+   707→        stream.writeShort((plan.block as Block).id);
+   708→        writeObject(writes, plan.config);
+   709→      }
+   710→    }
+   711→  }
+   712→
+   713→  writeWorldEntities(stream: ByteBuf): void {
+   714→    const entities = worldEntityIO ? worldEntityIO.entities() : [];
+   715→    stream.writeInt(entities.length);
+   716→
+   717→    for (const entity of entities) {
+   718→      writeChunk(stream, (out) => {
+   719→        out.b(entity.classId());
+   720→        out.i(entity.id());
+   721→        entity.beforeWrite();
+   722→        entity.write(out);
+   723→      });
+   724→    }
+   725→  }
+   726→
+   727→  readEntities(stream: ByteBuf): void {
+   728→    const mapping = this.readEntityMapping(stream);
+   729→    this.readTeamBlocks(stream);
+   730→    this.readWorldEntities(stream, mapping);
+   731→  }
+   732→
+   733→  readEntityMapping(stream: ByteBuf): (SaveEntityReader | null)[] {
+   734→    // copy the base id map for further mutation (custom mappings applied below)
+   735→    const mapping: (SaveEntityReader | null)[] = worldEntityIO ? [...worldEntityIO.idMap] : [];
+   736→
+   737→    const amount = stream.readShort();
+   738→    for (let i = 0; i < amount; i++) {
+   739→      const id = stream.readShort();
+   740→      const name = readUTFBytes(stream);
+   741→      mapping[id] = worldEntityIO ? worldEntityIO.mapByName(name) : null;
+   742→    }
+   743→
+   744→    return mapping;
+   745→  }
+   746→
+   747→  readTeamBlocks(stream: ByteBuf): void {
+   748→    const teamc = stream.readInt();
+   749→    const reads = new Reads(stream);
+   750→
+   751→    for (let i = 0; i < teamc; i++) {
+   752→      const team = Team.get(stream.readInt());
+   753→      const data = team.data();
+   754→      const blocks = stream.readInt();
+   755→      data.plans.length = 0;
+   756→
+   757→      const set = new Set<number>();
+   758→      for (let j = 0; j < blocks; j++) {
+   759→        const x = stream.readShort();
+   760→        const y = stream.readShort();
+   761→        const rot = stream.readShort();
+   762→        const bid = stream.readShort();
+   763→        const obj = readObject(reads);
+   764→        // cannot have two plans in the same position
+   765→        if (!set.has(Point2.pack(x, y))) {
+   766→          set.add(Point2.pack(x, y));
+   767→          data.plans.push(new BlockPlan(x, y, rot, content.get<Block>(ContentType.block, bid), obj));
+   768→        }
+   769→      }
+   770→    }
+   771→  }
+   772→
+   773→  readWorldEntities(stream: ByteBuf, mapping: (SaveEntityReader | null)[]): void {
+   774→    const used = new Set<number>();
+   775→
+   776→    const amount = stream.readInt();
+   777→    for (let j = 0; j < amount; j++) {
+   778→      readChunkReads(stream, (input, len) => {
+   779→        const typeid = input.b();
+   780→        const reader = mapping[typeid];
+   781→        if (reader === null || reader === undefined) {
+   782→          input.bytes(len - 1);
+   783→          return;
+   784→        }
+   785→        const id = input.i();
+   786→        reader(id, input);
+   787→        if (used.has(id)) {
+   788→          // duplicate entity id: reader is expected to reassign (Java warns + reassigns)
+   789→          console.warn(`[save] Duplicate entity ID in save: ${id}`);
+   790→        }
+   791→        used.add(id);
+   792→      });
+   793→    }
+   794→
+   795→    worldEntityIO?.afterReadAll();
+   796→  }
+   797→
+   798→  // -------------------------------------------------------------------
+   799→  // markers / custom chunks
+   800→  // -------------------------------------------------------------------
+   801→
+   802→  writeMarkers(stream: ByteBuf): void {
+   803→    // MapMarkers always empty in this port: UBJson "{}"
+   804→    stream.writeByte(0x7b);
+   805→    stream.writeByte(0x7d);
+   806→  }
+   807→
+   808→  readMarkers(stream: ByteBuf): void {
+   809→    // markers are UBJson; discarded — skip the rest of the region
+   810→    stream.pos = stream.length;
+   811→  }
+   812→
+   813→  writeCustomChunks(stream: ByteBuf, _net: boolean): void {
+   814→    stream.writeInt(0); // no custom chunks (mods register these)
+   815→  }
+   816→
+   817→  readCustomChunks(stream: ByteBuf): void {
+   818→    const amount = stream.readInt();
+   819→    for (let i = 0; i < amount; i++) {
+   820→      readUTFBytes(stream); // chunk name (unknown chunks are skipped like Java)
+   821→      skipChunk(stream);
+   822→    }
+   823→  }
+   824→}
+   825→
+   826→// ===========================================================================
+   827→// version classes
+   828→// ===========================================================================
+   829→
+   830→/** SaveFileReader.readLegacyShortChunk / skipLegacyShortChunk (v<=9 chunks). */
+   831→export function readLegacyShortChunk(input: ByteBuf, runner: (reads: Reads, length: number) => void): number {
+   832→  const length = input.readUShort();
+   833→  runner(new Reads(wrapBytes(input.readBytes(length))), length);
+   834→  return length;
+   835→}
+   836→
+   837→export function skipLegacyShortChunk(input: ByteBuf): number {
+   838→  const length = input.readUShort();
+   839→  input.pos += length;
+   840→  return length;
+   841→}
+   842→
+   843→/**
+   844→ * ShortChunkSaveVersion (v4-9): building/entity chunks use 2-byte lengths and
+   845→ * tile data uses the legacy bit-2 (1 byte) format alongside the new bit-3 one.
+   846→ */
+   847→export class ShortChunkSaveVersion extends SaveVersion {
+   848→  constructor(version: number) {
+   849→    super(version);
+   850→  }
+   851→
+   852→  override readMap(stream: ByteBuf, context: WorldContext): void {
+   853→    const width = stream.readUShort();
+   854→    const height = stream.readUShort();
+   855→    const n = width * height;
+   856→
+   857→    const generating = context.isGenerating();
+   858→    if (!generating) context.begin();
+   859→    try {
+   860→      context.resize(width, height);
+   861→
+   862→      // floor pass (same as modern)
+   863→      for (let i = 0; i < n; i++) {
+   864→        const x = i % width;
+   865→        const y = Math.trunc(i / width);
+   866→        let floorid = stream.readShort();
+   867→        const oreid = stream.readShort();
+   868→        const consecutives = stream.readByte();
+   869→        if (content.get<Block>(ContentType.block, floorid) === airBlock()) {
+   870→          const stone = content.getByName<Block>(ContentType.block, 'stone');
+   871→          if (stone !== null) floorid = stone.id;
+   872→        }
+   873→        context.create(x, y, floorid, oreid, 0);
+   874→        for (let j = i + 1; j < i + 1 + consecutives; j++) {
+   875→          context.create(j % width, Math.trunc(j / width), floorid, oreid, 0);
+   876→        }
+   877→        i += consecutives;
+   878→      }
+   879→
+   880→      // block pass (old + new data formats, short entity chunks)
+   881→      for (let i = 0; i < n; i++) {
+   882→        let block = content.get<Block>(ContentType.block, stream.readShort());
+   883→        const tile = context.tile(i);
+   884→        if (block === undefined) block = airBlock();
+   885→        let isCenter = true;
+   886→        const packedCheck = stream.readByte();
+   887→        const hadEntity = (packedCheck & 1) !== 0;
+   888→        // old data format (bit 2): 1 byte only when no building; new (bit 3): 7 bytes
+   889→        const hadDataOld = (packedCheck & 2) !== 0;
+   890→        const hadDataNew = (packedCheck & 4) !== 0;
+   891→
+   892→        let data = 0;
+   893→        let floorData = 0;
+   894→        let overlayData = 0;
+   895→        let extraData = 0;
+   896→        if (hadDataNew) {
+   897→          data = stream.readByte();
+   898→          floorData = stream.readByte();
+   899→          overlayData = stream.readByte();
+   900→          extraData = stream.readInt();
+   901→        }
+   902→
+   903→        if (hadEntity) {
+   904→          isCenter = stream.readBool();
+   905→        }
+   906→
+   907→        if (isCenter) {
+   908→          tile.setBlock(block);
+   909→          if (tile.build !== null) tile.build.enabled = true;
+   910→        }
+   911→
+   912→        if (hadDataNew) {
+   913→          tile.data = data;
+   914→          tile.floorData = floorData;
+   915→          tile.overlayData = overlayData;
+   916→          tile.extraData = extraData;
+   917→          context.onReadTileData?.();
+   918→        }
+   919→
+   920→        if (hadEntity) {
+   921→          if (isCenter) {
+   922→            if (block.hasBuilding()) {
+   923→              try {
+   924→                readLegacyShortChunk(stream, (input) => {
+   925→                  const revision = input.b();
+   926→                  tile.build!.readAll(input, revision);
+   927→                });
+   928→              } catch (e) {
+   929→                throw new Error(`Failed to read tile entity of block: ${block.name}: ${(e as Error).message}`);
+   930→              }
+   931→            } else {
+   932→              skipLegacyShortChunk(stream);
+   933→            }
+   934→          }
+   935→        } else if (hadDataOld || hadDataNew) {
+   936→          if (hadDataOld) {
+   937→            // the old data format only existed without a building: 1 byte
+   938→            tile.setBlock(block);
+   939→            tile.data = stream.readByte();
+   940→          }
+   941→        } else {
+   942→          const consecutives = stream.readByte();
+   943→          for (let j = i + 1; j < i + 1 + consecutives; j++) {
+   944→            context.tile(j).setBlock(block);
+   945→          }
+   946→          i += consecutives;
+   947→        }
+   948→      }
+   949→    } finally {
+   950→      if (!generating) context.end();
+   951→    }
+   952→  }
+   953→
+   954→  override readWorldEntities(stream: ByteBuf, mapping: (SaveEntityReader | null)[]): void {
+   955→    const used = new Set<number>();
+   956→    const amount = stream.readInt();
+   957→    for (let j = 0; j < amount; j++) {
+   958→      readLegacyShortChunk(stream, (input, len) => {
+   959→        const typeid = input.b();
+   960→        const reader = mapping[typeid];
+   961→        if (reader === null || reader === undefined) {
+   962→          input.bytes(len - 1);
+   963→          return;
+   964→        }
+   965→        const id = input.i();
+   966→        reader(id, input);
+   967→        used.add(id);
+   968→      });
+   969→    }
+   970→    worldEntityIO?.afterReadAll();
+   971→  }
+   972→}
+   973→
+   974→/**
+   975→ * LegacyRegionSaveVersion (v4-6): region order meta/content/map/entities,
+   976→ * no markers, no custom chunks.
+   977→ */
+   978→export class LegacyRegionSaveVersion extends ShortChunkSaveVersion {
+   979→  constructor(version: number) {
+   980→    super(version);
+   981→  }
+   982→
+   983→  override read(stream: ByteBuf, saveState: SaveReadState): void {
+   984→    readRegion('meta', stream, (input) => this.readMeta(input, saveState));
+   985→    readRegion('content', stream, (input) => this.readContentHeader(input));
+   986→
+   987→    try {
+   988→      readRegion('map', stream, (input) => this.readMap(input, saveState.context));
+   989→      readRegion('entities', stream, (input) => this.readEntities(input));
+   990→    } finally {
+   991→      content.setTemporaryMapper(null);
+   992→    }
+   993→  }
+   994→}
+   995→
+   996→/** LegacySaveVersion2 (v4-5): world entities without entity IDs. */
+   997→export class LegacySaveVersion2 extends LegacyRegionSaveVersion {
+   998→  constructor(version: number) {
+   999→    super(version);
+  1000→  }
+  1001→
+  1002→  override readWorldEntities(stream: ByteBuf, mapping: (SaveEntityReader | null)[]): void {
+  1003→    const amount = stream.readInt();
+  1004→    for (let j = 0; j < amount; j++) {
+  1005→      readLegacyShortChunk(stream, (input, len) => {
+  1006→        const typeid = input.b();
+  1007→        const reader = mapping[typeid];
+  1008→        if (reader === null || reader === undefined) {
+  1009→          input.bytes(len - 1);
+  1010→          return;
+  1011→        }
+  1012→        reader(-1, input); // no entity id in this format
+  1013→      });
+  1014→    }
+  1015→    worldEntityIO?.afterReadAll();
+  1016→  }
+  1017→}
+  1018→
+  1019→/** v4 — entities without entity id mappings. */
+  1020→export class Save4 extends LegacySaveVersion2 {
+  1021→  constructor() {
+  1022→    super(4);
+  1023→  }
+  1024→
+  1025→  override readEntities(stream: ByteBuf): void {
+  1026→    this.readTeamBlocks(stream);
+  1027→    this.readWorldEntities(stream, []);
+  1028→  }
+  1029→}
+  1030→
+  1031→/** v5 — legacy world entities without entity IDs. */
+  1032→export class Save5 extends LegacySaveVersion2 {
+  1033→  constructor() {
+  1034→    super(5);
+  1035→  }
+  1036→}
+  1037→
+  1038→/** v6 — no custom chunk data. */
+  1039→export class Save6 extends LegacyRegionSaveVersion {
+  1040→  constructor() {
+  1041→    super(6);
+  1042→  }
+  1043→}
+  1044→
+  1045→/** v7 — short chunks, no markers region. */
+  1046→export class Save7 extends ShortChunkSaveVersion {
+  1047→  constructor() {
+  1048→    super(7);
+  1049→  }
+  1050→}
+  1051→
+  1052→/** v8 — adds the markers region (base read handles it via version >= 8). */
+  1053→export class Save8 extends ShortChunkSaveVersion {
+  1054→  constructor() {
+  1055→    super(8);
+  1056→  }
+  1057→}
+  1058→
+  1059→/** v9 — new 7-byte tile data; last short-chunk version. */
+  1060→export class Save9 extends ShortChunkSaveVersion {
+  1061→  constructor() {
+  1062→    super(9);
+  1063→  }
+  1064→}
+  1065→
+  1066→/** v10 — 4-byte chunk lengths for everything. */
+  1067→export class Save10 extends SaveVersion {
+  1068→  constructor() {
+  1069→    super(10);
+  1070→  }
+  1071→}
+  1072→
+  1073→/** v13 — current version (new asset-based data patch system). */
+  1074→export class Save13 extends SaveVersion {
+  1075→  constructor() {
+  1076→    super(13);
+  1077→  }
+  1078→}
+  1079→
+  1080→/** v12 — data patches before content, legacy patch format. */
+  1081→export class Save12 extends SaveVersion {
+  1082→  constructor() {
+  1083→    super(12);
+  1084→  }
+  1085→
+  1086→  override readDataPatches(stream: ByteBuf, _saveState: SaveReadState): void {
+  1087→    stream.readInt(); // version - ignored
+  1088→    const patchAmount = stream.readInt();
+  1089→    for (let i = 0; i < patchAmount; i++) {
+  1090→      const len = stream.readInt();
+  1091→      stream.pos += len;
+  1092→    }
+  1093→    const imageAmount = stream.readInt();
+  1094→    for (let i = 0; i < imageAmount; i++) {
+  1095→      readUTFBytes(stream); // name
+  1096→      stream.readShort(); // width (ignored)
+  1097→      stream.readShort(); // height (ignored)
+  1098→      const len = stream.readInt();
+  1099→      stream.pos += len;
+  1100→    }
+  1101→  }
+  1102→}
+  1103→
+  1104→/** v11 — patches AFTER the content header, simplified string-only patches. */
+  1105→export class Save11 extends SaveVersion {
+  1106→  constructor() {
+  1107→    super(11);
+  1108→  }
+  1109→
+  1110→  override read(stream: ByteBuf, saveState: SaveReadState): void {
+  1111→    readRegion('meta', stream, (input) => this.readMeta(input, saveState));
+  1112→    readRegion('content', stream, (input) => this.readContentHeader(input));
+  1113→
+  1114→    try {
+  1115→      readRegion('patches', stream, (input) => this.readDataPatches(input, saveState));
+  1116→      readRegion('map', stream, (input) => this.readMap(input, saveState.context));
+  1117→      readRegion('entities', stream, (input) => this.readEntities(input));
+  1118→      readRegion('markers', stream, (input) => this.readMarkers(input));
+  1119→      readRegion('custom', stream, (input) => this.readCustomChunks(input));
+  1120→    } finally {
+  1121→      content.setTemporaryMapper(null);
+  1122→    }
+  1123→  }
+  1124→
+  1125→  override readDataPatches(stream: ByteBuf, _saveState: SaveReadState): void {
+  1126→    const amount = stream.readByte();
+  1127→    for (let i = 0; i < amount; i++) {
+  1128→      const len = stream.readInt();
+  1129→      stream.pos += len;
+  1130→    }
+  1131→  }
+  1132→}
+  1133→
+  1134→// ===========================================================================
+  1135→// hooks (maps registry wiring — avoids circular imports)
+  1136→// ===========================================================================
+  1137→
+  1138→/** Set by maps/maps.ts so save loads can resolve the played map by name. */
+  1139→export const saveRegistry = {
+  1140→  byName(_name: string): GameMapInfo | null {
+  1141→    return null;
+  1142→  },
+  1143→};
+  1144→
+  1145→// ===========================================================================
+  1146→// SaveIO
+  1147→// ===========================================================================
+  1148→
+  1149→/** Save format header. */
+  1150→export const saveHeader = new Uint8Array([0x4d, 0x53, 0x41, 0x56]); // "MSAV"
+  1151→
+  1152→export const versionArray: SaveVersion[] = [
+  1153→  new Save4(), new Save5(), new Save6(), new Save7(), new Save8(), new Save9(),
+  1154→  new Save10(), new Save11(), new Save12(), new Save13(),
+  1155→];
+  1156→export const versions = new Map<number, SaveVersion>(versionArray.map((v) => [v.version, v]));
+  1157→
+  1158→/** Parsed save metadata (SaveIO.SaveMeta). */
+  1159→export interface SaveMeta {
+  1160→  version: number;
+  1161→  build: number;
+  1162→  saved: number;
+  1163→  playtime: number;
+  1164→  mapName: string;
+  1165→  wave: number;
+  1166→  rules: GameRules;
+  1167→  tags: Map<string, string>;
+  1168→  mods: string[];
+  1169→}
+  1170→
+  1171→function parseSaveMeta(version: number, tags: Map<string, string>): SaveMeta {
+  1172→  const g = (k: string, d: string): string => stringMapGet(tags, k, d);
+  1173→  return {
+  1174→    version,
+  1175→    build: parseInt(g('build', '-1'), 10) || -1,
+  1176→    saved: parseInt(g('saved', '0'), 10) || 0,
+  1177→    playtime: parseInt(g('playtime', '0'), 10) || 0,
+  1178→    mapName: g('mapname', ''),
+  1179→    wave: parseInt(g('wave', '0'), 10) || 0,
+  1180→    rules: GameRules.fromJson(g('rules', '{}')),
+  1181→    tags,
+  1182→    mods: readMods(g('mods', '[]')),
+  1183→  };
+  1184→}
+  1185→
+  1186→function readMods(str: string): string[] {
+  1187→  try {
+  1188→    const parsed = parseArcJson(str);
+  1189→    return Array.isArray(parsed) ? (parsed as unknown[]).map((v) => String(v)) : [];
+  1190→  } catch {
+  1191→    return [];
+  1192→  }
+  1193→}
+  1194→
+  1195→/** The air block (id 0), resolved lazily; throws when no blocks are registered. */
+  1196→let airBlockCached: Block | null = null;
+  1197→function airBlock(): Block {
+  1198→  if (airBlockCached === null) {
+  1199→    const air = content.getByName<Block>(ContentType.block, 'air') ?? content.get<Block>(ContentType.block, 0);
+  1200→    if (air === undefined || air === null) {
+  1201→      throw new Error('SaveIO: no air block registered (content/blocks.ts must register "air" first)');
+  1202→    }
+  1203→    airBlockCached = air;
+  1204→  }
+  1205→  return airBlockCached;
+  1206→}
+  1207→
+  1208→export const SaveIO = {
+  1209→  /** Current writer version (versionArray.peek()). */
+  1210→  getSaveWriter(): SaveVersion {
+  1211→    return versionArray[versionArray.length - 1];
+  1212→  },
+  1213→
+  1214→  getSaveWriterFor(version: number): SaveVersion | null {
+  1215→    return versions.get(version) ?? null;
+  1216→  },
+  1217→
+  1218→  /** Saves the current world + state to the file (with backup rotation). */
+  1219→  async save(fi: Fi, options: SaveOptions = defaultSaveOptions()): Promise<void> {
+  1220→    const exists = await fi.exists();
+  1221→    if (exists) await fi.moveTo(this.backupFileFor(fi));
+  1222→    try {
+  1223→      await this.write(fi, options);
+  1224→    } catch (e) {
+  1225→      if (exists) await this.backupFileFor(fi).moveTo(fi);
+  1226→      throw e;
+  1227→    }
+  1228→  },
+  1229→
+  1230→  /** Serializes the current world + state into the file (no backup). */
+  1231→  async write(fi: Fi, options: SaveOptions): Promise<void> {
+  1232→    const bytes = await this.writeBytes(options);
+  1233→    await fi.writeBytes(bytes);
+  1234→  },
+  1235→
+  1236→  /** Produces the complete deflated .msav byte stream. */
+  1237→  async writeBytes(options: SaveOptions): Promise<Uint8Array> {
+  1238→    Events.fire(new SaveWriteEvent());
+  1239→    const ver = this.getSaveWriter();
+  1240→
+  1241→    const stream = new ByteBuf(1 << 16);
+  1242→    stream.writeBytes(saveHeader);
+  1243→    stream.writeInt(ver.version);
+  1244→    ver.write(stream, options);
+  1245→
+  1246→    return deflate(stream.bytes);
+  1247→  },
+  1248→
+  1249→  /** Loads a save into the world (falls back to the -backup sibling). */
+  1250→  async load(fi: Fi, context: WorldContext = world.context): Promise<void> {
+  1251→    try {
+  1252→      await this.loadBytes(await fi.readBytes(), context);
+  1253→    } catch (e) {
+  1254→      const backup = this.backupFileFor(fi);
+  1255→      if (await backup.exists()) {
+  1256→        await this.loadBytes(await backup.readBytes(), context);
+  1257→      } else {
+  1258→        throw e;
+  1259→      }
+  1260→    }
+  1261→  },
+  1262→
+  1263→  /** Loads from raw (deflated) save bytes. */
+  1264→  async loadBytes(raw: Uint8Array, context: WorldContext): Promise<void> {
+  1265→    try {
+  1266→      // Logic.reset() — clears previous game state before reading
+  1267→      state.reset();
+  1268→
+  1269→      const data = await inflate(raw);
+  1270→      const stream = wrapBytes(data);
+  1271→      this.readHeader(stream);
+  1272→      const version = stream.readInt();
+  1273→      const ver = versions.get(version);
+  1274→      if (ver === undefined) {
+  1275→        throw new Error(`Unknown save version: ${version}. Are you trying to load a save from a newer version?`);
+  1276→      }
+  1277→
+  1278→      ver.read(stream, new SaveReadState(context));
+  1279→      Events.fire(new SaveLoadEvent(context.isMap?.() ?? false));
+  1280→    } finally {
+  1281→      world.setGenerating(false);
+  1282→      content.setTemporaryMapper(null);
+  1283→    }
+  1284→  },
+  1285→
+  1286→  /** Reads only the meta region of a save (with backup fallback). */
+  1287→  async loadMeta(fi: Fi): Promise<SaveMeta> {
+  1288→    try {
+  1289→      return await this.getMetaFromBytes(await fi.readBytes());
+  1290→    } catch (e) {
+  1291→      const backup = this.backupFileFor(fi);
+  1292→      if (await backup.exists()) {
+  1293→        return this.getMetaFromBytes(await backup.readBytes());
+  1294→      }
+  1295→      throw e;
+  1296→    }
+  1297→  },
+  1298→
+  1299→  async getMetaFromBytes(raw: Uint8Array): Promise<SaveMeta> {
+  1300→    const data = await inflate(raw);
+  1301→    const stream = wrapBytes(data);
+  1302→    this.readHeader(stream);
+  1303→    const version = stream.readInt();
+  1304→    const ver = versions.get(version);
+  1305→    if (ver === undefined) {
+  1306→      throw new Error(`Unknown save version: ${version}. Are you trying to load a save from a newer version?`);
+  1307→    }
+  1308→    return parseSaveMeta(version, ver.getMeta(stream));
+  1309→  },
+  1310→
+  1311→  /** Whether the file is a valid, readable save. */
+  1312→  async isSaveFile(fi: Fi): Promise<boolean> {
+  1313→    if (!fi.extEquals('msav')) return false;
+  1314→    try {
+  1315→      await this.loadMeta(fi);
+  1316→      return true;
+  1317→    } catch {
+  1318→      return false;
+  1319→    }
+  1320→  },
+  1321→
+  1322→  /** saveDirectory.child(slot + "." + saveExtension). */
+  1323→  fileFor(slot: number): Fi {
+  1324→    return Vars.saveDirectory.child(`${slot}.${Vars.saveExtension}`);
+  1325→  },
+  1326→
+  1327→  backupFileFor(fi: Fi): Fi {
+  1328→    return fi.sibling(`${fi.name()}-backup.${fi.extension()}`);
+  1329→  },
+  1330→
+  1331→  readHeader(stream: ByteBuf): void {
+  1332→    const bytes = stream.readBytes(saveHeader.length);
+  1333→    for (let i = 0; i < saveHeader.length; i++) {
+  1334→      if (bytes[i] !== saveHeader[i]) {
+  1335→        throw new Error(`Incorrect header! Expecting: M,S,A,V; Actual: ${Array.from(bytes).join(',')}`);
+  1336→      }
+  1337→    }
+  1338→  },
+  1339→};
+  1340→

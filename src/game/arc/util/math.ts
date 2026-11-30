@@ -1,4 +1,6 @@
 /** arc math / geometry port. Sources: arc/math/geom/*, arc/util/Mathf.java, arc/util/Scl.java */
+import { Time } from './time';
+
 export const Mathf = {
   PI: Math.PI,
   radiansDeg: Math.PI / 180,
@@ -12,11 +14,18 @@ export const Mathf = {
     return a;
   },
   lerp(from: number, to: number, alpha: number): number { return from + (to - from) * alpha; },
+  /** arc Mathf.lerpDelta — lerp with progress multiplied by Time.delta(). */
+  lerpDelta(from: number, to: number, progress: number): number {
+    return Mathf.lerp(from, to, Mathf.clamp(progress * Time.delta, 0, 1));
+  },
   approach(from: number, to: number, amount: number): number {
     return from < to ? Math.min(from + amount, to) : Math.max(from - amount, to);
   },
-  approachDelta(from: number, to: number, amount: number, alpha: number): number {
-    return Mathf.approach(from, to, amount * alpha);
+  // Java: arc Mathf.approachDelta(from, to, amount) — amount is per-frame and
+  // multiplied by Time.delta internally (arc Mathf.java). All 8 call sites use
+  // the 3-arg Java form; a required 4th alpha param made every call NaN.
+  approachDelta(from: number, to: number, amount: number): number {
+    return Mathf.approach(from, to, amount * Time.delta);
   },
   angleDeg(x: number, y: number): number {
     if (x === 0 && y === 0) return 0;
@@ -63,6 +72,8 @@ export const Mathf = {
     return Math.floor(Math.random() * (max - min + 1)) + min;
   },
   randomBoolean(): boolean { return Math.random() < 0.5; },
+  /** arc Mathf.range(amount) — random value in [-amount, amount]. */
+  range(amount: number): number { return -amount + Math.random() * (2 * amount); },
   randomRange(v: number, range: number): number { return v + Mathf.random(-range, range); },
   equal(a: number, b: number, eps = Mathf.epsilon): boolean { return Math.abs(a - b) <= eps; },
   zero(v: number, eps = Mathf.epsilon): boolean { return Math.abs(v) <= eps; },

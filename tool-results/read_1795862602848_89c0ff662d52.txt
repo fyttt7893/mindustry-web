@@ -1,0 +1,795 @@
+     1→     1→/**
+     2→     2→ * production.ts — behavior classes for production/crafting blocks (W3-N).
+     3→     3→ * Java sources:
+     4→     4→ *   world/blocks/production/{Drill,GenericCrafter,AttributeCrafter,Pump,
+     5→     5→ *   SolidPump,Separator,WallCrafter}.java
+     6→     6→ *
+     7→     7→ * This file also covers the "crafting" family (GenericCrafter + subclasses);
+     8→     8→ * a separate crafting.ts was not needed — all crafting logic fits here.
+     9→     9→ *
+    10→    10→ * Stats are read through structural `*Stats` interfaces populated by the
+    11→    11→ * content wave. Heat-based crafters (HeatCrafter, e.g. atmospheric-concentrator)
+    12→    12→ * run with the GenericCrafterBuild behavior — heat input is treated as
+    13→    13→ * satisfied (documented deviation; heat wave can refine).
+    14→    14→ */
+    15→    15→import { Mathf } from '@/game/arc/util/math';
+    16→    16→import { Time } from '@/game/arc/util/time';
+    17→    17→import { Reads, Writes } from '@/game/arc/util/io';
+    18→    18→import { content, ContentType } from '@/game/mindustry/core/content';
+    19→    19→import { Draw } from '@/game/arc/graphics/batch';
+    20→    20→import { Building } from '../building';
+    21→    21→import type { Block } from '../block';
+    22→    22→import { world } from '../world';
+    23→    23→import type { Tile } from '../tile';
+    24→    24→import type { Item, Liquid } from '../../type/types';
+    25→    25→import { ItemStack } from '../../type/types';
+    26→    26→import { Attribute } from '../block';
+    27→    27→import {
+    28→    28→  BehaviorBuild,
+    29→    29→  Timers,
+    30→    30→  approachDelta,
+    31→    31→  canDraw,
+    32→    32→  findRegion,
+    33→    33→  runEffect,
+    34→    34→  st,
+    35→    35→} from './behavior-bridge';
+    36→    36→
+    37→    37→// ===========================================================================
+    38→    38→// stat interfaces (populated by content/blocks-def.ts)
+    39→    39→// ===========================================================================
+    40→    40→
+    41→    41→/** Drill.java fields. */
+    42→    42→export interface DrillStats {
+    43→    43→  tier?: number;
+    44→    44→  drillTime?: number;
+    45→    45→  hardnessDrillMultiplier?: number;
+    46→    46→  liquidBoostIntensity?: number;
+    47→    47→  warmupSpeed?: number;
+    48→    48→  rotateSpeed?: number;
+    49→    49→  drawMineItem?: boolean;
+    50→    50→  drillEffectChance?: number;
+    51→    51→  updateEffectChance?: number;
+    52→    52→  updateEffect?: string;
+    53→    53→  /** item names the drill cannot mine (blockedItems) */
+    54→    54→  blockedItems?: string[];
+    55→    55→  /** per-item drill speed multipliers (item name -> multiplier) */
+    56→    56→  drillMultipliers?: Record<string, number>;
+    57→    57→}
+    58→    58→
+    59→    59→/** Java GenericCrafter.legacyReadWarmup — only the cultivator sets it (Blocks.java). */
+    60→    60→const legacyReadWarmupBlocks = new Set(['cultivator']);
+    61→    61→
+    62→    62→/** GenericCrafter.java fields. */
+    63→    63→export interface GenericCrafterStats {
+    64→    64→  craftTime?: number;
+    65→    65→  outputItem?: ItemStack | null;
+    66→    66→  outputItems?: ItemStack[] | null;
+    67→    67→  outputLiquid?: LiquidStackDef | null;
+    68→    68→  outputLiquids?: LiquidStackDef[] | null;
+    69→    69→  liquidOutputDirections?: number[];
+    70→    70→  dumpExtraLiquid?: boolean;
+    71→    71→  ignoreLiquidFullness?: boolean;
+    72→    72→  warmupSpeed?: number;
+    73→    73→  /** AttributeCrafter */
+    74→    74→  attribute?: string;
+    75→    75→  baseEfficiency?: number;
+    76→    76→  boostScale?: number;
+    77→    77→  maxBoost?: number;
+    78→    78→  minEfficiency?: number;
+    79→    79→  displayEfficiency?: boolean;
+    80→    80→  scaleLiquidConsumption?: boolean;
+    81→    81→  /** Separator */
+    82→    82→  results?: ItemStack[];
+    83→    83→  /** effect names (entities wave) */
+    84→    84→  craftEffect?: string;
+    85→    85→  updateEffect?: string;
+    86→    86→  updateEffectChance?: number;
+    87→    87→}
+    88→    88→
+    89→    89→/** mindustry.type.LiquidStack. */
+    90→    90→export interface LiquidStackDef {
+    91→    91→  liquid: Liquid;
+    92→    92→  amount: number;
+    93→    93→}
+    94→    94→
+    95→    95→/** Pump.java fields. */
+    96→    96→export interface PumpStats {
+    97→    97→  pumpAmount?: number;
+    98→    98→  consumeTime?: number;
+    99→    99→  warmupSpeed?: number;
+   100→   100→}
+   101→   101→
+   102→   102→/** SolidPump.java fields (water-extractor). */
+   103→   103→export interface SolidPumpStats {
+   104→   104→  pumpAmount?: number;
+   105→   105→  rotateSpeed?: number;
+   106→   106→  updateEffectChance?: number;
+   107→   107→  baseEfficiency?: number;
+   108→   108→  attribute?: string;
+   109→   109→  /** result liquid name (content lookup when not a Liquid instance) */
+   110→   110→  result?: Liquid | string;
+   111→   111→}
+   112→   112→
+   113→   113→/** WallCrafter.java fields (cliff-crusher). */
+   114→   114→export interface WallCrafterStats {
+   115→   115→  drillTime?: number;
+   116→   116→  rotateSpeed?: number;
+   117→   117→  output?: Item | string;
+   118→   118→  tieDirection?: number;
+   119→   119→}
+   120→   120→
+   121→   121→// ===========================================================================
+   122→   122→// Drill
+   123→   123→// ===========================================================================
+   124→   124→
+   125→   125→export class DrillBuild extends BehaviorBuild {
+   126→   126→  /** Java field `progress` (renamed: Building.progress() is a method in the port). */
+   127→   127→  progressv = 0;
+   128→   128→  /** Java field `warmup` (renamed: Building.warmup() is a method in the port). */
+   129→   129→  warmupv = 0;
+   130→   130→  timeDrilled = 0;
+   131→   131→  lastDrillSpeed = 0;
+   132→   132→
+   133→   133→  dominantItems = 0;
+   134→   134→  dominantItem: Item | null = null;
+   135→   135→
+   136→   136→  protected oreCount: Map<number, number> = new Map();
+   137→   137→  protected itemArray: Item[] = [];
+   138→   138→
+   139→   139→  shouldConsume(): boolean {
+   140→   140→    return this.items!.total < this.block.itemCapacity && this.enabled && this.dominantItem !== null;
+   141→   141→  }
+   142→   142→
+   143→   143→  shouldAmbientSound(): boolean {
+   144→   144→    return this.efficiency > 0.01 && this.items!.total < this.block.itemCapacity;
+   145→   145→  }
+   146→   146→
+   147→   147→  /** drill warmup visual */
+   148→   148→  warmupValue(): number {
+   149→   149→    return this.warmupv;
+   150→   150→  }
+   151→   151→
+   152→   152→  onProximityUpdate(): void {
+   153→   153→    super.onProximityUpdate();
+   154→   154→    this.updateDominant();
+   155→   155→  }
+   156→   156→
+   157→   157→  protected updateDominant(): void {
+   158→   158→    const stats = st<DrillStats>(this.block);
+   159→   159→    const tier = stats.tier ?? 1;
+   160→   160→    const blocked = new Set(stats.blockedItems ?? []);
+   161→   161→    this.oreCount.clear();
+   162→   162→    this.itemArray.length = 0;
+   163→   163→
+   164→   164→    const tiles: Tile[] = [];
+   165→   165→    this.tile!.getLinkedTilesAs(this.block, tiles);
+   166→   166→    for (const other of tiles) {
+   167→   167→      if (this.canMine(other, tier, blocked)) {
+   168→   168→        const drop = other.drop()!;
+   169→   169→        this.oreCount.set(drop.id, (this.oreCount.get(drop.id) ?? 0) + 1);
+   170→   170→      }
+   171→   171→    }
+   172→   172→
+   173→   173→    this.itemArray = [...this.oreCount.keys()].map((id) => content.get<Item>(ContentType.item, id));
+   174→   174→    this.itemArray.sort((item1, item2) => {
+   175→   175→      const type = Number(!item1.lowPriority) - Number(!item2.lowPriority);
+   176→   176→      if (type !== 0) return -type;
+   177→   177→      const amounts = (this.oreCount.get(item1.id) ?? 0) - (this.oreCount.get(item2.id) ?? 0);
+   178→   178→      if (amounts !== 0) return -amounts;
+   179→   179→      return item1.id - item2.id;
+   180→   180→    });
+   181→   181→
+   182→   182→    if (this.itemArray.length === 0) {
+   183→   183→      this.dominantItem = null;
+   184→   184→      this.dominantItems = 0;
+   185→   185→      return;
+   186→   186→    }
+   187→   187→
+   188→   188→    this.dominantItem = this.itemArray[this.itemArray.length - 1];
+   189→   189→    this.dominantItems = this.oreCount.get(this.dominantItem.id) ?? 0;
+   190→   190→  }
+   191→   191→
+   192→   192→  protected canMine(tile: Tile, tier: number, blocked: Set<string>): boolean {
+   193→   193→    if (tile.block.isStatic()) return false;
+   194→   194→    const drops = tile.drop();
+   195→   195→    return drops !== null && drops.hardness <= tier && !blocked.has(drops.name);
+   196→   196→  }
+   197→   197→
+   198→   198→  getDrillTime(item: Item): number {
+   199→   199→    const stats = st<DrillStats>(this.block);
+   200→   200→    const mult = stats.drillMultipliers?.[item.name] ?? 1;
+   201→   201→    return ((stats.drillTime ?? 300) + (stats.hardnessDrillMultiplier ?? 50) * item.hardness) / mult;
+   202→   202→  }
+   203→   203→
+   204→   204→  updateTile(): void {
+   205→   205→    if (this.timer(Timers.dump, 5 / this.timeScaleValue())) {
+   206→   206→      this.dump(this.dominantItem !== null && this.items!.has(this.dominantItem) ? this.dominantItem : null);
+   207→   207→    }
+   208→   208→
+   209→   209→    if (this.dominantItem === null) {
+   210→   210→      return;
+   211→   211→    }
+   212→   212→
+   213→   213→    this.timeDrilled += this.warmupv * this.delta();
+   214→   214→
+   215→   215→    const delay = this.getDrillTime(this.dominantItem);
+   216→   216→    const stats = st<DrillStats>(this.block);
+   217→   217→
+   218→   218→    if (this.items!.total < this.block.itemCapacity && this.dominantItems > 0 && this.efficiency > 0) {
+   219→   219→      const speed = Mathf.lerp(1, stats.liquidBoostIntensity ?? 1.6, this.optionalEfficiency) * this.efficiency;
+   220→   220→
+   221→   221→      this.lastDrillSpeed = (speed * this.dominantItems * this.warmupv) / delay;
+   222→   222→      this.warmupv = Mathf.approachDelta(this.warmupv, speed, stats.warmupSpeed ?? 0.015);
+   223→   223→      this.progressv += this.delta() * this.dominantItems * speed * this.warmupv;
+   224→   224→
+   225→   225→      if (Math.random() < Math.min((stats.updateEffectChance ?? 0) * this.warmupv, 1) * Time.delta) {
+   226→   226→        runEffect(stats.updateEffect, this.x + Mathf.range(this.block.size * 2), this.y + Mathf.range(this.block.size * 2));
+   227→   227→      }
+   228→   228→    } else {
+   229→   229→      this.lastDrillSpeed = 0;
+   230→   230→      this.warmupv = Mathf.approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.015);
+   231→   231→      return;
+   232→   232→    }
+   233→   233→
+   234→   234→    if (this.dominantItems > 0 && this.progressv >= delay && this.items!.total < this.block.itemCapacity) {
+   235→   235→      const amount = Math.trunc(this.progressv / delay);
+   236→   236→      for (let i = 0; i < amount; i++) {
+   237→   237→        this.offload(this.dominantItem!);
+   238→   238→      }
+   239→   239→
+   240→   240→      this.progressv %= delay;
+   241→   241→
+   242→   242→      if (Math.random() < Math.min((stats.drillEffectChance ?? 0.02) * this.warmupv, 1) * Time.delta) {
+   243→   243→        runEffect('mine', this.x + Mathf.range(this.block.size), this.y + Mathf.range(this.block.size), 0, this.dominantItem!.color.packRgba());
+   244→   244→      }
+   245→   245→    }
+   246→   246→  }
+   247→   247→
+   248→   248→  progressValue(): number {
+   249→   249→    return this.dominantItem === null ? 0 : Mathf.clamp(this.progressv / this.getDrillTime(this.dominantItem));
+   250→   250→  }
+   251→   251→
+   252→   252→  draw(): void {
+   253→   253→    if (!canDraw()) return;
+   254→   254→    const region = findRegion(this.block.name);
+   255→   255→    if (region !== null) Draw.rect(region, this.x, this.y);
+   256→   256→    const rotator = findRegion(`${this.block.name}-rotator`);
+   257→   257→    if (rotator !== null) {
+   258→   258→      const stats = st<DrillStats>(this.block);
+   259→   259→      Draw.rect(rotator, this.x, this.y, this.timeDrilled * (stats.rotateSpeed ?? 2) * 100);
+   260→   260→    }
+   261→   261→    const top = findRegion(`${this.block.name}-top`);
+   262→   262→    if (top !== null) Draw.rect(top, this.x, this.y);
+   263→   263→    if (this.dominantItem !== null && st<DrillStats>(this.block).drawMineItem !== false) {
+   264→   264→      const itemRegion = findRegion(this.dominantItem.name);
+   265→   265→      if (itemRegion !== null) Draw.rect(itemRegion, this.x, this.y, 4, 4);
+   266→   266→    }
+   267→   267→  }
+   268→   268→
+   269→   269→  write(write: Writes): void {
+   270→   270→    write.f(this.progressv);
+   271→   271→    write.f(this.warmupv);
+   272→   272→  }
+   273→   273→
+   274→   274→  read(read: Reads, revision: number): void {
+   275→   275→    // Java DrillBuild.read: fields only exist since revision 1.
+   276→   276→    if (revision >= 1) {
+   277→   277→      this.progressv = read.f();
+   278→   278→      this.warmupv = read.f();
+   279→   279→    }
+   280→   280→  }
+   281→   281→}
+   282→   282→
+   283→   283→// ===========================================================================
+   284→   284→// GenericCrafter (+ AttributeCrafter, Separator, HeatCrafter approximations)
+   285→   285→// ===========================================================================
+   286→   286→
+   287→   287→export class GenericCrafterBuild extends BehaviorBuild {
+   288→   288→  /** Java field `progress` (renamed: Building.progress() is a method in the port). */
+   289→   289→  progressv = 0;
+   290→   290→  /** Java field `totalProgress` (renamed: Building.totalProgress() is a method in the port). */
+   291→   291→  totalProgressv = 0;
+   292→   292→  /** Java field `warmup` (renamed: Building.warmup() is a method in the port). */
+   293→   293→  warmupv = 0;
+   294→   294→
+   295→   295→  get craftTime(): number {
+   296→   296→    return st<GenericCrafterStats>(this.block).craftTime ?? 80;
+   297→   297→  }
+   298→   298→
+   299→   299→  get outputItems(): ItemStack[] | null {
+   300→   300→    const stats = st<GenericCrafterStats>(this.block);
+   301→   301→    if (stats.outputItems != null) return stats.outputItems;
+   302→   302→    if (stats.outputItem != null) return [stats.outputItem];
+   303→   303→    return null;
+   304→   304→  }
+   305→   305→
+   306→   306→  get outputLiquids(): LiquidStackDef[] | null {
+   307→   307→    const stats = st<GenericCrafterStats>(this.block);
+   308→   308→    if (stats.outputLiquids != null) return stats.outputLiquids;
+   309→   309→    if (stats.outputLiquid != null) return [stats.outputLiquid];
+   310→   310→    return null;
+   311→   311→  }
+   312→   312→
+   313→   313→  shouldConsume(): boolean {
+   314→   314→    if (this.outputItems !== null) {
+   315→   315→      for (const output of this.outputItems) {
+   316→   316→        if (this.items!.get(output.item) + output.amount > this.block.itemCapacity) {
+   317→   317→          return false;
+   318→   318→        }
+   319→   319→      }
+   320→   320→    }
+   321→   321→
+   322→   322→    const outputs = this.outputLiquids;
+   323→   323→    if (outputs !== null && st<GenericCrafterStats>(this.block).ignoreLiquidFullness !== true) {
+   324→   324→      let allFull = true;
+   325→   325→      for (const output of outputs) {
+   326→   326→        if (this.liquids!.get(output.liquid) >= this.block.liquidCapacity - 0.001) {
+   327→   327→          if (st<GenericCrafterStats>(this.block).dumpExtraLiquid !== true) {
+   328→   328→            return false;
+   329→   329→          }
+   330→   330→        } else {
+   331→   331→          allFull = false;
+   332→   332→        }
+   333→   333→      }
+   334→   334→      if (allFull) return false;
+   335→   335→    }
+   336→   336→
+   337→   337→    return this.enabled;
+   338→   338→  }
+   339→   339→
+   340→   340→  updateTile(): void {
+   341→   341→    const stats = st<GenericCrafterStats>(this.block);
+   342→   342→
+   343→   343→    if (this.efficiency > 0) {
+   344→   344→      this.progressv += this.getProgressIncrease(this.craftTime);
+   345→   345→      this.warmupv = Mathf.approachDelta(this.warmupv, this.warmupTarget(), stats.warmupSpeed ?? 0.019);
+   346→   346→
+   347→   347→      // continuously output based on efficiency
+   348→   348→      if (this.outputLiquids !== null) {
+   349→   349→        const inc = this.getProgressIncrease(1);
+   350→   350→        for (const output of this.outputLiquids) {
+   351→   351→          this.handleLiquid(this, output.liquid, Math.min(output.amount * inc, this.block.liquidCapacity - this.liquids!.get(output.liquid)));
+   352→   352→        }
+   353→   353→      }
+   354→   354→
+   355→   355→      if (Math.random() < Math.min((stats.updateEffectChance ?? 0) * this.efficiency, 1) * Time.delta) {
+   356→   356→        runEffect(stats.updateEffect, this.x + Mathf.range(this.block.size * 4), this.y + Mathf.range(this.block.size * 4));
+   357→   357→      }
+   358→   358→    } else {
+   359→   359→      this.warmupv = Mathf.approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.019);
+   360→   360→    }
+   361→   361→
+   362→   362→    this.totalProgressv += this.warmupv * Time.delta;
+   363→   363→
+   364→   364→    if (this.progressv >= 1) {
+   365→   365→      this.craft();
+   366→   366→    }
+   367→   367→
+   368→   368→    this.dumpOutputs();
+   369→   369→  }
+   370→   370→
+   371→   371→  /** AttributeCrafter multiplier: baseEfficiency + boost (0 when no attribute stat). */
+   372→   372→  attrsum = 0;
+   373→   373→
+   374→   374→  getProgressIncrease(baseTime: number): number {
+   375→   375→    return super.getProgressIncrease(baseTime) * this.efficiencyMultiplier();
+   376→   376→  }
+   377→   377→
+   378→   378→  efficiencyMultiplier(): number {
+   379→   379→    const stats = st<GenericCrafterStats>(this.block);
+   380→   380→    if (stats.attribute == null) return 1;
+   381→   381→    return (stats.baseEfficiency ?? 1) + Math.min(stats.maxBoost ?? 1, (stats.boostScale ?? 1) * this.attrsum);
+   382→   382→  }
+   383→   383→
+   384→   384→  efficiencyScale(): number {
+   385→   385→    const stats = st<GenericCrafterStats>(this.block);
+   386→   386→    if (stats.attribute != null && stats.scaleLiquidConsumption === true) {
+   387→   387→      return this.efficiencyMultiplier();
+   388→   388→    }
+   389→   389→    return super.efficiencyScale();
+   390→   390→  }
+   391→   391→
+   392→   392→  onProximityUpdate(): void {
+   393→   393→    super.onProximityUpdate();
+   394→   394→    const stats = st<GenericCrafterStats>(this.block);
+   395→   395→    if (stats.attribute != null) {
+   396→   396→      this.attrsum = this.block.sumAttribute(stats.attribute, this.tile!.x, this.tile!.y);
+   397→   397→    }
+   398→   398→  }
+   399→   399→
+   400→   400→  warmupTarget(): number {
+   401→   401→    return 1;
+   402→   402→  }
+   403→   403→
+   404→   404→  craft(): void {
+   405→   405→    this.consume();
+   406→   406→
+   407→   407→    if (this.outputItems !== null) {
+   408→   408→      for (const output of this.outputItems) {
+   409→   409→        for (let i = 0; i < output.amount; i++) {
+   410→   410→          this.offload(output.item);
+   411→   411→        }
+   412→   412→      }
+   413→   413→    }
+   414→   414→
+   415→   415→    runEffect(st<GenericCrafterStats>(this.block).craftEffect, this.x, this.y);
+   416→   416→    this.progressv %= 1;
+   417→   417→  }
+   418→   418→
+   419→   419→  dumpOutputs(): void {
+   420→   420→    if (this.outputItems !== null && this.timer(Timers.dump, 5 / this.timeScaleValue())) {
+   421→   421→      for (const output of this.outputItems) {
+   422→   422→        this.dump(output.item);
+   423→   423→      }
+   424→   424→    }
+   425→   425→
+   426→   426→    if (this.outputLiquids !== null) {
+   427→   427→      const stats = st<GenericCrafterStats>(this.block);
+   428→   428→      for (let i = 0; i < this.outputLiquids.length; i++) {
+   429→   429→        const dir = stats.liquidOutputDirections != null && stats.liquidOutputDirections.length > i ? stats.liquidOutputDirections[i] : -1;
+   430→   430→        this.dumpLiquid(this.outputLiquids[i].liquid, 2, dir);
+   431→   431→      }
+   432→   432→    }
+   433→   433→  }
+   434→   434→
+   435→   435→  progressValue(): number {
+   436→   436→    return Mathf.clamp(this.progressv);
+   437→   437→  }
+   438→   438→
+   439→   439→  getMaximumAccepted(_item: Item): number {
+   440→   440→    return this.block.itemCapacity;
+   441→   441→  }
+   442→   442→
+   443→   443→  draw(): void {
+   444→   444→    if (!canDraw()) return;
+   445→   445→    const region = findRegion(this.block.name);
+   446→   446→    if (region !== null) Draw.rect(region, this.x, this.y);
+   447→   447→    if (this.warmupv > 0.01) {
+   448→   448→      const lights = findRegion(`${this.block.name}-lights`);
+   449→   449→      if (lights !== null) Draw.rect(lights, this.x, this.y);
+   450→   450→    }
+   451→   451→  }
+   452→   452→
+   453→   453→  /** Java GenericCrafterBuild display accessors. */
+   454→   454→  override progress(): number {
+   455→   455→    return this.progressv;
+   456→   456→  }
+   457→   457→
+   458→   458→  override totalProgress(): number {
+   459→   459→    return this.totalProgressv;
+   460→   460→  }
+   461→   461→
+   462→   462→  override warmup(): number {
+   463→   463→    return this.warmupv;
+   464→   464→  }
+   465→   465→
+   466→   466→  write(write: Writes): void {
+   467→   467→    // Java GenericCrafterBuild.write: progress + warmup only (totalProgress is
+   468→   468→    // runtime state and does NOT persist); cultivator writes an extra 0 float.
+   469→   469→    write.f(this.progressv);
+   470→   470→    write.f(this.warmupv);
+   471→   471→    if (legacyReadWarmupBlocks.has(this.block.name)) write.f(0);
+   472→   472→  }
+   473→   473→
+   474→   474→  read(read: Reads, _revision: number): void {
+   475→   475→    this.progressv = read.f();
+   476→   476→    this.warmupv = read.f();
+   477→   477→    if (legacyReadWarmupBlocks.has(this.block.name)) read.f();
+   478→   478→    this.totalProgressv = 0;
+   479→   479→  }
+   480→   480→}
+   481→   481→
+   482→   482→// ===========================================================================
+   483→   483→// Separator (random-output crafter) — full behavior
+   484→   484→// ===========================================================================
+   485→   485→
+   486→   486→export class SeparatorBuild extends GenericCrafterBuild {
+   487→   487→  /** Java SeparatorBuild.seed (Mathf.randomSeed chain index). */
+   488→   488→  seed = 0;
+   489→   489→
+   490→   490→  version(): number {
+   491→   491→    return 1;
+   492→   492→  }
+   493→   493→
+   494→   494→  write(write: Writes): void {
+   495→   495→    // Java SeparatorBuild extends Building (NOT GenericCrafterBuild): the
+   496→   496→    // chunk is exactly progress + warmup + seed (no GenericCrafter fields).
+   497→   497→    write.f(this.progressv);
+   498→   498→    write.f(this.warmupv);
+   499→   499→    write.i(this.seed);
+   500→   500→  }
+   501→   501→
+   502→   502→  read(read: Reads, revision: number): void {
+   503→   503→    this.progressv = read.f();
+   504→   504→    this.warmupv = read.f();
+   505→   505→    if (revision === 1) this.seed = read.i();
+   506→   506→  }
+   507→   507→
+   508→   508→  craft(): void {
+   509→   509→    // consume ingredients
+   510→   510→    this.consume();
+   511→   511→
+   512→   512→    const stats = st<GenericCrafterStats & { results?: ItemStack[] }>(this.block);
+   513→   513→    const results = stats.results ?? [];
+   514→   514→
+   515→   515→    if (results.length > 0) {
+   516→   516→      let sum = 0;
+   517→   517→      const weights: number[] = [];
+   518→   518→      for (const stack of results) {
+   519→   519→        sum += stack.amount;
+   520→   520→        weights.push(stack.amount);
+   521→   521→      }
+   522→   522→      let found = Math.random() * sum;
+   523→   523→      let item: Item | null = null;
+   524→   524→      for (let i = 0; i < weights.length; i++) {
+   525→   525→        found -= weights[i];
+   526→   526→        if (found < 0) {
+   527→   527→          item = results[i].item;
+   528→   528→          break;
+   529→   529→        }
+   530→   530→      }
+   531→   531→      if (item !== null) {
+   532→   532→        this.offload(item);
+   533→   533→      }
+   534→   534→    }
+   535→   535→
+   536→   536→    runEffect(st<GenericCrafterStats>(this.block).craftEffect, this.x, this.y);
+   537→   537→    this.progressv %= 1;
+   538→   538→  }
+   539→   539→}
+   540→   540→
+   541→   541→// ===========================================================================
+   542→   542→// Pump (mechanical/rotary/impulse + reinforced)
+   543→   543→// ===========================================================================
+   544→   544→
+   545→   545→export class PumpBuild extends BehaviorBuild {
+   546→   546→  /** Java field `warmup` (renamed: Building.warmup() is a method in the port). */
+   547→   547→  warmupv = 0;
+   548→   548→  /** Java field `totalProgress` (renamed: Building.totalProgress() is a method in the port). */
+   549→   549→  totalProgressv = 0;
+   550→   550→  consTimer = 0;
+   551→   551→  amount = 0;
+   552→   552→  liquidDrop: Liquid | null = null;
+   553→   553→
+   554→   554→  shouldConsume(): boolean {
+   555→   555→    return this.liquidDrop !== null && this.liquids!.get(this.liquidDrop) < this.block.liquidCapacity - 0.01 && this.enabled;
+   556→   556→  }
+   557→   557→
+   558→   558→  pickedUp(): void {
+   559→   559→    this.amount = 0;
+   560→   560→  }
+   561→   561→
+   562→   562→  onProximityUpdate(): void {
+   563→   563→    super.onProximityUpdate();
+   564→   564→
+   565→   565→    this.amount = 0;
+   566→   566→    this.liquidDrop = null;
+   567→   567→
+   568→   568→    const tiles: Tile[] = [];
+   569→   569→    this.tile.getLinkedTilesArray(tiles);
+   570→   570→    for (const other of tiles) {
+   571→   571→      const drop = (other.floor as unknown as { liquidDrop?: Liquid | null }).liquidDrop ?? null;
+   572→   572→      if (drop !== null) {
+   573→   573→        this.liquidDrop = drop;
+   574→   574→        this.amount += (other.floor as unknown as { liquidMultiplier?: number }).liquidMultiplier ?? 1;
+   575→   575→      }
+   576→   576→    }
+   577→   577→  }
+   578→   578→
+   579→   579→  updateTile(): void {
+   580→   580→    const stats = st<PumpStats>(this.block);
+   581→   581→    const pumpAmount = stats.pumpAmount ?? 0.2;
+   582→   582→    const consumeTime = stats.consumeTime ?? 300;
+   583→   583→
+   584→   584→    if (this.efficiency > 0 && this.liquidDrop !== null) {
+   585→   585→      const maxPump = Math.min(this.block.liquidCapacity - this.liquids!.get(this.liquidDrop), this.amount * pumpAmount * this.edelta());
+   586→   586→      this.liquids!.add(this.liquidDrop, maxPump);
+   587→   587→
+   588→   588→      // does nothing for most pumps, as those do not require items.
+   589→   589→      if ((this.consTimer += this.delta()) >= consumeTime) {
+   590→   590→        this.consume();
+   591→   591→        this.consTimer %= 1;
+   592→   592→      }
+   593→   593→
+   594→   594→      this.warmupv = Mathf.approachDelta(this.warmupv, maxPump > 0.001 ? 1 : 0, stats.warmupSpeed ?? 0.019);
+   595→   595→    } else {
+   596→   596→      this.warmupv = Mathf.approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.019);
+   597→   597→    }
+   598→   598→
+   599→   599→    this.totalProgressv += this.warmupv * Time.delta;
+   600→   600→
+   601→   601→    if (this.liquidDrop !== null) {
+   602→   602→      this.dumpLiquid(this.liquidDrop);
+   603→   603→    }
+   604→   604→  }
+   605→   605→
+   606→   606→  progressValue(): number {
+   607→   607→    return Mathf.clamp(this.consTimer / (st<PumpStats>(this.block).consumeTime ?? 300));
+   608→   608→  }
+   609→   609→
+   610→   610→  draw(): void {
+   611→   611→    if (!canDraw()) return;
+   612→   612→    const region = findRegion(this.block.name);
+   613→   613→    if (region !== null) Draw.rect(region, this.x, this.y);
+   614→   614→    const rotator = findRegion(`${this.block.name}-rotator`);
+   615→   615→    if (rotator !== null) {
+   616→   616→      Draw.rect(rotator, this.x, this.y, this.totalProgressv * 24);
+   617→   617→    }
+   618→   618→  }
+   619→   619→
+   620→   620→  override warmup(): number {
+   621→   621→    return this.warmupv;
+   622→   622→  }
+   623→   623→}
+   624→   624→
+   625→   625→// ===========================================================================
+   626→   626→// SolidPump (water-extractor)
+   627→   627→// ===========================================================================
+   628→   628→
+   629→   629→export class SolidPumpBuild extends PumpBuild {
+   630→   630→  pumpTime = 0;
+   631→   631→  validTiles = 0;
+   632→   632→  boost = 0;
+   633→   633→
+   634→   634→  get result(): Liquid | null {
+   635→   635→    return resolveLiquid(st<SolidPumpStats>(this.block).result ?? null);
+   636→   636→  }
+   637→   637→
+   638→   638→  shouldConsume(): boolean {
+   639→   639→    const res = this.result;
+   640→   640→    return res !== null && this.liquids!.get(res) < this.block.liquidCapacity - 0.01;
+   641→   641→  }
+   642→   642→
+   643→   643→  updateTile(): void {
+   644→   644→    const stats = st<SolidPumpStats>(this.block);
+   645→   645→    const res = this.result;
+   646→   646→    this.liquidDrop = res;
+   647→   647→    if (res === null) return;
+   648→   648→
+   649→   649→    const fraction = Math.max(this.validTiles + this.boost, 0);
+   650→   650→
+   651→   651→    if (this.efficiency > 0 && this.liquids!.get(res) < this.block.liquidCapacity - 0.001) {
+   652→   652→      const maxPump = Math.min(
+   653→   653→        this.block.liquidCapacity - this.liquids!.get(res),
+   654→   654→        (stats.pumpAmount ?? 0.2) * this.delta() * fraction * this.efficiency
+   655→   655→      );
+   656→   656→      this.liquids!.add(res, maxPump);
+   657→   657→      this.warmupv = Mathf.lerpDelta(this.warmupv, 1, 0.02);
+   658→   658→    } else {
+   659→   659→      this.warmupv = Mathf.lerpDelta(this.warmupv, 0, 0.02);
+   660→   660→    }
+   661→   661→
+   662→   662→    this.pumpTime += this.warmupv * this.edelta();
+   663→   663→
+   664→   664→    this.dumpLiquid(res);
+   665→   665→  }
+   666→   666→
+   667→   667→  onProximityUpdate(): void {
+   668→   668→    super.onProximityUpdate();
+   669→   669→
+   670→   670→    const stats = st<SolidPumpStats>(this.block);
+   671→   671→    const attr = stats.attribute ?? null;
+   672→   672→    this.boost = attr != null ? this.block.sumAttribute(attr, this.tile!.x, this.tile!.y) / this.block.size / this.block.size : 0;
+   673→   673→    this.validTiles = 0;
+   674→   674→    const tiles: Tile[] = [];
+   675→   675→    this.tile.getLinkedTilesArray(tiles);
+   676→   676→    for (const other of tiles) {
+   677→   677→      // SolidPump.canPump: solid (non-liquid) floor
+   678→   678→      if ((other.floor as unknown as { isLiquid?: boolean }).isLiquid !== true) {
+   679→   679→        this.validTiles += (stats.baseEfficiency ?? 1) / (this.block.size * this.block.size);
+   680→   680→      }
+   681→   681→    }
+   682→   682→    this.liquidDrop = this.result;
+   683→   683→  }
+   684→   684→
+   685→   685→  draw(): void {
+   686→   686→    if (!canDraw()) return;
+   687→   687→    const region = findRegion(this.block.name);
+   688→   688→    if (region !== null) Draw.rect(region, this.x, this.y);
+   689→   689→    const rotator = findRegion(`${this.block.name}-rotator`);
+   690→   690→    if (rotator !== null) Draw.rect(rotator, this.x, this.y, this.pumpTime * (st<SolidPumpStats>(this.block).rotateSpeed ?? 1) * 100);
+   691→   691→    const top = findRegion(`${this.block.name}-top`);
+   692→   692→    if (top !== null) Draw.rect(top, this.x, this.y);
+   693→   693→  }
+   694→   694→}
+   695→   695→
+   696→   696→// ===========================================================================
+   697→   697→// WallCrafter (cliff-crusher) — mines facing wall tiles into items
+   698→   698→// ===========================================================================
+   699→   699→
+   700→   700→export class WallCrafterBuild extends BehaviorBuild {
+   701→   701→  /** Java field `progress` (renamed: Building.progress() is a method in the port). */
+   702→   702→  progressv = 0;
+   703→   703→  /** Java field `warmup` (renamed: Building.warmup() is a method in the port). */
+   704→   704→  warmupv = 0;
+   705→   705→  timeDrilled = 0;
+   706→   706→  dominantItem: Item | null = null;
+   707→   707→
+   708→   708→  get output(): Item | null {
+   709→   709→    const o = st<WallCrafterStats>(this.block).output ?? null;
+   710→   710→    if (o === null) return null;
+   711→   711→    return typeof o === 'string' ? content.getByName<Item>(ContentType.item, o) : o;
+   712→   712→  }
+   713→   713→
+   714→   714→  get drillTime(): number {
+   715→   715→    return st<WallCrafterStats>(this.block).drillTime ?? 300;
+   716→   716→  }
+   717→   717→
+   718→   718→  shouldConsume(): boolean {
+   719→   719→    return this.items!.total < this.block.itemCapacity && this.dominantItem !== null;
+   720→   720→  }
+   721→   721→
+   722→   722→  onProximityUpdate(): void {
+   723→   723→    super.onProximityUpdate();
+   724→   724→    this.dominantItem = this.findItem();
+   725→   725→  }
+   726→   726→
+   727→   727→  protected findItem(): Item | null {
+   728→   728→    const facing = this.tile!.nearbyRot(this.rotation);
+   729→   729→    if (facing === null || !facing.block.solid || facing.block.itemDrop === null) return null;
+   730→   730→    return facing.block.itemDrop;
+   731→   731→  }
+   732→   732→
+   733→   733→  updateTile(): void {
+   734→   734→    if (this.timer(Timers.dump, 5 / this.timeScaleValue())) {
+   735→   735→      this.dump(this.dominantItem !== null && this.items!.has(this.dominantItem) ? this.dominantItem : null);
+   736→   736→    }
+   737→   737→
+   738→   738→    if (this.dominantItem === null) {
+   739→   739→      this.warmupv = Mathf.approachDelta(this.warmupv, 0, 0.02);
+   740→   740→      return;
+   741→   741→    }
+   742→   742→
+   743→   743→    this.timeDrilled += this.warmupv * this.delta();
+   744→   744→
+   745→   745→    if (this.items!.total < this.block.itemCapacity && this.efficiency > 0) {
+   746→   746→      this.warmupv = Mathf.approachDelta(this.warmupv, this.efficiency, 0.02);
+   747→   747→      this.progressv += this.delta() * this.efficiency;
+   748→   748→    } else {
+   749→   749→      this.warmupv = Mathf.approachDelta(this.warmupv, 0, 0.02);
+   750→   750→      return;
+   751→   751→    }
+   752→   752→
+   753→   753→    if (this.progressv >= this.drillTime && this.items!.total < this.block.itemCapacity) {
+   754→   754→      const amount = Math.trunc(this.progressv / this.drillTime);
+   755→   755→      for (let i = 0; i < amount; i++) {
+   756→   756→        this.offload(this.dominantItem!);
+   757→   757→      }
+   758→   758→      this.progressv %= this.drillTime;
+   759→   759→    }
+   760→   760→  }
+   761→   761→
+   762→   762→  progressValue(): number {
+   763→   763→    return this.dominantItem === null ? 0 : Mathf.clamp(this.progressv / this.drillTime);
+   764→   764→  }
+   765→   765→
+   766→   766→  draw(): void {
+   767→   767→    if (!canDraw()) return;
+   768→   768→    const region = findRegion(this.block.name);
+   769→   769→    if (region !== null) Draw.rect(region, this.x, this.y);
+   770→   770→    const rotator = findRegion(`${this.block.name}-rotator`);
+   771→   771→    if (rotator !== null) Draw.rect(rotator, this.x, this.y, this.timeDrilled * (st<WallCrafterStats>(this.block).rotateSpeed ?? 2) * 100);
+   772→   772→  }
+   773→   773→}
+   774→   774→
+   775→   775→// ===========================================================================
+   776→   776→// helpers
+   777→   777→// ===========================================================================
+   778→   778→
+   779→   779→/** resolve a liquid stat value that may be a name string */
+   780→   780→export function resolveLiquid(v: Liquid | string | null | undefined): Liquid | null {
+   781→   781→  if (v == null) return null;
+   782→   782→  if (typeof v !== 'string') return v;
+   783→   783→  return content.getByName<Liquid>(ContentType.liquid, v);
+   784→   784→}
+   785→   785→
+   786→   786→/** Attribute key mapping used by AttributeCrafter stats ('heat' etc.). */
+   787→   787→export function attributeKey(name: string | undefined): string | null {
+   788→   788→  if (name == null) return null;
+   789→   789→  const attr = (Attribute as Record<string, string>)[name];
+   790→   790→  return attr ?? name;
+   791→   791→}
+   792→   792→
+   793→   793→/** re-export world for convenience in tests */
+   794→   794→export { world };
+   795→   795→

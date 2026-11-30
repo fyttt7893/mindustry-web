@@ -1,9 +1,12 @@
 /**
  * layer.ts — port of mindustry.graphics.Layer + the z-sorted draw queue that
- * replaces Java's `Draw.sort(true)` + SpriteBatch sort mode.
+ * replaces Java's `Draw.sort(true)` + SpriteBatch sort mode, plus the renderer's
+ * copies of the arc `Mathf.randomSeed` family (EXACT arc.math.Rand port).
  *
  * Java reference (v159.7 @ c9686eb5):
  *   mindustry/core/src/mindustry/graphics/Layer.java
+ *   arc/arc-core/src/arc/math/Rand.java        (xorshift128+ — see below)
+ *   arc/arc-core/src/arc/math/Mathf.java       (randomSeed overloads)
  *
  * Our SpriteBatch port (arc/graphics/batch.ts) has NO sort mode — `Draw.z()` /
  * `Batch.z()` are tracked no-ops, exactly like arc's base Batch. Java Mindustry
@@ -21,6 +24,23 @@
  * — the renderer orders those passes explicitly (ground units < bullets <
  * effects < flying units, per Layer values). Use drawZ only for inter-block
  * layering (construction stages, turret heat, additive overlays).
+ *
+ * ─── randomSeed family (R-E fix) ─────────────────────────────────────────────
+ * The arc Rand is xorshift128+ (NOT java.util.Random — the shared
+ * arc/util/math.ts Rand is the LCG used by save IO). Java picks floor/block
+ * SPRITE VARIANTS with `Mathf.randomSeed(pos, 0, max-1)` — the INT overload,
+ * which is INCLUSIVE and discards one nextInt() when max is a power of two:
+ *
+ *   static int randomSeed(long seed, int min, int max){
+ *       seedr.setSeed(seed);
+ *       if(isPowerOfTwo(max)) seedr.nextInt();
+ *       return seedr.nextInt(max - min + 1) + min;
+ *   }
+ *
+ * The previous port here used the float overload → `randomSeedIndex(pos, 2)`
+ * could never return 2, so 3-variant floors (stone/darksand/crater-stone/...)
+ * rendered with 2 of 3 sprites — one root cause of the "uniform floor" bug.
+ * The helpers below are now bit-exact with arc (BigInt 64-bit semantics).
  */
 
 /** mindustry.graphics.Layer — 1:1 constant values (ORDER CRITICAL). */
@@ -176,32 +196,137 @@ export function queuedZ(): number {
 }
 
 // ---------------------------------------------------------------------------
-// Mathf.randomSeed family (deterministic; arc Random port via arc/util/time).
-// effects.ts keeps its own private copies — these are the renderer's.
+// arc.math.Rand — exact xorshift128+ port (BigInt for true 64-bit semantics).
+// Used ONLY by the seeded helpers below (world-gen / save IO use their own).
 // ---------------------------------------------------------------------------
 
-import { Rand } from '@/game/arc/util/math';
+const U64 = (1n << 64n) - 1n;
 
-const seedRand = new Rand();
+/** Java long -> JS number for small results. */
+function longToNumber(v: bigint): number {
+  return Number(v);
+}
 
+/** arc Rand.murmurHash3 (64-bit finalizer, signed long arithmetic). */
+function murmurHash3(x: bigint): bigint {
+  let h = BigInt.asIntN(64, x);
+  h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+  h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xff51afd7ed558ccdn));
+  h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+  h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xc4ceb9fe1a85ec53n));
+  h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+  return h;
+}
+
+/** arc.math.Rand (xorshift128+). */
+class ArcRand {
+  private seed0 = 0n;
+  private seed1 = 0n;
+
+  /** Rand.setSeed(long) — murmur-hashed initial state. */
+  setSeed(seed: bigint): void {
+    const s = seed === 0n ? 0x8000000000000000n : seed; // Long.MIN_VALUE
+    const s0 = murmurHash3(s);
+    this.seed0 = s0;
+    this.seed1 = murmurHash3(s0);
+  }
+
+  setState(seed0: bigint, seed1: bigint): void {
+    this.seed0 = seed0;
+    this.seed1 = seed1;
+  }
+
+  /** Rand.nextLong — xorshift128+ step; result is a SIGNED 64-bit long. */
+  nextLong(): bigint {
+    let s1 = this.seed0;
+    const s0 = this.seed1;
+    this.seed0 = s0;
+    s1 = BigInt.asIntN(64, s1 << 23n);
+    const next = BigInt.asIntN(
+      64,
+      s1 ^ s0 ^ (BigInt.asUintN(64, s1) >> 17n) ^ (BigInt.asUintN(64, s0) >> 26n),
+    );
+    this.seed1 = next;
+    return BigInt.asIntN(64, next + s0);
+  }
+
+  /** Rand.nextInt() — (int)nextLong(). */
+  nextInt(): number {
+    return Number(BigInt.asIntN(32, this.nextLong()));
+  }
+
+  /** Rand.nextInt(n) — (int)nextLong(n) with the Java rejection rule. */
+  nextIntBound(n: number): number {
+    const bn = BigInt(n);
+    for (;;) {
+      const bits = BigInt.asUintN(64, this.nextLong()) >> 1n; // >>> 1
+      const value = bits % bn;
+      if (BigInt.asIntN(64, bits - value + (bn - 1n)) >= 0n) {
+        return Number(value);
+      }
+    }
+  }
+
+  /** Rand.nextFloat — (float)((nextLong() >>> 40) * NORM_FLOAT). */
+  nextFloat(): number {
+    return longToNumber(BigInt.asUintN(64, this.nextLong()) >> 40n) * (1 / (1 << 24));
+  }
+}
+
+const seedRand = new ArcRand();
+
+/** Java long cast of a JS number seed (Point2.pack results sign-extend). */
 function seedOf(n: number): bigint {
   return BigInt(Math.trunc(n) | 0);
 }
 
-/** Mathf.randomSeed(seed, min, max) — float in min..max (tile variant pick). */
+/** Mathf.isPowerOfTwo(int). */
+function isPowerOfTwo(value: number): boolean {
+  return value !== 0 && (value & (value - 1)) === 0;
+}
+
+/**
+ * Mathf.randomSeed(seed, min, max) — the INT overload (INCLUSIVE range, one
+ * discarded nextInt() when max is a power of two). Java callers:
+ * Floor.variant / Block.drawBase variant picks.
+ */
+export function randomSeedInt(seed: number, min: number, max: number): number {
+  seedRand.setSeed(seedOf(seed));
+  if (isPowerOfTwo(max)) seedRand.nextInt();
+  return seedRand.nextIntBound(max - min + 1) + min;
+}
+
+/**
+ * Mathf.randomSeed(seed, min, max) — the FLOAT overload:
+ * `min + nextFloat() * (max - min)` (no power-of-two discard).
+ */
 export function randomSeedMinMax(seed: number, min: number, max: number): number {
   seedRand.setSeed(seedOf(seed));
   return min + seedRand.nextFloat() * (max - min);
 }
 
-/** Mathf.randomSeed(seed, 0, max) truncated — Java int cast in Floor.variant(). */
+/**
+ * Mathf.randomSeed(seed, 0, max) truncated — Java `int` cast in Floor.variant()
+ * and Block.drawBase (INT overload). Bit-exact with randomSeedInt(seed, 0, max).
+ */
 export function randomSeedIndex(seed: number, max: number): number {
   if (max <= 0) return 0;
-  return Math.trunc(randomSeedMinMax(seed, 0, max));
+  return randomSeedInt(seed, 0, max);
 }
 
-/** Mathf.randomSeed(seed, max) — float in 0..max. */
+/** Mathf.randomSeed(seed, max) — `setSeed(seed * 99999); nextFloat() * max`. */
 export function randomSeedMax(seed: number, max: number): number {
-  seedRand.setSeed(seedOf(seed * 99999));
+  seedRand.setSeed(BigInt.asIntN(64, seedOf(seed) * 99999n));
   return seedRand.nextFloat() * max;
+}
+
+/** Mathf.randomSeed(seed) — `setSeed(seed * 99999); nextFloat()`. */
+export function randomSeedFloat(seed: number): number {
+  return randomSeedMax(seed, 1);
+}
+
+/** Mathf.randomSeedRange(seed, range) — `range * (nextFloat() - 0.5) * 2`. */
+export function randomSeedRange(seed: number, range: number): number {
+  seedRand.setSeed(BigInt.asIntN(64, seedOf(seed) * 99999n));
+  return range * (seedRand.nextFloat() - 0.5) * 2;
 }

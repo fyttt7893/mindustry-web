@@ -115,11 +115,14 @@ export class TextureRegionDrawable extends BaseDrawable {
   drawTransformed(batch: SpriteBatch, x: number, y: number, originX: number, originY: number,
     width: number, height: number, scaleX: number, scaleY: number, rotation: number): void {
     if (!this.regionRef) return;
+    // Java: TextureRegionDrawable.draw(x,y,ox,oy,w,h,sx,sy,rot) L49-53 passes the
+    // origin through to Draw.rect — rotation is about (originX, originY), not
+    // the quad center.
     const cur = Draw.getColor();
     tmpColor.set(this.tintColor.r * cur.r, this.tintColor.g * cur.g, this.tintColor.b * cur.b, this.tintColor.a * cur.a);
     Draw.color(tmpColor);
-    Draw.rect(this.regionRef, x + width / 2, y + height / 2, width * scaleX, height * scaleY, rotation);
-    void originX; void originY; void batch;
+    Draw.rect(this.regionRef, x + width / 2, y + height / 2, width * scaleX, height * scaleY, originX, originY, rotation);
+    void batch;
   }
 
   set(region: TextureRegion): this {
@@ -168,9 +171,17 @@ export class ScaledDrawable extends BaseDrawable {
   }
 }
 
+/** scratch region for NinePatch sub-quads (Java reuses its vertices array; we
+ *  reuse one TextureRegion per call chain — synchronous use only). */
+const patchRegion = new TextureRegion();
+/** scratch color for NinePatch color*current (Java static tmpDrawColor). */
+const patchTmpColor = new Color();
+
 /**
  * arc.graphics.g2d.NinePatch — 9-slice drawing over a region with splits
- * [left, right, top, bottom]. Pads [left, right, top, bottom] optional.
+ * [left, right, top, bottom]. Pads [left, right, top, bottom] optional;
+ * unset pads are the -1 sentinel (getPad*() then falls back to the split
+ * size, exactly like arc).
  * Y-down.
  */
 export class NinePatch {
@@ -179,10 +190,11 @@ export class NinePatch {
   right: number;
   top: number;
   bottom: number;
-  padLeft = 0;
-  padRight = 0;
-  padTop = 0;
-  padBottom = 0;
+  /** arc uses -1 as the "unset" sentinel; getPadLeft() then returns left. */
+  padLeft = -1;
+  padRight = -1;
+  padTop = -1;
+  padBottom = -1;
   color: Color | null = null;
 
   constructor(region: TextureRegion, left?: number, right?: number, top?: number, bottom?: number) {
@@ -192,10 +204,8 @@ export class NinePatch {
     } else if (region instanceof AtlasRegion && region.splits) {
       const s = region.splits;
       this.left = s[0]; this.right = s[1]; this.top = s[2]; this.bottom = s[3];
-      if (region.pads) {
-        const p = region.pads;
-        this.padLeft = p[0]; this.padRight = p[1]; this.padTop = p[2]; this.padBottom = p[3];
-      }
+      // arc NinePatch(region, splits...) does NOT read region pads; the atlas
+      // loader applies them afterwards via setPadding (TextureAtlas.createPatch).
     } else {
       this.left = 0; this.right = 0; this.top = 0; this.bottom = 0;
     }
@@ -206,38 +216,70 @@ export class NinePatch {
   getMiddleWidth(): number { return Math.max(0, this.region.width - this.left - this.right); }
   getMiddleHeight(): number { return Math.max(0, this.region.height - this.top - this.bottom); }
 
-  /** draws the patch stretched to (width, height) with y-down top-left at (x, y). */
-  draw(batch: SpriteBatch, x: number, y: number, width: number, height: number): void {
+  /** arc setPadding. */
+  setPadding(left: number, right: number, top: number, bottom: number): void {
+    this.padLeft = left;
+    this.padRight = right;
+    this.padTop = top;
+    this.padBottom = bottom;
+  }
+
+  /** Returns the left padding if set, else getLeftWidth() (arc). */
+  getPadLeft(): number { return this.padLeft === -1 ? this.left : this.padLeft; }
+  /** See {@link #setPadding}. */
+  getPadRight(): number { return this.padRight === -1 ? this.right : this.padRight; }
+  /** Returns the top padding if set, else getTopHeight() (arc). */
+  getPadTop(): number { return this.padTop === -1 ? this.top : this.padTop; }
+  /** Returns the bottom padding if set, else getBottomHeight() (arc). */
+  getPadBottom(): number { return this.padBottom === -1 ? this.bottom : this.padBottom; }
+
+  /**
+   * draws the patch stretched to (width, height) with y-down top-left at (x, y).
+   * `scale` replicates arc's ScaledNinePatchDrawable draw path
+   * (patch.draw(x, y, 0, 0, width/scale, height/scale, scale, scale, 0)):
+   * the destination split sizes are multiplied by scale while the source
+   * fractions stay unscaled (1 = plain ninepatch).
+   */
+  draw(batch: SpriteBatch, x: number, y: number, width: number, height: number, scale = 1): void {
     const region = this.region;
-    const drawRegion = new TextureRegion();
+    const drawRegion = patchRegion;
     drawRegion.texture = region.texture;
 
+    // NOTE: this port's atlas regions store GL v flipped: region.v is the
+    // image BOTTOM edge, region.v2 the image TOP edge. V fractions are
+    // therefore measured FROM THE IMAGE BOTTOM; the TOP patch must sample
+    // the image's top strip ([1 - vTop, 1] in v-space), the BOTTOM patch the
+    // bottom strip ([0, vBottom]) — swapping them renders the source
+    // vertically mirrored (the old bug: rounded corners became inward
+    // notches / "open frames", underlines drew at the top).
     const uvWidth = region.u2 - region.u;
     const uvHeight = region.v2 - region.v;
 
-    const left = this.left, right = this.right, top = this.top, bottom = this.bottom;
+    const left = this.left * scale, right = this.right * scale, top = this.top * scale, bottom = this.bottom * scale;
     const srcMiddleWidth = this.getMiddleWidth();
     const srcMiddleHeight = this.getMiddleHeight();
     const middleWidth = srcMiddleWidth > 0 ? Math.max(0, width - left - right) : 0;
     const middleHeight = srcMiddleHeight > 0 ? Math.max(0, height - top - bottom) : 0;
 
-    const uLeft = left / region.width;
-    const uRight = right / region.width;
-    const vTop = top / region.height;
-    const vBottom = bottom / region.height;
+    // source fractions use the UNSCALED splits (they describe the texture)
+    const uLeft = this.left / region.width;
+    const uRight = this.right / region.width;
+    const vTop = this.top / region.height;
+    const vBottom = this.bottom / region.height;
 
-    // rows: [destY, destHeight, srcVStart(fraction), srcVHeight(fraction)]
+    // rows: [destY, destHeight, srcVStart(fraction from image bottom), srcVHeight(fraction)]
     const rows: [number, number, number, number][] = [];
-    if (top > 0) rows.push([y, top, 0, vTop]);
-    if (middleHeight > 0) rows.push([y + top, middleHeight, vTop, 1 - vTop - vBottom]);
-    if (bottom > 0) rows.push([y + top + middleHeight, bottom, 1 - vBottom, vBottom]);
+    if (top > 0) rows.push([y, top, 1 - vTop, vTop]);
+    if (middleHeight > 0) rows.push([y + top, middleHeight, vBottom, 1 - vTop - vBottom]);
+    if (bottom > 0) rows.push([y + top + middleHeight, bottom, 0, vBottom]);
 
+    // cols: [destX, destWidth, srcUStart(fraction from image left), srcUWidth(fraction)]
     const cols: [number, number, number, number][] = [];
     if (left > 0) cols.push([x, left, 0, uLeft]);
     if (middleWidth > 0) cols.push([x + left, middleWidth, uLeft, 1 - uLeft - uRight]);
     if (right > 0) cols.push([x + left + middleWidth, right, 1 - uRight, uRight]);
 
-    const prevColor = this.color ? Draw.getColor().cpy() : null;
+    const prevColor = this.color ? patchTmpColor.setc(Draw.getColor()) : null;
     if (this.color) {
       const cur = Draw.getColor();
       tmpColor.set(this.color.r * cur.r, this.color.g * cur.g, this.color.b * cur.b, this.color.a * cur.a);
@@ -291,34 +333,44 @@ export class NinePatchDrawable extends BaseDrawable {
     this.patch = patch;
     this.setMinWidth(patch.getTotalWidth());
     this.setMinHeight(patch.getTotalHeight());
-    this.setTopHeight(patch.padTop);
-    this.setRightWidth(patch.padRight);
-    this.setBottomHeight(patch.padBottom);
-    this.setLeftWidth(patch.padLeft);
+    // arc: the drawable's content padding is the patch's PAD, which falls
+    // back to the split sizes when unset — NOT zero. This insets children of
+    // ninepatch-backed Tables (buttons, panes, fields) by the border width.
+    this.setTopHeight(patch.getPadTop());
+    this.setRightWidth(patch.getPadRight());
+    this.setBottomHeight(patch.getPadBottom());
+    this.setLeftWidth(patch.getPadLeft());
   }
 
   tint(tint: Color): NinePatchDrawable {
     const drawable = NinePatchDrawable.from(this);
-    const p = new NinePatch(drawable.patch!.region, drawable.patch!.left, drawable.patch!.right, drawable.patch!.top, drawable.patch!.bottom);
-    p.padLeft = drawable.patch!.padLeft; p.padRight = drawable.patch!.padRight;
-    p.padTop = drawable.patch!.padTop; p.padBottom = drawable.patch!.padBottom;
+    const old = drawable.patch!;
+    const p = new NinePatch(old.region, old.left, old.right, old.top, old.bottom);
+    p.padLeft = old.padLeft; p.padRight = old.padRight;
+    p.padTop = old.padTop; p.padBottom = old.padBottom;
     p.color = tint.cpy();
     drawable.patch = p;
     return drawable;
   }
 }
 
-/** arc.scene.style.ScaledNinePatchDrawable semantics via patch scale. */
+/** arc.scene.style.ScaledNinePatchDrawable — UI-scaled nine patch (Scl.scl(1) = 1 in this port). */
 export class ScaledNinePatchDrawable extends NinePatchDrawable {
   constructor(patch: NinePatch, public scale = 1) {
     super(patch);
     this.setMinWidth(patch.getTotalWidth() * scale);
     this.setMinHeight(patch.getTotalHeight() * scale);
-    this.setLeftWidth(0);
-    this.setRightWidth(0);
-    this.setTopHeight(0);
-    this.setBottomHeight(0);
   }
+
+  /** arc ScaledNinePatchDrawable.draw — patch scaled by `scale` into the box. */
+  draw(batch: SpriteBatch, x: number, y: number, width: number, height: number): void {
+    this.patch?.draw(batch, x, y, width, height, this.scale);
+  }
+
+  getLeftWidth(): number { return this.patch ? this.patch.getPadLeft() * this.scale : super.getLeftWidth(); }
+  getRightWidth(): number { return this.patch ? this.patch.getPadRight() * this.scale : super.getRightWidth(); }
+  getTopHeight(): number { return this.patch ? this.patch.getPadTop() * this.scale : super.getTopHeight(); }
+  getBottomHeight(): number { return this.patch ? this.patch.getPadBottom() * this.scale : super.getBottomHeight(); }
 }
 
 /** Flat color fill (Mindustry ColorDrawable). */
@@ -360,7 +412,20 @@ export class TintedDrawable extends TextureRegionDrawable {
   }
 }
 
-/** arc.scene.style.TiledDrawable — repeats the region instead of stretching. */
+/** scratch region for TiledDrawable partial tiles (Java Tmp.tr1). */
+const tiledTmpRegion = new TextureRegion();
+
+/**
+ * arc.scene.style.TiledDrawable — repeats the region instead of stretching.
+ * Faithful port of arc TiledDrawable.draw (L44-86), including its quirks:
+ *  - the draw color is REPLACED (not multiplied with the current color);
+ *  - full tiles are centered on the (x + i*w, y + ii*h) lattice (arc
+ *    Draw.rect is centered — tiles overhang the box by half a tile and the
+ *    partial edges use remainingY/2 as the vertical center offset).
+ * Partial-tile UVs are translated to this port's flipped-v convention
+ * (v = image bottom, v2 = image top): arc's Tmp.tr1.set(u, v2, u2, v)
+ * becomes setUV(u, v, u2, v2) with this port's region v/v2 fields.
+ */
 export class TiledDrawable extends TextureRegionDrawable {
   private tileWidth = 0;
   private tileHeight = 0;
@@ -382,17 +447,48 @@ export class TiledDrawable extends TextureRegionDrawable {
   draw(batch: SpriteBatch, x: number, y: number, width: number, height: number): void {
     const region = this.getRegion();
     if (!region || this.tileWidth <= 0 || this.tileHeight <= 0) return;
-    const cur = Draw.getColor();
-    tmpColor.set(this.color.r * cur.r, this.color.g * cur.g, this.color.b * cur.b, this.color.a * cur.a);
-    Draw.color(tmpColor);
-    const fullX = Math.floor(width / this.tileWidth);
-    const fullY = Math.floor(height / this.tileHeight);
-    for (let i = 0; i <= fullX; i++) {
-      for (let ii = 0; ii <= fullY; ii++) {
-        const w = Math.min(this.tileWidth, width - i * this.tileWidth);
-        const h = Math.min(this.tileHeight, height - ii * this.tileHeight);
-        if (w <= 0 || h <= 0) continue;
-        Draw.rect(region, x + i * this.tileWidth + w / 2, y + ii * this.tileHeight + h / 2, w, h);
+    const texture = region.texture;
+    if (!texture) return;
+    const regionWidth = this.tileWidth, regionHeight = this.tileHeight;
+    const fullX = Math.trunc(width / regionWidth), fullY = Math.trunc(height / regionHeight);
+    const remainingX = width - regionWidth * fullX, remainingY = height - regionHeight * fullY;
+    const startX = x, startY = y;
+    const tile = tiledTmpRegion;
+    tile.texture = texture;
+    // Java: Draw.color(color) — replaces the color outright (the tint does
+    // NOT multiply the current batch color here, unlike TextureRegionDrawable).
+    Draw.color(this.color);
+    for (let i = 0; i < fullX; i++) {
+      y = startY;
+      for (let ii = 0; ii < fullY; ii++) {
+        Draw.rect(region, x, y, regionWidth, regionHeight);
+        y += regionHeight;
+      }
+      x += regionWidth;
+    }
+    if (remainingX > 0) {
+      // Right edge: partial width, full region height.
+      tile.setUV(region.u, region.v, region.u + remainingX / texture.width, region.v2);
+      y = startY;
+      for (let ii = 0; ii < fullY; ii++) {
+        Draw.rect(tile, x + remainingX / 2, y + remainingY / 2, remainingX, remainingY);
+        y += regionHeight;
+      }
+      // Upper right corner: partial width, bottom remainingY strip.
+      if (remainingY > 0) {
+        tile.setUV(region.u, region.v, region.u + remainingX / texture.width,
+          region.v + remainingY / texture.height);
+        Draw.rect(tile, x + remainingX / 2, y + remainingY / 2, remainingX, remainingY);
+      }
+    }
+    if (remainingY > 0) {
+      // Top edge: full width, bottom remainingY strip.
+      tile.setUV(region.u, region.v, region.u2, region.v + remainingY / texture.height);
+      x = startX;
+      y = startY + fullY * regionHeight;
+      for (let i = 0; i < fullX; i++) {
+        Draw.rect(tile, x + remainingX / 2, y + remainingY / 2, remainingX, remainingY);
+        x += regionWidth;
       }
     }
     void batch;

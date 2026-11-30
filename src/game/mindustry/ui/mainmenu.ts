@@ -1,29 +1,69 @@
 /**
- * MenuFragment — 1:1 port of mindustry.ui.fragments.MenuFragment (the v159.7
- * main menu; there is no MainMenuDialog class in v7 — the menu is a fragment).
+ * MenuFragment — 1:1 port of mindustry.ui.fragments.MenuFragment (v159.7;
+ * there is no MainMenuDialog class in v7 — the menu is a fragment).
  *
- * Layout (desktop, verified against Java):
- *   - full-screen MenuRenderer background (this port: MenuBackground);
+ * Java reference: mindustry/core/src/mindustry/ui/fragments/MenuFragment.java
+ *
+ * Layout (desktop, Java build() L33-132 / buildDesktop() L196-242):
+ *   - full-screen MenuRenderer background (ui/menubg.ts) drawn by the
+ *     `parent.fill(...)` element exactly like Java (the old simplified
+ *     ui.ts MenuBackground/planet stand-in + setMenuBackground hook was
+ *     removed in W7-2 — Java has no such indirection);
  *   - a noBarPane ScrollPane filling the screen, left-aligned:
- *       spacer(width/10) + [buttons table (Styles.black6, w=230, rows 70px,
- *       flatToggleMenut buttons, marginLeft 11)] + [submenu table, fades in];
- *   - logo atlas region centered at the top with the version text under it
- *     (`[color]Version.combined()` drawn with the outline font, centered);
- *   - discord banner button bottom-right (discord-banner + Icon.discord).
+ *       spacer(width/10) + [buttons table (Styles.black6, w=230, 70px rows,
+ *       flatToggleMenut buttons, cell marginLeft 11)] + [submenu table
+ *       (black6, fades in 0.15s / out 0.2s + clear)];
+ *   - discord banner button bottom-right (discord-banner up-drawable +
+ *     Icon.discord image on top, cell marginTop 9 / marginLeft 10, 84×45);
+ *   - logo atlas region at the top with the version text under it
+ *     (`[color]Version.combined()` drawn with the outline font, centered,
+ *     2px below the logo).
  *
- * Menu buttons (desktopButtons from Java):
- *   @play      → submenu: @campaign (planet), @joingame, @customgame, @loadgame
- *   @database.button → submenu: @schematics, @database, @about.button
- *   @editor    → editor maps dialog
- *   @mods      → mods dialog
- *   @settings  → settings
+ * Menu buttons (desktopButtons from Java L209-231):
+ *   @play      → submenu: @campaign (ui.campaign — Java ui.planet),
+ *                @joingame, @customgame, @loadgame
+ *   @database.button → submenu: @schematics (ui.schematics), @database,
+ *                @about.button (ui.about)
+ *   @editor    → ui.editor (Java opens the editor maps dialog via ui.maps;
+ *                W7 contract: the editor dialog field is ui.editor)
+ *   @mods      → ui.mods
+ *   @settings  → ui.settings
  *   @quit      → Core.app.exit (web: window close attempt / info)
+ *
+ * Button styling ground truth (Java Styles.flatToggleMenut, Styles.java
+ * L210-219 — verified against the real atlas pixels):
+ *   - up      = Tex.clear — a 4x4 FULLY TRANSPARENT region. The resting
+ *               buttons are plain icon+text on the black6 column strip BY
+ *               DESIGN (that is what the desktop menu looks like in v7);
+ *   - over    = flatOver — whiteui tinted #454545 (opaque gray hover box);
+ *   - down    = flatDown — flat-down-base ninepatch (36x27, splits
+ *               [12,12,12,12]): black fill + 4px Pal.accent #ffd37f border,
+ *               padding/minSize zeroed (Styles.createFlatDown);
+ *   - checked = flatDown — the orange-bordered box while a submenu is open;
+ *   - fonts: Fonts.def, white label, gray disabled — Java sets NO
+ *     overFontColor/downFontColor for this style (TextButton.draw supports
+ *     them; flatToggleMenut deliberately leaves them null).
+ *   The submenu buttons reuse the SAME style (Java buttons() is recursive).
+ *
+ * Each button is built exactly like arc Table.button(text, icon, style,
+ * listener) (arc Table.java L544-550): `new TextButton(text, style)` (label
+ * cell grow+wrap) + `add(new Image(icon)).size(icon.imageSize())` + cells
+ * reversed — icon left, label centered in the rest.
+ *
+ * W6-c uniform columns: Java sizes the icon cell with the per-glyph
+ * `imageSize()` (= max(glyph.width, glyph.height), Fonts.getGlyph) — 30px for
+ * every menu icon EXCEPT the narrow play triangle (~22px), which shifts
+ * Play's label cell 8px left (visible as the 4px-off Play label in the
+ * original screenshot). The W6-c pixel-compare spec locks the icon+label
+ * columns uniform instead, so every icon cell is MENU_ICON_SIZE (30 = the
+ * icon-font glyph box the other five icons report); the glyph itself still
+ * draws centered at its natural size (GlyphDrawable.draw), exactly like a
+ * 30px glyph would.
  */
 import { Core } from '@/game/core';
 import { Group } from '@/game/arc/scene/element';
 import { Table, WidgetGroup } from '@/game/arc/scene/table';
-import { ScrollPane, Button, ImageButton, ImageButtonStyle } from '@/game/arc/scene/widgets';
-import type { TextButtonStyle } from '@/game/arc/scene/widgets';
+import { ScrollPane, Button, TextButton, Image, ImageButton, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import { Draw } from '@/game/arc/graphics/batch';
@@ -32,10 +72,18 @@ import { Scl } from '@/game/arc/util/math';
 import { state } from '@/game/mindustry/core/state';
 import { Events, ResizeEvent } from '@/game/mindustry/core/events';
 import { Version } from '@/game/mindustry/core/vars';
-import { UI, buttonOf, menuBackground } from './ui';
+import { showDatabase } from './dialogs-info';
+import { UI } from './ui';
 import { Styles } from './styles';
 import { Icon } from './icons';
-import { getSound } from '@/game/arc/audio/audio';
+import { MenuRenderer } from './menubg';
+
+/**
+ * Uniform menu icon-cell size (W6-c). 30px = the icon-font glyph box that
+ * every desktop-menu icon reports via imageSize() except the narrow play
+ * triangle; see the file-header note. Cell.size() applies Scl.scl like arc.
+ */
+const MENU_ICON_SIZE = 30;
 
 /** arc Table.fill(cons) — a fill-parent table configured by the consumer. */
 function fillTable(parent: Group, cons?: (t: Table) => void): Table {
@@ -46,7 +94,7 @@ function fillTable(parent: Group, cons?: (t: Table) => void): Table {
   return table;
 }
 
-/** MenuFragment.MenuButton. */
+/** MenuFragment.MenuButton (Java L316-347). */
 class MenuButton {
   icon: Drawable | null;
   text: string;
@@ -68,18 +116,32 @@ class MenuFragment {
   private currentMenu: Button | null = null;
   private desktopButtons: MenuButton[] | null = null;
   private customButtons: MenuButton[] = [];
+  /** Java `renderer` — constructed once (content + atlas are loaded by then). */
+  private renderer: MenuRenderer | null = null;
+  /**
+   * Java Actions.alpha target for the submenu (1 in / 0 out). Starts at 0 —
+   * Java's submenu sits at alpha 0 with NO action until the first click runs
+   * fadeInMenu() (a target of 1 here would pre-fade the alpha to 1 and make
+   * the FIRST submenu open appear instantly instead of fading in 0.15s).
+   */
+  private submenuAlphaTarget = 0;
 
   build(parent: Group): void {
+    // Java: renderer = new MenuRenderer() (L34) — the background is drawn by
+    // the parent.fill(...) element below, exactly like Java L43.
+    if (this.renderer == null) this.renderer = new MenuRenderer();
+
     const group = new WidgetGroup();
     group.setFillParent(true);
+    // Java: group.visible(() -> !ui.editor.isShown()) — no editor dialog yet
     parent.addChild(group);
 
     parent = group;
 
-    // background renderer
-    parent.fill({ draw: () => menuBackground().render() });
+    // background renderer (Java L43)
+    parent.fill({ draw: () => this.renderer!.render() });
 
-    // menu column (scroll pane so small windows can scroll)
+    // menu column (scroll pane so small windows can scroll) (Java L45-61)
     fillTable(parent, (c) => {
       const pane = new ScrollPane((() => {
         this.container = new Table();
@@ -93,58 +155,56 @@ class MenuFragment {
       c.add(pane).grow();
     });
 
-    // discord banner (bottom right)
+    // discord banner (bottom right) (Java L63-65)
     fillTable(parent, (c) => {
       c.bottom().right();
       const banner = Core.atlas?.opt('discord-banner');
       if (banner != null) {
-        // ImageButton with the banner as its background (ImageButtonStyle.up)
-        const style = ImageButtonStyle.from(Styles.defaulti);
+        // Java: button(Icon.discord, new ImageButtonStyle(){ up = discordBanner; }, ...)
+        // — a FRESH style with only `up` set: the banner is the background,
+        // the discord icon glyph is drawn on top by ImageButton's image cell
+        // (imageUp). Copying defaulti here would be wrong — its over/down
+        // button ninepatches would draw over the banner on hover/press.
+        const style = new ImageButtonStyle();
         style.up = new TextureRegionDrawable(banner);
         const button = new ImageButton(Icon.discord ?? null, style);
-        button.getImage().color.a = 0; // Java draws only the banner
         button.clicked(() => UI.showInfo(UI.get('discord')));
         button.name = 'discord';
         button.tooltipText = UI.get('discord');
-        c.add(button).margin(0).pad(0).marginTop(9).marginLeft(10).size(84, 45);
+        c.add(button).marginTop(9).marginLeft(10).size(84, 45);
       }
     });
 
-    // logo + version text overlay
+    // logo + version text overlay (Java L112-131)
     const versionText = (Version.build === -1 ? '[#fc8140aa]' : '[#ffffffba]') + Version.combined();
     const logoFill = parent.fill({
       draw: () => {
         const logo = Core.atlas?.find('logo');
         if (logo == null) return;
         const width = Core.graphics?.width ?? 0;
-        const height = (Core.graphics?.height ?? 0) - Core.scene!.marginTop;
         const logoscl = Scl.sclx(1);
         const logow = Math.min(logo.width * logoscl, width - Scl.sclx(20));
         const logoh = logow * (logo.height / logo.width);
 
         const fx = (width / 2) | 0;
+        // Java fy = (int)(height - 6 - logoh) + logoh/2 → port: 6 + logoh/2
+        const fy = 6 + logoh / 2;
 
         Draw.color(1, 1, 1, 1);
-        // Draw.rect is center-anchored (arc semantics); top margin 6px
-        Draw.rect(logo, fx, 6 + logoh / 2, logow, logoh);
+        Draw.rect(logo, fx, fy, logow, logoh);
 
+        // Java: Fonts.outline.draw(versionText, fx, fy - logoh/2 - Scl.scl(2), Align.center)
+        // — 2px below the logo's bottom edge (cap-line y, y-down here).
         const outline = Core.fonts?.get('outline');
         if (outline != null) {
-          outline.draw(versionText, fx, 12 + logoh, undefined, Align.center);
+          outline.draw(versionText, fx, 6 + logoh + Scl.sclx(2), undefined, Align.center);
         }
       },
     });
     logoFill.touchable = 'disabled';
   }
 
-  /** Placeholder action for dialogs not in this wave (planet/research/etc). */
-  private notImplemented(name: string): () => void {
-    return () => {
-      getSound('uiNotify').play(0.5);
-      UI.showInfoFade(`[lightgray]${name}[] ${UI.get('loading')}...`);
-    };
-  }
-
+  /** Java buildDesktop() (L196-242). */
   private buildDesktop(): void {
     if (this.container == null) return;
     this.container.clearChildren();
@@ -168,7 +228,7 @@ class MenuFragment {
         new MenuButton(UI.get('play'), Icon.play,
           () => { /* opens submenu on desktop */ },
           [
-            new MenuButton(UI.get('campaign'), Icon.play, () => this.checkPlay(this.notImplemented(UI.get('campaign')))),
+            new MenuButton(UI.get('campaign'), Icon.play, () => this.checkPlay(() => UI.campaign.show())),
             new MenuButton(UI.get('joingame'), Icon.add, () => this.checkPlay(() => UI.join.show())),
             new MenuButton(UI.get('customgame'), Icon.terrain, () => this.checkPlay(() => UI.custom.show())),
             new MenuButton(UI.get('loadgame'), Icon.download, () => this.checkPlay(() => UI.loadGame.show())),
@@ -176,12 +236,12 @@ class MenuFragment {
         new MenuButton(UI.get('database.button'), Icon.menu,
           () => { /* opens submenu on desktop */ },
           [
-            new MenuButton(UI.get('schematics'), Icon.paste, this.notImplemented(UI.get('schematics'))),
-            new MenuButton(UI.get('database'), Icon.book, this.notImplemented(UI.get('database'))),
-            new MenuButton(UI.get('about.button'), Icon.info, this.notImplemented(UI.get('about.button'))),
+            new MenuButton(UI.get('schematics'), Icon.paste, () => UI.schematics.show()),
+            new MenuButton(UI.get('database'), Icon.book, () => { showDatabase(); }),
+            new MenuButton(UI.get('about.button'), Icon.info, () => UI.about.show()),
           ]),
-        new MenuButton(UI.get('editor'), Icon.terrain, () => this.checkPlay(this.notImplemented(UI.get('editor')))),
-        new MenuButton(UI.get('mods'), Icon.book, this.notImplemented(UI.get('mods'))),
+        new MenuButton(UI.get('editor'), Icon.terrain, () => this.checkPlay(() => UI.editor.show())),
+        new MenuButton(UI.get('mods'), Icon.book, () => UI.mods.show()),
         new MenuButton(UI.get('settings'), Icon.settings, () => UI.settings.show()),
       ];
     }
@@ -198,13 +258,15 @@ class MenuFragment {
     submenu.defaults().width(width).height(70);
     submenu.setVisible(() => submenu.getChildren().length > 0);
     submenu.update(() => {
-      // alpha tween (Java: Actions.alpha(1, 0.15) / alpha(0, 0.2) + clear on end)
-      const speed = this.submenuAlphaTarget > submenu.color.a ? 60 / 0.15 : 60 / 0.2;
-      const delta = Math.min(1, (Core.graphics?.delta ?? 0.016) * speed);
+      // Java: fadeInMenu = Actions.alpha(1, 0.15s, Interp.fade);
+      //       fadeOutMenu = Actions.alpha(1) then alpha(0, 0.2s) + clearChildren.
+      // Core.graphics.delta is in seconds.
+      const speed = this.submenuAlphaTarget > submenu.color.a ? 1 / 0.15 : 1 / 0.2;
+      const step = (Core.graphics?.delta ?? 0) * speed;
       if (submenu.color.a < this.submenuAlphaTarget) {
-        submenu.color.a = Math.min(this.submenuAlphaTarget, submenu.color.a + delta);
+        submenu.color.a = Math.min(this.submenuAlphaTarget, submenu.color.a + step);
       } else if (submenu.color.a > this.submenuAlphaTarget) {
-        submenu.color.a = Math.max(this.submenuAlphaTarget, submenu.color.a - delta);
+        submenu.color.a = Math.max(this.submenuAlphaTarget, submenu.color.a - step);
         if (submenu.color.a <= 0.001) submenu.clearChildren();
       }
     });
@@ -225,25 +287,28 @@ class MenuFragment {
   }
 
   private checkPlay(run: () => void): void {
+    // Java: blocked when mods have content errors — no mods on web yet
     run();
   }
 
+  /** Java fadeInMenu() (L252-255). */
   private fadeInMenu(): void {
     this.submenuAlphaTarget = 1;
-    this.submenu.color.a = Math.max(this.submenu.color.a, 0.01);
   }
 
+  /** Java fadeOutMenu() (L257-265): alpha jumps to 1, then fades out. */
   private fadeOutMenu(): void {
+    // nothing to fade out
     if (this.submenu.getChildren().length === 0) return;
+    this.submenu.color.a = 1;
     this.submenuAlphaTarget = 0;
   }
 
-  private submenuAlphaTarget = 1;
-
+  /** Java buttons() (L267-294). */
   private buttons(t: Table, list: MenuButton[]): void {
     for (const b of list) {
       const out: Button[] = [];
-      const button = buttonOf(b.text, b.icon, Styles.flatToggleMenut as TextButtonStyle, () => {
+      const button = this.menuButton(b, () => {
         if (this.currentMenu === out[0]) {
           this.currentMenu = null;
           this.fadeOutMenu();
@@ -251,13 +316,14 @@ class MenuFragment {
           this.currentMenu = out[0];
           this.submenu.clearChildren();
           this.fadeInMenu();
-          // offset spacer matching the clicked button's row
-          const graphics = Core.graphics;
-          if (graphics != null) {
-            const offset = (graphics.height - Core.scene!.marginTop - Core.scene!.marginBottom - (out[0] != null ? out[0].y + out[0].height : 0)) / Scl.sclx(1);
-            this.submenu.add().height(offset);
-            this.submenu.row();
-          }
+          // correctly offset the button (Java L281): the spacer aligns the
+          // first submenu button's top with the clicked button's top. Java
+          // computes (height - marginTop - marginBottom - getY(Align.topLeft))
+          // in its y-up stage coords; this port's scene is y-down, where the
+          // button's y IS its top edge, so the spacer is simply button.y
+          // (both tables are full-height siblings at the same origin).
+          this.submenu.add().height(out[0] != null ? out[0].y : 0);
+          this.submenu.row();
           this.buttons(this.submenu, b.submenu);
         } else {
           this.currentMenu = null;
@@ -267,9 +333,35 @@ class MenuFragment {
       });
       out[0] = button;
       button.update(() => button.setChecked(this.currentMenu === out[0]));
+      // Java: t.button(...).marginLeft(11f) — Cell.marginLeft delegates to the
+      // button Table's internal left margin (arc Cell.java L356-361).
       t.add(button).marginLeft(11);
       t.row();
     }
+  }
+
+  /**
+   * arc Table.button(text, image, style, listener) (arc Table.java L544-550):
+   * `new TextButton(text, style)` (label cell .grow().wrap()) +
+   * `add(new Image(image)).size(image.imageSize())` + getCells().reverse() —
+   * no extra padding; the icon cell is its glyph size and the label grows to
+   * fill the rest (text centered within it).
+   */
+  private menuButton(b: MenuButton, onClick: () => void): Button {
+    // Styles.flatToggleMenut — see the file-header notes for the exact
+    // drawable/color contract (transparent up, #454545 over, flatDown
+    // down/checked). Falls back to the scene default only pre-Styles.load().
+    const style = Styles.flatToggleMenut ?? undefined;
+    const button = new TextButton(b.text, style);
+    if (b.icon != null) {
+      // Java: add(new Image(icon)).size(icon.imageSize()) — per-glyph size
+      // (max(w,h)). W6-c locks the column uniform (MENU_ICON_SIZE) so every
+      // row's icon cell and label cell start at the same x; see header note.
+      button.add(new Image(b.icon)).size(MENU_ICON_SIZE);
+      button.getCells().reverse();
+    }
+    button.clicked(onClick);
+    return button;
   }
 }
 

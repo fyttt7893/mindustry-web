@@ -15,11 +15,26 @@ export class TextureRegion {
       this.setRegion(x, y, w, h);
     }
   }
+  /**
+   * Sets the region from pixel coords (arc TextureRegion.set(int,int,int,int) L103-111).
+   *
+   * V-flip note: this port uploads textures with rows flipped (pre-flipped
+   * ImageBitmaps / UNPACK_FLIP_Y_WEBGL — see Texture.fromImage and the batch
+   * ctor), so GL v grows from the image BOTTOM: v = image bottom edge,
+   * v2 = image top edge (v < v2). arc computes v = y/h unflipped because arc
+   * uploads pixmaps unflipped (v = image top, v2 = image bottom); this flip
+   * is the bridge between the two upload conventions and matches
+   * TextureAtlas.load below — the ONLY self-consistent choice for this port's
+   * batch/drawable UV math. Full-texture (0,0,w,h) regions are unaffected
+   * ([0,1] both ways).
+   */
   setRegion(x: number, y: number, w: number, h: number): void {
     const tex = this.texture!;
     const inv = 1 / tex.width, invH = 1 / tex.height;
-    this.u = x * inv; this.v = y * invH;
-    this.u2 = (x + w) * inv; this.v2 = (y + h) * invH;
+    this.u = x * inv;
+    this.v = 1 - (y + h) * invH;
+    this.u2 = (x + w) * inv;
+    this.v2 = 1 - y * invH;
     this.width = Math.abs(w); this.height = Math.abs(h);
   }
   set(reg: TextureRegion): void {
@@ -31,14 +46,23 @@ export class TextureRegion {
     if (x) { const t = this.u; this.u = this.u2; this.u2 = t; }
     if (y) { const t = this.v; this.v = this.v2; this.v2 = t; }
   }
-  /** set to fraction sub-region like arc TextureRegion.set(u,v,u2,v2) */
+  /**
+   * Sets UVs directly (arc TextureRegion.set(float,float,float,float) L113-132),
+   * including arc's 1x1-region quarter-texel inset (avoids edge-texel sampling
+   * artifacts on stretched 1x1 regions on some GPUs).
+   * Callers pass GL v-space UVs in THIS port's flipped convention
+   * (v = image bottom edge, v2 = image top edge).
+   */
   setUV(u: number, v: number, u2: number, v2: number): void {
-    this.u = u; this.v = v; this.u2 = u2; this.v2 = v2;
-    const tex = this.texture;
-    if (tex) {
-      this.width = Math.round((u2 - u) * tex.width);
-      this.height = Math.round((v2 - v) * tex.height);
+    this.width = Math.round(Math.abs(u2 - u) * (this.texture?.width ?? 0));
+    this.height = Math.round(Math.abs(v2 - v) * (this.texture?.height ?? 0));
+    if (this.width === 1 && this.height === 1 && this.texture) {
+      const adjustX = 0.25 / this.texture.width;
+      u += adjustX; u2 -= adjustX;
+      const adjustY = 0.25 / this.texture.height;
+      v += adjustY; v2 -= adjustY;
     }
+    this.u = u; this.v = v; this.u2 = u2; this.v2 = v2;
   }
 }
 
@@ -162,16 +186,11 @@ export class TextureAtlas {
     }
     for (const region of parsed.regions) {
       const tagged = region as AtlasRegion & { _page: number; _left: number; _top: number };
-      const tex = pageTextures[tagged._page];
-      region.texture = tex;
-      const x = tagged._left, y = tagged._top;
-      region.setRegion(x, y, region.packedWidth, region.packedHeight);
-      // GL UV: v flipped (image y-down → texture v-up)
-      const inv = 1 / tex.width, invH = 1 / tex.height;
-      region.u = x * inv;
-      region.u2 = (x + region.packedWidth) * inv;
-      region.v = 1 - (y + region.packedHeight) * invH;
-      region.v2 = 1 - y * invH;
+      region.texture = pageTextures[tagged._page];
+      // setRegion implements the GL v-flip (image y-down → texture v-up), so
+      // atlas regions are ready to draw as-is: u = left, u2 = right,
+      // v = image BOTTOM edge, v2 = image TOP edge (both in 0..1, v < v2).
+      region.setRegion(tagged._left, tagged._top, region.packedWidth, region.packedHeight);
       atlas.regions.push(region);
       atlas.regionmap.set(region.name, region);
       if (region.name === 'error') atlas.error = region;

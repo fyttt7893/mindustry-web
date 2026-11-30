@@ -211,12 +211,16 @@ export enum ShuffleMode {
   builtin,
 }
 
+/** Maps.MapProvider — custom next-map source (overrides shuffle mode). */
+export type MapProvider = (mode: Gamemode, previous: GameMap | null) => GameMap | null;
+
 export class Maps {
   /** All maps (built-in + custom). */
   all: GameMap[] = [];
 
   private shuffleMode: ShuffleMode = ShuffleMode.all;
   private nextMapOverride: GameMap | null = null;
+  private mapProvider: MapProvider | null = null;
   private previewPromises = new Map<GameMap, Promise<Pixmap>>();
 
   constructor() {
@@ -239,6 +243,11 @@ export class Maps {
     this.nextMapOverride = map;
   }
 
+  /** Maps.setMapProvider — overrides shuffle mode with a custom provider. */
+  setMapProvider(provider: MapProvider | null): void {
+    this.mapProvider = provider;
+  }
+
   /** Returns the next shuffled map for a mode (Maps.getNextMap). */
   getNextMap(mode: Gamemode, previous: GameMap | null): GameMap | null {
     if (this.nextMapOverride !== null) {
@@ -246,15 +255,20 @@ export class Maps {
       this.nextMapOverride = null;
       return next;
     }
+    if (this.mapProvider !== null) {
+      return this.mapProvider(mode, previous);
+    }
+    // Java ShuffleMode pools: all = default + custom, custom falls back to
+    // defaultMaps() when empty, builtin = defaultMaps().
     const pool =
       this.shuffleMode === ShuffleMode.custom
         ? this.customMaps().length > 0
           ? this.customMaps()
-          : this.builtInMaps()
+          : this.defaultMaps()
         : this.shuffleMode === ShuffleMode.builtin
-          ? this.builtInMaps()
+          ? this.defaultMaps()
           : this.shuffleMode === ShuffleMode.all
-            ? [...this.defaultMaps()]
+            ? [...this.defaultMaps(), ...this.customMaps()]
             : [];
     if (pool.length === 0) return null;
     // shuffle + first valid that isn't the previous map
@@ -314,20 +328,46 @@ export class Maps {
    * Loads every .msav under the internal `maps/` asset directory
    * (default/, serpulo/, erekir/ incl. hidden sector maps — 114 files in
    * v159.7). Meta region only.
+   *
+   * Robustness: files load through a bounded-parallel worker pool (8 at a
+   * time — GameMap.fromInfo + MapIO.createMap share no mutable state, and Fi
+   * reads are independent fetches) with a per-file timeout; one stalled
+   * request must never freeze the whole boot (a hung sequential loop here
+   * once left the loading splash over the menu forever).
    */
   async loadDefaultMaps(): Promise<void> {
     const root = Core.files !== null ? Core.files.internal('maps') : new Fi('maps', 'internal');
     const files: Fi[] = [];
     await this.collectMsavFiles(root, files);
-    for (const file of files) {
+
+    const loadOne = async (file: Fi): Promise<void> => {
       try {
-        const map = GameMap.fromInfo(await MapIO.createMap(file, false));
+        const info = await Promise.race([
+          MapIO.createMap(file, false),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('map meta read timed out')), 20_000)),
+        ]);
+        const map = GameMap.fromInfo(info);
         if (map.name().length === 0) throw new Error('Map name cannot be empty');
         this.all.push(map);
       } catch (e) {
         console.error(`[maps] Failed to load built-in map '${file.path()}'`, e);
       }
-    }
+    };
+
+    // bounded parallelism (Java loads these through the AssetManager, which
+    // also runs several at once; ordering does not matter — sortMaps() runs
+    // after the whole set is in)
+    const CONCURRENCY = 8;
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < files.length) {
+        const file = files[next]!;
+        next++;
+        await loadOne(file);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, files.length) }, worker));
   }
 
   private async collectMsavFiles(dir: Fi, out: Fi[]): Promise<void> {
@@ -379,20 +419,34 @@ export class Maps {
     this.all.sort((a, b) => a.compareTo(b));
   }
 
-  /** Generates (and caches) a map's preview pixmap. */
+  /**
+   * Generates (and caches) a map's preview pixmap.
+   *
+   * First-time generations are SERIALIZED through a shared promise chain:
+   * MapIO.generatePreviewData mutates the global content temporary mapper
+   * (setTemporaryMapper ↔ finally-clear) across awaits, so concurrent
+   * generations corrupt each other's content-id mapping → misaligned chunk
+   * reads → DataView out-of-bounds. (Java is unaffected: its preview path
+   * is fully synchronous per map.)
+   */
   getPreview(map: GameMap): Promise<Pixmap> {
     let promise = this.previewPromises.get(map);
     if (promise === undefined) {
-      promise = MapIO.generatePreviewData(map).then((result) => {
+      promise = this.previewQueue.then(() => MapIO.generatePreviewData(map)).then((result) => {
         map.spawns = result.spawns;
         for (const t of result.teams) map.teams.add(t);
         map.preview = result.pixmap;
         return result.pixmap;
       });
+      // keep the queue usable even when a generation fails
+      this.previewQueue = promise.then(() => undefined, () => undefined);
       this.previewPromises.set(map, promise);
     }
     return promise;
   }
+
+  /** Serializes first-time preview generations (see getPreview). */
+  private previewQueue: Promise<void> = Promise.resolve();
 
   /**
    * Maps.saveMap — saves the current world as a custom map with the given
