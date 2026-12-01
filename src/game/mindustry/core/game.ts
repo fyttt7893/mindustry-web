@@ -44,6 +44,9 @@ export interface ControlApi {
   cancelPlace(): void;
   /** Called after a world is loaded (input reset, camera positioning). */
   begin(): void;
+  /** Java control.input.panCamera (DesktopInput.java L965-969): force the
+   * camera to a position and keep it there (minimap click/drag pan). */
+  panCamera(x: number, y: number): void;
 }
 
 /** No-op fallback control (real one is installed by W4-S via bindControl). */
@@ -53,6 +56,7 @@ const fallbackControl: ControlApi = {
   isPlacing(): boolean { return false; },
   cancelPlace(): void { /* noop */ },
   begin(): void { /* noop */ },
+  panCamera(_x: number, _y: number): void { /* noop */ },
 };
 
 let controlImpl: ControlApi = fallbackControl;
@@ -67,6 +71,7 @@ export const control: ControlApi = {
   isPlacing(): boolean { return controlImpl.isPlacing(); },
   cancelPlace(): void { controlImpl.cancelPlace(); },
   begin(): void { controlImpl.begin(); },
+  panCamera(x: number, y: number): void { controlImpl.panCamera(x, y); },
 };
 
 /** W4-S entry point: installs the real control implementation. */

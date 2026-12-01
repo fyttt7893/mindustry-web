@@ -234,9 +234,10 @@ export class ConveyorBuild extends BehaviorBuild {
     return removed;
   }
 
-  acceptStack(item: Item, _amount: number, _source: unknown): number {
+  acceptStack(item: Item, amount: number, _source: unknown): number {
     void item;
-    return Math.min(Math.trunc(this.minitem / itemSpace), this.block.itemCapacity - this.len);
+    // Java: ConveyorBuild.acceptStack — Math.min((int)(minitem / itemSpace), amount)
+    return Math.min(Math.trunc(this.minitem / itemSpace), amount);
   }
 
   handleStack(item: Item, amount: number, _source: unknown): void {

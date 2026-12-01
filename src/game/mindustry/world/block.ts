@@ -192,11 +192,12 @@ export enum BlockStatus {
   inactive,
 }
 
-/** BlockStatus colors (Java constructor args). */
+/** BlockStatus colors (Java constructor args: active 5ce677, noOutput orange,
+ * noInput Pal.remove e55454, logicDisable 8a73c6, lightGray x2). */
 export const BlockStatusColors: Record<BlockStatus, Color> = {
   [BlockStatus.active]: new Color().setHex('5ce677'),
   [BlockStatus.noOutput]: Color.orange.cpy(),
-  [BlockStatus.noInput]: new Color().setHex('f25555'), // Pal.remove
+  [BlockStatus.noInput]: new Color().setHex('e55454'), // Pal.remove (Pal.java L86)
   [BlockStatus.logicDisable]: new Color().setHex('8a73c6'),
   [BlockStatus.inactiveUnitFactory]: Color.lightGray.cpy(),
   [BlockStatus.inactive]: Color.lightGray.cpy(),
@@ -1534,10 +1535,15 @@ export class Block extends UnlockableContent {
   researchRequirements(): ItemStack[] {
     if (this.researchCost !== null) return this.researchCost;
     if (this.researchCostMultiplier <= 0) return ItemStack.empty;
+    // Java Block L1276: per-item multipliers (ObjectFloatMap<Item>, default 1)
+    // — set on a few blocks (Blocks.java L1509/3203/3221/6506: e.g. graphite ×7
+    // on small-heat-redirector). Declared on ReconstructorBlock in blocks-def.
+    const perItem = (this as unknown as { researchCostMultipliers?: Map<Item, number> }).researchCostMultipliers;
     const out: ItemStack[] = [];
     for (const req of this.requirements) {
       const quantity = roundStep(
-        60 * this.researchCostMultiplier + Math.pow(req.amount, 1.11) * 20 * this.researchCostMultiplier,
+        60 * this.researchCostMultiplier +
+          Math.pow(req.amount, 1.11) * 20 * this.researchCostMultiplier * (perItem?.get(req.item) ?? 1),
         10
       );
       out.push(new ItemStack(req.item, roundQuantity(quantity)));
@@ -1572,16 +1578,21 @@ export class Block extends UnlockableContent {
 // helpers
 // ===========================================================================
 
-/** Java Mathf.round(x, step) — nearest multiple of `step`. */
+/** Mathf.round(value, step) = (int)(value / step) * step — truncation (W9-T1). */
 function roundStep(x: number, step: number): number {
-  return Math.round(x / step) * step;
+  return Math.trunc(x / step) * step;
 }
 
-/** UI.roundAmount (approximate — rounds to a "nice" number). */
+/** UI.roundAmount (core/UI.java L811-826) — exact (W9-T1: was approximate).
+ *  Only used by researchRequirements. */
 function roundQuantity(quantity: number): number {
-  if (quantity <= 10) return Math.max(1, Math.round(quantity));
-  const tens = Math.pow(10, Math.floor(Math.log10(quantity)) - 1);
-  return Math.round(quantity / tens) * tens;
+  if (quantity >= 1_000_000_000) return Math.trunc(quantity / 100_000_000) * 100_000_000;
+  if (quantity >= 1_000_000) return Math.trunc(quantity / 100_000) * 100_000;
+  if (quantity >= 10_000) return Math.trunc(quantity / 1000) * 1000;
+  if (quantity >= 1000) return Math.trunc(quantity / 100) * 100;
+  if (quantity >= 100) return Math.trunc(quantity / 100) * 100;
+  if (quantity >= 10) return Math.trunc(quantity / 10) * 10;
+  return quantity;
 }
 
 /**

@@ -598,6 +598,15 @@ export class WidgetGroup extends Group {
 export class Stack extends WidgetGroup {
   constructor(...actors: Element[]) {
     super();
+    // Java Stack.java L42-46 no-arg ctor: setTransform(false) (Group default,
+    // explicit), initial 150x150 size, and — critically — touchable =
+    // childrenOnly: a Stack itself is transparent to hits, so clicks on empty
+    // stack areas fall through to elements BELOW the stack (without this the
+    // stack swallowed them, diverging from Java hit-testing).
+    this.setTransform(false);
+    this.setWidth(150);
+    this.setHeight(150);
+    this.touchable = 'childrenOnly';
     for (const a of actors) this.addChild(a);
   }
 

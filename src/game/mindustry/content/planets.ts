@@ -347,6 +347,32 @@ export const SectorPresets = {
     // SectorSubmissions.registerSectors() only registers map-submission links
     // for procedural sectors — no SectorPreset content entries; omitted here.
 
+    // Java SectorPreset.initialize (type/SectorPreset.java L88-95): the ctor
+    // index is only the ORIGINAL position — planets/serpulo.json's "presets"
+    // map (Planet.getData().presets) remaps preset names to their actual
+    // sector ids. Erekir has no remap (identities). Applied so preset.sector
+    // is the real planet-grid tile id (matches the campaign dialog grid,
+    // e.g. groundZero 15 -> 170) — required by OnSector/SectorComplete
+    // objectives (game/research.ts). Table = core/assets/planets/serpulo.json.
+    const SERPULO_PRESET_REMAP: Record<string, number> = {
+      groundZero: 170, saltFlats: 98, testingGrounds: 169, frozenForest: 64,
+      biomassFacility: 23, taintedWoods: 145, crateredBattleground: 219,
+      ruinousShores: 41, perilousHarbor: 214, facility32m: 65,
+      windsweptIslands: 97, stainedMountains: 223, extractionOutpost: 213,
+      coastline: 164, weatheredChannels: 166, navalFortress: 165, frontier: 86,
+      fungalPass: 221, infestedCanyons: 85, atolls: 75, sunkenPier: 173,
+      mycelialBastion: 143, overgrowth: 142, tarFields: 99, impact0078: 266,
+      desolateRift: 271, nuclearComplex: 228, littoralShipyard: 204,
+      planetaryTerminal: 217,
+    };
+    for (const [name, id] of Object.entries(SERPULO_PRESET_REMAP)) {
+      const p = content.getByName<SectorPreset>(ContentType.sector, name);
+      if (p !== null && p.sector !== id) {
+        p.originalPosition = p.sector;
+        p.sector = id;
+      }
+    }
+
     // endregion
     // region erekir
 

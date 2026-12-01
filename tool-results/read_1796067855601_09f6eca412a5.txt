@@ -1,0 +1,1776 @@
+     1→/**
+     2→ * dialogs-campaign.ts — PlanetDialog port (v159.7), FUNCTIONAL-BASIC pass.
+     3→ *
+     4→ * Java reference: mindustry/core/src/mindustry/ui/dialogs/PlanetDialog.java
+     5→ *   - full-screen `super("", Styles.fullDialog)` dialog, margin(0), a stack of:
+     6→ *     mainView (planet render) / mode-label table / buttons (back … sectorTop
+     7→ *     … tech tree) / planet-selection table (top-left scroll pane + campaign
+     8→ *     difficulty button) / expandTable (top-right sector list — only when a
+     9→ *     base exists).
+    10→ *   - rebuildButtons()/addBack()/addTech(): 200x54 bottom buttons.
+    11→ *   - updateSelected(): sectorTop (black6) — "[accent]<name>", rename button,
+    12→ *     accent divider, threat line and the "@sectors.launch" play button
+    13→ *     (growX/54f, Icon.play, disabled when locked / no launch candidate).
+    14→ *   - first-show "@campaign.select" dialog (serpulo/erekir planet images +
+    15→ *     description label + OK) when settings lacks "campaignselect" and no
+    16→ *     planet has a base — exactly the fresh-install state of this port.
+    17→ *     Java PlanetDialog.java L182-223: it opens ON TOP of this dialog with
+    18→ *     the SUN solar system behind it (L189 state.planet = Planets.sun — no
+    19→ *     sector grid/sectorTop underneath); OK switches to the chosen planet,
+    20→ *     looks at + selects its start sector, and hides only the select dialog.
+    21→ *     The select dialog owns its own closing; ESC does nothing while it is
+    22→ *     up (modal swallows keys — Java has no closeOnBack on it).
+    23→ *   - camera: drag rotates around the planet (xscale 9 / yscale 10, polar
+    24→ *     clamp 1..179°), wheel zoom clamped to planet.minZoom..maxZoom.
+    25→ *
+    26→ * Web-port substitutions (no 3D renderer on this pass):
+    27→ * - PlanetRenderer (HexMesh + shaders + bloom + skybox) is replaced by an
+    28→ *   orthographic 2D projection of the REAL PlanetGrid: mindustry's
+    29→ *   icosahedral geodesic grid (PlanetGrid.java) is ported 1:1 below, and
+    30→ *   sector tiles are projected front-on from the camera direction. Sector
+    31→ *   fills use Java's exact colors (shadowColor 0,0,0,0.7; selectable start
+    32→ *   sector = Team.derelict pulsed toward white; hover = accent 0.5; selected
+    33→ *   = accent stroke) at the outlineRad 1.17 shell radius, like Java's fills.
+    34→ * - The planet sphere itself is drawn from the pre-rendered
+    35→ *   sprites/planets/<name>.png (Java uses these same textures for the
+    36→ *   campaign-select buttons; the in-game sphere is procedural HexMesh).
+    37→ * - Sector presets are the vanilla tables: serpulo.json sector map +
+    38→ *   SectorPresets.java difficulties (erekir has explicit sector ids);
+    39→ *   only the alwaysUnlocked start sector (Ground Zero / The Onset) is
+    40→ *   selectable — identical to a fresh Java install (no bases, no research).
+    41→ * - Launch ("@sectors.launch") really launches the sector (W8-I1b): the
+    42→ *   web equivalent of control.playSector — the bundled preset sector map
+    43→ *   (maps/<planet>/<preset>.msav — the very file Java's FileMapGenerator
+    44→ *   reads) is loaded through startGame with rules.sector stamped and the
+    45→ *   campaign rules (difficulty) applied. Sector saves/bases are not ported:
+    46→ *   every launch starts a fresh sector (Java behavior for an unsaved sector).
+    47→ * - "@campaign.difficulty" opens the CampaignRulesDialog port (difficulty +
+    48→ *   per-planet checks, persisted to settings "<planet>-campaign-rules").
+    49→ * - Tech tree button shows a placeholder note (ResearchDialog not ported yet
+    50→ *   — W9-T2 will wire the real tree).
+    51→ * - Sector rename works in-memory.
+    52→ * - Not ported (noted for the campaign wave): 3D planet meshes, atmosphere,
+    53→ *   skybox, sector saves/bases/invasions, tech-tree gating of preset sectors,
+    54→ *   planet spin (getRotation), interplanetary launch mode, SectorSelectDialog,
+    55→ *   sector icons on tiles, the planet "act()" preset flyovers.
+    56→ */
+    57→import { Core } from '@/game/core';
+    58→import { Table } from '@/game/arc/scene/table';
+    59→import type { Cell } from '@/game/arc/scene/table';
+    60→import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
+    61→import { Label, TextField, TextButton, Button, ButtonGroup, ScrollPane } from '@/game/arc/scene/widgets';
+    62→import type { TextButtonStyle } from '@/game/arc/scene/widgets';
+    63→import { Element, Align } from '@/game/arc/scene/element';
+    64→import { Vec2 } from '@/game/arc/util/math';
+    65→import { Mathf } from '@/game/arc/util/math';
+    66→import { Time } from '@/game/arc/util/time';
+    67→import { KeyCode } from '@/game/arc/input/input';
+    68→import { Color } from '@/game/arc/graphics/color';
+    69→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    70→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    71→import { Texture } from '@/game/arc/graphics/texture';
+    72→import { TextureRegion } from '@/game/arc/graphics/region';
+    73→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    74→import type { Drawable } from '@/game/arc/scene/drawable';
+    75→import { Team } from '@/game/mindustry/core/teams';
+    76→import { state, Gamemode } from '@/game/mindustry/core/state';
+    77→import { maps } from '@/game/mindustry/maps/maps';
+    78→import { GameMap } from '@/game/mindustry/maps/maps';
+    79→import { MapIO } from '@/game/mindustry/io/mapio';
+    80→import { Fi } from '@/game/arc/files/fi';
+    81→import { Styles, Pal } from './styles';
+    82→import { Icon, Iconc } from './icons';
+    83→
+    84→// ---------------------------------------------------------------------------
+    85→// localized text helpers (local copies — this module must not import ui.ts)
+    86→// ---------------------------------------------------------------------------
+    87→
+    88→function bundleGet(key: string, def?: string): string {
+    89→  const b = Core.bundle;
+    90→  if (b == null) return def ?? key;
+    91→  return b.has(key) ? b.get(key) : (def ?? key);
+    92→}
+    93→
+    94→/** Local UI.showInfo — centered text + OK. */
+    95→function showInfo(info: string): void {
+    96→  const dialog = new Dialog('');
+    97→  const cell = dialog.cont.margin(15).add(info).width(400).wrap();
+    98→  (cell.get() as Label).setAlignment(Align.center, Align.center);
+    99→  dialog.cont.button(bundleGet('ok'), () => dialog.hide()).size(110, 50).pad(4);
+   100→  dialog.closeOnBack();
+   101→  dialog.show();
+   102→}
+   103→
+   104→/** Local UI.showTextInput (desktop branch). */
+   105→function showTextInput(titleText: string, text: string, textLength: number, def: string, confirmed: (text: string) => void): void {
+   106→  const dialog = new Dialog(titleText);
+   107→  dialog.cont.margin(30).add(text).padRight(6);
+   108→  const field = new TextField(def);
+   109→  field.setMaxLength(textLength);
+   110→  dialog.cont.add(field).size(330, 50).padTop(8);
+   111→  dialog.cont.row();
+   112→  dialog.cont.button(bundleGet('cancel'), () => dialog.hide()).size(120, 54).pad(4);
+   113→  dialog.cont.button(bundleGet('ok'), () => {
+   114→    dialog.hide();
+   115→    confirmed(field.getText());
+   116→  }).size(120, 54).pad(4);
+   117→  dialog.closeOnBack();
+   118→  dialog.show();
+   119→}
+   120→
+   121→/**
+   122→ * Tech-tree click placeholder. Java addTech(): ui.research.show(). The
+   123→ * ResearchDialog is not ported yet — W9-T2 will wire the real tree here.
+   124→ */
+   125→function uiResearchStub(): void {
+   126→  showInfoFade(bundleGet('techtree') + ' [gray]— not ported yet[]');
+   127→}
+   128→
+   129→/** Fading toast at the top of the screen (UI.showInfoFade shape). */
+   130→function showInfoFade(info: string, duration = 5): void {
+   131→  const table = new Table();
+   132→  table.touchable = 'disabled';
+   133→  table.setFillParent(true);
+   134→  let life = duration;
+   135→  table.update(() => {
+   136→    life -= Time.delta / 60;
+   137→    table.color.a = Mathf.clamp(life / (duration * 0.15), 0, 1);
+   138→    if (life <= 0) table.remove();
+   139→  });
+   140→  const cell = table.top().add(info);
+   141→  const label = cell.get();
+   142→  if (label instanceof Label) label.setStyle(Styles.outlineLabel);
+   143→  cell.padTop(10);
+   144→  Core.scene?.add(table);
+   145→}
+   146→
+   147→/** arc Table.button(text, image, style, clicked) — typed-overload helper. */
+   148→function textIconButton(
+   149→  table: Table, text: string, image: Drawable, style: TextButtonStyle, clicked: () => void,
+   150→): Cell<TextButton> {
+   151→  return (table as unknown as {
+   152→    button(t: string, i: Drawable, s: TextButtonStyle, c: () => void): Cell<TextButton>;
+   153→  }).button(text, image, style, clicked);
+   154→}
+   155→
+   156→// ---------------------------------------------------------------------------
+   157→// Vec3 (arc.math.geom.Vec3 subset used by PlanetGrid/camera math)
+   158→// ---------------------------------------------------------------------------
+   159→
+   160→class V3 {
+   161→  constructor(public x = 0, public y = 0, public z = 0) {}
+   162→
+   163→  set(x: number, y: number, z: number): this { this.x = x; this.y = y; this.z = z; return this; }
+   164→  setv(o: V3): this { return this.set(o.x, o.y, o.z); }
+   165→  cpy(): V3 { return new V3(this.x, this.y, this.z); }
+   166→  add(o: V3): this { this.x += o.x; this.y += o.y; this.z += o.z; return this; }
+   167→  len(): number { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
+   168→  nor(): this { const l = this.len(); if (l !== 0) { this.x /= l; this.y /= l; this.z /= l; } return this; }
+   169→  scl(s: number): this { this.x *= s; this.y *= s; this.z *= s; return this; }
+   170→  dst(o: V3): number { return Math.sqrt((this.x - o.x) ** 2 + (this.y - o.y) ** 2 + (this.z - o.z) ** 2); }
+   171→
+   172→  static dot(a: V3, b: V3): number { return a.x * b.x + a.y * b.y + a.z * b.z; }
+   173→  static cross(a: V3, b: V3, out: V3): V3 {
+   174→    return out.set(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+   175→  }
+   176→
+   177→  /** arc Vec3.angle(Vec3) — degrees between the two vectors. */
+   178→  angleTo(o: V3): number {
+   179→    const d = V3.dot(this, o) / (this.len() * o.len());
+   180→    return Math.acos(Mathf.clamp(d, -1, 1)) * Mathf.degRad;
+   181→  }
+   182→
+   183→  /** arc Vec3.rotate(axis, degrees) — Rodrigues rotation (axis must be unit). */
+   184→  rotate(axis: V3, deg: number): this {
+   185→    const rad = deg * Mathf.radiansDeg;
+   186→    const cos = Math.cos(rad), sin = Math.sin(rad);
+   187→    const kx = axis.x, ky = axis.y, kz = axis.z;
+   188→    const cx = ky * this.z - kz * this.y;
+   189→    const cy = kz * this.x - kx * this.z;
+   190→    const cz = kx * this.y - ky * this.x;
+   191→    const dot = kx * this.x + ky * this.y + kz * this.z;
+   192→    const nx = this.x * cos + cx * sin + kx * dot * (1 - cos);
+   193→    const ny = this.y * cos + cy * sin + ky * dot * (1 - cos);
+   194→    const nz = this.z * cos + cz * sin + kz * dot * (1 - cos);
+   195→    return this.set(nx, ny, nz);
+   196→  }
+   197→}
+   198→
+   199→const V3_Y = new V3(0, 1, 0);
+   200→
+   201→// ---------------------------------------------------------------------------
+   202→// ArcRand — exact port of arc.math.Rand (xorshift128+) so Mathf.randomSeed
+   203→// parity holds for the planet orbit offsets (arc/math/Rand.java)
+   204→// ---------------------------------------------------------------------------
+   205→
+   206→class ArcRand {
+   207→  private seed0 = 0n;
+   208→  private seed1 = 0n;
+   209→
+   210→  private static wrap(x: bigint): bigint { return BigInt.asIntN(64, x); }
+   211→
+   212→  /** Java >>> (unsigned right shift on a 64-bit long). */
+   213→  private static ushr(x: bigint, n: bigint): bigint {
+   214→    return ArcRand.wrap(BigInt.asUintN(64, x) >> n);
+   215→  }
+   216→
+   217→  /** Java Rand.murmurHash3. */
+   218→  private static murmurHash3(x: bigint): bigint {
+   219→    x = ArcRand.wrap(x);
+   220→    x = ArcRand.wrap(x ^ ArcRand.ushr(x, 33n));
+   221→    x = ArcRand.wrap(x * 0xff51afd7ed558ccdn);
+   222→    x = ArcRand.wrap(x ^ ArcRand.ushr(x, 33n));
+   223→    x = ArcRand.wrap(x * 0xc4ceb9fe1a85ec53n);
+   224→    x = ArcRand.wrap(x ^ ArcRand.ushr(x, 33n));
+   225→    return x;
+   226→  }
+   227→
+   228→  setSeed(seed: bigint): void {
+   229→    const s = seed === 0n ? -9223372036854775808n : seed; // Long.MIN_VALUE
+   230→    const seed0 = ArcRand.murmurHash3(s);
+   231→    this.seed0 = seed0;
+   232→    this.seed1 = ArcRand.murmurHash3(seed0);
+   233→  }
+   234→
+   235→  /** Java Rand.nextLong (xorshift128+). */
+   236→  nextLong(): bigint {
+   237→    let s1 = this.seed0;
+   238→    const s0 = this.seed1;
+   239→    this.seed0 = s0;
+   240→    s1 = ArcRand.wrap(s1 ^ ArcRand.wrap(s1 << 23n));
+   241→    this.seed1 = ArcRand.wrap(s1 ^ s0 ^ ArcRand.ushr(s1, 17n) ^ ArcRand.ushr(s0, 26n));
+   242→    return ArcRand.wrap(this.seed1 + s0);
+   243→  }
+   244→
+   245→  /** Java Rand.nextFloat: (float)((nextLong() >>> 40) * (1.0 / (1 << 24))). */
+   246→  nextFloat(): number {
+   247→    return Number(BigInt.asUintN(64, this.nextLong()) >> 40n) * (1 / (1 << 24));
+   248→  }
+   249→}
+   250→
+   251→/** arc Mathf.randomSeed(seed, max) (Mathf.java L316-319). */
+   252→function randomSeedMax(seed: number, max: number): number {
+   253→  const r = new ArcRand();
+   254→  r.setSeed(BigInt(seed) * 99999n);
+   255→  return r.nextFloat() * max;
+   256→}
+   257→
+   258→// ---------------------------------------------------------------------------
+   259→// PlanetGrid — 1:1 port of mindustry.graphics.g3d.PlanetGrid (geodesic grid)
+   260→// ---------------------------------------------------------------------------
+   261→
+   262→class Ptile {
+   263→  static readonly empty = new Ptile(0, 0);
+   264→  id: number;
+   265→  edgeCount: number;
+   266→  tiles: Ptile[];
+   267→  corners: Corner[];
+   268→  edges: Edge[];
+   269→  v = new V3();
+   270→
+   271→  constructor(id: number, edgeCount: number) {
+   272→    this.id = id;
+   273→    this.edgeCount = edgeCount;
+   274→    this.tiles = new Array<Ptile>(edgeCount);
+   275→    this.corners = new Array<Corner>(edgeCount);
+   276→    this.edges = new Array<Edge>(edgeCount);
+   277→  }
+   278→}
+   279→
+   280→class Corner {
+   281→  id: number;
+   282→  tiles: Ptile[] = new Array<Ptile>(3);
+   283→  corners: Corner[] = new Array<Corner>(3);
+   284→  edges: Edge[] = new Array<Edge>(3);
+   285→  v = new V3();
+   286→  constructor(id: number) { this.id = id; }
+   287→}
+   288→
+   289→class Edge {
+   290→  id: number;
+   291→  tiles: Ptile[] = new Array<Ptile>(2);
+   292→  corners: Corner[] = new Array<Corner>(2);
+   293→  constructor(id: number) { this.id = id; }
+   294→}
+   295→
+   296→const GRID_CACHE: (PlanetGrid | null)[] = new Array(10).fill(null);
+   297→
+   298→class PlanetGrid {
+   299→  size: number;
+   300→  tiles: Ptile[];
+   301→  corners: Corner[];
+   302→  edges: Edge[];
+   303→
+   304→  protected constructor(size: number) {
+   305→    this.size = size;
+   306→    this.tiles = new Array(PlanetGrid.tileCount(size));
+   307→    for (let i = 0; i < this.tiles.length; i++) this.tiles[i] = new Ptile(i, i < 12 ? 5 : 6);
+   308→    this.corners = new Array(PlanetGrid.cornerCount(size));
+   309→    for (let i = 0; i < this.corners.length; i++) this.corners[i] = new Corner(i);
+   310→    this.edges = new Array(PlanetGrid.edgeCount(size));
+   311→    for (let i = 0; i < this.edges.length; i++) this.edges[i] = new Edge(i);
+   312→  }
+   313→
+   314→  static tileCount(size: number): number { return 10 * 3 ** size + 2; }
+   315→  static cornerCount(size: number): number { return 20 * 3 ** size; }
+   316→  static edgeCount(size: number): number { return 30 * 3 ** size; }
+   317→
+   318→  static create(size: number): PlanetGrid {
+   319→    if (size < GRID_CACHE.length && GRID_CACHE[size] != null) return GRID_CACHE[size]!;
+   320→    const result = size === 0 ? PlanetGrid.initialGrid() : PlanetGrid.subdividedGrid(PlanetGrid.create(size - 1));
+   321→    if (size < GRID_CACHE.length) GRID_CACHE[size] = result;
+   322→    return result;
+   323→  }
+   324→
+   325→  /** Shared empty grid for gridless planets (Java: Planet.grid == null —
+   326→   *  e.g. Planets.sun is built with the 3-arg ctor). hasGrid() → false. */
+   327→  static readonly empty: PlanetGrid = PlanetGrid.makeEmpty();
+   328→
+   329→  private static makeEmpty(): PlanetGrid {
+   330→    const grid = new PlanetGrid(0);
+   331→    grid.tiles = [];
+   332→    grid.corners = [];
+   333→    grid.edges = [];
+   334→    return grid;
+   335→  }
+   336→
+   337→  /** Java PlanetGrid.initialGrid() — icosahedron tables copied verbatim. */
+   338→  private static initialGrid(): PlanetGrid {
+   339→    const gx = -0.525731112119133606;
+   340→    const gz = -0.850650808352039932;
+   341→
+   342→    const iTiles: Array<[number, number, number]> = [
+   343→      [-gx, 0, gz], [gx, 0, gz], [-gx, 0, -gz], [gx, 0, -gz],
+   344→      [0, gz, gx], [0, gz, -gx], [0, -gz, gx], [0, -gz, -gx],
+   345→      [gz, gx, 0], [-gz, gx, 0], [gz, -gx, 0], [-gz, -gx, 0],
+   346→    ];
+   347→    const iTilesP = [
+   348→      [9, 4, 1, 6, 11], [4, 8, 10, 6, 0], [11, 7, 3, 5, 9], [2, 7, 10, 8, 5],
+   349→      [9, 5, 8, 1, 0], [2, 3, 8, 4, 9], [0, 1, 10, 7, 11], [11, 6, 10, 3, 2],
+   350→      [5, 3, 10, 1, 4], [2, 5, 4, 0, 11], [3, 7, 6, 1, 8], [7, 2, 9, 0, 6],
+   351→    ];
+   352→
+   353→    const grid = new PlanetGrid(0);
+   354→    for (const t of grid.tiles) t.v.set(...iTiles[t.id]);
+   355→    for (let t = 0; t < grid.tiles.length; t++) {
+   356→      for (let k = 0; k < 5; k++) grid.tiles[t].tiles[k] = grid.tiles[iTilesP[t][k]];
+   357→    }
+   358→    for (let i = 0; i < 5; i++) PlanetGrid.addCorner(i, grid, 0, iTilesP[0][(i + 4) % 5], iTilesP[0][i]);
+   359→    for (let i = 0; i < 5; i++) PlanetGrid.addCorner(i + 5, grid, 3, iTilesP[3][(i + 4) % 5], iTilesP[3][i]);
+   360→    PlanetGrid.addCorner(10, grid, 10, 1, 8);
+   361→    PlanetGrid.addCorner(11, grid, 1, 10, 6);
+   362→    PlanetGrid.addCorner(12, grid, 6, 10, 7);
+   363→    PlanetGrid.addCorner(13, grid, 6, 7, 11);
+   364→    PlanetGrid.addCorner(14, grid, 11, 7, 2);
+   365→    PlanetGrid.addCorner(15, grid, 11, 2, 9);
+   366→    PlanetGrid.addCorner(16, grid, 9, 2, 5);
+   367→    PlanetGrid.addCorner(17, grid, 9, 5, 4);
+   368→    PlanetGrid.addCorner(18, grid, 4, 5, 8);
+   369→    PlanetGrid.addCorner(19, grid, 4, 8, 1);
+   370→
+   371→    // corners to corners
+   372→    for (const c of grid.corners) {
+   373→      for (let k = 0; k < 3; k++) {
+   374→        c.corners[k] = c.tiles[k].corners[(PlanetGrid.posTC(c.tiles[k], c) + 1) % 5]!;
+   375→      }
+   376→    }
+   377→    // new edges
+   378→    let nextEdge = 0;
+   379→    for (const t of grid.tiles) {
+   380→      for (let k = 0; k < 5; k++) {
+   381→        if (t.edges[k] == null) PlanetGrid.addEdge(nextEdge++, grid, t.id, iTilesP[t.id][k]);
+   382→      }
+   383→    }
+   384→    return grid;
+   385→  }
+   386→
+   387→  /** Java PlanetGrid.subdividedGrid(). */
+   388→  private static subdividedGrid(prev: PlanetGrid): PlanetGrid {
+   389→    const grid = new PlanetGrid(prev.size + 1);
+   390→    const prevTiles = prev.tiles.length;
+   391→    const prevCorners = prev.corners.length;
+   392→
+   393→    // old tiles
+   394→    for (let i = 0; i < prevTiles; i++) {
+   395→      grid.tiles[i].v.setv(prev.tiles[i].v);
+   396→      for (let k = 0; k < grid.tiles[i].edgeCount; k++) {
+   397→        grid.tiles[i].tiles[k] = grid.tiles[prev.tiles[i].corners[k]!.id + prevTiles]!;
+   398→      }
+   399→    }
+   400→    // old corners become tiles
+   401→    for (let i = 0; i < prevCorners; i++) {
+   402→      grid.tiles[i + prevTiles].v.setv(prev.corners[i].v);
+   403→      for (let k = 0; k < 3; k++) {
+   404→        grid.tiles[i + prevTiles].tiles[2 * k] = grid.tiles[prev.corners[i].corners[k]!.id + prevTiles]!;
+   405→        grid.tiles[i + prevTiles].tiles[2 * k + 1] = grid.tiles[prev.corners[i].tiles[k]!.id]!;
+   406→      }
+   407→    }
+   408→    // new corners
+   409→    let nextCorner = 0;
+   410→    for (const n of prev.tiles) {
+   411→      const t = grid.tiles[n.id]!;
+   412→      for (let k = 0; k < t.edgeCount; k++) {
+   413→        PlanetGrid.addCorner(nextCorner, grid, t.id, t.tiles[(k + t.edgeCount - 1) % t.edgeCount]!.id, t.tiles[k]!.id);
+   414→        nextCorner++;
+   415→      }
+   416→    }
+   417→    // connect corners
+   418→    for (const c of grid.corners) {
+   419→      for (let k = 0; k < 3; k++) {
+   420→        c.corners[k] = c.tiles[k].corners[(PlanetGrid.posTC(c.tiles[k], c) + 1) % c.tiles[k].edgeCount]!;
+   421→      }
+   422→    }
+   423→    // new edges
+   424→    let nextEdge = 0;
+   425→    for (const t of grid.tiles) {
+   426→      for (let k = 0; k < t.edgeCount; k++) {
+   427→        if (t.edges[k] == null) {
+   428→          PlanetGrid.addEdge(nextEdge, grid, t.id, t.tiles[k]!.id);
+   429→          nextEdge++;
+   430→        }
+   431→      }
+   432→    }
+   433→    return grid;
+   434→  }
+   435→
+   436→  private static addCorner(id: number, grid: PlanetGrid, t1: number, t2: number, t3: number): void {
+   437→    const c = grid.corners[id]!;
+   438→    const t = [grid.tiles[t1]!, grid.tiles[t2]!, grid.tiles[t3]!];
+   439→    c.v.setv(t[0].v).add(t[1].v).add(t[2].v).nor();
+   440→    for (let i = 0; i < 3; i++) {
+   441→      t[i].corners[PlanetGrid.posTT(t[i], t[(i + 2) % 3]!)] = c;
+   442→      c.tiles[i] = t[i];
+   443→    }
+   444→  }
+   445→
+   446→  private static addEdge(id: number, grid: PlanetGrid, t1: number, t2: number): void {
+   447→    const e = grid.edges[id]!;
+   448→    const t = [grid.tiles[t1]!, grid.tiles[t2]!];
+   449→    const c = [
+   450→      grid.corners[t[0].corners[PlanetGrid.posTT(t[0], t[1])]!.id]!,
+   451→      grid.corners[t[0].corners[(PlanetGrid.posTT(t[0], t[1]) + 1) % t[0].edgeCount]!.id]!,
+   452→    ];
+   453→    for (let i = 0; i < 2; i++) {
+   454→      t[i].edges[PlanetGrid.posTT(t[i], t[(i + 1) % 2]!)] = e;
+   455→      e.tiles[i] = t[i];
+   456→      c[i].edges[PlanetGrid.posCE(c[i], c[(i + 1) % 2]!)] = e;
+   457→      e.corners[i] = c[i];
+   458→    }
+   459→  }
+   460→
+   461→  private static posTT(t: Ptile, n: Ptile): number {
+   462→    for (let i = 0; i < t.edgeCount; i++) if (t.tiles[i] === n) return i;
+   463→    return -1;
+   464→  }
+   465→
+   466→  private static posTC(t: Ptile, c: Corner): number {
+   467→    for (let i = 0; i < t.edgeCount; i++) if (t.corners[i] === c) return i;
+   468→    return -1;
+   469→  }
+   470→
+   471→  private static posCE(c: Corner, n: Corner): number {
+   472→    for (let i = 0; i < 3; i++) if (c.corners[i] === n) return i;
+   473→    return -1;
+   474→  }
+   475→}
+   476→
+   477→// ---------------------------------------------------------------------------
+   478→// Planet / Sector model (vanilla v159.7 data)
+   479→// ---------------------------------------------------------------------------
+   480→
+   481→interface PresetInfo {
+   482→  name: string;
+   483→  difficulty: number;
+   484→  alwaysUnlocked: boolean;
+   485→  requireUnlock: boolean;
+   486→}
+   487→
+   488→/**
+   489→ * serpulo presets — sector ids from core/assets/planets/serpulo.json,
+   490→ * difficulties from SectorPresets.java (+ SectorSubmissions late presets).
+   491→ */
+   492→const SERPULO_PRESETS: Record<number, PresetInfo> = {
+   493→  97: { name: 'windsweptIslands', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   494→  223: { name: 'stainedMountains', difficulty: 3, alwaysUnlocked: false, requireUnlock: true },
+   495→  166: { name: 'weatheredChannels', difficulty: 9, alwaysUnlocked: false, requireUnlock: true },
+   496→  213: { name: 'extractionOutpost', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   497→  164: { name: 'coastline', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   498→  165: { name: 'navalFortress', difficulty: 8, alwaysUnlocked: false, requireUnlock: true },
+   499→  86: { name: 'frontier', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   500→  173: { name: 'sunkenPier', difficulty: 8, alwaysUnlocked: false, requireUnlock: true },
+   501→  170: { name: 'groundZero', difficulty: 1, alwaysUnlocked: true, requireUnlock: true },
+   502→  143: { name: 'mycelialBastion', difficulty: 8, alwaysUnlocked: false, requireUnlock: true },
+   503→  219: { name: 'crateredBattleground', difficulty: 2, alwaysUnlocked: false, requireUnlock: true },
+   504→  65: { name: 'facility32m', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   505→  75: { name: 'atolls', difficulty: 7, alwaysUnlocked: false, requireUnlock: true },
+   506→  142: { name: 'overgrowth', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   507→  169: { name: 'testingGrounds', difficulty: 7, alwaysUnlocked: false, requireUnlock: true },
+   508→  64: { name: 'frozenForest', difficulty: 2, alwaysUnlocked: false, requireUnlock: true },
+   509→  204: { name: 'littoralShipyard', difficulty: 9, alwaysUnlocked: false, requireUnlock: true },
+   510→  98: { name: 'saltFlats', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   511→  145: { name: 'taintedWoods', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   512→  85: { name: 'infestedCanyons', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   513→  271: { name: 'desolateRift', difficulty: 8, alwaysUnlocked: false, requireUnlock: true },
+   514→  228: { name: 'nuclearComplex', difficulty: 7, alwaysUnlocked: false, requireUnlock: true },
+   515→  41: { name: 'ruinousShores', difficulty: 3, alwaysUnlocked: false, requireUnlock: true },
+   516→  217: { name: 'planetaryTerminal', difficulty: 10, alwaysUnlocked: false, requireUnlock: true },
+   517→  266: { name: 'impact0078', difficulty: 7, alwaysUnlocked: false, requireUnlock: true },
+   518→  214: { name: 'perilousHarbor', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   519→  95: { name: 'fallenVessel', difficulty: 8, alwaysUnlocked: false, requireUnlock: false },
+   520→  221: { name: 'fungalPass', difficulty: 2, alwaysUnlocked: false, requireUnlock: true },
+   521→  99: { name: 'tarFields', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   522→  23: { name: 'biomassFacility', difficulty: 3, alwaysUnlocked: false, requireUnlock: true },
+   523→  264: { name: 'geothermalStronghold', difficulty: 10, alwaysUnlocked: false, requireUnlock: false },
+   524→  54: { name: 'cruxscape', difficulty: 10, alwaysUnlocked: false, requireUnlock: false },
+   525→};
+   526→
+   527→/** erekir presets — SectorPresets.java (explicit sector ids). */
+   528→const EREKIR_PRESETS: Record<number, PresetInfo> = {
+   529→  10: { name: 'onset', difficulty: 1, alwaysUnlocked: true, requireUnlock: true },
+   530→  88: { name: 'aegis', difficulty: 3, alwaysUnlocked: false, requireUnlock: true },
+   531→  41: { name: 'lake', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   532→  36: { name: 'intersect', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   533→  14: { name: 'atlas', difficulty: 5, alwaysUnlocked: false, requireUnlock: true },
+   534→  19: { name: 'split', difficulty: 2, alwaysUnlocked: false, requireUnlock: true },
+   535→  29: { name: 'basin', difficulty: 6, alwaysUnlocked: false, requireUnlock: true },
+   536→  25: { name: 'marsh', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   537→  30: { name: 'peaks', difficulty: 3, alwaysUnlocked: false, requireUnlock: true },
+   538→  39: { name: 'ravine', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   539→  43: { name: 'caldera-erekir', difficulty: 4, alwaysUnlocked: false, requireUnlock: true },
+   540→  18: { name: 'stronghold', difficulty: 7, alwaysUnlocked: false, requireUnlock: true },
+   541→  3: { name: 'crevice', difficulty: 6, alwaysUnlocked: false, requireUnlock: true },
+   542→  58: { name: 'siege', difficulty: 8, alwaysUnlocked: false, requireUnlock: true },
+   543→  37: { name: 'crossroads', difficulty: 7, alwaysUnlocked: false, requireUnlock: true },
+   544→  5: { name: 'karst', difficulty: 9, alwaysUnlocked: false, requireUnlock: true },
+   545→  12: { name: 'origin', difficulty: 10, alwaysUnlocked: false, requireUnlock: true },
+   546→};
+   547→
+   548→class CampaignSector {
+   549→  /** Java Sector.info.name (rename persists in-session only). */
+   550→  customName: string | null = null;
+   551→
+   552→  constructor(readonly planet: CampaignPlanet, readonly tile: Ptile, readonly preset: PresetInfo | null) {
+   553→    this.id = tile.id;
+   554→    // Java Planet.updateSectorThreat: clamp(preset.difficulty / 10) for
+   555→    // requireUnlock presets; 0.3..1.2 procedural otherwise (fresh state: 0.5)
+   556→    this.threat = preset != null
+   557→      ? Mathf.clamp(preset.difficulty / 10, 0, 1)
+   558→      : 0.5;
+   559→  }
+   560→
+   561→  readonly id: number;
+   562→  readonly threat: number;
+   563→
+   564→  hasBase(): boolean { return false; }
+   565→
+   566→  /** Java Sector.unlocked(). */
+   567→  unlocked(): boolean { return this.preset != null && this.preset.alwaysUnlocked; }
+   568→
+   569→  /** Java Sector.name(). */
+   570→  name(): string {
+   571→    if (this.preset != null && this.customName == null
+   572→      && (this.preset.requireUnlock /* || preset.showHidden */)) {
+   573→      return bundleGet(`sector.${this.preset.name}.name`, this.preset.name);
+   574→    }
+   575→    return this.customName == null ? String(this.id) : this.customName;
+   576→  }
+   577→
+   578→  /** Java Sector.displayThreat(). */
+   579→  displayThreat(): string {
+   580→    const step = 0.25;
+   581→    const threats = ['low', 'medium', 'high', 'extreme', 'eradication'];
+   582→    const color = Color.white.cpy().lerp(Color.scarlet, Math.round(this.threat / step) * step);
+   583→    return `[#${color.toString().slice(1)}]${bundleGet(`threat.${threats[Math.min(Math.trunc(this.threat / step), threats.length - 1)]}`)}`;
+   584→  }
+   585→}
+   586→
+   587→class CampaignPlanet {
+   588→  readonly grid: PlanetGrid;
+   589→  readonly sectors: CampaignSector[] = [];
+   590→
+   591→  constructor(
+   592→    readonly name: 'serpulo' | 'erekir' | 'sun',
+   593→    readonly sectorSize: number,
+   594→    readonly startSector: number,
+   595→    readonly presets: Record<number, PresetInfo>,
+   596→    readonly allowLaunchToNumbered: boolean,
+   597→    readonly allowCampaignRules: boolean,
+   598→    readonly minZoom: number,
+   599→    readonly maxZoom: number,
+   600→    readonly iconColor: Color,
+   601→    /** Java Planet.allowSectorInvasion (Planets.java — serpulo only). */
+   602→    readonly allowSectorInvasion: boolean,
+   603→    /** Java Planet.showRtsAIRule (Planets.java — serpulo only). */
+   604→    readonly showRtsAIRule: boolean,
+   605→    /** Java Planet.clearSectorOnLose (Planets.java — erekir). */
+   606→    readonly clearSectorOnLose: boolean,
+   607→    /** Java Planet.radius (sun = 4f; grid planets render at unit radius). */
+   608→    readonly radius = 1,
+   609→    /** gridless planets (the sun) use PlanetGrid.empty — Java grid == null. */
+   610→    gridless = false,
+   611→  ) {
+   612→    this.grid = gridless ? PlanetGrid.empty : PlanetGrid.create(sectorSize);
+   613→    for (const tile of this.grid.tiles) {
+   614→      this.sectors.push(new CampaignSector(this, tile, presets[tile.id] ?? null));
+   615→    }
+   616→  }
+   617→
+   618→  texture: TextureRegion | null = null;
+   619→
+   620→  /** Lazy lookup (Java Planet extends UnlockableContent → localizedName from bundle at
+   621→   * content init, AFTER bundle load). This wrapper is constructed at module-init time,
+   622→   * before loadBundles() runs, so the name must resolve lazily — not in the ctor.
+   623→   * W9-A5: was a ctor-captured field → raw "serpulo"/"erekir" on the planet buttons. */
+   624→  get localizedName(): string {
+   625→    return bundleGet(`planet.${this.name}.name`, this.name);
+   626→  }
+   627→
+   628→  /** Java Planet.getStartSector(). */
+   629→  getStartSector(): CampaignSector { return this.sectors[this.startSector] ?? this.sectors[0]; }
+   630→
+   631→  hasGrid(): boolean { return this.grid.tiles.length > 1; }
+   632→}
+   633→
+   634→/** Pre-rendered planet textures (Java loads these for the select dialog). */
+   635→const planetTextures: Partial<Record<string, TextureRegion>> = {};
+   636→let planetTexturesRequested = false;
+   637→
+   638→function loadPlanetTextures(): void {
+   639→  const gl = Draw.batch?.gl;
+   640→  if (gl == null) return; // retried on later calls (e.g. dialog show)
+   641→  if (planetTexturesRequested) return;
+   642→  planetTexturesRequested = true;
+   643→  for (const name of ['serpulo', 'erekir'] as const) {
+   644→    void fetch(`/assets/sprites/planets/${name}.png`)
+   645→      .then((res) => (res.ok ? res.blob() : null))
+   646→      .then(async (blob) => {
+   647→        if (blob == null) return;
+   648→        const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+   649→        const tex = Texture.fromImage(gl.raw, bmp);
+   650→        bmp.close();
+   651→        const region = new TextureRegion();
+   652→        region.texture = tex;
+   653→        region.u = 0; region.v = 0; region.u2 = 1; region.v2 = 1;
+   654→        region.width = tex.width; region.height = tex.height;
+   655→        planetTextures[name] = region;
+   656→        for (const planet of planets) {
+   657→          if (planet.name === name) planet.texture = region;
+   658→        }
+   659→      })
+   660→      .catch(() => { /* texture stays null — fallback circle is drawn */ });
+   661→  }
+   662→}
+   663→
+   664→/** PlanetRenderer color constants. */
+   665→const OUTLINE_COLOR = Pal.accent.cpy().aof(1);
+   666→const HOVER_COLOR = Pal.accent.cpy().aof(0.5);
+   667→const BORDER_COLOR = Pal.accent.cpy().aof(0.3);
+   668→const SHADOW_COLOR = new Color(0, 0, 0, 0.7);
+   669→/** PlanetRenderer.outlineRad — the sector grid shell radius multiplier. */
+   670→const OUTLINE_RAD = 1.17;
+   671→
+   672→// ---------------------------------------------------------------------------
+   673→// planet view element (mainView — Java: anonymous Element with draw())
+   674→// ---------------------------------------------------------------------------
+   675→
+   676→interface ProjectedSector {
+   677→  sector: CampaignSector;
+   678→  /** flat [x,y, x,y, ...] polygon at the outline shell radius. */
+   679→  poly: number[];
+   680→  center: { x: number; y: number };
+   681→}
+   682→
+   683→class PlanetView extends Element {
+   684→  /** projected geometry of the visible hemisphere (recomputed each frame). */
+   685→  projected: ProjectedSector[] = [];
+   686→
+   687→  constructor(private readonly dialog: PlanetDialogImpl) {
+   688→    super();
+   689→    this.touchable = 'enabled';
+   690→
+   691→    // Java PlanetDialog tap: select hovered (when canSelect), double-tap plays
+   692→    this.clicked(() => {
+   693→      const local = this.stageToLocalCoordinates(new Vec2(Core.input?.mouseX ?? 0, Core.input?.mouseY ?? 0));
+   694→      const hit = this.pick(local.x, local.y);
+   695→      if (hit != null && this.dialog.canSelect(hit)) {
+   696→        if (this.dialog.hoverSector === hit && this.dialog.selected === hit) {
+   697→          this.dialog.playSelected();
+   698→        } else {
+   699→          this.dialog.selectSector(hit);
+   700→        }
+   701→      }
+   702→    });
+   703→
+   704→    // Java PlanetDialog.dragged() — rotate camera around the planet
+   705→    this.dragged((cx, cy) => {
+   706→      const pos = this.dialog.camPos;
+   707→      const upV = pos.angleTo(V3_Y);
+   708→      const xscale = 9, yscale = 10;
+   709→      const margin = 1;
+   710→      // scale X speed by polar coordinate
+   711→      const speed = 1 - Math.abs(upV - 90) / 90;
+   712→      pos.rotate(V3_Y, cx / xscale * speed);
+   713→      // clamp vertical rotation (port scene is y-down → negate the delta to
+   714→      // match Java's y-up drag semantics)
+   715→      let amount = -cy / yscale;
+   716→      amount = Mathf.clamp(upV + amount, margin, 180 - margin) - upV;
+   717→      const horiz = V3_Y.cpy().rotate(this.dialog.camDir(), 90);
+   718→      pos.rotate(horiz, amount);
+   719→    });
+   720→  }
+   721→
+   722→  act(delta: number): void {
+   723→    super.act(delta);
+   724→    // hover pick (Java: hovered = planet.getSector(cam.getMouseRay()))
+   725→    const input = Core.input;
+   726→    if (input != null && this.dialog.isShown() && this.width > 0) {
+   727→      const local = this.stageToLocalCoordinates(new Vec2(input.mouseX, input.mouseY));
+   728→      this.dialog.hoverSector = this.pick(local.x, local.y);
+   729→    }
+   730→  }
+   731→
+   732→  /** Point-in-polygon hit test over the projected front hemisphere. */
+   733→  pick(x: number, y: number): CampaignSector | null {
+   734→    for (const p of this.projected) {
+   735→      if (pointInPoly(x, y, p.poly)) return p.sector;
+   736→    }
+   737→    return null;
+   738→  }
+   739→
+   740→  /** Camera-space → screen projection for a unit-sphere direction. */
+   741→  private project(v: V3, dir: V3, right: V3, up: V3, radius: number, cx: number, cy: number): { x: number; y: number } {
+   742→    return {
+   743→      x: cx + V3.dot(v, right) * radius,
+   744→      y: cy - V3.dot(v, up) * radius,
+   745→    };
+   746→  }
+   747→
+   748→  draw(batch: SpriteBatch): void {
+   749→    void batch;
+   750→    const d = this.dialog;
+   751→    const planet = d.planet;
+   752→    if (planet == null) return;
+   753→
+   754→    const w = this.width, h = this.height;
+   755→    if (w <= 0 || h <= 0) return;
+   756→
+   757→    // Java PlanetRenderer.renderTransparent (PlanetRenderer.java L157-159):
+   758→    // sector rendering requires hasGrid() — a gridless planet (the sun) only
+   759→    // shows the solar system (sun + orbit rings + children).
+   760→    if (!planet.hasGrid()) {
+   761→      this.drawSolarSystem();
+   762→      return;
+   763→    }
+   764→
+   765→    const cx = this.x + w / 2;
+   766→    const cy = this.y + h / 2;
+   767→
+   768→    // Java: camPos.setLength((radius + camRadius) * 4 + (zoom-1) * radius * 2)
+   769→    const camDist = 4 + (d.zoomLerp - 1) * 2;
+   770→    const R = (h * 0.9) / camDist;
+   771→    const fillR = R * OUTLINE_RAD;
+   772→
+   773→    const dir = d.camDir();
+   774→    let right = V3.cross(V3_Y, dir, new V3()).nor();
+   775→    if (!Number.isFinite(right.x) || right.len() < 0.001) right = new V3(1, 0, 0);
+   776→    const up = V3.cross(dir, right, new V3());
+   777→
+   778→    const uiAlpha = d.uiAlpha;
+   779→
+   780→    // ---- planet body (Java: procedural HexMesh; here the pre-rendered png)
+   781→    const prevColor = Draw.getColor().cpy();
+   782→    if (planet.texture != null) {
+   783→      Draw.color(Color.white);
+   784→      Draw.rect(planet.texture, cx, cy, R * 2, R * 2);
+   785→    } else {
+   786→      Draw.color(0.1, 0.1, 0.12, 1);
+   787→      Fill.circle(cx, cy, R);
+   788→      Draw.color(0.25, 0.25, 0.3, 1);
+   789→      Lines.stroke(2);
+   790→      Lines.circle(cx, cy, R);
+   791→    }
+   792→
+   793→    // ---- project the visible hemisphere
+   794→    this.projected.length = 0;
+   795→    for (const sector of planet.sectors) {
+   796→      const tile = sector.tile;
+   797→      if (V3.dot(tile.v, dir) <= 0.001) continue;
+   798→      const poly: number[] = [];
+   799→      let px = 0, py = 0;
+   800→      for (const corner of tile.corners) {
+   801→        const p = this.project(corner.v, dir, right, up, fillR, cx, cy);
+   802→        poly.push(p.x, p.y);
+   803→        px += p.x; py += p.y;
+   804→      }
+   805→      this.projected.push({ sector, poly, center: { x: px / tile.corners.length, y: py / tile.corners.length } });
+   806→    }
+   807→
+   808→    // ---- Java PlanetDialog.renderSectors()
+   809→    for (const p of this.projected) {
+   810→      const sector = p.sector;
+   811→      if (sector === d.selected) continue;
+   812→
+   813→      if (d.canSelect(sector) || sector.unlocked()) {
+   814→        // fresh save: start sector (alwaysUnlocked preset) → derelict pulse
+   815→        // (hasBase / enemyBase color branches need campaign saves)
+   816→        if (sector.preset != null && sector.preset.requireUnlock && sector.preset.alwaysUnlocked) {
+   817→          const pulse = Team.derelict.color.cpy().lerp(Color.white, Mathf.absin(Time.globalTime, 10, 1));
+   818→          const dest = pulse.mulFloat(0.8).aof(uiAlpha);
+   819→          drawSelectionOutline(p.poly, dest, 0.026 * fillR);
+   820→        }
+   821→      } else {
+   822→        // planets.fill(sec, shadowColor * uiAlpha, -0.001f)
+   823→        Draw.color(0, 0, 0, 0.7 * uiAlpha);
+   824→        fillPoly(p.poly);
+   825→      }
+   826→    }
+   827→
+   828→    // ---- hover (fill + borders)
+   829→    const hovered = d.hoverSector;
+   830→    if (hovered != null && hovered !== d.selected) {
+   831→      const p = this.findProjected(hovered);
+   832→      if (p != null) {
+   833→        Draw.color(HOVER_COLOR.r, HOVER_COLOR.g, HOVER_COLOR.b, HOVER_COLOR.a * uiAlpha);
+   834→        fillPoly(p.poly);
+   835→        drawBorders(p.poly, BORDER_COLOR, uiAlpha, fillR - R);
+   836→      }
+   837→    }
+   838→
+   839→    // ---- selected (stroke + borders)
+   840→    const selected = d.selected;
+   841→    if (selected != null) {
+   842→      const p = this.findProjected(selected);
+   843→      if (p != null) {
+   844→        drawSelectionOutline(p.poly, OUTLINE_COLOR.cpy().aof(uiAlpha), 0.04 * fillR);
+   845→        drawBorders(p.poly, BORDER_COLOR, uiAlpha, fillR - R);
+   846→      }
+   847→    }
+   848→
+   849→    // ---- preset icons on unlocked tiles (Java renderProjections, iw = 16)
+   850→    const iw = 64 / 4;
+   851→    for (const p of this.projected) {
+   852→      const preset = p.sector.preset;
+   853→      if (preset == null) continue;
+   854→      const showIcon = preset.alwaysUnlocked && preset.requireUnlock;
+   855→      if (!showIcon) continue;
+   856→      const region = Core.atlas?.opt(`sector-${preset.name}`);
+   857→      if (region == null) continue;
+   858→      Draw.color(Color.white, uiAlpha);
+   859→      Draw.rect(region, p.center.x, p.center.y, iw, iw * region.height / region.width);
+   860→    }
+   861→
+   862→    Draw.color(prevColor);
+   863→    void OUTLINE_COLOR;
+   864→  }
+   865→
+   866→  private findProjected(sector: CampaignSector): ProjectedSector | null {
+   867→    for (const p of this.projected) if (p.sector === sector) return p;
+   868→    return null;
+   869→  }
+   870→
+   871→  /**
+   872→   * Java PlanetRenderer.render with planet == Planets.sun (the backdrop of
+   873→   * the first-run "@campaign.select" dialog): sun glow at the origin
+   874→   * (SunMesh + bloom, approximated with layered circles), Pal.gray orbit
+   875→   * rings (PlanetRenderer.renderOrbit) and the child planets on their
+   876→   * XZ-plane orbits (renderPlanet recursion). Perspective is approximated
+   877→   * orthographically like the grid view; points behind the camera are culled.
+   878→   */
+   879→  private drawSolarSystem(): void {
+   880→    const d = this.dialog;
+   881→    const w = this.width, h = this.height;
+   882→    if (w <= 0 || h <= 0) return;
+   883→    const cx = this.x + w / 2;
+   884→    const cy = this.y + h / 2;
+   885→
+   886→    // Java: camPos.setLength((radius + camRadius) * camLength
+   887→    //                           + (zoom-1) * (radius + camRadius) * 2)
+   888→    const camDist = SUN_RADIUS * 4 + (d.zoomLerp - 1) * SUN_RADIUS * 2;
+   889→    const scale = (h * 0.9) / camDist; // px per world unit (grid-branch shape)
+   890→
+   891→    const dir = d.camDir();
+   892→    let right = V3.cross(V3_Y, dir, new V3()).nor();
+   893→    if (!Number.isFinite(right.x) || right.len() < 0.001) right = new V3(1, 0, 0);
+   894→    const up = V3.cross(dir, right, new V3());
+   895→
+   896→    const seconds = Time.millis() / 1000;
+   897→    const prevColor = Draw.getColor().cpy();
+   898→
+   899→    // ---- sun body (Java SunMesh colors, Planets.java L29-41): a solid core
+   900→    // with a soft bloom halo (bloom itself is not portable)
+   901→    const R = SUN_RADIUS * scale;
+   902→    const haloSteps = 8;
+   903→    for (let i = 0; i < haloSteps; i++) {
+   904→      const t = i / haloSteps; // 0 = outer halo … 1 = body edge
+   905→      Draw.color(SUN_COLORS[0]!.cpy().aof(0.15 + t * 0.85));
+   906→      Fill.circle(cx, cy, R * (0.85 + 0.3 * (1 - t)));
+   907→    }
+   908→    const coreSteps = 8;
+   909→    for (let i = 0; i < coreSteps; i++) {
+   910→      const t = i / coreSteps; // 0 = body edge … 1 = core
+   911→      Draw.color(SUN_COLORS[1]!.cpy().lerp(SUN_COLORS[SUN_COLORS.length - 1]!, t));
+   912→      Fill.circle(cx, cy, R * (0.85 - 0.55 * t));
+   913→    }
+   914→
+   915→    // ---- orbit rings (Java PlanetRenderer.renderOrbit — Pal.gray line loops)
+   916→    if (d.uiAlpha > 0.02) {
+   917→      Draw.color(Pal.gray.r, Pal.gray.g, Pal.gray.b, d.uiAlpha);
+   918→      Lines.stroke(1);
+   919→      for (const child of SUN_CHILDREN) {
+   920→        if (!child.visible || child.orbitRadius <= 0) continue;
+   921→        const center = child.parentName != null
+   922→          ? sunChildWorldPos(SUN_CHILDREN.find((c) => c.name === child.parentName)!, seconds, new V3())
+   923→          : new V3();
+   924→        let run: number[] = [];
+   925→        const flush = (): void => {
+   926→          if (run.length >= 4) Lines.polyline(run, run.length, false);
+   927→          run = [];
+   928→        };
+   929→        const segs = 72;
+   930→        for (let s = 0; s <= segs; s++) {
+   931→          const a = (s / segs) * 360 * Mathf.radiansDeg;
+   932→          const px = center.x + Math.cos(a) * child.orbitRadius;
+   933→          const pz = center.z + Math.sin(a) * child.orbitRadius;
+   934→          // V3.dot((px, 0, pz), dir) — cull segments behind the camera
+   935→          if (px * dir.x + pz * dir.z > camDist * 0.9) { flush(); continue; }
+   936→          run.push(cx + (px * right.x + pz * right.z) * scale,
+   937→            cy - (px * up.x + pz * up.z) * scale);
+   938→        }
+   939→        flush();
+   940→      }
+   941→    }
+   942→
+   943→    // ---- child planets (Java PlanetRenderer.renderPlanet recursion)
+   944→    for (const child of SUN_CHILDREN) {
+   945→      if (!child.visible) continue;
+   946→      const pos = sunChildWorldPos(child, seconds, new V3());
+   947→      if (V3.dot(pos, dir) > camDist * 0.9) continue; // behind the camera
+   948→      const x = cx + V3.dot(pos, right) * scale;
+   949→      const y = cy - V3.dot(pos, up) * scale;
+   950→      const r = Math.max(child.radius * scale, 2.5);
+   951→      const tex = planetTextures[child.name];
+   952→      if (tex != null) {
+   953→        Draw.color(Color.white);
+   954→        Draw.rect(tex, x, y, r * 2, r * 2);
+   955→      } else {
+   956→        Draw.color(child.color);
+   957→        Fill.circle(x, y, r);
+   958→      }
+   959→    }
+   960→
+   961→    Draw.color(prevColor);
+   962→  }
+   963→}
+   964→
+   965→function pointInPoly(x: number, y: number, poly: number[]): boolean {
+   966→  let inside = false;
+   967→  const n = poly.length / 2;
+   968→  for (let i = 0, j = n - 1; i < n; j = i++) {
+   969→    const xi = poly[i * 2], yi = poly[i * 2 + 1];
+   970→    const xj = poly[j * 2], yj = poly[j * 2 + 1];
+   971→    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+   972→  }
+   973→  return inside;
+   974→}
+   975→
+   976→function fillPoly(poly: number[]): void {
+   977→  Fill.polyBegin();
+   978→  for (let i = 0; i < poly.length; i += 2) Fill.polyPoint(poly[i], poly[i + 1]);
+   979→  Fill.polyEnd();
+   980→}
+   981→
+   982→/** Java Planet.drawSelection — bright stroke band around the tile edge. */
+   983→function drawSelectionOutline(poly: number[], color: Color, stroke: number): void {
+   984→  Draw.color(color);
+   985→  Lines.stroke(Math.max(1, stroke));
+   986→  Lines.polyline(poly, poly.length, true);
+   987→}
+   988→
+   989→/** Java Planet.drawBorders — pulsing rim between planet and shell radius. */
+   990→function drawBorders(poly: number[], base: Color, alpha: number, width: number): void {
+   991→  const color = base.cpy();
+   992→  color.a = (base.a + 0.3 + Mathf.absin(Time.globalTime, 5, 0.3)) * alpha;
+   993→  Draw.color(color);
+   994→  Lines.stroke(Math.max(1, width));
+   995→  Lines.polyline(poly, poly.length, true);
+   996→}
+   997→
+   998→// ---------------------------------------------------------------------------
+   999→// the planet list (Java: Planets.serpulo/erekir + sun solar system)
+  1000→// ---------------------------------------------------------------------------
+  1001→
+  1002→function createPlanets(): CampaignPlanet[] {
+  1003→  return [
+  1004→    new CampaignPlanet(
+  1005→      'serpulo', 3, 170, SERPULO_PRESETS,
+  1006→      true, // allowLaunchToNumbered
+  1007→      true, // allowCampaignRules (Java Planet ctor: isVanilla → true)
+  1008→      0.5, 2,
+  1009→      new Color().setHex('7d4dff'),
+  1010→      true, // allowSectorInvasion (Planets.java L137)
+  1011→      true, // showRtsAIRule (Planets.java L148)
+  1012→      false, // clearSectorOnLose
+  1013→    ),
+  1014→    new CampaignPlanet(
+  1015→      'erekir', 2, 10, EREKIR_PRESETS,
+  1016→      false, // allowLaunchToNumbered
+  1017→      true, // allowCampaignRules (Java Planet ctor: isVanilla → true)
+  1018→      0.5, 2,
+  1019→      new Color().setHex('ff9266'),
+  1020→      false, // allowSectorInvasion
+  1021→      false, // showRtsAIRule
+  1022→      true, // clearSectorOnLose (Planets.java L65)
+  1023→    ),
+  1024→  ];
+  1025→}
+  1026→
+  1027→const planets = createPlanets();
+  1028→
+  1029→// ---------------------------------------------------------------------------
+  1030→// the sun + solar system (Java Planets.sun — backdrop of the first-run
+  1031→// "@campaign.select" dialog; PlanetDialog.java L189 state.planet = Planets.sun)
+  1032→// ---------------------------------------------------------------------------
+  1033→
+  1034→/** Java Planets.sun radius = 4f (Planets.java L29). */
+  1035→const SUN_RADIUS = 4;
+  1036→/** Java SunMesh palette (Planets.java L33-41, outer → inner). */
+  1037→const SUN_COLORS = ['ff7a38', 'ff9638', 'ffc64c', 'ffc64c', 'ffe371', 'f4ee8e']
+  1038→  .map((h) => new Color().setHex(h));
+  1039→
+  1040→interface SunChild {
+  1041→  name: string;
+  1042→  /** Java Planet.radius (asteroids 0.12f). */
+  1043→  radius: number;
+  1044→  /** Java Planet.orbitRadius — exact ctor-formula results (see map below). */
+  1045→  orbitRadius: number;
+  1046→  /** Java Planet.orbitTime = pow(orbitRadius, 1.5f) * 1000. */
+  1047→  orbitTime: number;
+  1048→  /** Java Planet.orbitOffset = Mathf.randomSeed(id + 1, 360). */
+  1049→  orbitOffset: number;
+  1050→  /** Java Planet.visible (tantros = false). */
+  1051→  visible: boolean;
+  1052→  color: Color;
+  1053→  /** Java Planet.parent (gier orbits erekir). */
+  1054→  parentName: string | null;
+  1055→}
+  1056→
+  1057→/** Java planet content ids — the Planets.load() construction order. */
+  1058→const SUN_CHILD_IDS: Record<string, number> = {
+  1059→  sun: 0, erekir: 1, gier: 2, notva: 3, tantros: 4, serpulo: 5, verilus: 6,
+  1060→};
+  1061→
+  1062→/**
+  1063→ * Sun children with the exact Java orbit radii — Planet ctor
+  1064→ * orbitRadius = parent.totalRadius + parent.orbitSpacing + totalRadius in
+  1065→ * Planets.load() order (sun orbitSpacing 12; erekir 2 after its initializer
+  1066→ * block; each ctor updates the parent's totalRadius with the child radius
+  1067→ * *before* later initializers grow it):
+  1068→ * erekir 4+12+1=17, gier 3.6+2+0.12=5.72 (around erekir),
+  1069→ * notva 18+12+0.12=30.12, tantros 30.24+12+1=43.24,
+  1070→ * serpulo 44.24+12+1=57.24, verilus 58.24+12+0.12=70.36.
+  1071→ */
+  1072→const SUN_CHILDREN: SunChild[] = ([
+  1073→  { name: 'erekir', radius: 1, orbitRadius: 17, visible: true, color: 'ff9266', parentName: null },
+  1074→  { name: 'gier', radius: 0.12, orbitRadius: 5.72, visible: true, color: '8a97a8', parentName: 'erekir' },
+  1075→  { name: 'notva', radius: 0.12, orbitRadius: 30.12, visible: true, color: '97a8b5', parentName: null },
+  1076→  { name: 'tantros', radius: 1, orbitRadius: 43.24, visible: false, color: '597be3', parentName: null },
+  1077→  { name: 'serpulo', radius: 1, orbitRadius: 57.24, visible: true, color: '7d4dff', parentName: null },
+  1078→  { name: 'verilus', radius: 0.12, orbitRadius: 70.36, visible: true, color: 'a8b5c2', parentName: null },
+  1079→] as Array<Omit<SunChild, 'orbitTime' | 'orbitOffset' | 'color'> & { color: string }>)
+  1080→  .map((c) => ({
+  1081→    ...c,
+  1082→    color: new Color().setHex(c.color),
+  1083→    orbitTime: Math.pow(c.orbitRadius, 1.5) * 1000,
+  1084→    orbitOffset: randomSeedMax(SUN_CHILD_IDS[c.name] + 1, 360),
+  1085→  }));
+  1086→
+  1087→/**
+  1088→ * Java Planet.getWorldPosition for sun children (Planet.addParentOffset:
+  1089→ * Angles.trns in the XZ plane). Universe time is the port's wall clock —
+  1090→ * orbit periods are pow(r,1.5)*1000s (erekir ≈ 19h), so the deviation is
+  1091→ * imperceptible.
+  1092→ */
+  1093→function sunChildWorldPos(child: SunChild, seconds: number, out: V3): V3 {
+  1094→  // Java Planet.getOrbitAngle (Planet.java L350-352)
+  1095→  const angle = (child.orbitOffset + seconds / (child.orbitTime / 360)) % 360;
+  1096→  const rad = angle * Mathf.radiansDeg;
+  1097→  out.set(child.orbitRadius * Math.cos(rad), 0, child.orbitRadius * Math.sin(rad));
+  1098→  if (child.parentName != null) {
+  1099→    const parent = SUN_CHILDREN.find((c) => c.name === child.parentName);
+  1100→    if (parent != null) out.add(sunChildWorldPos(parent, seconds, new V3()));
+  1101→  }
+  1102→  return out;
+  1103→}
+  1104→
+  1105→/**
+  1106→ * Java Planets.sun — gridless (radius 4, no sectors → hasGrid() false): the
+  1107→ * solar-system view shown behind the first-run campaign-select dialog.
+  1108→ */
+  1109→const sun = new CampaignPlanet('sun', -1, -1, {}, false, false, 0.5, 2,
+  1110→  new Color().setHex('ff7a38'), false, false, false, SUN_RADIUS, true);
+  1111→
+  1112→// ---------------------------------------------------------------------------
+  1113→// CampaignRules + CampaignRulesDialog — 1:1 ports of
+  1114→// mindustry.game.CampaignRules.java + ui/dialogs/CampaignRulesDialog.java
+  1115→// ---------------------------------------------------------------------------
+  1116→
+  1117→/** Java mindustry.game.CampaignRules (fields the dialog edits). */
+  1118→interface CampaignRules {
+  1119→  /** Java Difficulty ordinal: 0 casual … 4 eradication. */
+  1120→  difficulty: number;
+  1121→  fog: boolean;
+  1122→  hideSpawns: boolean;
+  1123→  sectorInvasion: boolean;
+  1124→  randomWaveAI: boolean;
+  1125→  rtsAI: boolean;
+  1126→  clearSectorOnLose: boolean;
+  1127→  pauseDisabled: boolean;
+  1128→}
+  1129→
+  1130→/** Java mindustry.game.Difficulty — per-difficulty multipliers. */
+  1131→const DIFFICULTIES: ReadonlyArray<{ name: string; enemyHealth: number; enemySpawn: number; waveTime: number }> = [
+  1132→  { name: 'casual', enemyHealth: 0.5, enemySpawn: 0.5, waveTime: 2 },
+  1133→  { name: 'easy', enemyHealth: 1, enemySpawn: 0.75, waveTime: 1.5 },
+  1134→  { name: 'normal', enemyHealth: 1, enemySpawn: 1, waveTime: 1 },
+  1135→  { name: 'hard', enemyHealth: 1.25, enemySpawn: 1.5, waveTime: 0.8 },
+  1136→  { name: 'eradication', enemyHealth: 1.5, enemySpawn: 2, waveTime: 0.6 },
+  1137→];
+  1138→
+  1139→/** Local Core.bundle.format ("{n}" placeholders). */
+  1140→function bundleFormatLocal(key: string, args: (string | number)[]): string {
+  1141→  let text = bundleGet(key, key);
+  1142→  args.forEach((arg, i) => { text = text.replace(`{${i}}`, String(arg)); });
+  1143→  return text;
+  1144→}
+  1145→
+  1146→/** Java Difficulty.percentStat / percentStatNeg. */
+  1147→function percentStat(val: number, negativeGood: boolean): string {
+  1148→  const pct = Math.trunc(val * 100 - 100);
+  1149→  const tag = pct > 0 === negativeGood ? 'negstat' : 'stat';
+  1150→  return `[${tag}]${pct > 0 ? '+' : ''}${pct}%[]`;
+  1151→}
+  1152→
+  1153→/** Java Difficulty.info() — the button tooltip. */
+  1154→function difficultyInfo(d: (typeof DIFFICULTIES)[number]): string {
+  1155→  const res: string[] = [];
+  1156→  if (d.enemyHealth !== 1) res.push(bundleFormatLocal('difficulty.enemyHealthMultiplier', [percentStat(d.enemyHealth, false)]));
+  1157→  if (d.enemySpawn !== 1) res.push(bundleFormatLocal('difficulty.enemySpawnMultiplier', [percentStat(d.enemySpawn, false)]));
+  1158→  if (d.waveTime !== 1) res.push(bundleFormatLocal('difficulty.waveTimeMultiplier', [percentStat(d.waveTime, true)]));
+  1159→  return res.length === 0 ? bundleGet('difficulty.nomodifiers') : res.join('\n');
+  1160→}
+  1161→
+  1162→/** Planet.saveRules/loadRules settings key (Planet.java L252/L256). */
+  1163→function campaignRulesKey(planet: CampaignPlanet): string {
+  1164→  return `${planet.name}-campaign-rules`;
+  1165→}
+  1166→
+  1167→function loadCampaignRules(planet: CampaignPlanet): CampaignRules {
+  1168→  const def: CampaignRules = {
+  1169→    difficulty: 2, // Difficulty.normal
+  1170→    fog: false,
+  1171→    hideSpawns: false,
+  1172→    sectorInvasion: false,
+  1173→    randomWaveAI: false,
+  1174→    rtsAI: false,
+  1175→    clearSectorOnLose: false,
+  1176→    pauseDisabled: false,
+  1177→  };
+  1178→  if (Core.settings == null) return def;
+  1179→  return { ...def, ...Core.settings.getJson<Partial<CampaignRules>>(campaignRulesKey(planet), {}) };
+  1180→}
+  1181→
+  1182→function saveCampaignRules(planet: CampaignPlanet, rules: CampaignRules): void {
+  1183→  Core.settings?.putJson(campaignRulesKey(planet), rules);
+  1184→}
+  1185→
+  1186→/**
+  1187→ * Java CampaignRules.apply(planet, rules) (CampaignRules.java L24-49) on the
+  1188→ * port's GameRules. (legacyLaunchPads is not ported.)
+  1189→ */
+  1190→function applyCampaignRules(planet: CampaignPlanet, rules: import('@/game/mindustry/core/state').GameRules): void {
+  1191→  const cr = loadCampaignRules(planet);
+  1192→  const diff = DIFFICULTIES[cr.difficulty] ?? DIFFICULTIES[2]!;
+  1193→  rules.fog = cr.fog;
+  1194→  rules.staticFog = cr.fog;
+  1195→  rules.hideSpawns = cr.hideSpawns;
+  1196→  rules.randomWaveAI = cr.randomWaveAI;
+  1197→  rules.pauseDisabled = cr.pauseDisabled;
+  1198→  rules.objectiveTimerMultiplier = diff.waveTime;
+  1199→  const wave = rules.teams.get(rules.waveTeam);
+  1200→  wave.blockHealthMultiplier = diff.enemyHealth;
+  1201→  wave.unitHealthMultiplier = diff.enemyHealth;
+  1202→  wave.unitCostMultiplier = 1 / diff.enemySpawn;
+  1203→  wave.unitBuildSpeedMultiplier = diff.enemySpawn;
+  1204→  if (planet.showRtsAIRule) {
+  1205→    // if attackMode becomes false (waves enabled), turn off RTS AI (Java)
+  1206→    const enabled = cr.rtsAI && rules.attackMode;
+  1207→    wave.rtsAi = enabled;
+  1208→    wave.rtsMaxSquad = 15;
+  1209→  }
+  1210→}
+  1211→
+  1212→/** CampaignRulesDialog — 1:1 port (105-line Java class). */
+  1213→class CampaignRulesDialogImpl extends BaseDialog {
+  1214→  private planet: CampaignPlanet | null = null;
+  1215→  private rules: CampaignRules | null = null;
+  1216→
+  1217→  constructor() {
+  1218→    super(bundleGet('campaign.difficulty'), Styles.defaultDialog ?? undefined);
+  1219→    this.addCloseButton();
+  1220→
+  1221→    this.shown(() => this.rebuild());
+  1222→
+  1223→    // Java hidden(): planet.saveRules() + apply to the live game when the
+  1224→    // currently played sector belongs to this planet
+  1225→    this.hidden(() => {
+  1226→      const planet = this.planet;
+  1227→      if (planet != null && this.rules != null) {
+  1228→        saveCampaignRules(planet, this.rules);
+  1229→        if (state.isGame && state.hasSector() && state.getPlanet() === planet.name) {
+  1230→          applyCampaignRules(planet, state.rules);
+  1231→        }
+  1232→      }
+  1233→    });
+  1234→  }
+  1235→
+  1236→  /** Java show(Planet). */
+  1237→  showRules(planet: CampaignPlanet): void {
+  1238→    this.planet = planet;
+  1239→    this.show();
+  1240→  }
+  1241→
+  1242→  private rebuild(): void {
+  1243→    const planet = this.planet;
+  1244→    if (planet == null) return;
+  1245→    const rules = loadCampaignRules(planet);
+  1246→    this.rules = rules;
+  1247→
+  1248→    this.cont.clearChildren();
+  1249→    this.cont.top();
+  1250→
+  1251→    this.cont.pane((inner) => {
+  1252→      inner.top().left().defaults().fillX().left().pad(5);
+  1253→
+  1254→      // difficulty button group (Java: Tex.button table + ButtonGroup)
+  1255→      inner.table(Styles.button, (t) => {
+  1256→        t.margin(10);
+  1257→        const group = new ButtonGroup<Button>();
+  1258→        const style = Styles.flatTogglet as TextButtonStyle;
+  1259→        t.defaults().size(140, 50);
+  1260→
+  1261→        DIFFICULTIES.forEach((d, i) => {
+  1262→          const cell = t.button(bundleGet(`difficulty.${d.name}`, d.name), style, () => {
+  1263→            rules.difficulty = i;
+  1264→          });
+  1265→          cell.update((b) => b.setChecked(rules.difficulty === i));
+  1266→          cell.tooltip(difficultyInfo(d));
+  1267→          group.add(cell.get());
+  1268→          // Java: two columns in portrait; the port is desktop (landscape)
+  1269→        });
+  1270→      }).left().row();
+  1271→
+  1272→      // Java check(key, cons, prov) rows
+  1273→      const check = (key: string, prov: () => boolean, cons: (b: boolean) => void): void => {
+  1274→        const cell = inner.check(bundleGet(key), prov(), (b) => cons(b));
+  1275→        cell.get()?.left();
+  1276→        inner.row();
+  1277→      };
+  1278→
+  1279→      if (planet.allowSectorInvasion) {
+  1280→        check('rules.invasions', () => rules.sectorInvasion, (b) => { rules.sectorInvasion = b; });
+  1281→      }
+  1282→      check('rules.fog', () => rules.fog, (b) => { rules.fog = b; });
+  1283→      check('rules.hidespawns', () => rules.hideSpawns, (b) => { rules.hideSpawns = b; });
+  1284→      check('rules.randomwaveai', () => rules.randomWaveAI, (b) => { rules.randomWaveAI = b; });
+  1285→      check('rules.pauseDisabled', () => rules.pauseDisabled, (b) => { rules.pauseDisabled = b; });
+  1286→      if (planet.showRtsAIRule) {
+  1287→        check('rules.rtsai.campaign', () => rules.rtsAI, (b) => { rules.rtsAI = b; });
+  1288→      }
+  1289→      if (!planet.clearSectorOnLose) {
+  1290→        check('rules.clearsectoronloss', () => rules.clearSectorOnLose, (b) => { rules.clearSectorOnLose = b; });
+  1291→      }
+  1292→    }).growY();
+  1293→  }
+  1294→}
+  1295→
+  1296→let campaignRulesDialogInstance: CampaignRulesDialogImpl | null = null;
+  1297→
+  1298→function campaignRulesDialog(): CampaignRulesDialogImpl {
+  1299→  if (campaignRulesDialogInstance == null) campaignRulesDialogInstance = new CampaignRulesDialogImpl();
+  1300→  return campaignRulesDialogInstance;
+  1301→}
+  1302→
+  1303→// ---------------------------------------------------------------------------
+  1304→// PlanetDialog
+  1305→// ---------------------------------------------------------------------------
+  1306→
+  1307→type PlanetMode = 'look' | 'select' | 'planetLaunch';
+  1308→
+  1309→class PlanetDialogImpl extends BaseDialog {
+  1310→  planet: CampaignPlanet = planets[0];
+  1311→  zoom = 1;
+  1312→  zoomLerp = 1;
+  1313→  uiAlpha = 1;
+  1314→  selected: CampaignSector | null = null;
+  1315→  hoverSector: CampaignSector | null = null;
+  1316→  mode: PlanetMode = 'look';
+  1317→
+  1318→  /** unit camera direction (Java state.camPos, normalized). */
+  1319→  camPos = new V3(0, 0, 1);
+  1320→
+  1321→  readonly sectorTop = new Table();
+  1322→  private readonly expandTable = new Table();
+  1323→  private readonly hoverLabel = new Label('');
+  1324→  private mainView: PlanetView | null = null;
+  1325→
+  1326→  constructor() {
+  1327→    // Java: super("", Styles.fullDialog)
+  1328→    super('', Styles.fullDialog ?? undefined);
+  1329→
+  1330→    // Java: state.planet = settings "lastplanet" default serpulo
+  1331→    const last = Core.settings?.getString('lastplanet', 'serpulo') ?? 'serpulo';
+  1332→    const found = planets.find((p) => p.name === last);
+  1333→    this.planet = found ?? planets[0];
+  1334→
+  1335→    loadPlanetTextures();
+  1336→
+  1337→    this.hoverLabel.setStyle(Styles.outlineLabel);
+  1338→    this.hoverLabel.setAlignment(Align.center);
+  1339→
+  1340→    // Java InputListener: escape/back → deselect, else hide
+  1341→    this.keyDown((key) => {
+  1342→      if (key === KeyCode.escape || key === KeyCode.back) {
+  1343→        if (this.selected != null) {
+  1344→          this.selectSector(null);
+  1345→        } else {
+  1346→          Core.app?.post(() => this.hide());
+  1347→        }
+  1348→      }
+  1349→    });
+  1350→
+  1351→    // Java: scrolled → zoom
+  1352→    this.scrolled((amountY) => {
+  1353→      this.zoom = Mathf.clamp(this.zoom + amountY / 10, this.planet.minZoom, this.planet.maxZoom);
+  1354→    });
+  1355→
+  1356→    this.rebuildButtons();
+  1357→    this.resized(() => this.rebuildButtons());
+  1358→
+  1359→    this.shown(() => this.setup());
+  1360→
+  1361→    // Java PlanetDialog.java L182-223 — first show: the "@campaign.select"
+  1362→    // BaseDialog opens ON TOP of this dialog (app.post(diag::show)), and the
+  1363→    // view underneath switches to the SUN solar system (L189
+  1364→    // state.planet = Planets.sun — no sector grid/sectorTop behind the modal).
+  1365→    // The select dialog owns its own closing; ESC does nothing while it is up
+  1366→    // (the modal swallows keys; Java has no closeOnBack on it).
+  1367→    this.shown(() => {
+  1368→      if (Core.settings != null && !Core.settings.getBool('campaignselect', false)) {
+  1369→        this.planet = sun;
+  1370→        Core.app?.post(() => this.showCampaignSelect());
+  1371→      }
+  1372→    });
+  1373→
+  1374→    this.setup();
+  1375→  }
+  1376→
+  1377→  /** normalized camera direction */
+  1378→  camDir(): V3 { return this.camPos.cpy().nor(); }
+  1379→
+  1380→  // -- buttons row (Java rebuildButtons/addBack/addTech) ---------------------
+  1381→
+  1382→  rebuildButtons(): void {
+  1383→    this.buttons.clearChildren();
+  1384→    this.buttons.bottom();
+  1385→
+  1386→    // landscape (desktop) layout
+  1387→    this.addBack();
+  1388→    this.buttons.add().growX();
+  1389→    this.buttons.add(this.sectorTop).minWidth(230);
+  1390→    this.buttons.add().growX();
+  1391→    this.addTech();
+  1392→  }
+  1393→
+  1394→  private addBack(): void {
+  1395→    this.buttons.button(bundleGet('back'), Icon.left, () => this.hide())
+  1396→      .size(200, 54).pad(2).bottom();
+  1397→  }
+  1398→
+  1399→  private addTech(): void {
+  1400→    // Java addTech(): ui.research.show() — the ResearchDialog is not ported
+  1401→    // yet. TODO(W9-T2): wire the real tech tree here; until then the button
+  1402→    // stays Java-style enabled and only shows a placeholder note.
+  1403→    this.buttons.button(bundleGet('techtree'), Icon.tree, () => {
+  1404→      uiResearchStub();
+  1405→    }).size(200, 54).visible(() => this.mode === 'look').pad(2).bottom();
+  1406→  }
+  1407→
+  1408→  // -- layout (Java setup) ---------------------------------------------------
+  1409→
+  1410→  setup(): void {
+  1411→    this.clearChildren();
+  1412→    this.margin(0);
+  1413→
+  1414→    const view = new PlanetView(this);
+  1415→    this.mainView = view;
+  1416→
+  1417→    // info text (mode label — empty in look mode)
+  1418→    const infoTable = new Table();
+  1419→    infoTable.touchable = 'disabled';
+  1420→    infoTable.top();
+  1421→    const infoCell = infoTable.label(() =>
+  1422→      this.mode === 'select' ? bundleGet('sectors.select')
+  1423→        : this.mode === 'planetLaunch' ? bundleGet('sectors.launchselect')
+  1424→          : '');
+  1425→    const infoLabel = infoCell.get();
+  1426→    if (infoLabel instanceof Label) {
+  1427→      infoLabel.setStyle(Styles.outlineLabel);
+  1428→      infoLabel.setColor(Pal.accent.cpy());
+  1429→    }
+  1430→
+  1431→    // planet selection (top left)
+  1432→    const planetSelect = new Table();
+  1433→    planetSelect.top().left();
+  1434→    const pane = new ScrollPane(null, Styles.smallPane);
+  1435→    planetSelect.add(pane).colspan(2).row();
+  1436→    planetSelect.button(bundleGet('campaign.difficulty'), Icon.bookSmall, () => {
+  1437→      // Java: ui.campaignRules.show(planet) — CampaignRulesDialog (W8-I1b)
+  1438→      campaignRulesDialog().showRules(this.planet);
+  1439→    }).margin(12).size(208, 40).padTop(12).visible(() => this.planet.allowCampaignRules && this.mode !== 'planetLaunch').row();
+  1440→    planetSelect.add().height(64); // padding for close button
+  1441→
+  1442→    const starsTable = new Table(Styles.black);
+  1443→    pane.setWidget(starsTable);
+  1444→    pane.setScrollingDisabled(true, false);
+  1445→
+  1446→    // one star (sun) with the two selectable planets
+  1447→    const planetTable = new Table();
+  1448→    planetTable.margin(4);
+  1449→    starsTable.add(planetTable).left().row();
+  1450→    for (const planet of planets) {
+  1451→      const icon = Icon.icons.get(`${planet.name}Small`) ?? Icon.icons.get('planetSmall') ?? Icon.planet;
+  1452→      const cell = textIconButton(planetTable, planet.localizedName, icon, Styles.flatTogglet as TextButtonStyle, () => {
+  1453→        this.viewPlanet(planet);
+  1454→      }).width(200).height(40).update((bb) => bb.setChecked(this.planet === planet));
+  1455→      cell.get()?.marginLeft(10);
+  1456→      const button = cell.get();
+  1457→      if (button != null) {
+  1458→        const children = button.getChildren();
+  1459→        if (children.length > 1) children[1].setColor(planet.iconColor);
+  1460→        button.setColor(planet.iconColor);
+  1461→      }
+  1462→      planetTable.background(Styles.pane).row();
+  1463→    }
+  1464→
+  1465→    // expandTable (sector notifications — only with bases; empty here)
+  1466→    this.expandTable.clearChildren();
+  1467→    this.expandTable.setVisible(false);
+  1468→
+  1469→    // Java: planet selection table visible unless in select mode
+  1470→    planetSelect.setVisible(() => this.mode !== 'select');
+  1471→
+  1472→    this.stack(
+  1473→      view,
+  1474→      infoTable,
+  1475→      this.buttons,
+  1476→      planetSelect,
+  1477→      this.expandTable,
+  1478→    ).grow();
+  1479→
+  1480→    this.updateSelected();
+  1481→  }
+  1482→
+  1483→  /** Java viewPlanet(). */
+  1484→  viewPlanet(planet: CampaignPlanet): void {
+  1485→    if (this.planet !== planet) {
+  1486→      this.selected = null;
+  1487→      this.planet = planet;
+  1488→      this.zoom = Mathf.clamp(this.zoom, planet.minZoom, planet.maxZoom);
+  1489→      this.updateSelected();
+  1490→      Core.settings?.putString('lastplanet', planet.name);
+  1491→    }
+  1492→  }
+  1493→
+  1494→  /** Java lookAt(sector) — point the camera at a sector tile. */
+  1495→  lookAt(sector: CampaignSector): void {
+  1496→    this.camPos.setv(sector.tile.v);
+  1497→    this.clampZoom();
+  1498→  }
+  1499→
+  1500→  /** Java Planet.getLastSector (Planet.java L312-317): null when the planet
+  1501→   *  has no sectors (the sun); defaults to the start sector otherwise. */
+  1502→  getLastSector(): CampaignSector | null {
+  1503→    if (this.planet.sectors.length === 0) return null;
+  1504→    const def = Core.settings?.getInt(`${this.planet.name}-last-sector`, this.planet.startSector)
+  1505→      ?? this.planet.startSector;
+  1506→    return this.planet.sectors[Math.min(def, this.planet.sectors.length - 1)] ?? null;
+  1507→  }
+  1508→
+  1509→  private clampZoom(): void {
+  1510→    this.zoom = Mathf.clamp(this.zoom, this.planet.minZoom, this.planet.maxZoom);
+  1511→  }
+  1512→
+  1513→  /** Java canSelect(sector) — fresh-save rules (no bases/research). */
+  1514→  canSelect(sector: CampaignSector): boolean {
+  1515→    if (this.mode === 'select') return false; // (unused on this pass)
+  1516→    // generator != null for both ported planets; no shields
+  1517→    if (sector.hasBase() || sector.id === this.planet.startSector) return true;
+  1518→    if (sector.preset != null && sector.preset.requireUnlock) {
+  1519→      return sector.preset.alwaysUnlocked; // no tech tree yet
+  1520→    }
+  1521→    return this.planet.allowLaunchToNumbered && sector.hasBase(); // no bases → false
+  1522→  }
+  1523→
+  1524→  /** Java selectSector(sector). */
+  1525→  selectSector(sector: CampaignSector | null): void {
+  1526→    this.selected = sector;
+  1527→    this.updateSelected();
+  1528→  }
+  1529→
+  1530→  /** Java updateSelected() — the sectorTop info panel. */
+  1531→  updateSelected(): void {
+  1532→    const stable = this.sectorTop;
+  1533→    const sector = this.selected;
+  1534→
+  1535→    if (sector == null) {
+  1536→      stable.clearChildren();
+  1537→      stable.setVisible(false);
+  1538→      return;
+  1539→    }
+  1540→    stable.setVisible(true);
+  1541→    stable.clearChildren();
+  1542→    stable.background(Styles.black6);
+  1543→
+  1544→    // title row: name + rename (icon-change button omitted — gap)
+  1545→    stable.table((title) => {
+  1546→      title.add(`[accent]${sector.name()}`).padLeft(3);
+  1547→      if (sector.preset == null || !sector.preset.requireUnlock) {
+  1548→        title.add().growX();
+  1549→        title.button(Icon.pencilSmall, Styles.clearNonei, () => {
+  1550→          showTextInput(bundleGet('sectors.rename'), bundleGet('name'), 32, sector.name(), (v) => {
+  1551→            sector.customName = v;
+  1552→            this.updateSelected();
+  1553→          });
+  1554→        }).size(40).padLeft(4);
+  1555→      }
+  1556→    }).row();
+  1557→
+  1558→    stable.image(Styles.whiteui, Pal.accent).fillX().height(3).pad(3).row();
+  1559→
+  1560→    // threat line (no base, not locked — the fresh-save start sector)
+  1561→    if (!sector.hasBase()) {
+  1562→      stable.add(`${bundleGet('sectors.threat')} [accent]${sector.displayThreat()}`).row();
+  1563→    }
+  1564→
+  1565→    // task spec: show the sector description from the bundle
+  1566→    if (sector.preset != null) {
+  1567→      const descKey = `sector.${sector.preset.name}.description`;
+  1568→      if (Core.bundle != null && Core.bundle.has(descKey)) {
+  1569→        const cell = stable.add(Core.bundle.get(descKey)).growX().wrap().padTop(4);
+  1570→        (cell.get() as Label).setColor(Color.lightGray);
+  1571→        stable.row();
+  1572→      }
+  1573→    }
+  1574→
+  1575→    stable.row();
+  1576→
+  1577→    // launch button (hasBase/locked/candidate branches all collapse for the
+  1578→    // fresh start sector: canSelect → enabled "@sectors.launch")
+  1579→    if (this.canSelect(sector)) {
+  1580→      stable.button(bundleGet('sectors.launch'), Icon.play, () => this.playSelected())
+  1581→        .growX().height(54).minWidth(170).padTop(4);
+  1582→    }
+  1583→  }
+  1584→
+  1585→  /**
+  1586→   * Java playSelected() (PlanetDialog.java L1368-1452) — fresh-save branch:
+  1587→   * no bases anywhere → no launcher → free launch via control.playSector.
+  1588→   */
+  1589→  playSelected(): void {
+  1590→    const sector = this.selected;
+  1591→    if (sector == null) return;
+  1592→
+  1593→    // Java: sector.isBeingPlayed() → already at this sector, just hide
+  1594→    if (state.isGame && state.rules.sector === `${this.planet.name}-${sector.id}`) {
+  1595→      this.hide();
+  1596→      return;
+  1597→    }
+  1598→
+  1599→    // locked check (isLocked): presets require an unlocked techNode on a
+  1600→    // fresh save — only alwaysUnlocked presets are selectable here at all
+  1601→    void this.launchSector(sector);
+  1602→  }
+  1603→
+  1604→  /**
+  1605→   * control.playSector web equivalent (Control.java L427/L567 playNewSector):
+  1606→   * loads the preset sector's bundled map (Java SectorPreset →
+  1607→   * FileMapGenerator("<name>", preset) reads maps/<planet>/<name>.msav — the
+  1608→   * same asset files), stamps state.rules.sector + campaign rules, and starts
+  1609→   * the game through the shared startGame loading pipeline. Deviations (no
+  1610→   * campaign-save system on the port): every launch starts a fresh sector,
+  1611→   * and there is no core-launch animation/loadout (free launch).
+  1612→   */
+  1613→  private async launchSector(sector: CampaignSector): Promise<void> {
+  1614→    const planet = sector.planet;
+  1615→    const preset = sector.preset;
+  1616→
+  1617→    if (preset == null) {
+  1618→      // numbered sector: Java world.loadSector generates it with the planet
+  1619→      // generator (World.java L265-296) — not ported; Java throws "Sector …
+  1620→      // has no generator or preset defined" in the equivalent situation.
+  1621→      showInfo(bundleGet('sector.nopreset', `[accent]${sector.name()}[white] — sector generation is not available on the web port (no planet generator).`));
+  1622→      return;
+  1623→    }
+  1624→
+  1625→    try {
+  1626→      const { startGame } = await import('@/game/mindustry/core/game');
+  1627→
+  1628→      // maps/<planet>/<preset>.msav — the SectorPreset map file (FileMapGenerator)
+  1629→      const path = `maps/${planet.name}/${preset.name}.msav`;
+  1630→      let map = maps.all.find((m) => m.fi !== null && m.fi.path() === path) ?? null;
+  1631→      if (map == null) {
+  1632→        const root = Core.files !== null ? Core.files.internal('maps') : new Fi('maps', 'internal');
+  1633→        map = GameMap.fromInfo(await MapIO.createMap(root.child(`${planet.name}/${preset.name}.msav`), false));
+  1634→      }
+  1635→
+  1636→      // rules: map tag rules overlaid on survival defaults (map.rules())
+  1637→      const rules = map.applyRules(Gamemode.survival);
+  1638→      // planet ruleSetter (Planets.java serpulo L141-147)
+  1639→      rules.waveTeam = Team.crux;
+  1640→      rules.placeRangeCheck = false;
+  1641→      rules.derelictRepair = true;
+  1642→      rules.coreDestroyClear = true;
+  1643→      // SectorPreset.rules for the start sectors: waves + timer always on
+  1644→      rules.waves = true;
+  1645→      rules.waveTimer = true;
+  1646→      // campaign difficulty (CampaignRules.apply — Planet.applyRules path)
+  1647→      applyCampaignRules(planet, rules);
+  1648→      // Sector identity (World.setSectorRules: state.rules.sector = sector;
+  1649→      // the port encodes sectors as "planetName-sectorId" — state.ts L1023)
+  1650→      rules.sector = `${planet.name}-${sector.id}`;
+  1651→
+  1652→      // Java sector.planet.setLastSector(sector) (Planet.java L466)
+  1653→      Core.settings?.putInt(`${planet.name}-last-sector`, sector.id);
+  1654→
+  1655→      this.hide();
+  1656→      await startGame(map, { rules, mode: Gamemode.survival });
+  1657→    } catch (e) {
+  1658→      // Java maps.tryCatchMapError → ui.showException("@editor.errorload", …)
+  1659→      console.error('[campaign] sector launch failed', e);
+  1660→      showInfo(`${bundleGet('editor.errorload', 'Error loading file.')}\n[gray]${e instanceof Error ? e.message : String(e)}`);
+  1661→    }
+  1662→  }
+  1663→
+  1664→  /** Java first-show "@campaign.select" dialog. */
+  1665→  showCampaignSelect(): void {
+  1666→    const dialog = new BaseDialog(bundleGet('campaign.select'), Styles.defaultDialog ?? undefined);
+  1667→
+  1668→    const selected: Array<CampaignPlanet | null> = [null];
+  1669→    const group = new ButtonGroup<Button>();
+  1670→    group.setMinCheckCount(0);
+  1671→
+  1672→    const choices = planets; // [serpulo, erekir] — Java Planet[] choices
+  1673→    for (const planet of choices) {
+  1674→      const tex = planetTextures[planet.name] ?? planet.texture;
+  1675→      dialog.cont.button((b) => {
+  1676→        b.top();
+  1677→        b.add(planet.localizedName).color(Pal.accent.cpy());
+  1678→        const nameCell = b.getCells()[b.getCells().length - 1];
+  1679→        const nameLabel = nameCell.get();
+  1680→        if (nameLabel instanceof Label) nameLabel.setStyle(Styles.outlineLabel);
+  1681→        b.row();
+  1682→        if (tex != null) {
+  1683→          b.image(new TextureRegionDrawable(tex), Color.white).grow().scaling('fit');
+  1684→        }
+  1685→      }, Styles.togglet as TextButtonStyle, () => {
+  1686→        selected[0] = planet;
+  1687→      }).size(320).group(group);
+  1688→    }
+  1689→
+  1690→    dialog.cont.row();
+  1691→    const descCell = dialog.cont.label(() => selected[0] == null
+  1692→      ? bundleGet('campaign.none')
+  1693→      : bundleGet(`campaign.${selected[0]!.name}`))
+  1694→      .labelAlign(Align.center).width(440).wrap().colspan(2);
+  1695→    const descLabel = descCell.get();
+  1696→    if (descLabel instanceof Label) descLabel.setStyle(Styles.outlineLabel);
+  1697→
+  1698→    dialog.buttons.button(bundleGet('ok'), Icon.ok, () => {
+  1699→      if (selected[0] == null) return;
+  1700→      this.planet = selected[0];
+  1701→      this.lookAt(this.planet.getStartSector());
+  1702→      this.selectSector(this.planet.getStartSector());
+  1703→      Core.settings?.putBool('campaignselect', true);
+  1704→      dialog.hide();
+  1705→    }).size(300, 64).disabled(() => selected[0] == null);
+  1706→
+  1707→    dialog.show();
+  1708→  }
+  1709→
+  1710→  /** Java show() — reset view state, look at the last sector (PlanetDialog.java
+  1711→   *  L238-291: zoom/uiAlpha reset, selected/hover cleared, lookAt only when a
+  1712→   *  last sector exists — on a fresh install the select listener switches the
+  1713→   *  view to the sun instead). */
+  1714→  show(): Dialog {
+  1715→    loadPlanetTextures(); // no-op when already loaded (or retry after GL boot)
+  1716→    this.mode = 'look';
+  1717→    this.selected = null;
+  1718→    this.hoverSector = null;
+  1719→    this.zoom = 1;
+  1720→    this.zoomLerp = 1;
+  1721→    this.uiAlpha = 1;
+  1722→    this.rebuildButtons();
+  1723→    this.updateSelected();
+  1724→    const last = this.getLastSector();
+  1725→    if (last != null) this.lookAt(last);
+  1726→    return super.show();
+  1727→  }
+  1728→
+  1729→  act(delta: number): void {
+  1730→    super.act(delta);
+  1731→
+  1732→    // Java act(): state.zoom = lerpDelta(state.zoom, zoom, 0.4)
+  1733→    this.zoomLerp = Mathf.lerpDelta(this.zoomLerp, this.zoom, 0.4);
+  1734→    // uiAlpha = lerpDelta(uiAlpha, num(zoom < 1.9), 0.1)
+  1735→    this.uiAlpha = Mathf.lerpDelta(this.uiAlpha, this.zoomLerp < 1.9 ? 1 : 0, 0.1);
+  1736→
+  1737→    // hover label (Java act() hoverLabel block)
+  1738→    const view = this.mainView;
+  1739→    if (view != null && this.hoverSector != null && this.planet.hasGrid()) {
+  1740→      const p = view.projected.find((pr) => pr.sector === this.hoverSector);
+  1741→      if (p != null) {
+  1742→        this.addChild(this.hoverLabel);
+  1743→        this.hoverLabel.toFront();
+  1744→        this.hoverLabel.touchable = 'disabled';
+  1745→        this.hoverLabel.color.a = this.uiAlpha;
+  1746→        this.hoverLabel.setPosition(p.center.x, p.center.y, Align.center);
+  1747→
+  1748→        let text = '';
+  1749→        if (!this.canSelect(this.hoverSector)) {
+  1750→          // Java: no label for numbered sectors on planets that disallow them
+  1751→          if (this.hoverSector.preset != null || this.planet.allowLaunchToNumbered) {
+  1752→            text = `[gray]${String.fromCharCode(Iconc.codes.get('lock') ?? 0)} ${bundleGet('locked')}`;
+  1753→          }
+  1754→        } else {
+  1755→          text = `[accent][[ [white]${this.hoverSector.name()}[accent] ]`;
+  1756→        }
+  1757→        this.hoverLabel.setText(text);
+  1758→        this.hoverLabel.invalidateHierarchy();
+  1759→      }
+  1760→    } else {
+  1761→      this.hoverLabel.remove();
+  1762→    }
+  1763→  }
+  1764→}
+  1765→
+  1766→let campaignInstance: PlanetDialogImpl | null = null;
+  1767→
+  1768→/** The PlanetDialog factory (ui.campaign — PlanetDialog.java). */
+  1769→export function campaignDialog(): BaseDialog {
+  1770→  if (campaignInstance == null) campaignInstance = new PlanetDialogImpl();
+  1771→  return campaignInstance;
+  1772→}
+  1773→
+  1774→/** The ported planets (for the later campaign wave). */
+  1775→export { planets as campaignPlanets, PlanetGrid, CampaignPlanet, CampaignSector };
+  1776→

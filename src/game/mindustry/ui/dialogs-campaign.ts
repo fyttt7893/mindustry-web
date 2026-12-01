@@ -14,8 +14,20 @@
  *   - first-show "@campaign.select" dialog (serpulo/erekir planet images +
  *     description label + OK) when settings lacks "campaignselect" and no
  *     planet has a base — exactly the fresh-install state of this port.
+ *     Java PlanetDialog.java L182-223: it opens ON TOP of this dialog with
+ *     the SUN solar system behind it (L189 state.planet = Planets.sun — no
+ *     sector grid/sectorTop underneath); OK switches to the chosen planet,
+ *     looks at + selects its start sector, and hides only the select dialog.
+ *     The select dialog owns its own closing; ESC does nothing while it is
+ *     up (modal swallows keys — Java has no closeOnBack on it).
  *   - camera: drag rotates around the planet (xscale 9 / yscale 10, polar
- *     clamp 1..179°), wheel zoom clamped to planet.minZoom..maxZoom.
+ *     clamp 1..179°), wheel zoom clamped to planet.minZoom..maxZoom; the
+ *     planet slowly spins on its own axis (Java Planet.getRotation —
+ *     rotateTime 24*60s; erekir is tidally locked to its orbit).
+ *   - sector grid: wireframe in outlineColor with a mouse highlight
+ *     (MeshBuilder.buildPlanetGrid + Shaders.planetGrid), ownership colors
+ *     (Team.sharded/crux/derelict chain, PlanetDialog.renderSectors
+ *     L451-500), launch arcs (renderOverProjections L503-513).
  *
  * Web-port substitutions (no 3D renderer on this pass):
  * - PlanetRenderer (HexMesh + shaders + bloom + skybox) is replaced by an
@@ -40,7 +52,8 @@
  *   every launch starts a fresh sector (Java behavior for an unsaved sector).
  * - "@campaign.difficulty" opens the CampaignRulesDialog port (difficulty +
  *   per-planet checks, persisted to settings "<planet>-campaign-rules").
- * - Tech tree button is Java-style disabled (ResearchDialog not ported yet).
+ * - Tech tree button shows a placeholder note (ResearchDialog not ported yet
+ *   — W9-T2 will wire the real tree).
  * - Sector rename works in-memory.
  * - Not ported (noted for the campaign wave): 3D planet meshes, atmosphere,
  *   skybox, sector saves/bases/invasions, tech-tree gating of preset sectors,
@@ -67,12 +80,15 @@ import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { Team } from '@/game/mindustry/core/teams';
 import { state, Gamemode } from '@/game/mindustry/core/state';
+import { ContentType, content } from '@/game/mindustry/core/content';
+import type { SectorPreset } from '@/game/mindustry/type/types';
 import { maps } from '@/game/mindustry/maps/maps';
 import { GameMap } from '@/game/mindustry/maps/maps';
 import { MapIO } from '@/game/mindustry/io/mapio';
 import { Fi } from '@/game/arc/files/fi';
 import { Styles, Pal } from './styles';
 import { Icon, Iconc } from './icons';
+import { showResearchDialog } from './dialogs-techtree';
 
 // ---------------------------------------------------------------------------
 // localized text helpers (local copies — this module must not import ui.ts)
@@ -111,14 +127,6 @@ function showTextInput(titleText: string, text: string, textLength: number, def:
   dialog.show();
 }
 
-/**
- * Tech-tree click handler (Java: ui.research.show()). The button is rendered
- * disabled (Java-disabled visual); this is only a defensive fallback — the
- * port's Button ignores clicks while disabled.
- */
-function uiResearchMissing(): void {
-  console.warn('[campaign] ResearchDialog is not ported (tech tree button is disabled)');
-}
 
 /** Fading toast at the top of the screen (UI.showInfoFade shape). */
 function showInfoFade(info: string, duration = 5): void {
@@ -163,6 +171,12 @@ class V3 {
   scl(s: number): this { this.x *= s; this.y *= s; this.z *= s; return this; }
   dst(o: V3): number { return Math.sqrt((this.x - o.x) ** 2 + (this.y - o.y) ** 2 + (this.z - o.z) ** 2); }
 
+  /** arc Vec3.setLength. */
+  setLength(len: number): this {
+    const l = this.len();
+    return l === 0 ? this : this.scl(len / l);
+  }
+
   static dot(a: V3, b: V3): number { return a.x * b.x + a.y * b.y + a.z * b.z; }
   static cross(a: V3, b: V3, out: V3): V3 {
     return out.set(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
@@ -191,6 +205,96 @@ class V3 {
 }
 
 const V3_Y = new V3(0, 1, 0);
+
+// ---------------------------------------------------------------------------
+// ArcRand — exact port of arc.math.Rand (xorshift128+) so Mathf.randomSeed
+// parity holds for the planet orbit offsets (arc/math/Rand.java)
+// ---------------------------------------------------------------------------
+
+class ArcRand {
+  private seed0 = 0n;
+  private seed1 = 0n;
+
+  private static wrap(x: bigint): bigint { return BigInt.asIntN(64, x); }
+
+  /** Java >>> (unsigned right shift on a 64-bit long). */
+  private static ushr(x: bigint, n: bigint): bigint {
+    return ArcRand.wrap(BigInt.asUintN(64, x) >> n);
+  }
+
+  /** Java Rand.murmurHash3. */
+  private static murmurHash3(x: bigint): bigint {
+    x = ArcRand.wrap(x);
+    x = ArcRand.wrap(x ^ ArcRand.ushr(x, 33n));
+    x = ArcRand.wrap(x * 0xff51afd7ed558ccdn);
+    x = ArcRand.wrap(x ^ ArcRand.ushr(x, 33n));
+    x = ArcRand.wrap(x * 0xc4ceb9fe1a85ec53n);
+    x = ArcRand.wrap(x ^ ArcRand.ushr(x, 33n));
+    return x;
+  }
+
+  setSeed(seed: bigint): void {
+    const s = seed === 0n ? -9223372036854775808n : seed; // Long.MIN_VALUE
+    const seed0 = ArcRand.murmurHash3(s);
+    this.seed0 = seed0;
+    this.seed1 = ArcRand.murmurHash3(seed0);
+  }
+
+  /** Java Rand.nextLong (xorshift128+). */
+  nextLong(): bigint {
+    let s1 = this.seed0;
+    const s0 = this.seed1;
+    this.seed0 = s0;
+    s1 = ArcRand.wrap(s1 ^ ArcRand.wrap(s1 << 23n));
+    this.seed1 = ArcRand.wrap(s1 ^ s0 ^ ArcRand.ushr(s1, 17n) ^ ArcRand.ushr(s0, 26n));
+    return ArcRand.wrap(this.seed1 + s0);
+  }
+
+  /** Java Rand.nextFloat: (float)((nextLong() >>> 40) * (1.0 / (1 << 24))). */
+  nextFloat(): number {
+    return Number(BigInt.asUintN(64, this.nextLong()) >> 40n) * (1 / (1 << 24));
+  }
+}
+
+/** arc Mathf.randomSeed(seed, max) (Mathf.java L316-319). */
+function randomSeedMax(seed: number, max: number): number {
+  const r = new ArcRand();
+  r.setSeed(BigInt(seed) * 99999n);
+  return r.nextFloat() * max;
+}
+
+// ---------------------------------------------------------------------------
+// Starfield — Java PlanetRenderer skybox (CubemapMesh "cubemaps/stars/",
+// PlanetRenderer.java L38). The cubemap asset is not shipped on the web
+// port, so a fixed seeded set of star directions is used instead; a skybox
+// sits at infinity, so projecting the directions is equivalent.
+// ---------------------------------------------------------------------------
+
+interface Star {
+  /** direction on the unit sphere. */
+  v: V3;
+  size: number;
+  alpha: number;
+}
+
+const STARFIELD: Star[] = (() => {
+  // any fixed seed stands in for the "8kmfuix03fw" cubemap seed
+  const rand = new ArcRand();
+  rand.setSeed(0x57a45eedn);
+  const out: Star[] = [];
+  for (let i = 0; i < 150; i++) {
+    // uniform sphere distribution: z = 2u-1, θ = 2πv
+    const z = rand.nextFloat() * 2 - 1;
+    const th = rand.nextFloat() * Math.PI * 2;
+    const r = Math.sqrt(Math.max(0, 1 - z * z));
+    out.push({
+      v: new V3(r * Math.cos(th), z, r * Math.sin(th)),
+      size: 0.7 + rand.nextFloat() * rand.nextFloat() * 1.9,
+      alpha: 0.2 + rand.nextFloat() * 0.65,
+    });
+  }
+  return out;
+})();
 
 // ---------------------------------------------------------------------------
 // PlanetGrid — 1:1 port of mindustry.graphics.g3d.PlanetGrid (geodesic grid)
@@ -257,6 +361,18 @@ class PlanetGrid {
     const result = size === 0 ? PlanetGrid.initialGrid() : PlanetGrid.subdividedGrid(PlanetGrid.create(size - 1));
     if (size < GRID_CACHE.length) GRID_CACHE[size] = result;
     return result;
+  }
+
+  /** Shared empty grid for gridless planets (Java: Planet.grid == null —
+   *  e.g. Planets.sun is built with the 3-arg ctor). hasGrid() → false. */
+  static readonly empty: PlanetGrid = PlanetGrid.makeEmpty();
+
+  private static makeEmpty(): PlanetGrid {
+    const grid = new PlanetGrid(0);
+    grid.tiles = [];
+    grid.corners = [];
+    grid.edges = [];
+    return grid;
   }
 
   /** Java PlanetGrid.initialGrid() — icosahedron tables copied verbatim. */
@@ -411,6 +527,32 @@ interface PresetInfo {
 }
 
 /**
+ * Java SectorPreset captureWave values (core/assets: SectorPresets.java) — 0
+ * (unset) means the sector counts as an enemy base on an unsaved sector
+ * (Java Sector.hasEnemyBase, Sector.java L144-146).
+ */
+const PRESET_CAPTURE_WAVE: Record<string, number> = {
+  // serpulo
+  groundZero: 10, testingGrounds: 33, frozenForest: 15, biomassFacility: 20,
+  taintedWoods: 33, crateredBattleground: 20, ruinousShores: 30, facility32m: 25,
+  windsweptIslands: 30, stainedMountains: 30, coastline: 30, weatheredChannels: 40,
+  sunkenPier: 50, tarFields: 40, impact0078: 45, desolateRift: 18, nuclearComplex: 50,
+  // erekir
+  intersect: 9, ravine: 24, crevice: 46, karst: 10,
+};
+
+/**
+ * Java TechTree preset parents (SerpuloTechTree.java L450-451: groundZero →
+ * frozenForest; ErekirTechTree.java L377-378: onset → aegis). PlanetDialog
+ * canSelect (L429-432) allows presets whose techNode.parent content is
+ * unlocked — on a fresh save that is exactly these two sectors.
+ */
+const PRESET_TECH_PARENTS: Record<string, string> = {
+  frozenForest: 'groundZero',
+  aegis: 'onset',
+};
+
+/**
  * serpulo presets — sector ids from core/assets/planets/serpulo.json,
  * difficulties from SectorPresets.java (+ SectorSubmissions late presets).
  */
@@ -474,8 +616,12 @@ class CampaignSector {
   /** Java Sector.info.name (rename persists in-session only). */
   customName: string | null = null;
 
+  /** Java SectorPreset.captureWave (resolved from PRESET_CAPTURE_WAVE). */
+  readonly captureWave: number;
+
   constructor(readonly planet: CampaignPlanet, readonly tile: Ptile, readonly preset: PresetInfo | null) {
     this.id = tile.id;
+    this.captureWave = preset != null ? (PRESET_CAPTURE_WAVE[preset.name] ?? 0) : 0;
     // Java Planet.updateSectorThreat: clamp(preset.difficulty / 10) for
     // requireUnlock presets; 0.3..1.2 procedural otherwise (fresh state: 0.5)
     this.threat = preset != null
@@ -487,6 +633,14 @@ class CampaignSector {
   readonly threat: number;
 
   hasBase(): boolean { return false; }
+
+  /** Java Sector.hasEnemyBase (Sector.java L144-146): procedural attack
+   *  sectors (generateEnemyBase — serpulo.json attackSectors, not shipped on
+   *  the web port) or presets with captureWave == 0 on an unsaved sector.
+   *  The save clause is always true here (no campaign saves). */
+  hasEnemyBase(): boolean {
+    return (this.preset != null && this.captureWave === 0);
+  }
 
   /** Java Sector.unlocked(). */
   unlocked(): boolean { return this.preset != null && this.preset.alwaysUnlocked; }
@@ -509,13 +663,44 @@ class CampaignSector {
   }
 }
 
+/** Extra renderer data for a CampaignPlanet (Java Planet fields). */
+interface PlanetRenderInfo {
+  /** Java content planet id (Planets.load order) — spin offset seed. */
+  contentId: number;
+  /** Java Planet.rotateTime (Planet.java L77; both ported planets use the default). */
+  rotateTime?: number;
+  /** Java Planet.tidalLock (Planets.java — erekir). */
+  tidalLock?: boolean;
+  /** Java Planet.atmosphereColor hex (Planets.java L52/L130). */
+  atmosphereColor: string;
+  /** Java Planet.atmosphereRadIn/RadOut (Planets.java L55-56/L133-134). */
+  atmosphereRadIn?: number;
+  atmosphereRadOut?: number;
+}
+
 class CampaignPlanet {
   readonly grid: PlanetGrid;
   readonly sectors: CampaignSector[] = [];
-  readonly localizedName: string;
+
+  /** Java Planet.getRotation (Planet.java L355-363) — own-axis spin in
+   *  degrees. The mesh AND the sector grid render in this rotated frame
+   * (Planet.getTransform), so the planet appears to slowly rotate when idle;
+   * lookAt/project compensate with the inverse. */
+  readonly rotateTime: number;
+  readonly tidalLock: boolean;
+  readonly contentId: number;
+  readonly atmosphereColor: Color;
+  readonly atmosphereRadIn: number;
+  readonly atmosphereRadOut: number;
+  /** Java Planet.hasAtmosphere (Planet.java L113). */
+  readonly hasAtmosphere = true;
+
+  /** Presets selectable on a fresh save (Java canSelect tech-parent rule,
+   *  PlanetDialog.java L429-432 — parent content unlocked = alwaysUnlocked). */
+  readonly selectablePresets: Set<string> = new Set();
 
   constructor(
-    readonly name: 'serpulo' | 'erekir',
+    readonly name: 'serpulo' | 'erekir' | 'sun',
     readonly sectorSize: number,
     readonly startSector: number,
     readonly presets: Record<number, PresetInfo>,
@@ -530,24 +715,64 @@ class CampaignPlanet {
     readonly showRtsAIRule: boolean,
     /** Java Planet.clearSectorOnLose (Planets.java — erekir). */
     readonly clearSectorOnLose: boolean,
+    /** Java Planet.radius (sun = 4f; grid planets render at unit radius). */
+    readonly radius = 1,
+    /** gridless planets (the sun) use PlanetGrid.empty — Java grid == null. */
+    gridless = false,
+    renderInfo?: PlanetRenderInfo,
   ) {
-    this.grid = PlanetGrid.create(sectorSize);
-    this.localizedName = bundleGet(`planet.${name}.name`, name);
+    this.grid = gridless ? PlanetGrid.empty : PlanetGrid.create(sectorSize);
     for (const tile of this.grid.tiles) {
       this.sectors.push(new CampaignSector(this, tile, presets[tile.id] ?? null));
+    }
+    this.rotateTime = renderInfo?.rotateTime ?? 24 * 60;
+    this.tidalLock = renderInfo?.tidalLock ?? false;
+    this.contentId = renderInfo?.contentId ?? 0;
+    this.atmosphereColor = new Color().setHex(renderInfo?.atmosphereColor ?? 'ffffff');
+    this.atmosphereRadIn = renderInfo?.atmosphereRadIn ?? 0.02;
+    this.atmosphereRadOut = renderInfo?.atmosphereRadOut ?? 0.3;
+    for (const preset of Object.values(presets)) {
+      if (preset.alwaysUnlocked) this.selectablePresets.add(preset.name);
+      const parent = PRESET_TECH_PARENTS[preset.name];
+      if (parent != null && presets[parent]?.alwaysUnlocked) this.selectablePresets.add(preset.name);
     }
   }
 
   texture: TextureRegion | null = null;
 
+  /** Lazy lookup (Java Planet extends UnlockableContent → localizedName from bundle at
+   * content init, AFTER bundle load). This wrapper is constructed at module-init time,
+   * before loadBundles() runs, so the name must resolve lazily — not in the ctor.
+   * W9-A5: was a ctor-captured field → raw "serpulo"/"erekir" on the planet buttons. */
+  get localizedName(): string {
+    return bundleGet(`planet.${this.name}.name`, this.name);
+  }
+
   /** Java Planet.getStartSector(). */
   getStartSector(): CampaignSector { return this.sectors[this.startSector] ?? this.sectors[0]; }
 
   hasGrid(): boolean { return this.grid.tiles.length > 1; }
+
+  /**
+   * Java Planet.getRotation (Planet.java L355-363): own-axis rotation in
+   * degrees from universe time. Tidally locked planets face their parent
+   * (erekir → -orbitAngle + 90); others spin once per rotateTime (24 min)
+   * with a per-id random offset (Mathf.randomSeed(id+1, 360)).
+   */
+  getRotation(): number {
+    const seconds = Time.millis() / 1000;
+    if (this.tidalLock) {
+      const child = SUN_CHILDREN.find((c) => c.name === this.name);
+      // no orbit data → static (never happens for the ported planets)
+      return child != null ? (360 - sunOrbitAngle(child, seconds) + 90) % 360 : 0;
+    }
+    const offset = randomSeedMax(this.contentId + 1, 360);
+    return (offset + seconds / (this.rotateTime / 360)) % 360;
+  }
 }
 
 /** Pre-rendered planet textures (Java loads these for the select dialog). */
-const planetTextures: Partial<Record<'serpulo' | 'erekir', TextureRegion>> = {};
+const planetTextures: Partial<Record<string, TextureRegion>> = {};
 let planetTexturesRequested = false;
 
 function loadPlanetTextures(): void {
@@ -617,6 +842,10 @@ class PlanetView extends Element {
     });
 
     // Java PlanetDialog.dragged() — rotate camera around the planet
+    // (PlanetDialog.java L114-138). NOTE: arc Vec3.rotate(axis, deg) applies
+    // R(-deg) (verified from Mat.setToRotation column-major math) while this
+    // port's V3.rotate applies R(+deg), so the arc-sign is negated here to
+    // match Java exactly: dragging right moves the surface right (grab feel).
     this.dragged((cx, cy) => {
       const pos = this.dialog.camPos;
       const upV = pos.angleTo(V3_Y);
@@ -624,18 +853,33 @@ class PlanetView extends Element {
       const margin = 1;
       // scale X speed by polar coordinate
       const speed = 1 - Math.abs(upV - 90) / 90;
-      pos.rotate(V3_Y, cx / xscale * speed);
+      pos.rotate(V3_Y, -cx / xscale * speed);
       // clamp vertical rotation (port scene is y-down → negate the delta to
       // match Java's y-up drag semantics)
       let amount = -cy / yscale;
       amount = Mathf.clamp(upV + amount, margin, 180 - margin) - upV;
-      const horiz = V3_Y.cpy().rotate(this.dialog.camDir(), 90);
-      pos.rotate(horiz, amount);
+      const horiz = V3_Y.cpy().rotate(this.dialog.camDir(), -90);
+      pos.rotate(horiz, -amount);
     });
   }
 
   act(delta: number): void {
     super.act(delta);
+
+    // Java mainView.act() (PlanetDialog.java L673-676): keep scroll focus on
+    // this dialog so the wheel zooms the planet, unless a ScrollPane is
+    // currently hovered (the planet list).
+    const scene = Core.scene;
+    if (scene != null && this.dialog.isShown() && scene.getDialog() === this.dialog) {
+      let el: Element | null = scene.getHoverElement();
+      let inPane = false;
+      while (el != null) {
+        if (el instanceof ScrollPane) { inPane = true; break; }
+        el = el.parent;
+      }
+      if (!inPane) scene.setScrollFocus(this.dialog);
+    }
+
     // hover pick (Java: hovered = planet.getSector(cam.getMouseRay()))
     const input = Core.input;
     if (input != null && this.dialog.isShown() && this.width > 0) {
@@ -652,13 +896,23 @@ class PlanetView extends Element {
     return null;
   }
 
-  /** Camera-space → screen projection for a unit-sphere direction. */
-  private project(v: V3, dir: V3, right: V3, up: V3, radius: number, cx: number, cy: number): { x: number; y: number } {
+  /** Camera-space → screen projection for a planet-LOCAL direction: applies
+   *  the planet spin (Java: everything renders inside getTransform() =
+   *  rotate(Y, getRotation()), Planet.java L406-408) then the ortho basis. */
+  private project(v: V3, spin: number, dir: V3, right: V3, up: V3, radius: number, cx: number, cy: number): { x: number; y: number } {
+    this.projTmp.setv(v).rotate(V3_Y, spin);
     return {
-      x: cx + V3.dot(v, right) * radius,
-      y: cy - V3.dot(v, up) * radius,
+      x: cx + V3.dot(this.projTmp, right) * radius,
+      y: cy - V3.dot(this.projTmp, up) * radius,
     };
   }
+
+  // scratch vectors (per-frame rotation math — no allocation churn)
+  private readonly projTmp = new V3();
+  private readonly edgeA = new V3();
+  private readonly edgeB = new V3();
+  private readonly edgeMid = new V3();
+  private readonly mouseDir = new V3();
 
   draw(batch: SpriteBatch): void {
     void batch;
@@ -668,6 +922,15 @@ class PlanetView extends Element {
 
     const w = this.width, h = this.height;
     if (w <= 0 || h <= 0) return;
+
+    // Java PlanetRenderer.renderTransparent (PlanetRenderer.java L157-159):
+    // sector rendering requires hasGrid() — a gridless planet (the sun) only
+    // shows the solar system (sun + orbit rings + children).
+    if (!planet.hasGrid()) {
+      this.drawSolarSystem();
+      return;
+    }
+
     const cx = this.x + w / 2;
     const cy = this.y + h / 2;
 
@@ -682,9 +945,17 @@ class PlanetView extends Element {
     const up = V3.cross(dir, right, new V3());
 
     const uiAlpha = d.uiAlpha;
+    // Java Planet.getRotation — the whole grid renders in the spun frame
+    // (the subtle idle auto-rotation: one revolution per rotateTime = 24 min)
+    const spin = planet.getRotation();
+
+    const prevColor = Draw.getColor().cpy();
+
+    // ---- starfield backdrop (Java: CubemapMesh skybox "cubemaps/stars/",
+    //      PlanetRenderer.render L88-102 — drawn first with depth mask off)
+    this.drawStars(dir, right, up, cx, cy, Math.max(w, h) * 0.75);
 
     // ---- planet body (Java: procedural HexMesh; here the pre-rendered png)
-    const prevColor = Draw.getColor().cpy();
     if (planet.texture != null) {
       Draw.color(Color.white);
       Draw.rect(planet.texture, cx, cy, R * 2, R * 2);
@@ -696,39 +967,100 @@ class PlanetView extends Element {
       Lines.circle(cx, cy, R);
     }
 
-    // ---- project the visible hemisphere
+    // ---- project the visible hemisphere (spin-rotated like Java's transform)
     this.projected.length = 0;
     for (const sector of planet.sectors) {
       const tile = sector.tile;
-      if (V3.dot(tile.v, dir) <= 0.001) continue;
+      this.projTmp.setv(tile.v).rotate(V3_Y, spin);
+      if (V3.dot(this.projTmp, dir) <= 0.001) continue;
       const poly: number[] = [];
       let px = 0, py = 0;
       for (const corner of tile.corners) {
-        const p = this.project(corner.v, dir, right, up, fillR, cx, cy);
+        const p = this.project(corner.v, spin, dir, right, up, fillR, cx, cy);
         poly.push(p.x, p.y);
         px += p.x; py += p.y;
       }
       this.projected.push({ sector, poly, center: { x: px / tile.corners.length, y: py / tile.corners.length } });
     }
 
-    // ---- Java PlanetDialog.renderSectors()
+    // ---- sector fills + ownership colors (Java PlanetDialog.renderSectors,
+    //      PlanetDialog.java L451-500: shadow fill for non-selectable sectors,
+    //      drawSelection band in the team/derelict/gray/crux color otherwise)
     for (const p of this.projected) {
       const sector = p.sector;
       if (sector === d.selected) continue;
 
       if (d.canSelect(sector) || sector.unlocked()) {
-        // fresh save: start sector (alwaysUnlocked preset) → derelict pulse
-        // (hasBase / enemyBase color branches need campaign saves)
-        if (sector.preset != null && sector.preset.requireUnlock && sector.preset.alwaysUnlocked) {
-          const pulse = Team.derelict.color.cpy().lerp(Color.white, Mathf.absin(Time.globalTime, 10, 1));
-          const dest = pulse.mulFloat(0.8).aof(uiAlpha);
-          drawSelectionOutline(p.poly, dest, 0.026 * fillR);
+        // L459-465 ownership color chain
+        let color: Color | null;
+        if (sector.hasBase()) {
+          color = Team.sharded.color.cpy().lerp(Team.crux.color, sector.hasEnemyBase() ? 0.5 : 0);
+        } else if (sector.preset != null && sector.preset.requireUnlock) {
+          color = sector.preset.alwaysUnlocked // preset.unlocked() on a fresh save
+            ? Team.derelict.color.cpy().lerp(Color.white, Mathf.absin(Time.globalTime, 10, 1))
+            : Color.gray.cpy();
+        } else if (sector.hasEnemyBase()) {
+          color = Team.crux.color.cpy();
+        } else {
+          color = null;
+        }
+        if (color != null) {
+          const destColor = color.mulFloat(0.8).aof(uiAlpha);
+          drawSelectionOutline(p.poly, destColor, 0.026 * fillR);
         }
       } else {
         // planets.fill(sec, shadowColor * uiAlpha, -0.001f)
         Draw.color(0, 0, 0, 0.7 * uiAlpha);
         fillPoly(p.poly);
       }
+    }
+
+    // ---- sector grid wireframe (Java Planet.renderSectors L626-637: the
+    //      gridMesh — MeshBuilder.buildPlanetGrid(grid, outlineColor,
+    //      outlineRad·radius) — drawn as lines AFTER the fills, brightened
+    //      near the mouse by Shaders.planetGrid's u_mouse uniform)
+    if (uiAlpha > 0.01) {
+      const hovered = d.hoverSector;
+      const hasMouse = hovered != null;
+      if (hasMouse) this.mouseDir.setv(hovered.tile.v).rotate(V3_Y, spin).nor();
+      Lines.stroke(Math.max(1, 0.008 * R));
+      for (const edge of planet.grid.edges) {
+        this.edgeA.setv(edge.corners[0]!.v).rotate(V3_Y, spin);
+        this.edgeB.setv(edge.corners[1]!.v).rotate(V3_Y, spin);
+        if (V3.dot(this.edgeA, dir) <= 0.01 || V3.dot(this.edgeB, dir) <= 0.01) continue;
+        let alpha = 0.13;
+        if (hasMouse) {
+          // planetGrid shader approximation: lines brighten toward u_mouse
+          this.edgeMid.setv(this.edgeA).add(this.edgeB).nor();
+          const ang = this.edgeMid.angleTo(this.mouseDir);
+          alpha += 0.55 * Math.max(0, 1 - ang / 40);
+        }
+        Draw.color(OUTLINE_COLOR.r, OUTLINE_COLOR.g, OUTLINE_COLOR.b, alpha * uiAlpha);
+        Lines.line(
+          cx + V3.dot(this.edgeA, right) * fillR, cy - V3.dot(this.edgeA, up) * fillR,
+          cx + V3.dot(this.edgeB, right) * fillR, cy - V3.dot(this.edgeB, up) * fillR,
+        );
+      }
+    }
+
+    // ---- atmosphere rim (Java Planet.drawAtmosphere, Planet.java L537-553:
+    //      additive fresnel shell between radius·(1+atmosphereRadIn) and
+    //      radius·(1+atmosphereRadOut) in atmosphereColor — approximated
+    //      with additive ring bands)
+    if (planet.hasAtmosphere) {
+      const atm = planet.atmosphereColor;
+      const inner = R * (1 + planet.atmosphereRadIn);
+      const outer = R * (1 + planet.atmosphereRadOut);
+      const bands = 10;
+      const bandW = (outer - inner) / bands;
+      Draw.batch?.setBlendFunc(0x0302, 0x0001); // SRC_ALPHA, ONE — additive
+      Lines.stroke(bandW + 0.75);
+      for (let i = 0; i < bands; i++) {
+        const t = (i + 0.5) / bands;
+        Draw.color(atm.r, atm.g, atm.b, 0.22 * (1 - t) * (1 - t));
+        Lines.circle(cx, cy, inner + bandW * (i + 0.5));
+      }
+      Draw.batch?.blend(); // Blending.normal
     }
 
     // ---- hover (fill + borders)
@@ -765,13 +1097,195 @@ class PlanetView extends Element {
       Draw.rect(region, p.center.x, p.center.y, iw, iw * region.height / region.width);
     }
 
+    // ---- launch link arcs (Java PlanetDialog.renderOverProjections,
+    //      L503-513: arc from the launcher sector to the hovered/selected
+    //      one when it has no base — on this port the launcher is the
+    //      persisted last-played sector of the planet)
+    {
+      const hoverOrSelect = d.hoverSector ?? d.selected;
+      if (hoverOrSelect != null && !hoverOrSelect.hasBase() && d.canSelect(hoverOrSelect)) {
+        const launchFrom = this.findLauncher(hoverOrSelect);
+        if (launchFrom != null && hoverOrSelect !== launchFrom) {
+          this.drawLaunchArc(launchFrom.tile.v, hoverOrSelect.tile.v, spin, right, up, cx, cy, R);
+        }
+      }
+    }
+
     Draw.color(prevColor);
-    void OUTLINE_COLOR;
+  }
+
+  /**
+   * Java PlanetDialog.findLauncher (PlanetDialog.java L437-444), fresh-save
+   * branch: the launch sector is the last-played sector of this planet
+   * (Java: Vars.state.getSector() while a campaign game runs; the port has
+   * no in-game planet map, so the persisted "<planet>-last-sector" is the
+   * equivalent).
+   */
+  private findLauncher(to: CampaignSector): CampaignSector | null {
+    const d = this.dialog;
+    if (to.planet !== d.planet) return null;
+    const last = d.getLastSector();
+    return last === to ? null : last;
+  }
+
+  /**
+   * Java Planet.drawArcLine (Planet.java L663-690): quadratic bezier from a
+   * to b lifted off the surface (higher when on opposite sides), with the
+   * animated from→to color lerp of PlanetRenderer.drawArcLine (L186-188).
+   */
+  private drawLaunchArc(a: V3, b: V3, spin: number, right: V3, up: V3, cx: number, cy: number, scale: number): void {
+    const from = Pal.accent.cpy();
+    const to = Pal.accent.cpy().aof(0);
+    // increase curve height when on opposite side of planet
+    const dot = 1 - (V3.dot(a.cpy().nor(), b.cpy().nor()) + 1) / 2;
+    const avg = b.cpy().add(a).scl(0.5);
+    avg.setLength(1 * (1 + 1) + dot * 1.35); // radius·(1+length) + dot·1.35
+    const p0 = a.cpy().setLength(OUTLINE_RAD);
+    const p2 = b.cpy().setLength(OUTLINE_RAD);
+
+    const pointCount = 25;
+    let px = 0, py = 0;
+    Lines.stroke(Math.max(1.4, 0.006 * scale));
+    for (let i = 0; i <= pointCount; i++) {
+      const f = i / pointCount;
+      const u = 1 - f;
+      // arc Bezier.bz3.valueAt: quadratic bezier
+      const vx = u * u * p0.x + 2 * u * f * avg.x + f * f * p2.x;
+      const vy = u * u * p0.y + 2 * u * f * avg.y + f * f * p2.y;
+      const vz = u * u * p0.z + 2 * u * f * avg.z + f * f * p2.z;
+      this.projTmp.set(vx, vy, vz).rotate(V3_Y, spin);
+      const x = cx + V3.dot(this.projTmp, right) * scale;
+      const y = cy - V3.dot(this.projTmp, up) * scale;
+      if (i > 0) {
+        // Tmp.c1.set(from).lerp(to, (f + Time.globalTime / timeScale) % 1f)
+        Draw.color(from.cpy().lerp(to, (f + Time.globalTime / 80) % 1));
+        Lines.line(px, py, x, y);
+      }
+      px = x; py = y;
+    }
+  }
+
+  /**
+   * Java skybox stars (PlanetRenderer.java L38: CubemapMesh(new
+   * Cubemap("cubemaps/stars/"))): the cubemap asset is not shipped on the
+   * web port, so a fixed seeded set of star directions is drawn as small
+   * dots. A skybox sits at infinity — only directions matter — so the stars
+   * pan correctly when the camera rotates.
+   */
+  private drawStars(dir: V3, right: V3, up: V3, cx: number, cy: number, dist: number): void {
+    for (const star of STARFIELD) {
+      if (V3.dot(star.v, dir) <= 0.02) continue; // behind the camera
+      const x = cx + V3.dot(star.v, right) * dist;
+      const y = cy - V3.dot(star.v, up) * dist;
+      if (x < -4 || y < -4 || x > this.width + 4 || y > this.height + 4) continue;
+      Draw.color(1, 1, 1, star.alpha);
+      Fill.circle(x, y, star.size);
+    }
   }
 
   private findProjected(sector: CampaignSector): ProjectedSector | null {
     for (const p of this.projected) if (p.sector === sector) return p;
     return null;
+  }
+
+  /**
+   * Java PlanetRenderer.render with planet == Planets.sun (the backdrop of
+   * the first-run "@campaign.select" dialog): sun glow at the origin
+   * (SunMesh + bloom, approximated with layered circles), Pal.gray orbit
+   * rings (PlanetRenderer.renderOrbit) and the child planets on their
+   * XZ-plane orbits (renderPlanet recursion). Perspective is approximated
+   * orthographically like the grid view; points behind the camera are culled.
+   */
+  private drawSolarSystem(): void {
+    const d = this.dialog;
+    const w = this.width, h = this.height;
+    if (w <= 0 || h <= 0) return;
+    const cx = this.x + w / 2;
+    const cy = this.y + h / 2;
+
+    // Java: camPos.setLength((radius + camRadius) * camLength
+    //                           + (zoom-1) * (radius + camRadius) * 2)
+    const camDist = SUN_RADIUS * 4 + (d.zoomLerp - 1) * SUN_RADIUS * 2;
+    const scale = (h * 0.9) / camDist; // px per world unit (grid-branch shape)
+
+    const dir = d.camDir();
+    let right = V3.cross(V3_Y, dir, new V3()).nor();
+    if (!Number.isFinite(right.x) || right.len() < 0.001) right = new V3(1, 0, 0);
+    const up = V3.cross(dir, right, new V3());
+
+    const seconds = Time.millis() / 1000;
+    const prevColor = Draw.getColor().cpy();
+
+    // ---- starfield backdrop (Java skybox — see drawStars)
+    this.drawStars(dir, right, up, cx, cy, Math.max(w, h) * 0.75);
+
+    // ---- sun body (Java SunMesh colors, Planets.java L29-41): a solid core
+    // with a soft bloom halo (bloom itself is not portable). W9-A4a
+    // cross-request: the halo is drawn additively and brighter/larger so the
+    // sun reads through behind the first-run select dialog.
+    const R = SUN_RADIUS * scale;
+    Draw.batch?.setBlendFunc(0x0302, 0x0001); // SRC_ALPHA, ONE — additive
+    const haloSteps = 10;
+    for (let i = 0; i < haloSteps; i++) {
+      const t = i / haloSteps; // 0 = outer halo … 1 = body edge
+      Draw.color(SUN_COLORS[0]!.cpy().aof((0.1 + t * 0.5) * (1 - t * 0.45)));
+      Fill.circle(cx, cy, R * (0.8 + 0.65 * (1 - t)));
+    }
+    Draw.batch?.blend();
+    const coreSteps = 8;
+    for (let i = 0; i < coreSteps; i++) {
+      const t = i / coreSteps; // 0 = body edge … 1 = core
+      Draw.color(SUN_COLORS[1]!.cpy().lerp(SUN_COLORS[SUN_COLORS.length - 1]!, t));
+      Fill.circle(cx, cy, R * (0.85 - 0.55 * t));
+    }
+
+    // ---- orbit rings (Java PlanetRenderer.renderOrbit — Pal.gray line loops)
+    if (d.uiAlpha > 0.02) {
+      Draw.color(Pal.gray.r, Pal.gray.g, Pal.gray.b, d.uiAlpha);
+      Lines.stroke(1);
+      for (const child of SUN_CHILDREN) {
+        if (!child.visible || child.orbitRadius <= 0) continue;
+        const center = child.parentName != null
+          ? sunChildWorldPos(SUN_CHILDREN.find((c) => c.name === child.parentName)!, seconds, new V3())
+          : new V3();
+        let run: number[] = [];
+        const flush = (): void => {
+          if (run.length >= 4) Lines.polyline(run, run.length, false);
+          run = [];
+        };
+        const segs = 72;
+        for (let s = 0; s <= segs; s++) {
+          const a = (s / segs) * 360 * Mathf.radiansDeg;
+          const px = center.x + Math.cos(a) * child.orbitRadius;
+          const pz = center.z + Math.sin(a) * child.orbitRadius;
+          // V3.dot((px, 0, pz), dir) — cull segments behind the camera
+          if (px * dir.x + pz * dir.z > camDist * 0.9) { flush(); continue; }
+          run.push(cx + (px * right.x + pz * right.z) * scale,
+            cy - (px * up.x + pz * up.z) * scale);
+        }
+        flush();
+      }
+    }
+
+    // ---- child planets (Java PlanetRenderer.renderPlanet recursion)
+    for (const child of SUN_CHILDREN) {
+      if (!child.visible) continue;
+      const pos = sunChildWorldPos(child, seconds, new V3());
+      if (V3.dot(pos, dir) > camDist * 0.9) continue; // behind the camera
+      const x = cx + V3.dot(pos, right) * scale;
+      const y = cy - V3.dot(pos, up) * scale;
+      const r = Math.max(child.radius * scale, 2.5);
+      const tex = planetTextures[child.name];
+      if (tex != null) {
+        Draw.color(Color.white);
+        Draw.rect(tex, x, y, r * 2, r * 2);
+      } else {
+        Draw.color(child.color);
+        Fill.circle(x, y, r);
+      }
+    }
+
+    Draw.color(prevColor);
   }
 }
 
@@ -823,6 +1337,11 @@ function createPlanets(): CampaignPlanet[] {
       true, // allowSectorInvasion (Planets.java L137)
       true, // showRtsAIRule (Planets.java L148)
       false, // clearSectorOnLose
+      1,
+      false,
+      // content id 5 (Planets.load order); atmosphere 3c1b8f / 0.02 / 0.3
+      // (Planets.java L130-134); rotateTime = default 24*60s
+      { contentId: 5, atmosphereColor: '3c1b8f' },
     ),
     new CampaignPlanet(
       'erekir', 2, 10, EREKIR_PRESETS,
@@ -833,11 +1352,102 @@ function createPlanets(): CampaignPlanet[] {
       false, // allowSectorInvasion
       false, // showRtsAIRule
       true, // clearSectorOnLose (Planets.java L65)
+      1,
+      false,
+      // content id 1; tidalLock = true (Planets.java L57); atmosphere f07218
+      // / 0.02 / 0.3 (Planets.java L52-56)
+      { contentId: 1, tidalLock: true, atmosphereColor: 'f07218' },
     ),
   ];
 }
 
 const planets = createPlanets();
+
+// ---------------------------------------------------------------------------
+// the sun + solar system (Java Planets.sun — backdrop of the first-run
+// "@campaign.select" dialog; PlanetDialog.java L189 state.planet = Planets.sun)
+// ---------------------------------------------------------------------------
+
+/** Java Planets.sun radius = 4f (Planets.java L29). */
+const SUN_RADIUS = 4;
+/** Java SunMesh palette (Planets.java L33-41, outer → inner). */
+const SUN_COLORS = ['ff7a38', 'ff9638', 'ffc64c', 'ffc64c', 'ffe371', 'f4ee8e']
+  .map((h) => new Color().setHex(h));
+
+interface SunChild {
+  name: string;
+  /** Java Planet.radius (asteroids 0.12f). */
+  radius: number;
+  /** Java Planet.orbitRadius — exact ctor-formula results (see map below). */
+  orbitRadius: number;
+  /** Java Planet.orbitTime = pow(orbitRadius, 1.5f) * 1000. */
+  orbitTime: number;
+  /** Java Planet.orbitOffset = Mathf.randomSeed(id + 1, 360). */
+  orbitOffset: number;
+  /** Java Planet.visible (tantros = false). */
+  visible: boolean;
+  color: Color;
+  /** Java Planet.parent (gier orbits erekir). */
+  parentName: string | null;
+}
+
+/** Java planet content ids — the Planets.load() construction order. */
+const SUN_CHILD_IDS: Record<string, number> = {
+  sun: 0, erekir: 1, gier: 2, notva: 3, tantros: 4, serpulo: 5, verilus: 6,
+};
+
+/**
+ * Sun children with the exact Java orbit radii — Planet ctor
+ * orbitRadius = parent.totalRadius + parent.orbitSpacing + totalRadius in
+ * Planets.load() order (sun orbitSpacing 12; erekir 2 after its initializer
+ * block; each ctor updates the parent's totalRadius with the child radius
+ * *before* later initializers grow it):
+ * erekir 4+12+1=17, gier 3.6+2+0.12=5.72 (around erekir),
+ * notva 18+12+0.12=30.12, tantros 30.24+12+1=43.24,
+ * serpulo 44.24+12+1=57.24, verilus 58.24+12+0.12=70.36.
+ */
+const SUN_CHILDREN: SunChild[] = ([
+  { name: 'erekir', radius: 1, orbitRadius: 17, visible: true, color: 'ff9266', parentName: null },
+  { name: 'gier', radius: 0.12, orbitRadius: 5.72, visible: true, color: '8a97a8', parentName: 'erekir' },
+  { name: 'notva', radius: 0.12, orbitRadius: 30.12, visible: true, color: '97a8b5', parentName: null },
+  { name: 'tantros', radius: 1, orbitRadius: 43.24, visible: false, color: '597be3', parentName: null },
+  { name: 'serpulo', radius: 1, orbitRadius: 57.24, visible: true, color: '7d4dff', parentName: null },
+  { name: 'verilus', radius: 0.12, orbitRadius: 70.36, visible: true, color: 'a8b5c2', parentName: null },
+] as Array<Omit<SunChild, 'orbitTime' | 'orbitOffset' | 'color'> & { color: string }>)
+  .map((c) => ({
+    ...c,
+    color: new Color().setHex(c.color),
+    orbitTime: Math.pow(c.orbitRadius, 1.5) * 1000,
+    orbitOffset: randomSeedMax(SUN_CHILD_IDS[c.name] + 1, 360),
+  }));
+
+/**
+ * Java Planet.getWorldPosition for sun children (Planet.addParentOffset:
+ * Angles.trns in the XZ plane). Universe time is the port's wall clock —
+ * orbit periods are pow(r,1.5)*1000s (erekir ≈ 19h), so the deviation is
+ * imperceptible.
+ */
+function sunChildWorldPos(child: SunChild, seconds: number, out: V3): V3 {
+  const rad = sunOrbitAngle(child, seconds) * Mathf.radiansDeg;
+  out.set(child.orbitRadius * Math.cos(rad), 0, child.orbitRadius * Math.sin(rad));
+  if (child.parentName != null) {
+    const parent = SUN_CHILDREN.find((c) => c.name === child.parentName);
+    if (parent != null) out.add(sunChildWorldPos(parent, seconds, new V3()));
+  }
+  return out;
+}
+
+/** Java Planet.getOrbitAngle (Planet.java L350-352) for a sun child. */
+function sunOrbitAngle(child: SunChild, seconds: number): number {
+  return (child.orbitOffset + seconds / (child.orbitTime / 360)) % 360;
+}
+
+/**
+ * Java Planets.sun — gridless (radius 4, no sectors → hasGrid() false): the
+ * solar-system view shown behind the first-run campaign-select dialog.
+ */
+const sun = new CampaignPlanet('sun', -1, -1, {}, false, false, 0.5, 2,
+  new Color().setHex('ff7a38'), false, false, false, SUN_RADIUS, true);
 
 // ---------------------------------------------------------------------------
 // CampaignRules + CampaignRulesDialog — 1:1 ports of
@@ -1088,9 +1698,15 @@ class PlanetDialogImpl extends BaseDialog {
 
     this.shown(() => this.setup());
 
-    // first-show campaign select (no bases anywhere on the port)
+    // Java PlanetDialog.java L182-223 — first show: the "@campaign.select"
+    // BaseDialog opens ON TOP of this dialog (app.post(diag::show)), and the
+    // view underneath switches to the SUN solar system (L189
+    // state.planet = Planets.sun — no sector grid/sectorTop behind the modal).
+    // The select dialog owns its own closing; ESC does nothing while it is up
+    // (the modal swallows keys; Java has no closeOnBack on it).
     this.shown(() => {
       if (Core.settings != null && !Core.settings.getBool('campaignselect', false)) {
+        this.planet = sun;
         Core.app?.post(() => this.showCampaignSelect());
       }
     });
@@ -1121,13 +1737,12 @@ class PlanetDialogImpl extends BaseDialog {
   }
 
   private addTech(): void {
-    // Java: ui.research.show() — ResearchDialog (815 lines + the TechTree
-    // content graph) is not ported yet. Honest Java-style disabled button
-    // (grayed via TextButtonStyle.disabled) instead of a toast.
-    const cell = this.buttons.button(bundleGet('techtree'), Icon.tree, () => {
-      uiResearchMissing();
+    // Java addTech(): ui.research.show() — the ResearchDialog (W9-T2), with
+    // this dialog's planet as the preferred tree (Java reads
+    // ui.planet.state.planet in ResearchDialog.shown()).
+    this.buttons.button(bundleGet('techtree'), Icon.tree, () => {
+      showResearchDialog(this.planet.name);
     }).size(200, 54).visible(() => this.mode === 'look').pad(2).bottom();
-    cell.get()?.setDisabled(true);
   }
 
   // -- layout (Java setup) ---------------------------------------------------
@@ -1216,23 +1831,39 @@ class PlanetDialogImpl extends BaseDialog {
     }
   }
 
-  /** Java lookAt(sector) — point the camera at a sector tile. */
+  /** Java lookAt(sector) (PlanetDialog.java L395-403 → Planet.lookAt,
+   *  Planet.java L692-694): the camera direction is the tile direction
+   *  rotated into the world frame — i.e. compensated for the planet spin so
+   *  the sector is centered at this instant (it keeps drifting afterwards,
+   *  exactly like Java). */
   lookAt(sector: CampaignSector): void {
-    this.camPos.setv(sector.tile.v);
+    this.camPos.setv(sector.tile.v).rotate(V3_Y, this.planet.getRotation());
     this.clampZoom();
+  }
+
+  /** Java Planet.getLastSector (Planet.java L312-317): null when the planet
+   *  has no sectors (the sun); defaults to the start sector otherwise. */
+  getLastSector(): CampaignSector | null {
+    if (this.planet.sectors.length === 0) return null;
+    const def = Core.settings?.getInt(`${this.planet.name}-last-sector`, this.planet.startSector)
+      ?? this.planet.startSector;
+    return this.planet.sectors[Math.min(def, this.planet.sectors.length - 1)] ?? null;
   }
 
   private clampZoom(): void {
     this.zoom = Mathf.clamp(this.zoom, this.planet.minZoom, this.planet.maxZoom);
   }
 
-  /** Java canSelect(sector) — fresh-save rules (no bases/research). */
+  /** Java canSelect(sector) (PlanetDialog.java L414-435) — fresh-save rules
+   *  (no bases/research; preset tech-parent gating via selectablePresets). */
   canSelect(sector: CampaignSector): boolean {
     if (this.mode === 'select') return false; // (unused on this pass)
     // generator != null for both ported planets; no shields
     if (sector.hasBase() || sector.id === this.planet.startSector) return true;
     if (sector.preset != null && sector.preset.requireUnlock) {
-      return sector.preset.alwaysUnlocked; // no tech tree yet
+      // Java: preset.unlocked() || node == null || node.parent == null
+      //       || node.parent.content.unlocked()
+      return this.planet.selectablePresets.has(sector.preset.name);
     }
     return this.planet.allowLaunchToNumbered && sector.hasBase(); // no bases → false
   }
@@ -1273,8 +1904,23 @@ class PlanetDialogImpl extends BaseDialog {
 
     stable.image(Styles.whiteui, Pal.accent).fillX().height(3).pad(3).row();
 
-    // threat line (no base, not locked — the fresh-save start sector)
-    if (!sector.hasBase()) {
+    // threat line / locked objectives (Java L1284-1300: locked sectors show
+    // the "@complete" tech objectives instead of the threat)
+    const locked = this.isLocked(sector);
+    if (locked) {
+      stable.table((r) => {
+        r.add(bundleGet('complete')).colspan(2).left();
+        r.row();
+        // Objectives.SectorComplete.display (Objectives.java L80-82):
+        // "Capture <parent preset>" — the dominant first objective
+        const parentName = PRESET_TECH_PARENTS[sector.preset!.name];
+        if (parentName != null) {
+          r.add(`> ${bundleFormatLocal('requirement.capture', [bundleGet(`sector.${parentName}.name`, parentName)])}`)
+            .color(Color.lightGray.cpy()).left();
+          r.row();
+        }
+      }).row();
+    } else if (!sector.hasBase()) {
       stable.add(`${bundleGet('sectors.threat')} [accent]${sector.displayThreat()}`).row();
     }
 
@@ -1288,14 +1934,29 @@ class PlanetDialogImpl extends BaseDialog {
       }
     }
 
+    // Java L1307-1309: enemy-base line
+    if (!sector.hasBase() && sector.hasEnemyBase()) {
+      stable.add(bundleGet('sectors.enemybase')).row();
+    }
+
     stable.row();
 
-    // launch button (hasBase/locked/candidate branches all collapse for the
-    // fresh start sector: canSelect → enabled "@sectors.launch")
-    if (this.canSelect(sector)) {
-      stable.button(bundleGet('sectors.launch'), Icon.play, () => this.playSelected())
-        .growX().height(54).minWidth(170).padTop(4);
+    // launch button (Java L1328-1348: locked → "@locked" + lock icon,
+    // disabled; the fresh start sector gets the plain launch button)
+    if ((sector.hasBase() && this.mode === 'look') || this.canSelect(sector)
+      || (sector.preset != null && sector.preset.alwaysUnlocked)) {
+      stable.button(
+        locked ? bundleGet('locked') : bundleGet('sectors.launch'),
+        locked ? Icon.lock : Icon.play,
+        () => this.playSelected(),
+      ).growX().height(54).minWidth(170).padTop(4).disabled(locked);
     }
+  }
+
+  /** Java PlanetDialog.isLocked (PlanetDialog.java L1360-1362): preset not
+   *  unlocked, no base, tech node exists (always for requireUnlock presets). */
+  isLocked(sector: CampaignSector): boolean {
+    return sector.preset != null && !sector.preset.alwaysUnlocked && !sector.hasBase();
   }
 
   /**
@@ -1312,8 +1973,11 @@ class PlanetDialogImpl extends BaseDialog {
       return;
     }
 
-    // locked check (isLocked): presets require an unlocked techNode on a
-    // fresh save — only alwaysUnlocked presets are selectable here at all
+    // locked check (Java playSelected L1379-1381: locked requireUnlock
+    // presets with a tech node cannot be launched)
+    if (sector.preset != null && sector.preset.requireUnlock && this.isLocked(sector)) {
+      return;
+    }
     void this.launchSector(sector);
   }
 
@@ -1364,6 +2028,14 @@ class PlanetDialogImpl extends BaseDialog {
       // Sector identity (World.setSectorRules: state.rules.sector = sector;
       // the port encodes sectors as "planetName-sectorId" — state.ts L1023)
       rules.sector = `${planet.name}-${sector.id}`;
+      // SectorPreset.rules consumer (SectorPreset.java L22): rules.winWave =
+      // captureWave — surviving to captureWave captures the campaign sector
+      // (W9-T1: WinEvent → research.captureSector). The registered content
+      // preset carries captureWave (content/planets.ts).
+      {
+        const reg = content.getByName<SectorPreset>(ContentType.sector, preset.name);
+        if (reg !== null && reg.captureWave > 0) rules.winWave = reg.captureWave;
+      }
 
       // Java sector.planet.setLastSector(sector) (Planet.java L466)
       Core.settings?.putInt(`${planet.name}-last-sector`, sector.id);
@@ -1423,7 +2095,10 @@ class PlanetDialogImpl extends BaseDialog {
     dialog.show();
   }
 
-  /** Java show() — reset view state, look at the last/start sector. */
+  /** Java show() — reset view state, look at the last sector (PlanetDialog.java
+   *  L238-291: zoom/uiAlpha reset, selected/hover cleared, lookAt only when a
+   *  last sector exists — on a fresh install the select listener switches the
+   *  view to the sun instead). */
   show(): Dialog {
     loadPlanetTextures(); // no-op when already loaded (or retry after GL boot)
     this.mode = 'look';
@@ -1431,10 +2106,13 @@ class PlanetDialogImpl extends BaseDialog {
     this.hoverSector = null;
     this.zoom = 1;
     this.zoomLerp = 1;
-    this.uiAlpha = 1;
+    // Java PlanetDialog.show() L247: state.uiAlpha = 0f — the sector grid /
+    // orbit rings / hover label fade IN from transparent (act() lerps toward 1).
+    this.uiAlpha = 0;
     this.rebuildButtons();
     this.updateSelected();
-    this.lookAt(this.planet.getStartSector());
+    const last = this.getLastSector();
+    if (last != null) this.lookAt(last);
     return super.show();
   }
 

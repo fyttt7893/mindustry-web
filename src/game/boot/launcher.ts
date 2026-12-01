@@ -44,6 +44,7 @@ import { Blocks } from '../mindustry/content/blocks';
 import { applyBlockBehaviors } from '../mindustry/world/blocks/apply';
 import { Weathers } from '../mindustry/content/weathers';
 import { Planets, SectorPresets } from '../mindustry/content/planets';
+import { initTechTree, researchApi } from '../mindustry/game/research';
 
 import { loadBundles } from '../mindustry/core/bundles';
 import { LoadRenderer, BootAssets, FadeInElement, worldLoad } from '../mindustry/core/loadrenderer';
@@ -57,7 +58,6 @@ import { state, State } from '../mindustry/core/state';
 import { Scene } from '../arc/scene/scene';
 import { Events, ClientLoadEvent } from '../mindustry/core/events';
 import { Vars, Version } from '../mindustry/core/vars';
-
 const ASSETS = '/assets';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -255,6 +255,9 @@ async function runBootTasks(
   Planets.load();
   SectorPresets.load();
   applyBlockBehaviors();
+  // Tech trees load after all content (Java: content loader runs
+  // SerpuloTechTree/ErekirTechTree.load once blocks/items/presets exist).
+  initTechTree();
   content.logContent();
   assets.complete('contentcreate', 'Content');
 
@@ -479,5 +482,5 @@ async function doBootGame(canvas: HTMLCanvasElement): Promise<void> {
   app.start(listener);
 
   // debug hook (dev)
-  (globalThis as unknown as Record<string, unknown>).__game = { Core, UI, renderer, state, scene, logic, control, batch: Draw.batch, maps, world, content, loader: assets };
+  (globalThis as unknown as Record<string, unknown>).__game = { Core, UI, renderer, state, scene, logic, control, batch: Draw.batch, maps, world, content, loader: assets, research: researchApi };
 }

@@ -2296,8 +2296,14 @@ class SectorGenerateDialogImpl extends BaseDialog {
         await editor.beginEditMap(map);
       } else {
         // non-preset: Java uses the planet generator; the port approximates
-        // with its seeded noise world generator
-        await generateWorld({ width: 200, height: 200, seed: this.seed === 0 ? undefined : this.seed });
+        // with its seeded noise world generator (W9-R3c: pass the selected
+        // planet so erekir sectors get the erekir generator)
+        await generateWorld({
+          width: 200,
+          height: 200,
+          seed: this.seed === 0 ? undefined : this.seed,
+          planet: planet.name === 'erekir' ? 'erekir' : 'serpulo',
+        });
         editor.resetTagsOnly();
         editor.view?.rebuildAll();
       }

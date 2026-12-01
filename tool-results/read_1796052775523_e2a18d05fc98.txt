@@ -1,0 +1,702 @@
+     1→     1→/**
+     2→     2→ * InputHandler / DesktopInput — port of mindustry.input.InputHandler +
+     3→     3→ * mindustry.input.DesktopInput (v159.7), exposed as the `control` singleton
+     4→     4→ * (the mindustry.core.Control input subset used by the UI).
+     5→     5→ *
+     6→     6→ * SOURCES:
+     7→     7→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/input/InputHandler.java
+     8→     8→ *     (validPlace/validBreak/tryPlaceBlock/tryBreakBlock, BuildPlan drawing,
+     9→     9→ *      line placement, removeSelection, updateLine, command mode basics)
+    10→    10→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/input/DesktopInput.java
+    11→    11→ *     (camera movement + zoom, pollInputPlayer, rotation, break mode, ESC)
+    12→    12→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/world/Build.java
+    13→    13→ *     (validPlaceIgnoreUnits / contactsShallows / validBreak)
+    14→    14→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/world/blocks/ConstructBlock.java
+    15→    15→ *     (construct/deconstruct item accounting, inlined in the plan updater)
+    16→    16→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/entities/comp/PlayerComp.java
+    17→    17→ *     (player unit respawn) and BuilderComp.java (plan execution)
+    18→    18→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/entities/units/BuildPlan.java
+    19→    19→ *
+    20→    20→ * SIBLING CONTRACT (core/game.ts): this module binds the real ControlApi via
+    21→    21→ * `bindControl()` — `control.pickBlock(block)`, `control.selectedBlock()`
+    22→    22→ * (returns the Block being placed), `control.isPlacing()`,
+    23→    23→ * `control.cancelPlace()` and `control.begin()`. The tapped Building for UI
+    24→    24→ * config panels is `control.selectedBuild()` (this file's task contract calls
+    25→    25→ * it selectedBlock(); the UI block bar needs the placing Block, so the
+    26→    26→ * Building variant is renamed — see final report).
+    27→    27→ *
+    28→    28→ * DEVIATIONS (documented):
+    29→    29→ * - No arc multi-processor input: the Scene stays the sole DOM input
+    30→    30→ *   processor; this handler is POLL-based (Core.input state), like
+    31→    31→ *   DesktopInput. The mouse wheel is captured with its own canvas listener
+    32→    32→ *   (the arc port routes wheel events to the Scene only).
+    33→    33→ * - Middle mouse: drag = camera pan, click (no drag) = pick block under
+    34→    34→ *   cursor (Java: pick = mouseMiddle; pan = mouseForward/mouseBack buttons).
+    35→    35→ * - Build plans are executed by the "core builder" (this handler) instead of
+    36→    36→ *   physical builder units: progress, item accounting and refunds follow
+    37→    37→ *   ConstructBlock.construct/deconstruct exactly, with
+    38→    38→ *   `rules.buildSpeedMultiplier` and the plan-range check (buildRange).
+    39→    39→ * - In sandbox (infiniteResources) placement/breaking is INSTANT (task
+    40→    40→ *   simplification; Java keeps builder latency in sandbox).
+    41→    41→ * - ESC only cancels placement/breaking/command mode — the pause menu is
+    42→    42→ *   owned by the HUD fragment (hud.ts handles the menu binding).
+    43→    43→ * - Schematic selection/flips are not ported (schematics wave).
+    44→    44→ * - R quick-rotates a placed block directly (Java: R held + scroll notch —
+    45→    45→ *   DesktopInput.java:894); plain scroll rotates the ghost, like Java.
+    46→    46→ * - Line placement follows InputHandler.iterateLine: straight lines by
+    47→    47→ *   default, L-Ctrl (Binding.diagonalPlacement) for diagonal placement with
+    48→    48→ *   A* conveyor pathfinding ("conveyorpathfinding" default on) and
+    49→    49→ *   Bresenham no-diagonal lines for everything else; the first scroll notch
+    50→    50→ *   during a dragged line locks its rotation (overrideLineRotation).
+    51→    51→ */
+    52→    52→import { Core } from '@/game/core';
+    53→    53→import { KeyCode } from '@/game/arc/input/input';
+    54→    54→import { Mathf, Vec2 } from '@/game/arc/util/math';
+    55→    55→import { Time } from '@/game/arc/util/time';
+    56→    56→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    57→    57→import { getSound } from '@/game/arc/audio/audio';
+    58→    58→import { state, State } from '@/game/mindustry/core/state';
+    59→    59→import { Events, LineConfirmEvent, ResetEvent, BlockBuildBeginEvent, BlockBuildEndEvent } from '@/game/mindustry/core/events';
+    60→    60→import { Team } from '@/game/mindustry/core/teams';
+    61→    61→import { Vars } from '@/game/mindustry/core/vars';
+    62→    62→import { content, ContentType } from '@/game/mindustry/core/content';
+    63→    63→import { world, World } from '@/game/mindustry/world/world';
+    64→    64→import type { FloorBlock } from '@/game/mindustry/world/tile';
+    65→    65→import { Geometry, Point2, Tile } from '@/game/mindustry/world/tile';
+    66→    66→import { ConveyorBuild, DuctBuild } from '@/game/mindustry/world/blocks/distribution';
+    67→    67→import { Blocks } from '@/game/mindustry/content/blocks';
+    68→    68→import { Liquids } from '@/game/mindustry/content/liquids';
+    69→    69→import { BuildVisibility } from '@/game/mindustry/world/block';
+    70→    70→import type { Block } from '@/game/mindustry/world/block';
+    71→    71→import type { Building } from '@/game/mindustry/world/building';
+    72→    72→import { UnitTypes } from '@/game/mindustry/content/units';
+    73→    73→import type { UnitType } from '@/game/mindustry/content/units';
+    74→    74→import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
+    75→    75→import type { Unit } from '@/game/mindustry/entities/unit';
+    76→    76→import { Fx, Pal } from '@/game/mindustry/entities/effects';
+    77→    77→import { findRegion } from '@/game/mindustry/world/blocks/behavior-bridge';
+    78→    78→import { renderer } from '@/game/mindustry/graphics/renderer';
+    79→    79→import { blockConfig } from '@/game/mindustry/ui/blockconfig';
+    80→    80→import { bindControl } from '@/game/mindustry/core/game';
+    81→    81→
+    82→    82→const tilesize = Vars.tilesize;
+    83→    83→
+    84→    84→/** Java PlaceMode (subset used by DesktopInput). */
+    85→    85→export enum PlaceMode {
+    86→    86→  none,
+    87→    87→  placing,
+    88→    88→  breaking,
+    89→    89→}
+    90→    90→
+    91→    91→// ---------------------------------------------------------------------------
+    92→    92→// BuildPlan (mindustry.entities.units.BuildPlan)
+    93→    93→// ---------------------------------------------------------------------------
+    94→    94→
+    95→    95→/** A build plan — either a place plan (block != null) or a break plan. */
+    96→    96→export class BuildPlan {
+    97→    97→  x: number;
+    98→    98→  y: number;
+    99→    99→  rotation: number;
+   100→   100→  block: Block | null;
+   101→   101→  breaking: boolean;
+   102→   102→  config: unknown = null;
+   103→   103→
+   104→   104→  /** Last progress (0..1 for place plans; 1..0 for break plans). */
+   105→   105→  progress = 0;
+   106→   106→  /** Whether construction has started for this plan. */
+   107→   107→  initialized = false;
+   108→   108→  stuck = false;
+   109→   109→
+   110→   110→  /** ConstructBuild accounting state. */
+   111→   111→  acc: number[] = [];
+   112→   112→  totalAcc: number[] = [];
+   113→   113→  itemsLeft: number[] = [];
+   114→   114→
+   115→   115→  constructor(x: number, y: number, rotation?: number, block?: Block | null, config?: unknown) {
+   116→   116→    this.x = x;
+   117→   117→    this.y = y;
+   118→   118→    if (block !== undefined && block !== null) {
+   119→   119→      this.rotation = rotation ?? 0;
+   120→   120→      this.block = block;
+   121→   121→      this.breaking = false;
+   122→   122→      this.config = config ?? null;
+   123→   123→    } else {
+   124→   124→      // remove plan
+   125→   125→      this.rotation = -1;
+   126→   126→      const tile = world.tile(x, y);
+   127→   127→      this.block = tile !== null ? tile.block : Blocks.air;
+   128→   128→      this.breaking = true;
+   129→   129→    }
+   130→   130→  }
+   131→   131→
+   132→   132→  /** Sets up the ConstructBlock-style accounting arrays for the requirements. */
+   133→   133→  initAccumulators(): void {
+   134→   134→    const reqs = this.block?.requirements ?? [];
+   135→   135→    this.acc = new Array<number>(reqs.length).fill(0);
+   136→   136→    this.totalAcc = new Array<number>(reqs.length).fill(0);
+   137→   137→    this.itemsLeft = reqs.map((s) => Math.round(s.amount * state.rules.buildCostMultiplier));
+   138→   138→  }
+   139→   139→
+   140→   140→  tile(): Tile | null {
+   141→   141→    return world.tile(this.x, this.y);
+   142→   142→  }
+   143→   143→}
+   144→   144→
+   145→   145→/** A point on the placement line with its rotation. */
+   146→   146→type LinePoint = {
+   147→   147→  x: number;
+   148→   148→  y: number;
+   149→   149→  rotation: number;
+   150→   150→};
+   151→   151→
+   152→   152→// ---------------------------------------------------------------------------
+   153→   153→// InputHandler + DesktopInput
+   154→   154→// ---------------------------------------------------------------------------
+   155→   155→
+   156→   156→/** PlayerComp.deathDelay — ticks before respawn. */
+   157→   157→const deathDelay = 60;
+   158→   158→
+   159→   159→class InputHandlerImpl {
+   160→   160→  /** The block currently selected for placement (Java `block`). */
+   161→   161→  block: Block | null = null;
+   162→   162→  /** Current rotation for placement. */
+   163→   163→  rotation = 1;
+   164→   164→  /** Whether building plans are being processed (Binding.pauseBuilding). */
+   165→   165→  isBuilding = true;
+   166→   166→  /** DesktopInput mode. */
+   167→   167→  mode: PlaceMode = PlaceMode.none;
+   168→   168→
+   169→   169→  /** Player build plans (Java player.unit().plans). */
+   170→   170→  plans: BuildPlan[] = [];
+   171→   171→  /** Line placement preview plans. */
+   172→   172→  linePlans: BuildPlan[] = [];
+   173→   173→  /** Line placement start (-1 = not placing a line). */
+   174→   174→  selectX = -1;
+   175→   175→  selectY = -1;
+   176→   176→  lastLineX = -1;
+   177→   177→  lastLineY = -1;
+   178→   178→
+   179→   179→  /** Break-mode selection start. */
+   180→   180→  breakX = -1;
+   181→   181→  breakY = -1;
+   182→   182→
+   183→   183→  /** RTS command mode. */
+   184→   184→  commandMode = false;
+   185→   185→  commandRect = false;
+   186→   186→  commandRectX = 0;
+   187→   187→  commandRectY = 0;
+   188→   188→  selectedUnits: Unit[] = [];
+   189→   189→
+   190→   190→  /** The tapped building (UI config panels). */
+   191→   191→  selected: Building | null = null;
+   192→   192→
+   193→   193→  /** Player respawn state (PlayerComp). */
+   194→   194→  deathTimer = 0;
+   195→   195→  playerUnitRef: Unit | null = null;
+   196→   196→
+   197→   197→  /** middle-mouse drag panning state. */
+   198→   198→  private panDrag = false;
+   199→   199→  private midMoved = false;
+   200→   200→  private midDownX = 0;
+   201→   201→  private midDownY = 0;
+   202→   202→  private panLastX = 0;
+   203→   203→  private panLastY = 0;
+   204→   204→
+   205→   205→  private movement = new Vec2();
+   206→   206→  private overlaysRegistered = false;
+   207→   207→  private wheelAttached = false;
+   208→   208→  private wheelHandler: ((e: WheelEvent) => void) | null = null;
+   209→   209→
+   210→   210→  constructor() {
+   211→   211→    Events.on(ResetEvent, () => this.reset());
+   212→   212→  }
+   213→   213→
+   214→   214→  // -- lifecycle --------------------------------------------------------------
+   215→   215→
+   216→   216→  /** Called after a world load (control.begin): reset input + spawn player. */
+   217→   217→  begin(): void {
+   218→   218→    Vars.player.team = state.rules.defaultTeam;
+   219→   219→    this.block = null;
+   220→   220→    this.mode = PlaceMode.none;
+   221→   221→    this.plans.length = 0;
+   222→   222→    this.linePlans.length = 0;
+   223→   223→    this.selectX = this.selectY = this.breakX = this.breakY = -1;
+   224→   224→    this.selectedUnits.length = 0;
+   225→   225→    this.commandMode = false;
+   226→   226→    this.commandRect = false;
+   227→   227→    this.selected = null;
+   228→   228→    this.deathTimer = 0;
+   229→   229→    this.isBuilding = true;
+   230→   230→    this.clearUnit();
+   231→   231→
+   232→   232→    // camera to the core (Java: camera centered on the player spawn)
+   233→   233→    const core = this.bestCore();
+   234→   234→    const cx = core !== null ? core.x : world.unitWidth() / 2;
+   235→   235→    const cy = core !== null ? core.y : world.unitHeight() / 2;
+   236→   236→    renderer.camera.position.set(cx, cy);
+   237→   237→    renderer.clamp();
+   238→   238→    renderer.camera.update();
+   239→   239→
+   240→   240→    // initial player unit at the core
+   241→   241→    if (core !== null) {
+   242→   242→      this.respawnAt(core);
+   243→   243→    }
+   244→   244→
+   245→   245→    this.attachWheel();
+   246→   246→    this.registerOverlays();
+   247→   247→  }
+   248→   248→
+   249→   249→  reset(): void {
+   250→   250→    this.block = null;
+   251→   251→    this.mode = PlaceMode.none;
+   252→   252→    this.plans.length = 0;
+   253→   253→    this.linePlans.length = 0;
+   254→   254→    this.selectedUnits.length = 0;
+   255→   255→    this.commandMode = false;
+   256→   256→    this.commandRect = false;
+   257→   257→    this.selected = null;
+   258→   258→    this.clearUnit();
+   259→   259→  }
+   260→   260→
+   261→   261→  /** DesktopInput.updateState: menu clears placing state. */
+   262→   262→  updateState(): void {
+   263→   263→    if (state.isMenu) {
+   264→   264→      this.block = null;
+   265→   265→      this.mode = PlaceMode.none;
+   266→   266→      this.selectX = this.selectY = -1;
+   267→   267→      this.breakX = this.breakY = -1;
+   268→   268→      this.commandMode = false;
+   269→   269→      this.commandRect = false;
+   270→   270→      this.selected = null;
+   271→   271→      this.selectedUnits.length = 0;
+   272→   272→    }
+   273→   273→  }
+   274→   274→
+   275→   275→  // -- per-frame update (ClientLauncher: input.update()) ----------------------
+   276→   276→
+   277→   277→  update(): void {
+   278→   278→    this.updateState();
+   279→   279→
+   280→   280→    const input = Core.input;
+   281→   281→    const scene = Core.scene;
+   282→   282→
+   283→   283→    if (input === null) {
+   284→   284→      return;
+   285→   285→    }
+   286→   286→
+   287→   287→    if (!state.isGame) {
+   288→   288→      return;
+   289→   289→    }
+   290→   290→
+   291→   291→    const camSpeed = (input.keyDown(KeyCode.shiftLeft) ? 15 : 4.5) * Time.delta;
+   292→   292→    const hasField = scene !== null && (scene.hasField() || scene.hasDialog());
+   293→   293→
+   294→   294→    // -- camera -------------------------------------------------------------
+   295→   295→    const unit = this.playerUnit();
+   296→   296→    const playerAlive = unit !== null && !unit.dead && unit.added;
+   297→   297→
+   298→   298→    // middle-mouse drag state machine (press → move 6px → pan)
+   299→   299→    if (input.keyTap(KeyCode.mouseMiddle)) {
+   300→   300→      this.midDownX = input.mouseX;
+   301→   301→      this.midDownY = input.mouseY;
+   302→   302→      this.midMoved = false;
+   303→   303→      this.panDrag = false;
+   304→   304→    }
+   305→   305→    if (input.keyDown(KeyCode.mouseMiddle) && !this.midMoved) {
+   306→   306→      if (Mathf.dst2(input.mouseX, input.mouseY, this.midDownX, this.midDownY) > 36) {
+   307→   307→        this.midMoved = true;
+   308→   308→        this.panDrag = true;
+   309→   309→      }
+   310→   310→    }
+   311→   311→
+   312→   312→    if (this.panDrag && input.keyDown(KeyCode.mouseMiddle)) {
+   313→   313→      const sc = this.screenToWorldScale();
+   314→   314→      renderer.camMove(-(input.mouseX - this.panLastX) * sc, (input.mouseY - this.panLastY) * sc);
+   315→   315→    } else if (playerAlive && !state.isPaused && !hasField) {
+   316→   316→      // camera follows the player unit (DesktopInput smooth camera)
+   317→   317→      const lerp = Math.min(1, 0.08 * Time.delta);
+   318→   318→      renderer.camera.position.x += (unit.x - renderer.camera.position.x) * lerp;
+   319→   319→      renderer.camera.position.y += (unit.y - renderer.camera.position.y) * lerp;
+   320→   320→      renderer.clamp();
+   321→   321→      renderer.camera.update();
+   322→   322→    } else if (!hasField) {
+   323→   323→      // WASD + arrows pan the camera (dead/paused; Java moveX/moveY axis)
+   324→   324→      let mx = 0;
+   325→   325→      let my = 0;
+   326→   326→      if (input.keyDown(KeyCode.a) || input.keyDown(KeyCode.left)) mx -= 1;
+   327→   327→      if (input.keyDown(KeyCode.d) || input.keyDown(KeyCode.right)) mx += 1;
+   328→   328→      if (input.keyDown(KeyCode.s) || input.keyDown(KeyCode.down)) my -= 1;
+   329→   329→      if (input.keyDown(KeyCode.w) || input.keyDown(KeyCode.up)) my += 1;
+   330→   330→      if (mx !== 0 || my !== 0) {
+   331→   331→        const len = Math.hypot(mx, my);
+   332→   332→        renderer.camMove((mx / len) * camSpeed, (my / len) * camSpeed);
+   333→   333→      }
+   334→   334→    }
+   335→   335→
+   336→   336→    this.panLastX = input.mouseX;
+   337→   337→    this.panLastY = input.mouseY;
+   338→   338→
+   339→   339→    // -- keyboard controls ----------------------------------------------------
+   340→   340→    // space = pause toggle (ClientLauncher)
+   341→   341→    if (input.keyTap(KeyCode.space) && !(scene !== null && scene.hasDialog())) {
+   342→   342→      state.set(state.isPaused ? State.playing : State.paused);
+   343→   343→    }
+   344→   344→
+   345→   345→    // ESC cancels placement (the pause menu itself is owned by the HUD)
+   346→   346→    if (input.keyTap(KeyCode.escape)) {
+   347→   347→      if (this.isPlacing() || this.mode === PlaceMode.breaking || this.commandMode || this.commandRect) {
+   348→   348→        this.cancelPlace();
+   349→   349→        this.mode = PlaceMode.none;
+   350→   350→        this.commandMode = false;
+   351→   351→        this.commandRect = false;
+   352→   352→      }
+   353→   353→    }
+   354→   354→
+   355→   355→    // R = rotate ghost / quick-rotate placed block (Binding.rotatePlaced)
+   356→   356→    if (input.keyTap(KeyCode.r)) {
+   357→   357→      const placed = world.build(this.cursorTileX(), this.cursorTileY());
+   358→   358→      const pb = placed !== null ? placed.block : null;
+   359→   359→      if (!this.isPlacing() && pb !== null && pb.rotate && pb.quickRotate && placed!.team === Vars.player.team) {
+   360→   360→        placed!.rotation = Mathf.mod(placed!.rotation + 1, 4);
+   361→   361→        placed!.updateProximity();
+   362→   362→        placed!.noSleep();
+   363→   363→        Fx.rotateBlock.at(placed!.x, placed!.y, pb.size);
+   364→   364→        getSound('blockRotate').play(1, 0, 1 + Mathf.range(0.1));
+   365→   365→      } else if (this.isPlacing()) {
+   366→   366→        this.rotation = Mathf.mod(this.rotation + 1, 4);
+   367→   367→        this.updateLinePlans();
+   368→   368→      }
+   369→   369→    }
+   370→   370→
+   371→   371→    // E = pause/resume building, Q = clear plans (Bindings)
+   372→   372→    if (input.keyTap(KeyCode.e)) {
+   373→   373→      this.isBuilding = !this.isBuilding;
+   374→   374→    }
+   375→   375→    if (input.keyTap(KeyCode.q) && this.plans.length > 0) {
+   376→   376→      this.plans.length = 0;
+   377→   377→    }
+   378→   378→
+   379→   379→    // shift tap = command mode toggle (Binding.commandMode)
+   380→   380→    if (input.keyTap(KeyCode.shiftLeft) && this.block === null) {
+   381→   381→      this.commandMode = !this.commandMode;
+   382→   382→      if (!this.commandMode) {
+   383→   383→        this.commandRect = false;
+   384→   384→        this.selectedUnits.length = 0;
+   385→   385→      }
+   386→   386→    }
+   387→   387→
+   388→   388→    // -- player unit movement + respawn -------------------------------------
+   389→   389→    this.updatePlayer();
+   390→   390→
+   391→   391→    // -- mouse input ---------------------------------------------------------
+   392→   392→    const cursorX = this.cursorTileX();
+   393→   393→    const cursorY = this.cursorTileY();
+   394→   394→    const overUI = scene !== null && scene.hasMouse();
+   395→   395→
+   396→   396→    if (!overUI && !state.isPaused) {
+   397→   397→      this.pollInputPlayer(cursorX, cursorY);
+   398→   398→    } else if (!overUI && state.isPaused) {
+   399→   399→      this.pollInputNoPlayer();
+   400→   400→    }
+   401→   401→
+   402→   402→    // build plans progress (Java: the player unit's BuilderComp)
+   403→   403→    this.updateBuildPlans();
+   404→   404→
+   405→   405→    // validate selected units (Java removes invalid ones) — filter IN PLACE:
+   406→   406→    // `control.selectedUnits` exports this exact array reference
+   407→   407→    for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
+   408→   408→      const u = this.selectedUnits[i];
+   409→   409→      if (!u.isValid() || u.team !== Vars.player.team) {
+   410→   410→        this.selectedUnits.splice(i, 1);
+   411→   411→      }
+   412→   412→    }
+   413→   413→  }
+   414→   414→
+   415→   415→  // -- mouse handling (DesktopInput.pollInputPlayer subset) -------------------
+   416→   416→
+   417→   417→  private pollInputNoPlayer(): void {
+   418→   418→    const input = Core.input;
+   419→   419→    if (input === null) return;
+   420→   420→    if (input.keyTap(KeyCode.mouseLeft)) {
+   421→   421→      this.tileTapped(world.build(this.cursorTileX(), this.cursorTileY()));
+   422→   422→    }
+   423→   423→  }
+   424→   424→
+   425→   425→  private pollInputPlayer(cursorX: number, cursorY: number): void {
+   426→   426→    const input = Core.input;
+   427→   427→    const scene = Core.scene;
+   428→   428→    if (input === null) return;
+   429→   429→    const overUI = scene !== null && scene.hasMouse();
+   430→   430→
+   431→   431→    const unit = this.playerUnit();
+   432→   432→
+   433→   433→    if (this.mode === PlaceMode.placing && this.isPlacing() && this.selectX !== -1 &&
+   434→   434→      (cursorX !== this.lastLineX || cursorY !== this.lastLineY ||
+   435→   435→        input.keyTap(KeyCode.mouseLeft) ||
+   436→   436→        // Java DesktopInput:676 — a diagonal-placement key tap/release re-does the line
+   437→   437→        input.keyTap(KeyCode.controlLeft) || input.keyRelease(KeyCode.controlLeft))) {
+   438→   438→      this.updateLinePlans();
+   439→   439→      this.lastLineX = cursorX;
+   440→   440→      this.lastLineY = cursorY;
+   441→   441→    }
+   442→   442→
+   443→   443→    // left press
+   444→   444→    if (input.keyTap(KeyCode.mouseLeft) && !overUI) {
+   445→   445→      if (input.keyDown(KeyCode.mouseRight)) {
+   446→   446→        // both buttons: cancel (Java DesktopInput line 699)
+   447→   447→        this.mode = PlaceMode.none;
+   448→   448→        this.overrideLineRotation = false;
+   449→   449→      } else if (this.isPlacing()) {
+   450→   450→        // begin line placement
+   451→   451→        this.selectX = cursorX;
+   452→   452→        this.selectY = cursorY;
+   453→   453→        this.lastLineX = cursorX;
+   454→   454→        this.lastLineY = cursorY;
+   455→   455→        this.mode = PlaceMode.placing;
+   456→   456→        this.updateLinePlans();
+   457→   457→      } else if (this.commandMode) {
+   458→   458→        this.commandRect = true;
+   459→   459→        this.commandRectX = this.mouseWorld().x;
+   460→   460→        this.commandRectY = this.mouseWorld().y;
+   461→   461→      } else {
+   462→   462→        // select building / begin shooting
+   463→   463→        const build = world.build(cursorX, cursorY);
+   464→   464→        const consumed = this.tileTapped(build);
+   465→   465→        if (!consumed && unit !== null && !unit.dead) {
+   466→   466→          unit.controlWeapons(true, true);
+   467→   467→        }
+   468→   468→      }
+   469→   469→    } else if (input.keyRelease(KeyCode.mouseLeft)) {
+   470→   470→      if (unit !== null) unit.controlWeapons(true, false);
+   471→   471→
+   472→   472→      if (this.mode === PlaceMode.placing && this.isPlacing()) {
+   473→   473→        // place everything in the line
+   474→   474→        this.flushLinePlans();
+   475→   475→        this.linePlans.length = 0;
+   476→   476→        Events.fire(new LineConfirmEvent());
+   477→   477→      }
+   478→   478→      this.selectX = -1;
+   479→   479→      this.selectY = -1;
+   480→   480→      this.overrideLineRotation = false;
+   481→   481→
+   482→   482→      if (this.commandRect) {
+   483→   483→        this.selectUnitsRect();
+   484→   484→      }
+   485→   485→      this.mode = PlaceMode.none;
+   486→   486→    }
+   487→   487→
+   488→   488→    // right press: cancel placement OR begin breaking / command order
+   489→   489→    if (input.keyTap(KeyCode.mouseRight) && !overUI) {
+   490→   490→      if (this.isPlacing()) {
+   491→   491→        this.cancelPlace();
+   492→   492→      } else if (this.commandMode) {
+   493→   493→        this.commandTap(this.mouseWorld().x, this.mouseWorld().y);
+   494→   494→      } else {
+   495→   495→        this.mode = PlaceMode.breaking;
+   496→   496→        this.breakX = cursorX;
+   497→   497→        this.breakY = cursorY;
+   498→   498→      }
+   499→   499→    }
+   500→   500→
+   501→   501→    if (input.keyRelease(KeyCode.mouseRight)) {
+   502→   502→      if (this.mode === PlaceMode.breaking) {
+   503→   503→        this.removeSelection(this.breakX, this.breakY, cursorX, cursorY);
+   504→   504→        this.mode = PlaceMode.none;
+   505→   505→      }
+   506→   506→      this.breakX = -1;
+   507→   507→      this.breakY = -1;
+   508→   508→    }
+   509→   509→
+   510→   510→    // middle click without drag: pick block under cursor
+   511→   511→    if (input.keyTap(KeyCode.mouseMiddle) && !overUI) {
+   512→   512→      this.pickBlockAt(this.cursorTile());
+   513→   513→    }
+   514→   514→    if (input.keyRelease(KeyCode.mouseMiddle)) {
+   515→   515→      this.panDrag = false;
+   516→   516→      this.midMoved = false;
+   517→   517→    }
+   518→   518→
+   519→   519→    // player unit movement (DesktopInput.updateMovement)
+   520→   520→    if (unit !== null && !unit.dead) {
+   521→   521→      this.updateMovement(unit);
+   522→   522→    }
+   523→   523→  }
+   524→   524→
+   525→   525→  /** DesktopInput.updateMovement — WASD steering + aim to cursor. */
+   526→   526→  updateMovement(unit: Unit): void {
+   527→   527→    const input = Core.input;
+   528→   528→    if (input === null) return;
+   529→   529→
+   530→   530→    const speed = unit.speed();
+   531→   531→    let xa = 0;
+   532→   532→    let ya = 0;
+   533→   533→    if (input.keyDown(KeyCode.a)) xa -= 1;
+   534→   534→    if (input.keyDown(KeyCode.d)) xa += 1;
+   535→   535→    if (input.keyDown(KeyCode.s)) ya -= 1;
+   536→   536→    if (input.keyDown(KeyCode.w)) ya += 1;
+   537→   537→
+   538→   538→    this.movement.set(xa, ya);
+   539→   539→    if (!this.movement.isZero()) {
+   540→   540→      this.movement.nor().scl(speed);
+   541→   541→    }
+   542→   542→
+   543→   543→    const mouse = this.mouseWorld();
+   544→   544→    const shooting = !(Core.scene !== null && Core.scene.hasMouse()) && input.keyDown(KeyCode.mouseLeft);
+   545→   545→
+   546→   546→    if (unit.type.omniMovement) {
+   547→   547→      unit.lookAt(Angles2.angle(unit.x, unit.y, mouse.x, mouse.y));
+   548→   548→    } else if (!this.movement.isZero()) {
+   549→   549→      unit.lookAt(this.movement.angle());
+   550→   550→    }
+   551→   551→    unit.movePref(this.movement);
+   552→   552→    unit.aim(mouse.x, mouse.y);
+   553→   553→    unit.controlWeapons(true, shooting);
+   554→   554→  }
+   555→   555→
+   556→   556→  // -- placement API (Control contract) ---------------------------------------
+   557→   557→
+   558→   558→  /** Selects a block for placement (InputHandler.block = block). */
+   559→   559→  pickBlock(block: Block | null): void {
+   560→   560→    this.block = block;
+   561→   561→    this.mode = block === null ? PlaceMode.none : PlaceMode.placing;
+   562→   562→    if (block !== null) {
+   563→   563→      this.commandMode = false;
+   564→   564→    }
+   565→   565→  }
+   566→   566→
+   567→   567→  isPlacing(): boolean {
+   568→   568→    return this.block !== null;
+   569→   569→  }
+   570→   570→
+   571→   571→  cancelPlace(): void {
+   572→   572→    this.block = null;
+   573→   573→    this.mode = PlaceMode.none;
+   574→   574→    this.linePlans.length = 0;
+   575→   575→    this.selectX = this.selectY = -1;
+   576→   576→  }
+   577→   577→
+   578→   578→  /** The block currently selected for placement (UI block bar). */
+   579→   579→  selectedBlock(): Block | null {
+   580→   580→    return this.block;
+   581→   581→  }
+   582→   582→
+   583→   583→  /** The tapped building (UI config panels). */
+   584→   584→  selectedBuild(): Building | null {
+   585→   585→    return this.selected;
+   586→   586→  }
+   587→   587→
+   588→   588→  /**
+   589→   589→   * Places the current block (or the given one) at tile coords.
+   590→   590→   * Sandbox (infiniteResources) places instantly; normal mode queues a
+   591→   591→   * BuildPlan that consumes core items over time.
+   592→   592→   */
+   593→   593→  placeAt(x: number, y: number, block: Block | null = this.block, rotation = this.rotation): void {
+   594→   594→    if (block === null) return;
+   595→   595→    if (!this.validPlace(x, y, block, rotation)) return;
+   596→   596→
+   597→   597→    const team = Vars.player.team;
+   598→   598→    const tile = world.tile(x, y);
+   599→   599→    if (tile === null) return;
+   600→   600→
+   601→   601→    // quick-rotate existing same block (Build.beginPlace branch)
+   602→   602→    if (tile.team() === team && tile.block === block && tile.build !== null && block.quickRotate && block.rotate) {
+   603→   603→      tile.build.rotation = Mathf.mod(rotation, 4);
+   604→   604→      tile.build.updateProximity();
+   605→   605→      tile.build.noSleep();
+   606→   606→      Fx.rotateBlock.at(tile.build.x, tile.build.y, block.size);
+   607→   607→      getSound('blockRotate').play(1, 0, 1 + Mathf.range(0.1));
+   608→   608→      return;
+   609→   609→    }
+   610→   610→
+   611→   611→    // break props in the way (Build.beginPlace)
+   612→   612→    tile.getLinkedTilesAsCons(block, (t) => {
+   613→   613→      if (!t.block.isAir() && t.block.alwaysReplace) {
+   614→   614→        t.remove();
+   615→   615→      }
+   616→   616→    });
+   617→   617→
+   618→   618→    if (this.instantBuild()) {
+   619→   619→      this.finishPlace(new BuildPlan(x, y, rotation, block));
+   620→   620→      return;
+   621→   621→    }
+   622→   622→
+   623→   623→    // queue the plan (player.unit().addBuild)
+   624→   624→    const plan = new BuildPlan(x, y, rotation, block);
+   625→   625→    plan.initAccumulators();
+   626→   626→    if (!this.plans.some((p) => p.x === x && p.y === y && !p.breaking && p.block === block)) {
+   627→   627→      this.plans.push(plan);
+   628→   628→    }
+   629→   629→  }
+   630→   630→
+   631→   631→  /** Breaks the building at tile coords (refund in sandbox). */
+   632→   632→  breakAt(x: number, y: number): void {
+   633→   633→    if (!this.validBreak(x, y)) return;
+   634→   634→    const tile = world.tileBuilding(x, y);
+   635→   635→    if (tile === null) return;
+   636→   636→
+   637→   637→    if (this.instantBuild()) {
+   638→   638→      this.finishBreak(tile.x, tile.y);
+   639→   639→      return;
+   640→   640→    }
+   641→   641→
+   642→   642→    const plan = new BuildPlan(tile.x, tile.y);
+   643→   643→    plan.initAccumulators();
+   644→   644→    plan.progress = 1;
+   645→   645→    if (!this.plans.some((p) => p.x === tile.x && p.y === tile.y && p.breaking)) {
+   646→   646→      this.plans.push(plan);
+   647→   647→    }
+   648→   648→  }
+   649→   649→
+   650→   650→  private instantBuild(): boolean {
+   651→   651→    return state.rules.infiniteResources || state.rules.instantBuild || state.isEditor;
+   652→   652→  }
+   653→   653→
+   654→   654→  /** InputHandler.tryBreakBlock. */
+   655→   655→  tryBreakBlock(x: number, y: number): void {
+   656→   656→    if (this.validBreak(x, y)) this.breakAt(x, y);
+   657→   657→  }
+   658→   658→
+   659→   659→  // -- placement validity (Build.validPlaceIgnoreUnits subset) -----------------
+   660→   660→
+   661→   661→  validPlace(x: number, y: number, type: Block, rotation: number): boolean {
+   662→   662→    if (type === null) return false;
+   663→   663→    const team = Vars.player.team;
+   664→   664→
+   665→   665→    // visibility + banned blocks (Java checkVisible branch)
+   666→   666→    if (!state.rules.editor) {
+   667→   667→      const visible = type.buildVisibility !== BuildVisibility.hidden || state.rules.revealedBlocks.has(type.name);
+   668→   668→      if (!visible || state.rules.isBannedBlock(type.name)) return false;
+   669→   669→    }
+   670→   670→
+   671→   671→    // enemy core build radius (Java checkCoreRadius / anyEnemyCoresWithinBuildRadius)
+   672→   672→    if (!state.rules.editor) {
+   673→   673→      const wx = x * tilesize + type.offset;
+   674→   674→      const wy = y * tilesize + type.offset;
+   675→   675→      const r2 = state.rules.enemyCoreBuildRadius * state.rules.enemyCoreBuildRadius;
+   676→   676→      for (const data of state.teams.getActive()) {
+   677→   677→        if (data.team === team || data.team === Team.derelict) continue;
+   678→   678→        for (const core of data.cores as Building[]) {
+   679→   679→          if (Mathf.dst2(wx, wy, core.x, core.y) < r2) return false;
+   680→   680→        }
+   681→   681→      }
+   682→   682→    }
+   683→   683→
+   684→   684→    const tile = world.tile(x, y);
+   685→   685→    if (tile === null) return false;
+   686→   686→
+   687→   687→    if (!type.canPlaceOn(tile, team, rotation)) return false;
+   688→   688→
+   689→   689→    // darkness check
+   690→   690→    if (!type.ignoreBuildDarkness && world.getDarkness(x, y) >= 3) return false;
+   691→   691→
+   692→   692→    if (!type.requiresWater && !this.contactsShallows(tile.x, tile.y, type) && !type.placeableLiquid) return false;
+   693→   693→
+   694→   694→    // check limits for non-AI teams (Java validPlaceIgnoreUnits)
+   695→   695→    if (type.isOverPlacementLimit(team)) return false;
+   696→   696→
+   697→   697→    const offsetx = -Math.trunc((type.size - 1) / 2);
+   698→   698→    const offsety = -Math.trunc((type.size - 1) / 2);
+   699→   699→
+   700→   700→    for (let dx = 0; dx < type.size; dx++) {
+
+[showing lines 1-700 of 1878; use offset=701 with limit to continue reading]

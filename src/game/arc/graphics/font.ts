@@ -1224,13 +1224,26 @@ export class Font {
           pen += prev.xadvance * sx;
         }
         if (g.texture != null && g.width > 0 && g.height > 0) {
-          const gx = pen + g.xoffset * sx;
-          const gy = lineCapY + g.yoffset * sy;
-          const gw = g.width * sx;
-          const gh = g.height * sy;
+          let gx = pen + g.xoffset * sx;
+          let gy = lineCapY + g.yoffset * sy;
+          let gw = g.width * sx;
+          let gh = g.height * sy;
+          // Java: FontCache.addGlyph rounds the quad rect when the font uses
+          // integer positions (FreeType fonts are built with integer=true —
+          // FreeTypeFontGenerator L202 `new Font(data, data.regions, true)`);
+          // fractional quads would make the linear-filtered glyph pages
+          // resample every texel → soft/deformed text.
+          if (this.integer) {
+            gx = Math.round(gx);
+            gy = Math.round(gy);
+            gw = Math.round(gw);
+            gh = Math.round(gh);
+          }
+          const gx2 = gx + gw;
+          const gy2 = gy + gh;
           batch.quadTex(
             g.texture,
-            gx, gy, gx, gy + gh, gx + gw, gy + gh, gx + gw, gy,
+            gx, gy, gx, gy2, gx2, gy2, gx2, gy,
             g.u, g.v2, g.u, g.v, g.u2, g.v, g.u2, g.v2,
             packed, packed, packed, packed,
           );

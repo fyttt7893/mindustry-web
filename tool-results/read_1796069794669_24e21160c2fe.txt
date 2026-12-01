@@ -1,0 +1,702 @@
+     1→     1→/**
+     2→     2→ * LoadRenderer — 1:1 port of mindustry/graphics/LoadRenderer.java (v159.7),
+     3→     3→ * plus the world-load driver that shows it while a map generates/loads.
+     4→     4→ *
+     5→     5→ * The renderer is the black "tech" loading screen: diamond matrix, the four
+     6→     6→ * stenciled corner panels (asset text / system bars / frame times / planet
+     7→     7→ * grid), the skewed progress chevron band and the `[[ content ]] <release
+     8→     8→ * 159.7>` center text. Boot (WebLauncher) drives it with a virtual
+     9→     9→ * AssetManager (BootAssets) whose queue mirrors ClientLauncher.setup().
+    10→    10→ *
+    11→    11→ * The whole screen is rendered through an FxProcessor + BloomFilter chain
+    12→    12→ * (arc/fx) exactly like Java: scene → FBO, threshold pass-through, gaussian
+    13→    13→ * blur at 1/4 resolution, combine = src1*(1-src2) + src2 — the characteristic
+    14→    14→ * soft glow of the original boot screen.
+    15→    15→ *
+    16→    16→ * The world-load driver (`worldLoad`) ports the ACTUAL Java map-load overlay:
+    17→    17→ * Control.playMap → UI.loadAnd → LoadingFragment — a black8 (80% black) fill
+    18→    18→ * table with two WarningBars (Pal.accent hazard stripes) around an
+    19→    19→ * `[accent]Loading...` outline-font label (no progress bar for map loads —
+    20→    20→ * Java never calls setProgress in playMap), the body running after
+    21→    21→ * Time.runTask(7f) = 7 ticks ≈ 117ms, then LoadingFragment.hide()'s 0.5s
+    22→    22→ * fadeOut revealing the game (FadeInFragment is boot-only: UI.java L254).
+    23→    23→ *
+    24→    24→ * Java sources mirrored:
+    25→    25→ *   mindustry/graphics/LoadRenderer.java            (whole file, 1:1)
+    26→    26→ *   arc/fx/FxProcessor.java + BloomFilter.java + GaussianBlurFilter.java
+    27→    27→ *     + Convolve2dFilter.java + threshold/combine/convolve-1d .frag (bloom)
+    28→    28→ *   mindustry/core/ClientLauncher.java L215-253     (loader.draw() in the app loop)
+    29→    29→ *   mindustry/ui/fragments/LoadingFragment.java     (the map-load overlay)
+    30→    30→ *   mindustry/ui/WarningBar.java                    (hazard stripe element)
+    31→    31→ *   mindustry/core/UI.java L296-306                 (UI.loadAnd)
+    32→    32→ *   mindustry/ui/fragments/FadeInFragment.java      (boot fade into the menu)
+    33→    33→ */
+    34→    34→import { Core } from '@/game/core';
+    35→    35→import { GL } from '@/game/arc/graphics/gl';
+    36→    36→import { Draw, Fill, Lines, packColor } from '@/game/arc/graphics/batch';
+    37→    37→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    38→    38→import { Color } from '@/game/arc/graphics/color';
+    39→    39→import { GlyphLayout, Align } from '@/game/arc/graphics/font';
+    40→    40→import type { Font } from '@/game/arc/graphics/font';
+    41→    41→import { Time } from '@/game/arc/util/time';
+    42→    42→import { Log } from '@/game/arc/util/struct';
+    43→    43→import { Mathf, Scl } from '@/game/arc/util/math';
+    44→    44→import { settings } from '@/game/arc/settings';
+    45→    45→import { Element } from '@/game/arc/scene/element';
+    46→    46→import { Table } from '@/game/arc/scene/table';
+    47→    47→import { Label } from '@/game/arc/scene/widgets';
+    48→    48→import { Version } from './vars';
+    49→    49→import { bundle } from './bundles';
+    50→    50→import { Fonts } from '@/game/mindustry/ui/ui';
+    51→    51→import { Styles } from '@/game/mindustry/ui/styles';
+    52→    52→
+    53→    53→const SIGNS = [-1, 1];
+    54→    54→
+    55→    55→// ─────────────────────────────────────────────────────────────────────────────
+    56→    56→// LoadRenderer statics (mindustry.graphics.LoadRenderer)
+    57→    57→// ─────────────────────────────────────────────────────────────────────────────
+    58→    58→
+    59→    59→/** Pal.accent (#ffd37f) — mindustry.graphics.Pal.accent. */
+    60→    60→const PAL_ACCENT = new Color().setHex('#ffd37f');
+    61→    61→/** Pal.breakInvalid (#d44b3d) — mindustry.graphics.Pal.breakInvalid. */
+    62→    62→const PAL_BREAK_INVALID = new Color().setHex('#d44b3d');
+    63→    63→
+    64→    64→/** arc Color.toString(): 8-digit lowercase rgba hex, (int)(255*c) truncation. */
+    65→    65→export function colorHex8(c: Color): string {
+    66→    66→  const v =
+    67→    67→    (Math.trunc(255 * c.r) << 24) | (Math.trunc(255 * c.g) << 16) |
+    68→    68→    (Math.trunc(255 * c.b) << 8) | Math.trunc(255 * c.a);
+    69→    69→  let s = (v >>> 0).toString(16);
+    70→    70→  while (s.length < 8) s = '0' + s;
+    71→    71→  return s;
+    72→    72→}
+    73→    73→
+    74→    74→/** arc.util.Pack.longInt(x, y) — two ints packed into a (64-bit) long. */
+    75→    75→function packLongInt(x: number, y: number): bigint {
+    76→    76→  return ((BigInt(x) << 32n) | (BigInt(y) & 0xffffffffn)) & 0xffffffffffffffffn;
+    77→    77→}
+    78→    78→
+    79→    79→// arc.math.Rand is xorshift128+ (RandomXS128) seeded through murmurHash3 — it is
+    80→    80→// NOT java.util.Random (which math.ts's Rand reproduces for other systems). The
+    81→    81→// exact arc generator is ported here because LoadRenderer's panei-2 (frame times)
+    82→    82→// and panei-3 (triangle fill) patterns must match desktop bit-for-bit.
+    83→    83→const U64 = (1n << 64n) - 1n;
+    84→    84→
+    85→    85→/** arc.math.Rand.murmurHash3(long). */
+    86→    86→function murmurHash3(x: bigint): bigint {
+    87→    87→  x &= U64;
+    88→    88→  x ^= x >> 33n;
+    89→    89→  x = (x * 0xff51afd7ed558ccdn) & U64;
+    90→    90→  x ^= x >> 33n;
+    91→    91→  x = (x * 0xc4ceb9fe1a85ec53n) & U64;
+    92→    92→  x ^= x >> 33n;
+    93→    93→  return x;
+    94→    94→}
+    95→    95→
+    96→    96→/** arc.math.Rand (xorshift128+), 64-bit exact via BigInt. */
+    97→    97→class ArcRand {
+    98→    98→  private s0 = 0n;
+    99→    99→  private s1 = 0n;
+   100→   100→
+   101→   101→  constructor(seed: bigint) {
+   102→   102→    this.setSeed(seed);
+   103→   103→  }
+   104→   104→
+   105→   105→  /** Rand.setSeed(long): murmurHash3 chain; 0 maps to Long.MIN_VALUE. */
+   106→   106→  setSeed(seed: bigint): void {
+   107→   107→    const s0 = murmurHash3(seed === 0n ? 1n << 63n : seed & U64);
+   108→   108→    this.s0 = s0;
+   109→   109→    this.s1 = murmurHash3(s0);
+   110→   110→  }
+   111→   111→
+   112→   112→  /** Rand.nextLong(): xorshift128+ step. */
+   113→   113→  nextLong(): bigint {
+   114→   114→    let s1 = this.s0;
+   115→   115→    const s0 = this.s1;
+   116→   116→    this.s0 = s0;
+   117→   117→    s1 ^= (s1 << 23n) & U64;
+   118→   118→    this.s1 = (s1 ^ s0 ^ (s1 >> 17n) ^ (s0 >> 26n)) & U64;
+   119→   119→    return (this.s1 + s0) & U64;
+   120→   120→  }
+   121→   121→
+   122→   122→  /** Rand.nextFloat(): (float)((nextLong() >>> 40) * (1 / 2^24)). */
+   123→   123→  nextFloat(): number {
+   124→   124→    return Number(this.nextLong() >> 40n) / (1 << 24);
+   125→   125→  }
+   126→   126→}
+   127→   127→
+   128→   128→/** arc.math.Mathf.randomSeed(long): seedr.setSeed(seed * 99999); seedr.nextFloat(). */
+   129→   129→function randomSeed(seed: bigint): number {
+   130→   130→  return new ArcRand((seed * 99999n) & U64).nextFloat();
+   131→   131→}
+   132→   132→
+   133→   133→/** arc.math.WindowedMean — used for the frame-time panel. */
+   134→   134→class WindowedMean {
+   135→   135→  private readonly values: number[];
+   136→   136→  private addedValues = 0;
+   137→   137→  private lastValue = 0;
+   138→   138→  private mean = 0;
+   139→   139→  private dirty = true;
+   140→   140→
+   141→   141→  constructor(windowSize: number) {
+   142→   142→    this.values = new Array(windowSize).fill(0);
+   143→   143→  }
+   144→   144→
+   145→   145→  get(index: number): number {
+   146→   146→    return this.values[Mathf.mod(index + this.lastValue, this.values.length)];
+   147→   147→  }
+   148→   148→
+   149→   149→  hasEnoughData(): boolean {
+   150→   150→    return this.addedValues >= this.values.length;
+   151→   151→  }
+   152→   152→
+   153→   153→  add(value: number): void {
+   154→   154→    if (this.addedValues < this.values.length) this.addedValues++;
+   155→   155→    this.values[this.lastValue++] = value;
+   156→   156→    if (this.lastValue > this.values.length - 1) this.lastValue = 0;
+   157→   157→    this.dirty = true;
+   158→   158→  }
+   159→   159→
+   160→   160→  meanValue(): number {
+   161→   161→    if (this.hasEnoughData()) {
+   162→   162→      if (this.dirty) {
+   163→   163→        let mean = 0;
+   164→   164→        for (let i = 0; i < this.values.length; i++) mean += this.values[i];
+   165→   165→        this.mean = mean / this.values.length;
+   166→   166→        this.dirty = false;
+   167→   167→      }
+   168→   168→      return this.mean;
+   169→   169→    }
+   170→   170→    return 0;
+   171→   171→  }
+   172→   172→
+   173→   173→  get windowSize(): number {
+   174→   174→    return this.values.length;
+   175→   175→  }
+   176→   176→}
+   177→   177→
+   178→   178→// ─────────────────────────────────────────────────────────────────────────────
+   179→   179→// FxProcessor + BloomFilter — port of arc/fx (the LoadRenderer post chain).
+   180→   180→//
+   181→   181→// Java LoadRenderer: fx = new FxProcessor(rgba8888, 2, 2, false, true);
+   182→   182→// fx.addEffect(bloom = new BloomFilter()) — every frame:
+   183→   183→//   fx.begin() … scene … fx.end(); fx.applyEffects(); fx.render();
+   184→   184→//
+   185→   185→// BloomFilter (arc/fx/filters/BloomFilter.java):
+   186→   186→//   scaling 4 (quarter-res buffers), threshold.gamma = 0 → the threshold
+   187→   187→//   shader `(tex - treshold) * tresholdInvTx` is an IDENTITY pass, so the
+   188→   188→//   whole frame is bloomed; GaussianBlurFilter(gaussian5x5, amount 10, 2
+   189→   189→//   passes — each pass = horizontal + vertical Convolve1dFilter); CombineFilter
+   190→   190→//   with src1int=1, src1sat=1, src2int=2, src2sat=2 and combine.frag:
+   191→   191→//     src1 *= (1.0 - src2); gl_FragColor = src1 + src2;
+   192→   192→// ─────────────────────────────────────────────────────────────────────────────
+   193→   193→
+   194→   194→interface FxTarget {
+   195→   195→  fb: WebGLFramebuffer;
+   196→   196→  tex: WebGLTexture;
+   197→   197→  w: number;
+   198→   198→  h: number;
+   199→   199→}
+   200→   200→
+   201→   201→const BLOOM_SCALING = 4; // BloomFilter.scaling
+   202→   202→const BLOOM_PASSES = 2; // blur.setPasses(2)
+   203→   203→const BLOOM_AMOUNT = 10; // blur.setAmount(10f)
+   204→   204→const BLUR_RADIUS = 2; // gaussian5x5 → Convolve2dFilter(tap5x5.radius = 2)
+   205→   205→
+   206→   206→const FX_VERT = `
+   207→   207→attribute vec2 a_position;
+   208→   208→varying vec2 v_texCoords;
+   209→   209→void main(){
+   210→   210→  v_texCoords = a_position * 0.5 + 0.5;
+   211→   211→  gl_Position = vec4(a_position, 0.0, 1.0);
+   212→   212→}`;
+   213→   213→
+   214→   214→// threshold.frag with treshold = 0, tresholdInvTx = 1 (gamma 0)
+   215→   215→const FX_THRESHOLD_FRAG = `
+   216→   216→precision mediump float;
+   217→   217→varying vec2 v_texCoords;
+   218→   218→uniform sampler2D u_texture0;
+   219→   219→void main(){
+   220→   220→  vec4 tex = texture2D(u_texture0, v_texCoords);
+   221→   221→  gl_FragColor = (tex - 0.0) * 1.0;
+   222→   222→}`;
+   223→   223→
+   224→   224→// convolve-1d.frag with LENGTH = 5
+   225→   225→const FX_CONVOLVE_FRAG = `
+   226→   226→precision mediump float;
+   227→   227→varying vec2 v_texCoords;
+   228→   228→uniform sampler2D u_texture0;
+   229→   229→uniform vec2 SampleOffsets[5];
+   230→   230→uniform float SampleWeights[5];
+   231→   231→void main(){
+   232→   232→  vec4 c = vec4(0.0);
+   233→   233→  for (int i = 0; i < 5; i++){
+   234→   234→    c += texture2D(u_texture0, v_texCoords + SampleOffsets[i]) * SampleWeights[i];
+   235→   235→  }
+   236→   236→  gl_FragColor = c;
+   237→   237→}`;
+   238→   238→
+   239→   239→// combine.frag (arc/fx assets/vfxshaders/combine.frag)
+   240→   240→const FX_COMBINE_FRAG = `
+   241→   241→precision mediump float;
+   242→   242→varying vec2 v_texCoords;
+   243→   243→uniform sampler2D u_texture0;
+   244→   244→uniform sampler2D u_texture1;
+   245→   245→uniform float u_src1Intensity;
+   246→   246→uniform float u_src2Intensity;
+   247→   247→uniform float u_src1Saturation;
+   248→   248→uniform float u_src2Saturation;
+   249→   249→const vec3 GRAYSCALE = vec3(0.3, 0.59, 0.11);
+   250→   250→vec3 adjustSaturation(vec3 color, float saturation){
+   251→   251→  vec3 grey = vec3(dot(color, GRAYSCALE));
+   252→   252→  return mix(grey, color, saturation);
+   253→   253→}
+   254→   254→void main(){
+   255→   255→  vec4 src1 = texture2D(u_texture0, v_texCoords) * u_src1Intensity;
+   256→   256→  vec4 src2 = texture2D(u_texture1, v_texCoords) * u_src2Intensity;
+   257→   257→  src1.rgb = adjustSaturation(src1.rgb, u_src1Saturation);
+   258→   258→  src2.rgb = adjustSaturation(src2.rgb, u_src2Saturation);
+   259→   259→  src1 *= (1.0 - src2);
+   260→   260→  gl_FragColor = src1 + src2;
+   261→   261→}`;
+   262→   262→
+   263→   263→/** GaussianBlurFilter.computeKernel(gaussian5x5, amount=10) — normalized 5 taps. */
+   264→   264→function bloomWeights(): number[] {
+   265→   265→  const radius = BLUR_RADIUS;
+   266→   266→  const sigma = BLOOM_AMOUNT;
+   267→   267→  const twoSigmaSquare = 2 * sigma * sigma;
+   268→   268→  const sigmaRoot = Math.sqrt(twoSigmaSquare * Math.PI);
+   269→   269→  const kernel: number[] = [];
+   270→   270→  let total = 0;
+   271→   271→  for (let i = -radius; i <= radius; i++) {
+   272→   272→    const w = Math.exp(-(i * i) / twoSigmaSquare) / sigmaRoot;
+   273→   273→    kernel.push(w);
+   274→   274→    total += w;
+   275→   275→  }
+   276→   276→  return kernel.map((w) => w / total);
+   277→   277→}
+   278→   278→
+   279→   279→/**
+   280→   280→ * The fx chain: full-res scene FBO + two quarter-res ping-pong buffers and the
+   281→   281→ * threshold/convolve/combine programs. Mirrors FxProcessor.begin/end +
+   282→   282→ * BloomFilter.render + FxProcessor.render for the single-effect case.
+   283→   283→ */
+   284→   284→class BloomFx {
+   285→   285→  private scene: FxTarget | null = null;
+   286→   286→  private pp1: FxTarget | null = null;
+   287→   287→  private pp2: FxTarget | null = null;
+   288→   288→  private w = 0;
+   289→   289→  private h = 0;
+   290→   290→
+   291→   291→  private readonly quadVao: WebGLVertexArrayObject;
+   292→   292→  private readonly thresholdProg: WebGLProgram;
+   293→   293→  private readonly convolveProg: WebGLProgram;
+   294→   294→  private readonly combineProg: WebGLProgram;
+   295→   295→  private readonly weights: number[] = bloomWeights();
+   296→   296→
+   297→   297→  constructor(private readonly gl: GL) {
+   298→   298→    const raw = gl.raw;
+   299→   299→    // fullscreen triangle strip
+   300→   300→    const vao = raw.createVertexArray();
+   301→   301→    if (!vao) throw new Error('BloomFx: createVertexArray failed');
+   302→   302→    raw.bindVertexArray(vao);
+   303→   303→    const vbo = raw.createBuffer();
+   304→   304→    if (!vbo) throw new Error('BloomFx: createBuffer failed');
+   305→   305→    raw.bindBuffer(raw.ARRAY_BUFFER, vbo);
+   306→   306→    raw.bufferData(raw.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), raw.STATIC_DRAW);
+   307→   307→    raw.enableVertexAttribArray(0);
+   308→   308→    raw.vertexAttribPointer(0, 2, raw.FLOAT, false, 0, 0);
+   309→   309→    raw.bindVertexArray(null);
+   310→   310→    this.quadVao = vao;
+   311→   311→
+   312→   312→    this.thresholdProg = gl.createProgram(FX_VERT, FX_THRESHOLD_FRAG);
+   313→   313→    this.convolveProg = gl.createProgram(FX_VERT, FX_CONVOLVE_FRAG);
+   314→   314→    this.combineProg = gl.createProgram(FX_VERT, FX_COMBINE_FRAG);
+   315→   315→  }
+   316→   316→
+   317→   317→  private makeTarget(w: number, h: number): FxTarget {
+   318→   318→    const raw = this.gl.raw;
+   319→   319→    const tex = raw.createTexture();
+   320→   320→    if (!tex) throw new Error('BloomFx: createTexture failed');
+   321→   321→    raw.bindTexture(raw.TEXTURE_2D, tex);
+   322→   322→    raw.texImage2D(raw.TEXTURE_2D, 0, raw.RGBA, w, h, 0, raw.RGBA, raw.UNSIGNED_BYTE, null);
+   323→   323→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.LINEAR);
+   324→   324→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.LINEAR);
+   325→   325→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_S, raw.CLAMP_TO_EDGE);
+   326→   326→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_T, raw.CLAMP_TO_EDGE);
+   327→   327→    const fb = raw.createFramebuffer();
+   328→   328→    if (!fb) throw new Error('BloomFx: createFramebuffer failed');
+   329→   329→    raw.bindFramebuffer(raw.FRAMEBUFFER, fb);
+   330→   330→    raw.framebufferTexture2D(raw.FRAMEBUFFER, raw.COLOR_ATTACHMENT0, raw.TEXTURE_2D, tex, 0);
+   331→   331→    if (!this.gl.checkFramebufferStatus()) {
+   332→   332→      throw new Error('BloomFx: framebuffer incomplete');
+   333→   333→    }
+   334→   334→    raw.bindFramebuffer(raw.FRAMEBUFFER, null);
+   335→   335→    return { fb, tex, w, h };
+   336→   336→  }
+   337→   337→
+   338→   338→  private deleteTarget(t: FxTarget | null): void {
+   339→   339→    if (t == null) return;
+   340→   340→    this.gl.raw.deleteFramebuffer(t.fb);
+   341→   341→    this.gl.raw.deleteTexture(t.tex);
+   342→   342→  }
+   343→   343→
+   344→   344→  /** FxProcessor.resize + BloomFilter.resize (quarter-res bloom buffers). */
+   345→   345→  resize(width: number, height: number): void {
+   346→   346→    if (this.w === width && this.h === height && this.scene != null) return;
+   347→   347→    this.w = width;
+   348→   348→    this.h = height;
+   349→   349→    this.deleteTarget(this.scene);
+   350→   350→    this.deleteTarget(this.pp1);
+   351→   351→    this.deleteTarget(this.pp2);
+   352→   352→    this.scene = this.makeTarget(width, height);
+   353→   353→    this.pp1 = this.makeTarget(Math.max(1, Math.trunc(width / BLOOM_SCALING)), Math.max(1, Math.trunc(height / BLOOM_SCALING)));
+   354→   354→    this.pp2 = this.makeTarget(Math.max(1, Math.trunc(width / BLOOM_SCALING)), Math.max(1, Math.trunc(height / BLOOM_SCALING)));
+   355→   355→  }
+   356→   356→
+   357→   357→  /** FxProcessor.begin() — capture the scene into the full-res buffer. */
+   358→   358→  begin(): void {
+   359→   359→    const raw = this.gl.raw;
+   360→   360→    const scene = this.scene;
+   361→   361→    if (scene == null) return;
+   362→   362→    Draw.flush();
+   363→   363→    raw.bindFramebuffer(raw.FRAMEBUFFER, scene.fb);
+   364→   364→    raw.viewport(0, 0, scene.w, scene.h);
+   365→   365→  }
+   366→   366→
+   367→   367→  /** FxProcessor.end() — stop capturing. */
+   368→   368→  end(): void {
+   369→   369→    Draw.flush();
+   370→   370→    this.gl.raw.bindFramebuffer(this.gl.raw.FRAMEBUFFER, null);
+   371→   371→  }
+   372→   372→
+   373→   373→  /** Draws the fullscreen quad with `prog` into the currently bound target. */
+   374→   374→  private drawQuad(prog: WebGLProgram): void {
+   375→   375→    const raw = this.gl.raw;
+   376→   376→    raw.useProgram(prog);
+   377→   377→    raw.bindVertexArray(this.quadVao);
+   378→   378→    raw.drawArrays(raw.TRIANGLE_STRIP, 0, 4);
+   379→   379→    raw.bindVertexArray(null);
+   380→   380→  }
+   381→   381→
+   382→   382→  private blit(prog: WebGLProgram, srcTex: WebGLTexture, dst: FxTarget): void {
+   383→   383→    const raw = this.gl.raw;
+   384→   384→    raw.bindFramebuffer(raw.FRAMEBUFFER, dst.fb);
+   385→   385→    raw.viewport(0, 0, dst.w, dst.h);
+   386→   386→    raw.activeTexture(raw.TEXTURE0);
+   387→   387→    raw.bindTexture(raw.TEXTURE_2D, srcTex);
+   388→   388→    this.drawQuad(prog);
+   389→   389→  }
+   390→   390→
+   391→   391→  /** One Convolve2dFilter pass: horizontal then vertical 5-tap. */
+   392→   392→  private convolve(src: FxTarget, dst: FxTarget): void {
+   393→   393→    const raw = this.gl.raw;
+   394→   394→    const gl = this.gl;
+   395→   395→    const mid = src === this.pp1 ? this.pp2! : this.pp1!;
+   396→   396→    // horizontal: offsets i/bufferW
+   397→   397→    gl.useProgram(this.convolveProg);
+   398→   398→    const offsetsH = new Float32Array(10);
+   399→   399→    const offsetsV = new Float32Array(10);
+   400→   400→    for (let i = 0; i < 5; i++) {
+   401→   401→      offsetsH[i * 2] = (i - BLUR_RADIUS) / mid.w;
+   402→   402→      offsetsH[i * 2 + 1] = 0;
+   403→   403→      offsetsV[i * 2] = 0;
+   404→   404→      offsetsV[i * 2 + 1] = (i - BLUR_RADIUS) / mid.h;
+   405→   405→    }
+   406→   406→    const wLoc = gl.getUniformLocationCached(this.convolveProg, 'SampleWeights[0]');
+   407→   407→    const ohLoc = gl.getUniformLocationCached(this.convolveProg, 'SampleOffsets[0]');
+   408→   408→    if (wLoc) raw.uniform1fv(wLoc, new Float32Array(this.weights));
+   409→   409→    raw.bindTexture(raw.TEXTURE_2D, src.tex);
+   410→   410→    if (ohLoc) raw.uniform2fv(ohLoc, offsetsH);
+   411→   411→    this.blit(this.convolveProg, src.tex, mid);
+   412→   412→    // vertical: offsets i/bufferH (Convolve1dFilter shares the weights array)
+   413→   413→    if (ohLoc) raw.uniform2fv(ohLoc, offsetsV);
+   414→   414→    this.blit(this.convolveProg, mid.tex, dst);
+   415→   415→  }
+   416→   416→
+   417→   417→  /**
+   418→   418→   * FxProcessor.applyEffects() + render() for the single BloomFilter chain:
+   419→   419→   * threshold → 2× (hor+vert blur) at quarter res → combine to the screen.
+   420→   420→   */
+   421→   421→  applyAndRender(): void {
+   422→   422→    const raw = this.gl.raw;
+   423→   423→    const scene = this.scene;
+   424→   424→    const ppB = this.pp2;
+   425→   425→    if (scene == null || this.pp1 == null || ppB == null) return;
+   426→   426→
+   427→   427→    const prevBlend = raw.isEnabled(raw.BLEND);
+   428→   428→    raw.disable(raw.BLEND);
+   429→   429→
+   430→   430→    // threshold (identity) into the small ping-pong buffer
+   431→   431→    this.blit(this.thresholdProg, scene.tex, ppB);
+   432→   432→
+   433→   433→    // GaussianBlurFilter.render: BLOOM_PASSES × (hor + vert); result in ppB
+   434→   434→    for (let i = 0; i < BLOOM_PASSES; i++) this.convolve(ppB, ppB);
+   435→   435→
+   436→   436→    // combine → screen (src1 = scene, src2 = bloom×2 sat×2)
+   437→   437→    raw.bindFramebuffer(raw.FRAMEBUFFER, null);
+   438→   438→    raw.viewport(0, 0, this.w, this.h);
+   439→   439→    raw.activeTexture(raw.TEXTURE0);
+   440→   440→    raw.bindTexture(raw.TEXTURE_2D, scene.tex);
+   441→   441→    raw.activeTexture(raw.TEXTURE1);
+   442→   442→    raw.bindTexture(raw.TEXTURE_2D, ppB.tex);
+   443→   443→    raw.useProgram(this.combineProg);
+   444→   444→    raw.uniform1i(this.uniformLoc('u_texture0'), 0);
+   445→   445→    raw.uniform1i(this.uniformLoc('u_texture1'), 1);
+   446→   446→    raw.uniform1f(this.uniformLoc('u_src1Intensity'), 1);
+   447→   447→    raw.uniform1f(this.uniformLoc('u_src2Intensity'), 2);
+   448→   448→    raw.uniform1f(this.uniformLoc('u_src1Saturation'), 1);
+   449→   449→    raw.uniform1f(this.uniformLoc('u_src2Saturation'), 2);
+   450→   450→    raw.bindVertexArray(this.quadVao);
+   451→   451→    raw.drawArrays(raw.TRIANGLE_STRIP, 0, 4);
+   452→   452→    raw.bindVertexArray(null);
+   453→   453→
+   454→   454→    // restore state (Java: Gl.activeTexture(texture0))
+   455→   455→    raw.activeTexture(raw.TEXTURE0);
+   456→   456→    if (prevBlend) raw.enable(raw.BLEND);
+   457→   457→  }
+   458→   458→
+   459→   459→  private uniformLoc(name: string): WebGLUniformLocation | null {
+   460→   460→    let loc = this.locCache.get(name);
+   461→   461→    if (loc === undefined) {
+   462→   462→      loc = this.gl.raw.getUniformLocation(this.combineProg, name);
+   463→   463→      this.locCache.set(name, loc);
+   464→   464→    }
+   465→   465→    return loc;
+   466→   466→  }
+   467→   467→
+   468→   468→  private readonly locCache = new Map<string, WebGLUniformLocation | null>();
+   469→   469→
+   470→   470→  dispose(): void {
+   471→   471→    this.deleteTarget(this.scene);
+   472→   472→    this.deleteTarget(this.pp1);
+   473→   473→    this.deleteTarget(this.pp2);
+   474→   474→    this.scene = this.pp1 = this.pp2 = null;
+   475→   475→    const raw = this.gl.raw;
+   476→   476→    raw.deleteProgram(this.thresholdProg);
+   477→   477→    raw.deleteProgram(this.convolveProg);
+   478→   478→    raw.deleteProgram(this.combineProg);
+   479→   479→  }
+   480→   480→}
+   481→   481→
+   482→   482→// ─────────────────────────────────────────────────────────────────────────────
+   483→   483→// PlanetGrid (mindustry.graphics.g3d.PlanetGrid) — icosahedral geodesic grid.
+   484→   484→// Only what MeshBuilder.buildPlanetGrid needs: tile corner outlines.
+   485→   485→// ─────────────────────────────────────────────────────────────────────────────
+   486→   486→
+   487→   487→interface Vec3 {
+   488→   488→  x: number; y: number; z: number;
+   489→   489→}
+   490→   490→
+   491→   491→class PTile {
+   492→   492→  tiles: PTile[] = [];
+   493→   493→  corners: PlanetCorner[] = [];
+   494→   494→  edges: PlanetEdge[] = [];
+   495→   495→  v: Vec3 = { x: 0, y: 0, z: 0 };
+   496→   496→  constructor(public readonly id: number, public readonly edgeCount: number) {
+   497→   497→    this.tiles = new Array(edgeCount);
+   498→   498→    this.corners = new Array(edgeCount);
+   499→   499→    this.edges = new Array(edgeCount);
+   500→   500→  }
+   501→   501→}
+   502→   502→
+   503→   503→class PlanetCorner {
+   504→   504→  tiles: PTile[] = new Array(3);
+   505→   505→  corners: PlanetCorner[] = new Array(3);
+   506→   506→  edges: PlanetEdge[] = new Array(3);
+   507→   507→  v: Vec3 = { x: 0, y: 0, z: 0 };
+   508→   508→  constructor(public readonly id: number) {}
+   509→   509→}
+   510→   510→
+   511→   511→class PlanetEdge {
+   512→   512→  tiles: PTile[] = new Array(2);
+   513→   513→  corners: PlanetCorner[] = new Array(2);
+   514→   514→  constructor(public readonly id: number) {}
+   515→   515→}
+   516→   516→
+   517→   517→interface PlanetGridData {
+   518→   518→  size: number;
+   519→   519→  tiles: PTile[];
+   520→   520→  corners: PlanetCorner[];
+   521→   521→  edges: PlanetEdge[];
+   522→   522→}
+   523→   523→
+   524→   524→const PG_X = -0.525731112119133606;
+   525→   525→const PG_Z = -0.850650808352039932;
+   526→   526→
+   527→   527→const PG_I_TILES: [number, number, number][] = [
+   528→   528→  [-PG_X, 0, PG_Z], [PG_X, 0, PG_Z], [-PG_X, 0, -PG_Z], [PG_X, 0, -PG_Z],
+   529→   529→  [0, PG_Z, PG_X], [0, PG_Z, -PG_X], [0, -PG_Z, PG_X], [0, -PG_Z, -PG_X],
+   530→   530→  [PG_Z, PG_X, 0], [-PG_Z, PG_X, 0], [PG_Z, -PG_X, 0], [-PG_Z, -PG_X, 0],
+   531→   531→];
+   532→   532→
+   533→   533→const PG_I_TILES_P: number[][] = [
+   534→   534→  [9, 4, 1, 6, 11], [4, 8, 10, 6, 0], [11, 7, 3, 5, 9], [2, 7, 10, 8, 5],
+   535→   535→  [9, 5, 8, 1, 0], [2, 3, 8, 4, 9], [0, 1, 10, 7, 11], [11, 6, 10, 3, 2],
+   536→   536→  [5, 3, 10, 1, 4], [2, 5, 4, 0, 11], [3, 7, 6, 1, 8], [7, 2, 9, 0, 6],
+   537→   537→];
+   538→   538→
+   539→   539→function v3Set(out: Vec3, v: Vec3): Vec3 {
+   540→   540→  out.x = v.x; out.y = v.y; out.z = v.z;
+   541→   541→  return out;
+   542→   542→}
+   543→   543→function v3Add(out: Vec3, v: Vec3): Vec3 {
+   544→   544→  out.x += v.x; out.y += v.y; out.z += v.z;
+   545→   545→  return out;
+   546→   546→}
+   547→   547→function v3Nor(out: Vec3): Vec3 {
+   548→   548→  const len = Math.sqrt(out.x * out.x + out.y * out.y + out.z * out.z);
+   549→   549→  if (len !== 0) { out.x /= len; out.y /= len; out.z /= len; }
+   550→   550→  return out;
+   551→   551→}
+   552→   552→
+   553→   553→function pgPosTile(t: PTile, n: PTile | PlanetCorner | null): number {
+   554→   554→  const arr = n instanceof PTile ? t.tiles : t.corners;
+   555→   555→  for (let i = 0; i < t.edgeCount; i++) if (arr[i] === n) return i;
+   556→   556→  return -1;
+   557→   557→}
+   558→   558→function pgPosCorner(c: PlanetCorner, n: PlanetCorner): number {
+   559→   559→  for (let i = 0; i < 3; i++) if (c.corners[i] === n) return i;
+   560→   560→  return -1;
+   561→   561→}
+   562→   562→
+   563→   563→function pgAddCorner(id: number, grid: PlanetGridData, t1: number, t2: number, t3: number): void {
+   564→   564→  const c = grid.corners[id];
+   565→   565→  const t = [grid.tiles[t1], grid.tiles[t2], grid.tiles[t3]];
+   566→   566→  v3Set(c.v, t[0].v);
+   567→   567→  v3Add(c.v, t[1].v);
+   568→   568→  v3Add(c.v, t[2].v);
+   569→   569→  v3Nor(c.v);
+   570→   570→  for (let i = 0; i < 3; i++) {
+   571→   571→    t[i].corners[pgPosTile(t[i], t[(i + 2) % 3])] = c;
+   572→   572→    c.tiles[i] = t[i];
+   573→   573→  }
+   574→   574→}
+   575→   575→
+   576→   576→function pgAddEdge(id: number, grid: PlanetGridData, t1: number, t2: number): void {
+   577→   577→  const e = grid.edges[id];
+   578→   578→  const t = [grid.tiles[t1], grid.tiles[t2]];
+   579→   579→  const c = [
+   580→   580→    grid.corners[t[0].corners[pgPosTile(t[0], t[1])]!.id],
+   581→   581→    grid.corners[t[0].corners[(pgPosTile(t[0], t[1])! + 1) % t[0].edgeCount]!.id],
+   582→   582→  ];
+   583→   583→  for (let i = 0; i < 2; i++) {
+   584→   584→    t[i].edges[pgPosTile(t[i], t[(i + 1) % 2])] = e;
+   585→   585→    e.tiles[i] = t[i];
+   586→   586→    c[i].edges[pgPosCorner(c[i], c[(i + 1) % 2])] = e;
+   587→   587→    e.corners[i] = c[i];
+   588→   588→  }
+   589→   589→}
+   590→   590→
+   591→   591→function pgInitialGrid(): PlanetGridData {
+   592→   592→  const grid: PlanetGridData = {
+   593→   593→    size: 0,
+   594→   594→    tiles: Array.from({ length: 12 }, (_, i) => new PTile(i, i < 12 ? 5 : 6)),
+   595→   595→    corners: Array.from({ length: 20 }, (_, i) => new PlanetCorner(i)),
+   596→   596→    edges: Array.from({ length: 30 }, (_, i) => new PlanetEdge(i)),
+   597→   597→  };
+   598→   598→
+   599→   599→  for (const t of grid.tiles) {
+   600→   600→    t.v = { x: PG_I_TILES[t.id][0], y: PG_I_TILES[t.id][1], z: PG_I_TILES[t.id][2] };
+   601→   601→    for (let k = 0; k < 5; k++) t.tiles[k] = grid.tiles[PG_I_TILES_P[t.id][k]];
+   602→   602→  }
+   603→   603→  for (let i = 0; i < 5; i++) pgAddCorner(i, grid, 0, PG_I_TILES_P[0][(i + 4) % 5], PG_I_TILES_P[0][i]);
+   604→   604→  for (let i = 0; i < 5; i++) pgAddCorner(i + 5, grid, 3, PG_I_TILES_P[3][(i + 4) % 5], PG_I_TILES_P[3][i]);
+   605→   605→  pgAddCorner(10, grid, 10, 1, 8);
+   606→   606→  pgAddCorner(11, grid, 1, 10, 6);
+   607→   607→  pgAddCorner(12, grid, 6, 10, 7);
+   608→   608→  pgAddCorner(13, grid, 6, 7, 11);
+   609→   609→  pgAddCorner(14, grid, 11, 7, 2);
+   610→   610→  pgAddCorner(15, grid, 11, 2, 9);
+   611→   611→  pgAddCorner(16, grid, 9, 2, 5);
+   612→   612→  pgAddCorner(17, grid, 9, 5, 4);
+   613→   613→  pgAddCorner(18, grid, 4, 5, 8);
+   614→   614→  pgAddCorner(19, grid, 4, 8, 1);
+   615→   615→
+   616→   616→  // add corners to corners
+   617→   617→  for (const c of grid.corners) {
+   618→   618→    for (let k = 0; k < 3; k++) {
+   619→   619→      c.corners[k] = c.tiles[k].corners[(pgPosTile(c.tiles[k], c) + 1) % 5]!;
+   620→   620→    }
+   621→   621→  }
+   622→   622→  // new edges
+   623→   623→  let nextEdge = 0;
+   624→   624→  for (const t of grid.tiles) {
+   625→   625→    for (let k = 0; k < 5; k++) {
+   626→   626→      if (t.edges[k] == null) pgAddEdge(nextEdge++, grid, t.id, PG_I_TILES_P[t.id][k]);
+   627→   627→    }
+   628→   628→  }
+   629→   629→  return grid;
+   630→   630→}
+   631→   631→
+   632→   632→function pgSubdividedGrid(prev: PlanetGridData): PlanetGridData {
+   633→   633→  // Java: new PlanetGrid(size+1) → tiles[i] = new Ptile(i, i < 12 ? 5 : 6) over the
+   634→   634→  // combined index space (old tiles first, then old corners as tiles).
+   635→   635→  const grid: PlanetGridData = {
+   636→   636→    size: prev.size + 1,
+   637→   637→    tiles: Array.from({ length: prev.tiles.length + prev.corners.length }, (_, i) => new PTile(i, i < 12 ? 5 : 6)),
+   638→   638→    corners: Array.from({ length: prev.corners.length * 3 }, (_, i) => new PlanetCorner(i)),
+   639→   639→    edges: Array.from({ length: prev.edges.length * 3 }, (_, i) => new PlanetEdge(i)),
+   640→   640→  };
+   641→   641→
+   642→   642→  const prevTiles = prev.tiles.length;
+   643→   643→  const prevCorners = prev.corners.length;
+   644→   644→
+   645→   645→  // old tiles
+   646→   646→  for (let i = 0; i < prevTiles; i++) {
+   647→   647→    grid.tiles[i].v = { ...prev.tiles[i].v };
+   648→   648→    for (let k = 0; k < grid.tiles[i].edgeCount; k++) {
+   649→   649→      grid.tiles[i].tiles[k] = grid.tiles[prev.tiles[i].corners[k]!.id + prevTiles]!;
+   650→   650→    }
+   651→   651→  }
+   652→   652→  // old corners become tiles
+   653→   653→  for (let i = 0; i < prevCorners; i++) {
+   654→   654→    const t = grid.tiles[i + prevTiles]!;
+   655→   655→    t.v = { ...prev.corners[i].v };
+   656→   656→    for (let k = 0; k < 3; k++) {
+   657→   657→      t.tiles[2 * k] = grid.tiles[prev.corners[i].corners[k]!.id + prevTiles]!;
+   658→   658→      t.tiles[2 * k + 1] = grid.tiles[prev.corners[i].tiles[k]!.id]!;
+   659→   659→    }
+   660→   660→  }
+   661→   661→  // new corners
+   662→   662→  let nextCorner = 0;
+   663→   663→  for (const n of prev.tiles) {
+   664→   664→    const t = grid.tiles[n.id]!;
+   665→   665→    for (let k = 0; k < t.edgeCount; k++) {
+   666→   666→      pgAddCorner(nextCorner, grid, t.id, t.tiles[(k + t.edgeCount - 1) % t.edgeCount]!.id, t.tiles[k]!.id);
+   667→   667→      nextCorner++;
+   668→   668→    }
+   669→   669→  }
+   670→   670→  // connect corners
+   671→   671→  for (const c of grid.corners) {
+   672→   672→    for (let k = 0; k < 3; k++) {
+   673→   673→      c.corners[k] = c.tiles[k]!.corners[(pgPosTile(c.tiles[k]!, c) + 1) % c.tiles[k]!.edgeCount]!;
+   674→   674→    }
+   675→   675→  }
+   676→   676→  // new edges
+   677→   677→  let nextEdge = 0;
+   678→   678→  for (const t of grid.tiles) {
+   679→   679→    for (let k = 0; k < t.edgeCount; k++) {
+   680→   680→      if (t.edges[k] == null) {
+   681→   681→        pgAddEdge(nextEdge, grid, t.id, t.tiles[k]!.id);
+   682→   682→        nextEdge++;
+   683→   683→      }
+   684→   684→    }
+   685→   685→  }
+   686→   686→  return grid;
+   687→   687→}
+   688→   688→
+   689→   689→function planetGridCreate(size: number): PlanetGridData {
+   690→   690→  if (size === 0) return pgInitialGrid();
+   691→   691→  return pgSubdividedGrid(planetGridCreate(size - 1));
+   692→   692→}
+   693→   693→
+   694→   694→/** MeshBuilder.buildPlanetGrid(grid, color, 1f) — flat [ax,ay,az,bx,by,bz] line list. */
+   695→   695→function buildPlanetGridSegments(grid: PlanetGridData): number[] {
+   696→   696→  const out: number[] = [];
+   697→   697→  for (const tile of grid.tiles) {
+   698→   698→    const c = tile.corners;
+   699→   699→    for (let i = 0; i < c.length; i++) {
+   700→   700→      const v1 = c[i]!.v;
+
+[showing lines 1-700 of 1830; use offset=701 with limit to continue reading]

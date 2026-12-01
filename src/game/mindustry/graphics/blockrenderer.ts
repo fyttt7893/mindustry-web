@@ -55,7 +55,16 @@
  *  - Block.drawBase variant picks via the bit-exact arc randomSeed INT overload
  *    (layer.ts xorshift128+ port — fixes the 3-variant distribution bug).
  *  - processBlocks visible-tile caching keyed on camera tile pos + range.
- *  - drawBlocks pass: base draw → customShadow → cracks → foreign-team border.
+ *  - drawBlocks pass: base draw → cracks → foreign-team border. Static blocks
+ *    dispatch by class: StaticProp boulders immediate at Layer.block (Java
+ *    BuildingCacheLayer.normal=30), dynamic Props queued at blockProp (32) +
+ *    '-shadow' at block-1, TallBlock crystals/trees queued at power±1 (69/71)
+ *    — flushed by renderer at the groundUnit/darkness layer boundaries
+ *    (flushStaticZ; Java sorted-batch equivalent).
+ *  - SteamVent (W9-A8): floorDrawMain draws the PARENT floor variant per tile
+ *    + ONE 96×96 sprite per complete 3×3 patch at its top-right tile
+ *    (SteamVent.java); reload() collects updateFloors patch anchors and
+ *    processBlocks() ticks the 15s vent-steam effect (Fx.ventSteam, Pal.vent).
  *  - drawCracks: `cracks-<size>-<idx>` regions (8 stages, sizes 1..7), stage
  *    from health fraction, rotation (pos%4)*90, colorl(0.2, …) — exact.
  *  - Block shadows: world-sized 1px/tile texture (black, alpha 0.71 where
@@ -105,11 +114,13 @@ import { CacheLayer } from '../world/block';
 import { Building } from '../world/building';
 import type { Tile } from '../world/tile';
 import type { FloorBlock } from '../content/blocks-def';
-import { CliffBlock, OreBlock, StaticWallBlock } from '../content/blocks-def';
+import { CliffBlock, OreBlock, PropBlock, StaticPropBlock, StaticWallBlock, SteamVentBlock, TallBlockDef, TreeBlockDef } from '../content/blocks-def';
 import { state } from '../core/state';
+import { Fx, Pal } from '../entities/effects';
+import { Time } from '@/game/arc/util/time';
 import { Events, TileChangeEvent, TilePreChangeEvent, TileFloorChangeEvent, TileOverlayChangeEvent, WorldLoadEvent } from '../core/events';
 import { Vars } from '../core/vars';
-import { Layer, randomSeedIndex, randomSeedFloat } from './layer';
+import { Layer, randomSeedIndex, randomSeedFloat, randomSeedRange } from './layer';
 import { minimap } from './minimap';
 
 /** mindustry.graphics.BlockRenderer constants. */
@@ -153,6 +164,48 @@ const d8y = [0, 1, 1, 1, 0, -1, -1, -1];
 
 /** Java Vars.darkRadius (recacheWall neighborhood). */
 const darkRadius = 4;
+
+// ---------------------------------------------------------------------------
+// z-deferred static-block draws (Java `Draw.sort(true)` inter-layering).
+// Java's sorted SpriteBatch draws a block's z-32 prop sprite / z-69/71 tall
+// block AFTER all z-30 blocks and AROUND the ground-unit pass (Layer 60); this
+// port defers those draws here and the renderer flushes them at the Java layer
+// boundaries (see flushStaticZ below).
+// ---------------------------------------------------------------------------
+
+interface ZDraw {
+  z: number;
+  seq: number;
+  fn: () => void;
+}
+
+const zDraws: ZDraw[] = [];
+let zDrawSeq = 0;
+
+/** Queue a static-block draw at a layer (Java Draw.z + sorted batch). */
+function queueZDraw(z: number, fn: () => void): void {
+  zDraws.push({ z, seq: zDrawSeq++, fn });
+}
+
+/**
+ * Run (and remove) queued static-block draws with z < upTo, ordered by
+ * (z, insertion) — the renderer calls this at Layer.groundUnit and
+ * Layer.darkness so props/tall blocks interleave with units exactly like
+ * Java's sorted flush.
+ */
+export function flushStaticZ(upTo: number): void {
+  if (zDraws.length === 0) return;
+  let any = false;
+  for (let i = 0; i < zDraws.length; i++) any ||= zDraws[i].z < upTo;
+  if (!any) return;
+  const run: ZDraw[] = [];
+  const keep: ZDraw[] = [];
+  for (const e of zDraws) (e.z < upTo ? run : keep).push(e);
+  run.sort((a, b) => a.z - b.z || a.seq - b.seq);
+  for (const e of run) e.fn();
+  zDraws.length = 0;
+  for (const e of keep) zDraws.push(e);
+}
 
 /** whether Building.draw is overridden by a behavior class. */
 function hasDrawOverride(build: Building): boolean {
@@ -536,10 +589,47 @@ class StaticMeshRenderer {
 // Java Floor draw code (Floor.drawBase family) against the recorder.
 // ---------------------------------------------------------------------------
 
-/** Floor.drawMain — variant region at the tile center. */
+/**
+ * Java SteamVent.checkAdjacent (SteamVent.java:84-92): every tile of the 3×3
+ * patch whose TOP-RIGHT corner is `tile` (offsets after `sub(1,1)` = the box
+ * x-2..x, y-2..y) has this vent floor.
+ */
+function ventCheckAdjacent(tile: Tile, floor: FBlock): boolean {
+  for (let dx = -2; dx <= 0; dx++) {
+    for (let dy = -2; dy <= 0; dy++) {
+      const other = world.tile(tile.x + dx, tile.y + dy);
+      if (other === null || other.floor !== floor) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Floor.drawMain — variant region at the tile center.
+ * Java SteamVent.drawMain (SteamVent.java:49-58): draw the PARENT floor's
+ * variant on every vent tile, then — only on the top-right tile of a full 3×3
+ * vent patch — the single 96×96 (3×3-tile) vent sprite at (worldx-8, worldy-8).
+ */
 function floorDrawMain(d: MeshRecorder, tile: Tile, floor: FBlock): void {
   const atlas = Core.atlas;
   if (atlas === null) return;
+  if (floor instanceof SteamVentBlock) {
+    const parent = floor.parent;
+    if (parent !== null && parent !== floor && !isAir(parent) && (parent as FloorBlock).variants !== undefined) {
+      floorDrawMain(d, tile, parent as FloorBlock);
+    }
+    if (ventCheckAdjacent(tile, floor)) {
+      const vname = floor.variants === 0
+        ? floor.name
+        : `${floor.name}${randomSeedIndex(tile.pos(), floor.variants - 1) + 1}`;
+      const vregion = atlas.opt(vname);
+      if (vregion !== null) {
+        // Java: Draw.rect(variantRegions[...], tile.worldx() - tilesize, tile.worldy() - tilesize)
+        d.rect(uvOf(vregion), tile.worldx() - Vars.tilesize, tile.worldy() - Vars.tilesize);
+      }
+    }
+    return;
+  }
   const name = floor.variants === 0
     ? floor.name
     : `${floor.name}${randomSeedIndex(tile.pos(), floor.variants - 1) + 1}`;
@@ -1107,6 +1197,14 @@ class BlockRendererImpl {
   private lastRangeX = -1;
   private lastRangeY = -1;
 
+  /**
+   * Java BlockRenderer.updateFloors (BlockRenderer.java L47, L252-271):
+   * tiles whose floor wants per-frame render updates — SteamVent patches
+   * (floor.updateRender = checkAdjacent → the patch's top-right tile).
+   * `data` is the Java UpdateRenderState accumulator (Floor.java L424-433).
+   */
+  private updateFloors: { tile: Tile; floor: SteamVentBlock; data: number }[] = [];
+
   private gl: GL | null = null;
   private inited = false;
   private warnedNoAtlas = false;
@@ -1228,6 +1326,23 @@ class BlockRendererImpl {
     this.darkRegion = null;
     this.invalidate();
     this.floor.reload();
+
+    // Java BlockRenderer.reload (BlockRenderer.java L261-271): collect tiles
+    // with floor.updateRender(tile) — SteamVent.checkAdjacent (one entry per
+    // complete 3×3 vent patch, anchored at its top-right tile). v159.7 has no
+    // overlay that implements updateRender, so only floors are scanned.
+    this.updateFloors.length = 0;
+    const w = world.width();
+    const h = world.height();
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const tile = world.rawTile(x, y);
+        const floor = tile.floor;
+        if (floor instanceof SteamVentBlock && ventCheckAdjacent(tile, floor)) {
+          this.updateFloors.push({ tile, floor, data: 0 });
+        }
+      }
+    }
 
     if (this.gl !== null && Core.atlas !== null && world.width() > 0 && world.height() > 0) {
       this.buildWorldTextures();
@@ -1394,6 +1509,28 @@ class BlockRendererImpl {
     const rangex = Math.trunc(cam.width / Vars.tilesize / 2);
     const rangey = Math.trunc(cam.height / Vars.tilesize / 2);
 
+    // Java BlockRenderer.processBlocks (BlockRenderer.java L528-536): the
+    // updateFloors render-update loop runs EVERY frame (before the camera-key
+    // early return) unless paused. SteamVent.renderUpdate (SteamVent.java
+    // L75-81): data accumulates only when the patch's inner tile (-1,-1) is
+    // air; at effectSpacing (15s) it emits the vent-steam effect at the patch
+    // center (x*8-8, y*8-8) tinted Pal.vent.
+    if (!state.isPaused && this.updateFloors.length > 0) {
+      for (let i = 0; i < this.updateFloors.length; i++) {
+        const u = this.updateFloors[i];
+        const inner = u.tile.nearby(-1, -1);
+        if (inner !== null && inner.block.id === 0
+          && (u.data += Time.delta) >= u.floor.effectSpacing) {
+          Fx.ventSteam.at(
+            u.tile.x * Vars.tilesize - Vars.tilesize,
+            u.tile.y * Vars.tilesize - Vars.tilesize,
+            Pal.vent,
+          );
+          u.data = 0;
+        }
+      }
+    }
+
     if (avgx === this.lastCamX && avgy === this.lastCamY
       && rangex === this.lastRangeX && rangey === this.lastRangeY) {
       return;
@@ -1545,12 +1682,6 @@ class BlockRendererImpl {
         this.drawDefaultBuild(build, block);
       }
 
-      if (block.customShadow) {
-        Draw.z(Layer.block - 1);
-        this.drawCustomShadow(tile, block);
-        Draw.z(Layer.block);
-      }
-
       if (build !== null) {
         if (build.damaged()) {
           Draw.z(Layer.blockCracks);
@@ -1573,9 +1704,81 @@ class BlockRendererImpl {
     this.stats.dynamicTiles = this.tileview.length;
   }
 
-  /** Static (building-less) block draw with variants (Java Block.drawBase). */
+  /**
+   * Static (building-less) block draw (Java Block.drawBase dispatch).
+   *
+   * - StaticProp boulders draw IMMEDIATELY at Layer.block — Java caches them in
+   *   the BuildingCacheLayer SpriteCache at z=BuildingCacheLayer.normal=30
+   *   (BuildingCacheLayer.java L5, StaticProp.java L7-9); tile-order vs
+   *   cache-order is not visible (boulder sprites stay inside their tile).
+   * - Dynamic Props (arkyic-boulder) queue at Layer.blockProp (32) with their
+   *   black-tinted '-shadow' variant at block-1 (Java Prop.drawBase L24-28 +
+   *   BlockRenderer.drawBlocks L731-735).
+   * - TallBlocks (crystal clusters/orbs/blocks) and trees queue shadow at
+   *   Layer.power-1 (69) and sprite at power+1 (71) — ABOVE ground units (60):
+   *   units walk behind crystals/trees (TallBlock.java L31-44, TreeBlock.java
+   *   L21-44). Rotation is the seeded rand (±rotationRand / 90° steps); the
+   *   Java per-vertex wind sway (Draw.rectv) is a documented simplification.
+   */
   private drawStaticBlock(tile: Tile, block: Block): void {
     const atlas = Core.atlas!;
+    if (block instanceof TallBlockDef || block instanceof TreeBlockDef) {
+      const x = tile.drawx();
+      const y = tile.drawy();
+      const isTree = block instanceof TreeBlockDef;
+      const vregion = atlas.opt(block.variants === 0
+        ? block.name
+        : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+      if (vregion === null) return;
+      const sregion = atlas.opt(block.variants === 0
+        ? `${block.name}-shadow`
+        : `${block.name}-shadow${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+      // Java TallBlock: rot = randomSeedRange(pos+1, rotationRand); TreeBlock:
+      // rot = randomSeed(pos, 0, 4) * 90 (+ wind sway — simplified away).
+      const rot = isTree
+        ? randomSeedIndex(tile.pos(), 4) * 90
+        : randomSeedRange(tile.pos() + 1, (block as TallBlockDef).rotationRand);
+      const shadowOffset = isTree ? (block as TreeBlockDef).shadowOffset : (block as TallBlockDef).shadowOffset;
+      const shadowAlpha = isTree ? -1 : (block as TallBlockDef).shadowAlpha;
+      if (sregion !== null) {
+        queueZDraw(Layer.power - 1, () => {
+          // Java TallBlock tints its shadow black at shadowAlpha; TreeBlock
+          // draws the '-shadow' region untinted (TreeBlock.java L30-35).
+          if (shadowAlpha >= 0) Draw.color(0, 0, 0, shadowAlpha);
+          Draw.rect(sregion, x + shadowOffset, y + shadowOffset, rot);
+          Draw.color();
+        });
+      }
+      queueZDraw(Layer.power + 1, () => {
+        Draw.rect(vregion, x, y, rot);
+      });
+      return;
+    }
+    if (block instanceof PropBlock && !(block instanceof StaticPropBlock)) {
+      // dynamic prop (Java Prop.drawBase — Draw.z(Layer.blockProp))
+      const vregion = atlas.opt(block.variants === 0
+        ? block.name
+        : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+      if (vregion === null) return;
+      if (block.customShadow) {
+        const sregion = atlas.opt(block.variants === 0
+          ? `${block.name}-shadow`
+          : `${block.name}-shadow${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+        if (sregion !== null) {
+          // Java Block.drawShadow — black at shadowColor.a, z = block-1
+          // (sorted: under every block and under the prop sprite).
+          queueZDraw(Layer.block - 1, () => {
+            Draw.color(0, 0, 0, shadowColor.a);
+            Draw.rect(sregion, tile.drawx(), tile.drawy());
+            Draw.color();
+          });
+        }
+      }
+      queueZDraw(Layer.blockProp, () => {
+        Draw.rect(vregion, tile.drawx(), tile.drawy());
+      });
+      return;
+    }
     const name = block.variants === 0
       ? block.name
       : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`;
@@ -1633,19 +1836,6 @@ class BlockRendererImpl {
     }
   }
 
-  /** Java Block.drawShadow (customShadow blocks). */
-  private drawCustomShadow(tile: Tile, block: Block): void {
-    const atlas = Core.atlas!;
-    const name = block.variants === 0
-      ? `${block.name}-shadow`
-      : `${block.name}-shadow${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`;
-    const region = atlas.opt(name);
-    if (region === null) return;
-    Draw.color(0, 0, 0, shadowColor.a);
-    Draw.rect(region, tile.drawx(), tile.drawy());
-    Draw.color();
-  }
-
   /** Java BuildingComp.drawCracks. */
   private drawCracks(build: Building, block: Block): void {
     if (this.cracks === null || !block.drawCracks || block.size > maxCrackSize) return;
@@ -1695,6 +1885,10 @@ class BlockRendererImpl {
     this.stats.meshDraws = 0;
     this.stats.meshQuads = 0;
     this.stats.dynamicTiles = 0;
+    // drop any static-block z-draws left over from an aborted frame (the
+    // renderer flushes them at the groundUnit/darkness layer boundaries)
+    zDraws.length = 0;
+    zDrawSeq = 0;
     this.processBlocks();
     this.floor.drawFloor(true);
     this.drawShadows();

@@ -545,6 +545,15 @@ export class OreBlock extends OverlayFloorBlock {
     this.variants = 3;
     this.useColor = true;
   }
+
+  /** Java: OreBlock ctor + setup() — localizedName = ore.localizedName
+   * ( + " " + bundle "wallore" when wallOre). Ores have no block.<name>.name keys. */
+  get localizedName(): string {
+    if (this.itemDrop == null) return super.localizedName;
+    const b = (globalThis as unknown as { __mindustryBundle?: { get(k: string): string; has(k: string): boolean } }).__mindustryBundle;
+    const wall = this.wallOre && b != null && b.has('wallore') ? ` ${b.get('wallore')}` : '';
+    return this.itemDrop.localizedName + wall;
+  }
 }
 
 /** ShallowLiquid — blended liquid over a floor base. */

@@ -20,6 +20,8 @@
  */
 import { Mathf, Rect } from '@/game/arc/util/math';
 import { Color } from '@/game/arc/graphics/color';
+import { Draw, Fill } from '@/game/arc/graphics/batch';
+import { Layer } from '@/game/mindustry/graphics/layer';
 import { Time } from '@/game/arc/util/time';
 import { newId } from '@/game/arc/util/struct';
 import { Reads, Writes } from '@/game/arc/util/io';
@@ -30,7 +32,8 @@ import { Events, BuildTeamChangeEvent, BlockDestroyEvent, BuildDamageEvent, Play
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from './world';
 import { Tile, Edges, Geometry, emptyTile, Point2 } from './tile';
-import { Block, BlockStatus } from './block';
+import { Block, BlockStatus, BlockStatusColors } from './block';
+import { Pal } from '@/game/mindustry/ui/styles';
 import { PowerModule } from './power';
 import { ItemModule } from '../type/types';
 import type { Item, Liquid } from '../type/types';
@@ -812,7 +815,18 @@ export class Building {
 
   /** Called after the block is placed by anyone. */
   placed(): void {
-    // TODO(power blocks wave): PowerNode/BeamNode auto-linking
+    // Java: BuildingComp.placed() (L1362-1372) — when any power block is
+    // placed, autolinking PowerNodes in range link TO it via the static
+    // PowerNode.getNodeLinks (other.configureAny(pos()) adds the link both
+    // ways + merges graphs). PowerNodeBuild.placed() (its own node→others
+    // scan) calls super.placed(), so nodes get both halves exactly as in Java.
+    if ((this.block!.consumesPower || this.block!.outputsPower) && this.block!.hasPower && this.block!.connectedPower) {
+      getNodeLinks(this, (other) => {
+        if (!other.power!.links.includes(this.pos())) {
+          other.configureAny(this.pos());
+        }
+      });
+    }
   }
 
   /** Called when this block is derelict repaired. */
@@ -1015,8 +1029,11 @@ export class Building {
   }
 
   healthChanged(): void {
-    // net.server batching + indexer.notifyHealthChanged — net/entities waves
-    this.wasDamaged = true;
+    // net.server batching + indexer.notifyHealthChanged — net/entities waves.
+    // Java: BlockIndexer.notifyHealthChanged (ai/BlockIndexer.java L415-431)
+    // maintains `wasDamaged = damaged()` — it CLEARS when fully healed (the
+    // per-team damagedTiles lists it also maintains are the entities wave).
+    this.wasDamaged = this.damaged();
   }
 
   /** (BuildingComp.kill — @Replace: Call.buildDestroyed(self())) */
@@ -1081,7 +1098,13 @@ export class Building {
   }
 
   getDisplayName(): string {
-    return this.team === Team.derelict ? `${this.block!.localizedName} (derelict)` : this.block!.localizedName;
+    // Java: BuildingComp.getDisplayName (L1546-1551) — derelict suffix from
+    // bundle "block.derelict", other teams append their emoji.
+    if (this.team === Team.derelict) {
+      const b = (globalThis as unknown as { __mindustryBundle?: { get(key: string): string; has(key: string): boolean } }).__mindustryBundle;
+      return `${this.block!.localizedName}\n${b != null && b.has('block.derelict') ? b.get('block.derelict') : 'derelict'}`;
+    }
+    return this.block!.localizedName + (this.team === Vars.player.team || this.team.emoji.length === 0 ? '' : ` ${this.team.emoji}`);
   }
 
   getDisplayIcon(): string {
@@ -1749,6 +1772,25 @@ export class Building {
     // Draw.rect(block.region, x, y, drawrot()) — renderer wave
   }
 
+  drawStatus(): void {
+    // Java: BuildingComp.drawStatus (L1222-1235) — the little status square in
+    // the bottom-right corner of consumer buildings (enabled by the "block
+    // status" setting; BlockRenderer calls this over consumer buildings).
+    if (!this.block!.enableDrawStatus || this.block!.consumers.length === 0) return;
+    if (Draw.batch === null) return;
+
+    const multiplier = this.block!.size > 1 ? 1 : 0.64;
+    const brcx = this.x + (this.block!.size * tilesize / 2) - (tilesize * multiplier / 2);
+    const brcy = this.y - (this.block!.size * tilesize / 2) + (tilesize * multiplier / 2);
+
+    Draw.z(Layer.power + 1);
+    Draw.color(Pal.gray, 1); // Java: Draw.color(Pal.gray, Lod.alpha2) — alpha2 is 1 except far zoom
+    Fill.squareRot(brcx, brcy, 2.5 * multiplier, 45);
+    Draw.color(BlockStatusColors[this.status()], 1);
+    Fill.squareRot(brcx, brcy, 1.5 * multiplier, 45);
+    Draw.color();
+  }
+
   drawCached(): void {
     this.draw();
   }
@@ -1764,8 +1806,6 @@ export class Building {
   drawDisabled(): void {}
 
   drawCracks(): void {}
-
-  drawStatus(): void {}
 
   drawTeam(): void {}
 
@@ -2047,11 +2087,89 @@ function isLogicBuild(p1: unknown): boolean {
   return p1 != null && typeof p1 === 'object' && (p1 as { executor?: unknown }).executor != null;
 }
 
+// ===========================================================================
+// PowerNode auto-link (Java: BuildingComp.placed → PowerNode.getNodeLinks)
+// ===========================================================================
+
+/** PowerNodeBuild surface used by getNodeLinks (blocks/powerblocks.ts). */
+interface PowerNodeLike extends Building {
+  readonly autolink: boolean;
+  readonly maxNodes: number;
+  readonly laserRange: number;
+  overlapsXY(x: number, y: number, range: number, other: Building): boolean;
+  insulatedFrom(other: Building): boolean;
+}
+
+/** Duck-typed `instanceof PowerNode` (powerblocks.ts PowerNodeBuild). */
+function isPowerNodeLike(b: Building): b is PowerNodeLike {
+  const n = b as unknown as Partial<PowerNodeLike>;
+  return typeof n.laserRange === 'number' && typeof n.maxNodes === 'number' && typeof n.autolink === 'boolean';
+}
+
+/**
+ * Java PowerNode.getNodeLinks (static) — find autolinking power nodes that
+ * should link to a newly-placed power block. The team buildingTree intersect
+ * is a spatial optimization; scanning world.builds() is semantically equal.
+ */
+function getNodeLinks(build: Building, others: (node: PowerNodeLike) => void): void {
+  const tile = build.tile!;
+  const block = build.block!;
+  const team = build.team;
+  const graphs = new Set<unknown>();
+  const tempBuilds: PowerNodeLike[] = [];
+
+  // add conducting graphs to prevent double link
+  for (const p of Edges.getEdges(block.size)) {
+    const other = world.tile(tile.x + p.x, tile.y + p.y);
+    if (
+      other !== null && other.team() === team && other.build !== null && other.build.power !== null &&
+      !(block.consumesPower && other.block.consumesPower && !block.outputsPower && !other.block.outputsPower)
+    ) {
+      graphs.add(other.build.power.graph);
+    }
+  }
+  if (build.power !== null) {
+    graphs.add(build.power.graph);
+  }
+
+  const valid = (node: PowerNodeLike): boolean =>
+    node.tile !== tile &&
+    node.autolink &&
+    node.power!.links.length < node.maxNodes &&
+    node.overlapsXY(node.x, node.y, node.laserRange * tilesize, build) &&
+    node.team === team &&
+    !graphs.has(node.power!.graph) &&
+    !node.insulatedFrom(build) &&
+    // do not link to adjacent buildings (they conduct through proximity anyway)
+    !Edges.getEdges(block.size).some((p) => {
+      const t = world.tile(tile.x + p.x, tile.y + p.y);
+      return t !== null && t.build === node;
+    });
+
+  for (const b of world.builds()) {
+    if (b !== build && isPowerNodeLike(b) && valid(b)) {
+      tempBuilds.push(b);
+    }
+  }
+
+  tempBuilds.sort((a, b) => a.dst2(tile.worldx(), tile.worldy()) - b.dst2(tile.worldx(), tile.worldy()));
+
+  for (const node of tempBuilds) {
+    if (valid(node)) {
+      graphs.add(node.power!.graph);
+      others(node);
+    }
+  }
+}
+
 /** Java: value class -> config handler key. */
 function configTagOf(value: unknown): string {
   if (value === null || value === undefined) return 'void';
   if (typeof value === 'number') return 'Integer';
   if (typeof value === 'boolean') return 'Boolean';
+  // Java config arrays are Point2[] (PowerNode link lists, incl. the empty
+  // `new Point2[0]` used to clear links) — the only array config type.
+  if (Array.isArray(value)) return 'Point2[]';
   const ct = (value as { contentType?: number }).contentType;
   if (ct !== undefined) {
     switch (ct) {

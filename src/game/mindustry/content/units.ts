@@ -730,10 +730,16 @@ export class Weapon {
       u.checkTarget(air, ground));
   }
 
-  /** Java Weapon.checkTarget. */
+  /** Java Weapon.checkTarget → Units.invalidateTarget (Units.java L151-157). */
   protected checkTarget(unit: Unit, target: Unit | Building | null, x: number, y: number, range: number): boolean {
     if (target == null) return true;
-    if (!Angles2.within(x, y, target.x, target.y, range + Math.abs(this.shootY))) return true;
+    // Units.invalidateTarget adds half the target's hitSize to the range;
+    // Unit.hitSize is a FIELD, Building.hitSize() a METHOD — resolve both.
+    const raw = target as unknown as { hitSize?: number | (() => number) };
+    const sized = typeof raw.hitSize === 'function'
+      ? (raw.hitSize as () => number).call(target)
+      : typeof raw.hitSize === 'number' ? raw.hitSize : 0;
+    if (!Angles2.within(x, y, target.x, target.y, range + Math.abs(this.shootY) + sized / 2)) return true;
     if (target.team === unit.team) return true;
     const u = target as Unit;
     if (u.mounts !== undefined && !u.isValid()) return true;

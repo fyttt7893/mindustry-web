@@ -179,6 +179,21 @@ export const Styles = {
 
   /** Styles.load() — requires Core.atlas + fonts "def"/"outline" in Core.fonts. */
   load(): void {
+    // Tex.loadStyles() equivalent: register the widget defaults into the
+    // CURRENT scene whenever one exists. Java order is `Core.scene = new
+    // Scene()` FIRST, then `Styles.load(); Tex.loadStyles();` (UI.java
+    // loadSync L124-133) — but this port's first Styles.load() call runs
+    // during UI.load() while Core.scene is still null, so the registry
+    // install must ALSO run on every later call (UI.init() re-invokes
+    // load() once the scene exists — W8-R4). Without this the registry
+    // stays empty and every implicitly-styled widget (Table.button(text,cb)
+    // → Styles.defaultt bordered buttons, `new Dialog(title)` →
+    // windowEmpty panel, Labels, TextFields...) falls back to frameless
+    // defaults: dialog buttons render as flat text with no borders.
+    const sceneRef = Core.scene;
+    if (sceneRef != null && this.loaded) {
+      this.installSceneStyles(sceneRef);
+    }
     if (this.loaded) return;
     const fonts = Core.fonts;
     if (fonts == null) throw new Error('Styles.load: fonts not loaded');
@@ -454,21 +469,30 @@ export const Styles = {
     // install into the scene style registry (Tex.loadStyles + widget defaults)
     const scene = Core.scene;
     if (scene != null) {
-      scene.addStyle('label', this.defaultLabel);
-      scene.addStyle('outlineLabel', this.outlineLabel);
-      scene.addStyle('button', this.defaultb);
-      scene.addStyle('textButton', this.defaultt);
-      scene.addStyle('imageButton', this.defaulti);
-      scene.addStyle('checkBox', this.defaultCheck);
-      scene.addStyle('slider', this.defaultSlider);
-      scene.addStyle('progressBar', this.defaultSlider as unknown as ProgressBarStyle);
-      scene.addStyle('textField', this.defaultField);
-      scene.addStyle('scrollPane', this.defaultPane);
-      scene.addStyle('dialog', this.defaultDialog);
+      this.installSceneStyles(scene);
     }
 
     registerMindustryColors();
     this.loaded = true;
+  },
+
+  /**
+   * Generated Tex.loadStyles() equivalent: every Styles field named
+   * `default*` becomes its widget class's scene default (Java:
+   * Scene.registerStyles(Styles) — fields starting with "default").
+   */
+  installSceneStyles(scene: import('@/game/arc/scene/scene').Scene): void {
+    scene.addStyle('label', this.defaultLabel);
+    scene.addStyle('outlineLabel', this.outlineLabel);
+    scene.addStyle('button', this.defaultb);
+    scene.addStyle('textButton', this.defaultt);
+    scene.addStyle('imageButton', this.defaulti);
+    scene.addStyle('checkBox', this.defaultCheck);
+    scene.addStyle('slider', this.defaultSlider);
+    scene.addStyle('progressBar', this.defaultSlider as unknown as ProgressBarStyle);
+    scene.addStyle('textField', this.defaultField);
+    scene.addStyle('scrollPane', this.defaultPane);
+    scene.addStyle('dialog', this.defaultDialog);
   },
 };
 

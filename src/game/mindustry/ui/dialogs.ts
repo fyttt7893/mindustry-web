@@ -26,7 +26,7 @@
 import { Core } from '@/game/core';
 import { Group, Align } from '@/game/arc/scene/element';
 import type { Scene } from '@/game/arc/scene/scene';
-import { Table } from '@/game/arc/scene/table';
+import { Table, Stack } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
 import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
 import type { DialogStyle } from '@/game/arc/scene/dialog';
@@ -59,9 +59,10 @@ import type { GameMap } from '@/game/mindustry/maps/maps';
 import { SaveIO } from '@/game/mindustry/io/saveio';
 import type { SaveMeta } from '@/game/mindustry/io/saveio';
 import { Team } from '@/game/mindustry/core/teams';
-import { startGame, loadSave, quitToMenu } from '@/game/mindustry/core/game';
+import { startGame, loadSave, quitToMenu, bindWorldGenerator } from '@/game/mindustry/core/game';
+import { generateWorld } from '@/game/mindustry/gen/generators';
 import { UI, buttonOf, labelStyle } from './ui';
-import { Styles, Pal } from './styles';
+import { Styles, Pal, defFont } from './styles';
 import { Icon } from './icons';
 import { loadBundles } from '@/game/mindustry/core/bundles';
 import { renderer } from '@/game/mindustry/graphics/renderer';
@@ -351,6 +352,36 @@ function javaTextIconButton(
   }).button(text, image, style, clicked);
 }
 
+/**
+ * UI.showConfirm 1:1 (Java UI.java L582-604, desktop branch): BaseDialog +
+ * 500-wide wrapped centered text + 200x54 Cancel/OK buttons with icons.
+ * The (String, Drawable, Runnable) button overload resolves the scene default
+ * TextButtonStyle (= Styles.defaultt, the bordered "button" ninepatch) — the
+ * borderless look the web port showed came from an EMPTY scene style registry
+ * (Styles.load ran before the scene existed); this port passes the style
+ * explicitly so the dialog is correct regardless of registry state.
+ */
+export function showConfirmDialog(title: string, text: string, onConfirmed: () => void): BaseDialog {
+  const dialog = new BaseDialog(title, javaDialogStyle());
+  const cell = dialog.cont.add(text).width(500).wrap().pad(4);
+  (cell.get() as Label).setAlignment(Align.center, Align.center);
+  dialog.buttons.defaults().size(200, 54).pad(2);
+  dialog.setFillParent(false);
+  javaTextIconButton(dialog.buttons, bundleGet('cancel'), Icon.cancel, Styles.defaultt as TextButtonStyle, () => dialog.hide());
+  javaTextIconButton(dialog.buttons, bundleGet('ok'), Icon.ok, Styles.defaultt as TextButtonStyle, () => {
+    dialog.hide();
+    onConfirmed();
+  });
+  dialog.keyDown(KeyCode.enter, () => {
+    dialog.hide();
+    onConfirmed();
+  });
+  dialog.keyDown(KeyCode.escape, () => dialog.hide());
+  dialog.keyDown(KeyCode.back, () => dialog.hide());
+  dialog.show();
+  return dialog;
+}
+
 // ---------------------------------------------------------------------------
 // SettingsTable (SettingsMenuDialog.SettingsTable)
 // ---------------------------------------------------------------------------
@@ -411,9 +442,11 @@ export class SettingsTable extends Table {
         });
         value.setText(s(appSettings().getInt(name, def)));
 
-        const stack = new Table();
-        stack.add(slider).grow();
-        stack.add(content).grow();
+        // Java SettingsTable.sliderPref L680: `new Stack(slider, content)` —
+        // the title/value table is an OVERLAY on the slider (Stack stretches
+        // both children to the full cell; a plain Table would put them
+        // side-by-side and halve the slider width).
+        const stack = new Stack(slider, content);
         const elem = table.add(stack).width(Math.min((Core.graphics?.width ?? 500) / 1.2, 500)).left().padTop(4).get();
         if (description != null && elem != null) elem.tooltipText = description;
         table.row();
@@ -543,7 +576,7 @@ function dataDialog(): BaseDialog {
       const style = Styles.flatt as TextButtonStyle;
 
       t.add(buttonOf(bundleGet('settings.cleardata'), Icon.trash, style, 30, () => {
-        UI.showConfirm(bundleGet('confirm'), bundleGet('settings.clearall.confirm'), () => {
+        showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearall.confirm'), () => {
           // Java: keep usid/uuid keys, clear settings, wipe the data directory, exit
           const s = appSettings();
           const keep = new Map<string, unknown>();
@@ -559,7 +592,7 @@ function dataDialog(): BaseDialog {
       })).marginLeft(4).row();
 
       t.add(buttonOf(bundleGet('settings.clearsaves'), Icon.trash, style, 30, () => {
-        UI.showConfirm(bundleGet('confirm'), bundleGet('settings.clearsaves.confirm'), () => {
+        showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearsaves.confirm'), () => {
           // Java control.saves.deleteAll()
           void Vars.saveDirectory.deleteDirectory().catch(() => { /* nothing to delete */ });
         });
@@ -948,6 +981,11 @@ class CustomGameDialogImpl extends BaseDialog {
     // Java's filter button — Java has no equivalent in MapListDialog)
     search.button(Icon.map ?? null, Styles.emptyi, () => {
       this.hide();
+      // W9-R3c: ensure the procedural generator is bound (gen/generators.ts
+      // has no import cycles, so a static import here is safe; the binding
+      // itself is idempotent). Previously generateWorldImpl stayed null and
+      // this button always fell back to a shuffled built-in map.
+      bindWorldGenerator(generateWorld);
       void startGame(null, { mode: this.selectedGamemode });
     }).tooltip(bundleGet('map.random', 'Random Map'));
 
@@ -1437,7 +1475,7 @@ class LoadDialogImpl extends BaseDialog {
           const delBtn = new ImageButton(Icon.trash ?? null, Styles.emptyi);
           delBtn.name = 'delete';
           delBtn.clicked(() => {
-            UI.showConfirm(bundleGet('confirm'), bundleGet('save.delete.confirm'), () => {
+            showConfirmDialog(bundleGet('confirm'), bundleGet('save.delete.confirm'), () => {
               // Java SaveSlot.delete(): the file and its -backup sibling
               void slot.fi.delete()
                 .then(() => SaveIO.backupFileFor(slot.fi).delete().catch(() => undefined))
@@ -1650,7 +1688,7 @@ class SaveDialogImpl extends BaseDialog {
         // Java: "if(button.childrenPressed()) return;" + showConfirm(
         // "@overwrite", "@save.overwrite", () -> save(slot))
         if (childrenPressed(button)) return;
-        UI.showConfirm(bundleGet('overwrite'), bundleGet('save.overwrite'), () => {
+        showConfirmDialog(bundleGet('overwrite'), bundleGet('save.overwrite'), () => {
           void this.saveTo(slot.fi);
         });
       });
@@ -1786,7 +1824,7 @@ class PausedDialogImpl extends BaseDialog {
         UI.showMenu();
       })();
     };
-    UI.showConfirm(bundleGet('confirm'), bundleGet('quit.confirm'), quit);
+    showConfirmDialog(bundleGet('confirm'), bundleGet('quit.confirm'), quit);
   }
 }
 
@@ -2019,7 +2057,11 @@ class JoinDialogImpl extends BaseDialog {
         transport = t.id;
       });
       button.setChecked(t.id === 'websocket');
-      transportTable.add(button).size(110, 46).pad(2);
+      // size to the label (fixed 110 clipped 'WebSocket'/'WebTransport' and
+      // the overflowing text overlapped the neighboring button); Java has no
+      // equivalent row — this is the web-proxy adaptation
+      const labelW = Math.ceil(defFont().getWidth(t.label));
+      transportTable.add(button).size(Math.max(110, labelW + 30), 46).pad(2);
       transportGroup.add(button);
     }
     this.cont.add(transportTable).colspan(2).padTop(6);

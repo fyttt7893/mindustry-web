@@ -37,7 +37,7 @@ import { Events, ResizeEvent } from '@/game/mindustry/core/events';
 import { Vars, Version } from '@/game/mindustry/core/vars';
 import { Styles, Pal } from './styles';
 import { Icon, registerContentIcons } from './icons';
-import { hudfrag, chatfrag } from './hud';
+import { hudfrag, chatfrag, minimapfrag } from './hud';
 import { menufrag } from './mainmenu';
 import {
   settingsDialog, languageDialog, customGameDialog, loadDialog,
@@ -45,6 +45,7 @@ import {
 } from './dialogs';
 import { databaseDialog } from './dialogs-info';
 import { campaignDialog } from './dialogs-campaign';
+import { researchDialog } from './dialogs-techtree';
 import { schematicsDialog } from './dialogs-schematics';
 import { aboutDialog } from './dialogs-about';
 import { modsDialog } from './dialogs-mods';
@@ -121,6 +122,9 @@ export async function loadFonts(): Promise<void> {
   try {
     await loadFace('tech');
     tech = new Font(FONT_ASSETS.tech.family, 18, {});
+    // Java: Fonts.java L277 — Fonts.tech.getData().down *= 1.5f (splash line
+    // spacing); only the real tech face gets it, not the def fallback.
+    tech.data.down *= 1.5;
   } catch {
     tech = def;
   }
@@ -245,6 +249,8 @@ class UIImpl {
   join!: BaseDialog;
   /** Java ui.campaign (PlanetDialog). Placeholder until dialogs-campaign lands. */
   campaign!: BaseDialog;
+  /** Java ui.research (ResearchDialog — dialogs-techtree, W9-T2). */
+  research!: BaseDialog;
   /** Java ui.schematics (SchematicsDialog). Placeholder until dialogs-schematics lands. */
   schematics!: BaseDialog;
   /** Java ui.about (AboutDialog). Placeholder until dialogs-about lands. */
@@ -306,6 +312,7 @@ class UIImpl {
     hudfrag.build(this.hudGroup);
     menufrag.build(this.menuGroup);
     chatfrag.build(this.hudGroup);
+    minimapfrag.build(this.hudGroup); // Java UI.java L249 (fullscreen map view)
 
     this.settings = settingsDialog();
     this.language = languageDialog();
@@ -317,6 +324,7 @@ class UIImpl {
     this.join = joinDialog();
 
     this.campaign = campaignDialog();
+    this.research = researchDialog();
     this.schematics = schematicsDialog();
     this.about = aboutDialog();
     // Java ui.editor (MapEditorDialog) — dialogs-editor wave (W7-12).

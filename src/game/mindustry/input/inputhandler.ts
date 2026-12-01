@@ -134,7 +134,13 @@ export class BuildPlan {
     const reqs = this.block?.requirements ?? [];
     this.acc = new Array<number>(reqs.length).fill(0);
     this.totalAcc = new Array<number>(reqs.length).fill(0);
-    this.itemsLeft = reqs.map((s) => Math.round(s.amount * state.rules.buildCostMultiplier));
+    // Java: setConstruct fills itemsLeft with the full requirement amounts
+    // (ConstructBlock.java L456); setDeconstruct ZERO-initializes it (L472) —
+    // the finish-pass refund is `target - itemsLeft`, so break plans must
+    // start at 0 or refunds are never paid.
+    this.itemsLeft = this.breaking
+      ? new Array<number>(reqs.length).fill(0)
+      : reqs.map((s) => Math.round(s.amount * state.rules.buildCostMultiplier));
   }
 
   tile(): Tile | null {
@@ -194,8 +200,22 @@ class InputHandlerImpl {
   deathTimer = 0;
   playerUnitRef: Unit | null = null;
 
+  /**
+   * PlayerComp.shooting mirror (DesktopInput drives it as STATE, not polled
+   * input): set true on an unconsumed left tap, cleared on release — in
+   * update(), NOT pollInputPlayer — so hovering UI elements while/after a
+   * click can never leave the weapons stuck firing (the "stray shooting"
+   * bug: pollInputPlayer is skipped while the cursor is over the HUD, so a
+   * mount.shoot that was set there stayed true forever).
+   */
+  private playerShooting = false;
+
   /** middle-mouse drag panning state. */
   private panDrag = false;
+  /** Java DesktopInput.java L45 `panning`: camera detached from the player
+   * (minimap panCamera / middle-drag); the follow-lerp is skipped while true
+   * and movement input re-attaches it (L265-268). */
+  private panning = false;
   private midMoved = false;
   private midDownX = 0;
   private midDownY = 0;
@@ -218,6 +238,7 @@ class InputHandlerImpl {
     Vars.player.team = state.rules.defaultTeam;
     this.block = null;
     this.mode = PlaceMode.none;
+    this.playerShooting = false;
     this.plans.length = 0;
     this.linePlans.length = 0;
     this.selectX = this.selectY = this.breakX = this.breakY = -1;
@@ -255,6 +276,7 @@ class InputHandlerImpl {
     this.commandMode = false;
     this.commandRect = false;
     this.selected = null;
+    this.playerShooting = false;
     this.clearUnit();
   }
 
@@ -269,6 +291,10 @@ class InputHandlerImpl {
       this.commandRect = false;
       this.selected = null;
       this.selectedUnits.length = 0;
+      // Java DesktopInput.java:469-470 — menu stops shooting
+      if (Core.input === null || !Core.input.keyDown(KeyCode.mouseLeft)) {
+        this.playerShooting = false;
+      }
     }
   }
 
@@ -291,6 +317,14 @@ class InputHandlerImpl {
     const camSpeed = (input.keyDown(KeyCode.shiftLeft) ? 15 : 4.5) * Time.delta;
     const hasField = scene !== null && (scene.hasField() || scene.hasDialog());
 
+    // dialog open: stop shooting + drop placing/breaking modes
+    // (Java DesktopInput.java:469-475)
+    if (scene !== null && scene.hasDialog()) {
+      if (!input.keyDown(KeyCode.mouseLeft)) this.playerShooting = false;
+      if (this.mode === PlaceMode.breaking && !input.keyDown(KeyCode.mouseRight)) this.mode = PlaceMode.none;
+      if (this.mode === PlaceMode.placing && !input.keyDown(KeyCode.mouseLeft)) this.mode = PlaceMode.none;
+    }
+
     // -- camera -------------------------------------------------------------
     const unit = this.playerUnit();
     const playerAlive = unit !== null && !unit.dead && unit.added;
@@ -312,8 +346,12 @@ class InputHandlerImpl {
     if (this.panDrag && input.keyDown(KeyCode.mouseMiddle)) {
       const sc = this.screenToWorldScale();
       renderer.camMove(-(input.mouseX - this.panLastX) * sc, (input.mouseY - this.panLastY) * sc);
-    } else if (playerAlive && !state.isPaused && !hasField) {
-      // camera follows the player unit (DesktopInput smooth camera)
+      // Java DesktopInput.java L261-263: manual pan detaches the camera from
+      // the player (panning = true) so it stays where it was dragged
+      this.panning = true;
+    } else if (playerAlive && !state.isPaused && !hasField && !this.panning) {
+      // camera follows the player unit (DesktopInput smooth camera;
+      // Java DesktopInput.java L283-290 — skipped while `panning`)
       const lerp = Math.min(1, 0.08 * Time.delta);
       renderer.camera.position.x += (unit.x - renderer.camera.position.x) * lerp;
       renderer.camera.position.y += (unit.y - renderer.camera.position.y) * lerp;
@@ -331,6 +369,15 @@ class InputHandlerImpl {
         const len = Math.hypot(mx, my);
         renderer.camMove((mx / len) * camSpeed, (my / len) * camSpeed);
       }
+    }
+
+    // Java DesktopInput.java L265-268: movement input re-attaches the camera
+    // to the player (panning = false), so it resumes following after a pan.
+    if (this.panning && (input.keyDown(KeyCode.w) || input.keyDown(KeyCode.up)
+      || input.keyDown(KeyCode.s) || input.keyDown(KeyCode.down)
+      || input.keyDown(KeyCode.a) || input.keyDown(KeyCode.left)
+      || input.keyDown(KeyCode.d) || input.keyDown(KeyCode.right))) {
+      this.panning = false;
     }
 
     this.panLastX = input.mouseX;
@@ -369,8 +416,10 @@ class InputHandlerImpl {
     }
 
     // E = pause/resume building, Q = clear plans (Bindings)
+    // Java DesktopInput.java:667-674 — resuming building also stops shooting
     if (input.keyTap(KeyCode.e)) {
       this.isBuilding = !this.isBuilding;
+      if (this.isBuilding) this.playerShooting = false;
     }
     if (input.keyTap(KeyCode.q) && this.plans.length > 0) {
       this.plans.length = 0;
@@ -387,6 +436,21 @@ class InputHandlerImpl {
 
     // -- player unit movement + respawn -------------------------------------
     this.updatePlayer();
+
+    // DesktopInput.java:438-439 — movement + weapon control run EVERY frame
+    // the player is alive (NOT gated on scene.hasMouse(): hovering HUD
+    // elements must not freeze mount.shoot). hasField = no text field/dialog.
+    const pUnit = this.playerUnit();
+    if (pUnit !== null && !pUnit.dead && pUnit.added && !state.isPaused && !hasField) {
+      this.updateMovement(pUnit);
+    }
+
+    // Java DesktopInput.java:512-514 — release always clears the shooting
+    // state, regardless of what the cursor hovers (was inside
+    // pollInputPlayer before, which is skipped over UI → stuck shooting).
+    if (input.keyRelease(KeyCode.mouseLeft)) {
+      this.playerShooting = false;
+    }
 
     // -- mouse input ---------------------------------------------------------
     const cursorX = this.cursorTileX();
@@ -459,16 +523,21 @@ class InputHandlerImpl {
         this.commandRectX = this.mouseWorld().x;
         this.commandRectY = this.mouseWorld().y;
       } else {
-        // select building / begin shooting
+        // select building / begin shooting (Java DesktopInput.java:722-730):
+        // only begin shooting if the tap wasn't consumed by a building and no
+        // text field has the keyboard; shouldShoot is false while the cursor
+        // is over UI (checked at tap time) or in the editor.
         const build = world.build(cursorX, cursorY);
         const consumed = this.tileTapped(build);
-        if (!consumed && unit !== null && !unit.dead) {
-          unit.controlWeapons(true, true);
+        if (!consumed) {
+          if (!(scene !== null && scene.hasKeyboard())) {
+            this.playerShooting = this.shouldShoot();
+          }
         }
       }
     } else if (input.keyRelease(KeyCode.mouseLeft)) {
-      if (unit !== null) unit.controlWeapons(true, false);
-
+      // shooting state is cleared in update() (DesktopInput.java:512-514);
+      // updateMovement pushes it into the weapons every frame
       if (this.mode === PlaceMode.placing && this.isPlacing()) {
         // place everything in the line
         this.flushLinePlans();
@@ -516,17 +585,43 @@ class InputHandlerImpl {
       this.midMoved = false;
     }
 
-    // player unit movement (DesktopInput.updateMovement)
-    if (unit !== null && !unit.dead) {
-      this.updateMovement(unit);
+    // Java DesktopInput.java:821-823 — cannot shoot (disarmed) stops shooting
+    if (this.playerShooting && unit !== null && !unit.canShoot()) {
+      this.playerShooting = false;
     }
   }
 
-  /** DesktopInput.updateMovement — WASD steering + aim to cursor. */
+  /**
+   * Java DesktopInput.java:298 — `shouldShoot = !scene.hasMouse() && !locked
+   * && !state.isEditor()` (no input locks exist in this port).
+   */
+  private shouldShoot(): boolean {
+    const scene = Core.scene;
+    return !(scene !== null && scene.hasMouse()) && !state.isEditor;
+  }
+
+  /**
+   * Java UnitComp.prefRotation (L194-202) — preferred facing when not aiming
+   * at the cursor: mining target, else movement heading (omni), else keep.
+   * (The port runs build plans on the core builder, not the unit, so the
+   * activelyBuilding branch never applies to the player.)
+   */
+  private prefRotation(unit: Unit): number {
+    if (unit.mineTile != null) {
+      return unit.angleTo(unit.mineTile.worldx(), unit.mineTile.worldy());
+    }
+    if (unit.vel.len() > 0.01 && unit.type.omniMovement) {
+      return unit.vel.angle();
+    }
+    return unit.rotation;
+  }
+
+  /** DesktopInput.updateMovement (L971-1012) — WASD steering + aim to cursor. */
   updateMovement(unit: Unit): void {
     const input = Core.input;
     if (input === null) return;
 
+    const omni = unit.type.omniMovement;
     const speed = unit.speed();
     let xa = 0;
     let ya = 0;
@@ -541,16 +636,23 @@ class InputHandlerImpl {
     }
 
     const mouse = this.mouseWorld();
-    const shooting = !(Core.scene !== null && Core.scene.hasMouse()) && input.keyDown(KeyCode.mouseLeft);
+    const mouseAngle = Angles2.angle(unit.x, unit.y, mouse.x, mouse.y);
+    // Java: aimCursor = omni && player.shooting && hasWeapons && faceTarget
+    // && !boosted (no boosting player units in this port). While NOT shooting,
+    // omni units face their movement/mining heading instead of the cursor.
+    const aimCursor = omni && this.playerShooting && unit.hasWeapons() && unit.type.faceTarget;
 
-    if (unit.type.omniMovement) {
-      unit.lookAt(Angles2.angle(unit.x, unit.y, mouse.x, mouse.y));
-    } else if (!this.movement.isZero()) {
-      unit.lookAt(this.movement.angle());
+    if (aimCursor) {
+      unit.lookAt(mouseAngle);
+    } else {
+      unit.lookAt(this.prefRotation(unit));
     }
+
     unit.movePref(this.movement);
+
     unit.aim(mouse.x, mouse.y);
-    unit.controlWeapons(true, shooting);
+    // shooting is STATE (PlayerComp.shooting), not keyDown — see playerShooting
+    unit.controlWeapons(true, this.playerShooting);
   }
 
   // -- placement API (Control contract) ---------------------------------------
@@ -1573,6 +1675,19 @@ class InputHandlerImpl {
     return renderer.camera.width / Math.max(cssW, 1);
   }
 
+  /**
+   * Java InputHandler.panCamera (InputHandler.java L2122-2126) + the
+   * DesktopInput override (DesktopInput.java L965-969): force the camera to a
+   * position AND set `panning` so the player-follow lerp doesn't pull it
+   * straight back. (No inputLocks/locked() system in this port — always pan.)
+   */
+  panCamera(x: number, y: number): void {
+    this.panning = true;
+    renderer.camera.position.set(x, y);
+    renderer.clamp();
+    renderer.camera.update();
+  }
+
   cursorTileX(): number {
     return World.toTile(this.mouseWorld().x);
   }
@@ -1857,6 +1972,16 @@ export const control = {
     return impl.playerUnit();
   },
 
+  /**
+   * Java InputHandler.panCamera (InputHandler.java L2122-2126) + the
+   * DesktopInput override (DesktopInput.java L965-969): force the camera to a
+   * position AND set `panning` so the player-follow lerp doesn't pull it
+   * straight back. (No inputLocks/locked() system in this port — always pan.)
+   */
+  panCamera(x: number, y: number): void {
+    impl.panCamera(x, y);
+  },
+
   /** The local player (Vars.player: name, team, unit). */
   player: Vars.player,
 
@@ -1871,6 +1996,7 @@ bindControl({
   isPlacing: () => control.isPlacing(),
   cancelPlace: () => control.cancelPlace(),
   begin: () => control.begin(),
+  panCamera: (x: number, y: number) => control.input.panCamera(x, y),
 });
 
 // (PlaceMode/BuildPlan already exported at declaration; InputHandlerImpl aliased below)

@@ -2321,9 +2321,14 @@ export class Bullet {
       const build = world.build(x, y);
 
       if (this.type.collideFloor || this.type.collideTerrain) {
+        // Java BulletComp.tileRaycast L238-248: collideFloor bullets die on any
+        // tile with a floor SURFACE (hasSurface = !isLiquid && !solid) or a
+        // non-air block; collideTerrain only on static walls.
         const tile = world.tile(x, y);
-        if (this.type.collideFloor && (tile == null || tile.blockID !== 0) ||
-          this.type.collideTerrain && tile != null && tile.blockID !== 0) {
+        const floor = tile == null ? null : (tile.floor as unknown as { isLiquid?: boolean; solid?: boolean } | null);
+        const hasSurface = floor != null && floor.isLiquid !== true && floor.solid !== true;
+        if (this.type.collideFloor && (tile == null || hasSurface || tile.blockID !== 0) ||
+          this.type.collideTerrain && tile != null && tile.block.isStatic()) {
           this.remove();
           this.hit = true;
           return;
@@ -2342,9 +2347,11 @@ export class Bullet {
         if (build.team !== this.team) {
           const remove = Damage.buildCollision(build, this);
           if (remove || this.type.collidesTeam) {
+            // Java snaps to the tile's world position (x * tilesize — the
+            // tile CORNER, BulletComp.java L277-279), not its center.
             if (Angles2.dist2(this.lastX, this.lastY, x * Vars.tilesize, y * Vars.tilesize) < Angles2.dist2(this.lastX, this.lastY, this.x, this.y)) {
-              this.x = x * Vars.tilesize + Vars.tilesize / 2;
-              this.y = y * Vars.tilesize + Vars.tilesize / 2;
+              this.x = x * Vars.tilesize;
+              this.y = y * Vars.tilesize;
             }
             if (!this.type.pierceBuilding) {
               this.hit = true;

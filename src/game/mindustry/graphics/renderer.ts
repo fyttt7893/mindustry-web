@@ -63,6 +63,7 @@ import { blockrenderer } from './blockrenderer';
 import { unitrenderer } from './unitrenderer';
 import { minimap } from './minimap';
 import { Layer, flushZ, clearZ } from './layer';
+import { flushStaticZ } from './blockrenderer';
 
 // ---------------------------------------------------------------------------
 // world-pass atlas region flip (see module header)
@@ -511,8 +512,12 @@ class RendererImpl {
       setWorldFlip(true);
       try {
         this.blocks.draw();            // floors + shadows + walls + blocks + darkness
+        flushStaticZ(Layer.groundUnit); // queued prop draws (z<60: boulder shadows 29,
+                                       // props 32) — Java sorted order: under ground units
         this.units.drawUnder();        // unit shadows
         this.units.drawGround();       // ground units (Layer.groundUnit)
+        flushStaticZ(Layer.darkness);  // queued tall-block draws (z<80: crystal/tree
+                                       // shadows 69 + sprites 71) — over ground units
         this.drawOutOfBoundsDarkness(); // world-edge dark space (Layer.darkness)
         this.units.drawBullets();      // bullets (Layer.bullet)
         Effect.render();               // effects (Layer.effect)

@@ -536,11 +536,26 @@ class MinimapRendererImpl {
   }
 
   /**
-   * Java mindustry.ui.Minimap right-click camera pan, adapted to the
-   * unflipped pixel layout: sx/sy are normalized [0..1] coordinates inside
-   * the drawn minimap (y DOWN — screen space). Returns the world position
-   * the camera should pan to, or null when no region exists. The input layer
-   * (inputhandler.ts) owns the actual pan (Java: control.input.panCamera).
+   * Java mindustry.ui.Minimap right-click camera pan (Minimap.java L26-40),
+   * adapted to the unflipped pixel layout: sx/sy are normalized [0..1]
+   * coordinates inside the drawn minimap (y DOWN — screen space; sx=0 west,
+   * sy=0 north/top). Returns the world position the camera should pan to, or
+   * null when no region exists. The input layer (ui/hud.ts MinimapRegionElement)
+   * owns the actual pan (Java: control.input.panCamera → camera.position.set,
+   * InputHandler.java L2122-2126).
+   *
+   * Orientation proof (Java vs this port):
+   *  - Java stores the pixmap y-FLIPPED (texture row 0 = north), so its crop
+   *    v = north edge and v2 = south edge; the click maps sy through
+   *    `lerp(1 - region.v2, 1 - region.v, sy)` — sy=0 (widget top) → north.
+   *  - This port stores tiles DIRECTLY (texture row 0 = south), so v = south
+   *    edge and v2 = north edge; the equivalent mapping is
+   *    `lerp(region.v2, region.v, sy)` — sy=0 → v2 → north. Same world point.
+   *  - sx is identical in both (lerp(u, u2, sx); u = west edge).
+   *
+   * sx/sy are clamped to [0..1] (callers pass a release position inside the
+   * element, so inputs only overshoot by the Java margin quirk
+   * `(cx - x)/width` with x = 5px margin — Minimap.java L33-35).
    */
   clickWorldPosition(sx: number, sy: number): { x: number; y: number } | null {
     const region = this.getRegion();

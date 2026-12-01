@@ -10,7 +10,7 @@
  * fall back to built-ins so widgets work before UI.load().
  */
 import { Element, Group, Align, InputListener, ClickListener, ChangeEvent, ChangeListener, FocusEvent, FocusListener, isDisabledElem } from './element';
-import type { InputEvent, EventListener, Touchable } from './element';
+import type { InputEvent, EventListener, SceneEvent, Touchable } from './element';
 import { Table, Cell, widgetRegistry } from './table';
 import type { Drawable } from './drawable';
 import { ColorDrawable, TextureRegionDrawable } from './drawable';
@@ -603,6 +603,27 @@ export class Button extends Table {
 
   setChecked(isChecked: boolean): void {
     this.setCheckedInternal(isChecked, this.programmaticChangeEvents);
+  }
+
+  /**
+   * Overloads:
+   *  - fire(event): arc Element.fire(SceneEvent) — full capture/bubble dispatch.
+   *  - fire(): programmatic click ("btn.fire()" console/test idiom). Java arc has
+   *    no no-arg Button.fire — the equivalent there is Element.fireClick()
+   *    (Element.java L893), which runs clicked() on every ClickListener. This
+   *    includes the internal toggle listener (which fires the ChangeEvent via
+   *    setChecked(!checked, true) — Button.java L100-107) and every user
+   *    .clicked(...) callback, so both listener kinds run. Disabled buttons do
+   *    nothing (Java: clicked handlers check isDisabled()).
+   */
+  fire(event?: ChangeEvent | SceneEvent): boolean;
+  fire(event?: SceneEvent): boolean {
+    if (event === undefined) {
+      if (this.isDisabled()) return false;
+      this.fireClick();
+      return false;
+    }
+    return super.fire(event);
   }
 
   isPressed(): boolean { return this.clickListener.isVisualPressed(); }

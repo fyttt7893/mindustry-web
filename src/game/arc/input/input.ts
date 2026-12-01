@@ -495,7 +495,7 @@ export class WebInput implements InputApi {
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (!this.canvas) return;
     const [x, y] = this.localCoords(e);
-    const idx = this.acquirePointerIndex(e.pointerId);
+    const idx = this.acquirePointerIndex(e.pointerId, e.pointerType === 'mouse' || e.pointerType === 'pen');
     const button = mouseButtonToKeyCode(e.button);
     this.touched.set(idx, { x, y, button });
     if (e.isPrimary) { this.mouseX = x; this.mouseY = y; }
@@ -733,10 +733,23 @@ export class WebInput implements InputApi {
     return [e.clientX - rect.left, e.clientY - rect.top];
   }
 
-  private acquirePointerIndex(pointerId: number): number {
+  private acquirePointerIndex(pointerId: number, mouse: boolean): number {
+    // Java/arc: the mouse is ALWAYS pointer 0 — SdlInput.java:61 queues
+    // `touchDown(x, y, 0, key)` for every mouse button, and ClickListener.java:42
+    // keys its button filter on `pointer == 0`. Browsers hand out fresh
+    // pointerIds instead, so the mouse must be PINNED to 0 here (and stay 0
+    // across click cycles, or right-button click handlers fire on left clicks).
+    if (mouse) {
+      for (const [pid, idx] of this.pointerIds) {
+        if (idx === 0 && pid !== pointerId) this.pointerIds.delete(pid);
+      }
+      this.pointerIds.set(pointerId, 0);
+      return 0;
+    }
     let idx = this.pointerIds.get(pointerId);
     if (idx === undefined) {
-      idx = this.pointerIndex++;
+      idx = Math.max(this.pointerIndex, 1); // touch pointers start at 1 (0 = mouse)
+      this.pointerIndex = idx + 1;
       this.pointerIds.set(pointerId, idx);
     }
     return idx;

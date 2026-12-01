@@ -1,0 +1,1456 @@
+     1→/**
+     2→ * LoadRenderer — 1:1 port of mindustry/graphics/LoadRenderer.java (v159.7),
+     3→ * plus the world-load driver that shows it while a map generates/loads.
+     4→ *
+     5→ * The renderer is the black "tech" loading screen: diamond matrix, the four
+     6→ * stenciled corner panels (asset text / system bars / frame times / planet
+     7→ * grid), the skewed progress chevron band and the `[[ content ]] <release
+     8→ * 159.7>` center text. Boot (WebLauncher) drives it with a virtual
+     9→ * AssetManager (BootAssets) whose queue mirrors ClientLauncher.setup().
+    10→ *
+    11→ * The world-load driver (`worldLoad`) re-uses the same screen for map loading
+    12→ * — Control.playMap → UI.loadAnd → world.loadMap in Java: the loading
+    13→ * fragment covers the screen while the world generates, showing progress
+    14→ * (LoadingFragment Bar text `NN%` + `@loading` label) and stage status
+    15→ * messages, then fades into the game the way LoadingFragment.hide() does
+    16→ * (fadeOut 0.5s ≈ FadeInFragment's 40-frame fade).
+    17→ *
+    18→ * Java sources mirrored:
+    19→ *   mindustry/graphics/LoadRenderer.java            (whole file, 1:1)
+    20→ *   mindustry/core/ClientLauncher.java L215-253     (loader.draw() in the app loop)
+    21→ *   mindustry/ui/fragments/LoadingFragment.java     (@loading label + Bar NN%)
+    22→ *   mindustry/core/UI.java L296-306                 (UI.loadAnd)
+    23→ *   mindustry/ui/fragments/FadeInFragment.java      (fade into the game)
+    24→ */
+    25→import { Core } from '@/game/core';
+    26→import { GL } from '@/game/arc/graphics/gl';
+    27→import { Draw, Fill, Lines, packColor } from '@/game/arc/graphics/batch';
+    28→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    29→import { Color } from '@/game/arc/graphics/color';
+    30→import { GlyphLayout, Align } from '@/game/arc/graphics/font';
+    31→import type { Font } from '@/game/arc/graphics/font';
+    32→import { Time } from '@/game/arc/util/time';
+    33→import { Log } from '@/game/arc/util/struct';
+    34→import { Mathf, Scl } from '@/game/arc/util/math';
+    35→import { settings } from '@/game/arc/settings';
+    36→import { Element } from '@/game/arc/scene/element';
+    37→import type { InputProcessor } from '@/game/arc/input/input';
+    38→import { Version } from './vars';
+    39→import { bundle } from './bundles';
+    40→import { Fonts } from '@/game/mindustry/ui/ui';
+    41→
+    42→const SIGNS = [-1, 1];
+    43→
+    44→// ─────────────────────────────────────────────────────────────────────────────
+    45→// LoadRenderer statics (mindustry.graphics.LoadRenderer)
+    46→// ─────────────────────────────────────────────────────────────────────────────
+    47→
+    48→/** Pal.accent (#ffd37f) — mindustry.graphics.Pal.accent. */
+    49→const PAL_ACCENT = new Color().setHex('#ffd37f');
+    50→/** Pal.breakInvalid (#d44b3d) — mindustry.graphics.Pal.breakInvalid. */
+    51→const PAL_BREAK_INVALID = new Color().setHex('#d44b3d');
+    52→
+    53→/** arc Color.toString(): 8-digit lowercase rgba hex, (int)(255*c) truncation. */
+    54→export function colorHex8(c: Color): string {
+    55→  const v =
+    56→    (Math.trunc(255 * c.r) << 24) | (Math.trunc(255 * c.g) << 16) |
+    57→    (Math.trunc(255 * c.b) << 8) | Math.trunc(255 * c.a);
+    58→  let s = (v >>> 0).toString(16);
+    59→  while (s.length < 8) s = '0' + s;
+    60→  return s;
+    61→}
+    62→
+    63→/** arc.util.Pack.longInt(x, y) — two ints packed into a (64-bit) long. */
+    64→function packLongInt(x: number, y: number): bigint {
+    65→  return ((BigInt(x) << 32n) | (BigInt(y) & 0xffffffffn)) & 0xffffffffffffffffn;
+    66→}
+    67→
+    68→// arc.math.Rand is xorshift128+ (RandomXS128) seeded through murmurHash3 — it is
+    69→// NOT java.util.Random (which math.ts's Rand reproduces for other systems). The
+    70→// exact arc generator is ported here because LoadRenderer's panei-2 (frame times)
+    71→// and panei-3 (triangle fill) patterns must match desktop bit-for-bit.
+    72→const U64 = (1n << 64n) - 1n;
+    73→
+    74→/** arc.math.Rand.murmurHash3(long). */
+    75→function murmurHash3(x: bigint): bigint {
+    76→  x &= U64;
+    77→  x ^= x >> 33n;
+    78→  x = (x * 0xff51afd7ed558ccdn) & U64;
+    79→  x ^= x >> 33n;
+    80→  x = (x * 0xc4ceb9fe1a85ec53n) & U64;
+    81→  x ^= x >> 33n;
+    82→  return x;
+    83→}
+    84→
+    85→/** arc.math.Rand (xorshift128+), 64-bit exact via BigInt. */
+    86→class ArcRand {
+    87→  private s0 = 0n;
+    88→  private s1 = 0n;
+    89→
+    90→  constructor(seed: bigint) {
+    91→    this.setSeed(seed);
+    92→  }
+    93→
+    94→  /** Rand.setSeed(long): murmurHash3 chain; 0 maps to Long.MIN_VALUE. */
+    95→  setSeed(seed: bigint): void {
+    96→    const s0 = murmurHash3(seed === 0n ? 1n << 63n : seed & U64);
+    97→    this.s0 = s0;
+    98→    this.s1 = murmurHash3(s0);
+    99→  }
+   100→
+   101→  /** Rand.nextLong(): xorshift128+ step. */
+   102→  nextLong(): bigint {
+   103→    let s1 = this.s0;
+   104→    const s0 = this.s1;
+   105→    this.s0 = s0;
+   106→    s1 ^= (s1 << 23n) & U64;
+   107→    this.s1 = (s1 ^ s0 ^ (s1 >> 17n) ^ (s0 >> 26n)) & U64;
+   108→    return (this.s1 + s0) & U64;
+   109→  }
+   110→
+   111→  /** Rand.nextFloat(): (float)((nextLong() >>> 40) * (1 / 2^24)). */
+   112→  nextFloat(): number {
+   113→    return Number(this.nextLong() >> 40n) / (1 << 24);
+   114→  }
+   115→}
+   116→
+   117→/** arc.math.Mathf.randomSeed(long): seedr.setSeed(seed * 99999); seedr.nextFloat(). */
+   118→function randomSeed(seed: bigint): number {
+   119→  return new ArcRand((seed * 99999n) & U64).nextFloat();
+   120→}
+   121→
+   122→/** arc.math.WindowedMean — used for the frame-time panel. */
+   123→class WindowedMean {
+   124→  private readonly values: number[];
+   125→  private addedValues = 0;
+   126→  private lastValue = 0;
+   127→  private mean = 0;
+   128→  private dirty = true;
+   129→
+   130→  constructor(windowSize: number) {
+   131→    this.values = new Array(windowSize).fill(0);
+   132→  }
+   133→
+   134→  get(index: number): number {
+   135→    return this.values[Mathf.mod(index + this.lastValue, this.values.length)];
+   136→  }
+   137→
+   138→  hasEnoughData(): boolean {
+   139→    return this.addedValues >= this.values.length;
+   140→  }
+   141→
+   142→  add(value: number): void {
+   143→    if (this.addedValues < this.values.length) this.addedValues++;
+   144→    this.values[this.lastValue++] = value;
+   145→    if (this.lastValue > this.values.length - 1) this.lastValue = 0;
+   146→    this.dirty = true;
+   147→  }
+   148→
+   149→  meanValue(): number {
+   150→    if (this.hasEnoughData()) {
+   151→      if (this.dirty) {
+   152→        let mean = 0;
+   153→        for (let i = 0; i < this.values.length; i++) mean += this.values[i];
+   154→        this.mean = mean / this.values.length;
+   155→        this.dirty = false;
+   156→      }
+   157→      return this.mean;
+   158→    }
+   159→    return 0;
+   160→  }
+   161→
+   162→  get windowSize(): number {
+   163→    return this.values.length;
+   164→  }
+   165→}
+   166→
+   167→// ─────────────────────────────────────────────────────────────────────────────
+   168→// PlanetGrid (mindustry.graphics.g3d.PlanetGrid) — icosahedral geodesic grid.
+   169→// Only what MeshBuilder.buildPlanetGrid needs: tile corner outlines.
+   170→// ─────────────────────────────────────────────────────────────────────────────
+   171→
+   172→interface Vec3 {
+   173→  x: number; y: number; z: number;
+   174→}
+   175→
+   176→class PTile {
+   177→  tiles: PTile[] = [];
+   178→  corners: PlanetCorner[] = [];
+   179→  edges: PlanetEdge[] = [];
+   180→  v: Vec3 = { x: 0, y: 0, z: 0 };
+   181→  constructor(public readonly id: number, public readonly edgeCount: number) {
+   182→    this.tiles = new Array(edgeCount);
+   183→    this.corners = new Array(edgeCount);
+   184→    this.edges = new Array(edgeCount);
+   185→  }
+   186→}
+   187→
+   188→class PlanetCorner {
+   189→  tiles: PTile[] = new Array(3);
+   190→  corners: PlanetCorner[] = new Array(3);
+   191→  edges: PlanetEdge[] = new Array(3);
+   192→  v: Vec3 = { x: 0, y: 0, z: 0 };
+   193→  constructor(public readonly id: number) {}
+   194→}
+   195→
+   196→class PlanetEdge {
+   197→  tiles: PTile[] = new Array(2);
+   198→  corners: PlanetCorner[] = new Array(2);
+   199→  constructor(public readonly id: number) {}
+   200→}
+   201→
+   202→interface PlanetGridData {
+   203→  size: number;
+   204→  tiles: PTile[];
+   205→  corners: PlanetCorner[];
+   206→  edges: PlanetEdge[];
+   207→}
+   208→
+   209→const PG_X = -0.525731112119133606;
+   210→const PG_Z = -0.850650808352039932;
+   211→
+   212→const PG_I_TILES: [number, number, number][] = [
+   213→  [-PG_X, 0, PG_Z], [PG_X, 0, PG_Z], [-PG_X, 0, -PG_Z], [PG_X, 0, -PG_Z],
+   214→  [0, PG_Z, PG_X], [0, PG_Z, -PG_X], [0, -PG_Z, PG_X], [0, -PG_Z, -PG_X],
+   215→  [PG_Z, PG_X, 0], [-PG_Z, PG_X, 0], [PG_Z, -PG_X, 0], [-PG_Z, -PG_X, 0],
+   216→];
+   217→
+   218→const PG_I_TILES_P: number[][] = [
+   219→  [9, 4, 1, 6, 11], [4, 8, 10, 6, 0], [11, 7, 3, 5, 9], [2, 7, 10, 8, 5],
+   220→  [9, 5, 8, 1, 0], [2, 3, 8, 4, 9], [0, 1, 10, 7, 11], [11, 6, 10, 3, 2],
+   221→  [5, 3, 10, 1, 4], [2, 5, 4, 0, 11], [3, 7, 6, 1, 8], [7, 2, 9, 0, 6],
+   222→];
+   223→
+   224→function v3Set(out: Vec3, v: Vec3): Vec3 {
+   225→  out.x = v.x; out.y = v.y; out.z = v.z;
+   226→  return out;
+   227→}
+   228→function v3Add(out: Vec3, v: Vec3): Vec3 {
+   229→  out.x += v.x; out.y += v.y; out.z += v.z;
+   230→  return out;
+   231→}
+   232→function v3Nor(out: Vec3): Vec3 {
+   233→  const len = Math.sqrt(out.x * out.x + out.y * out.y + out.z * out.z);
+   234→  if (len !== 0) { out.x /= len; out.y /= len; out.z /= len; }
+   235→  return out;
+   236→}
+   237→
+   238→function pgPosTile(t: PTile, n: PTile | PlanetCorner | null): number {
+   239→  const arr = n instanceof PTile ? t.tiles : t.corners;
+   240→  for (let i = 0; i < t.edgeCount; i++) if (arr[i] === n) return i;
+   241→  return -1;
+   242→}
+   243→function pgPosCorner(c: PlanetCorner, n: PlanetCorner): number {
+   244→  for (let i = 0; i < 3; i++) if (c.corners[i] === n) return i;
+   245→  return -1;
+   246→}
+   247→
+   248→function pgAddCorner(id: number, grid: PlanetGridData, t1: number, t2: number, t3: number): void {
+   249→  const c = grid.corners[id];
+   250→  const t = [grid.tiles[t1], grid.tiles[t2], grid.tiles[t3]];
+   251→  v3Set(c.v, t[0].v);
+   252→  v3Add(c.v, t[1].v);
+   253→  v3Add(c.v, t[2].v);
+   254→  v3Nor(c.v);
+   255→  for (let i = 0; i < 3; i++) {
+   256→    t[i].corners[pgPosTile(t[i], t[(i + 2) % 3])] = c;
+   257→    c.tiles[i] = t[i];
+   258→  }
+   259→}
+   260→
+   261→function pgAddEdge(id: number, grid: PlanetGridData, t1: number, t2: number): void {
+   262→  const e = grid.edges[id];
+   263→  const t = [grid.tiles[t1], grid.tiles[t2]];
+   264→  const c = [
+   265→    grid.corners[t[0].corners[pgPosTile(t[0], t[1])]!.id],
+   266→    grid.corners[t[0].corners[(pgPosTile(t[0], t[1])! + 1) % t[0].edgeCount]!.id],
+   267→  ];
+   268→  for (let i = 0; i < 2; i++) {
+   269→    t[i].edges[pgPosTile(t[i], t[(i + 1) % 2])] = e;
+   270→    e.tiles[i] = t[i];
+   271→    c[i].edges[pgPosCorner(c[i], c[(i + 1) % 2])] = e;
+   272→    e.corners[i] = c[i];
+   273→  }
+   274→}
+   275→
+   276→function pgInitialGrid(): PlanetGridData {
+   277→  const grid: PlanetGridData = {
+   278→    size: 0,
+   279→    tiles: Array.from({ length: 12 }, (_, i) => new PTile(i, i < 12 ? 5 : 6)),
+   280→    corners: Array.from({ length: 20 }, (_, i) => new PlanetCorner(i)),
+   281→    edges: Array.from({ length: 30 }, (_, i) => new PlanetEdge(i)),
+   282→  };
+   283→
+   284→  for (const t of grid.tiles) {
+   285→    t.v = { x: PG_I_TILES[t.id][0], y: PG_I_TILES[t.id][1], z: PG_I_TILES[t.id][2] };
+   286→    for (let k = 0; k < 5; k++) t.tiles[k] = grid.tiles[PG_I_TILES_P[t.id][k]];
+   287→  }
+   288→  for (let i = 0; i < 5; i++) pgAddCorner(i, grid, 0, PG_I_TILES_P[0][(i + 4) % 5], PG_I_TILES_P[0][i]);
+   289→  for (let i = 0; i < 5; i++) pgAddCorner(i + 5, grid, 3, PG_I_TILES_P[3][(i + 4) % 5], PG_I_TILES_P[3][i]);
+   290→  pgAddCorner(10, grid, 10, 1, 8);
+   291→  pgAddCorner(11, grid, 1, 10, 6);
+   292→  pgAddCorner(12, grid, 6, 10, 7);
+   293→  pgAddCorner(13, grid, 6, 7, 11);
+   294→  pgAddCorner(14, grid, 11, 7, 2);
+   295→  pgAddCorner(15, grid, 11, 2, 9);
+   296→  pgAddCorner(16, grid, 9, 2, 5);
+   297→  pgAddCorner(17, grid, 9, 5, 4);
+   298→  pgAddCorner(18, grid, 4, 5, 8);
+   299→  pgAddCorner(19, grid, 4, 8, 1);
+   300→
+   301→  // add corners to corners
+   302→  for (const c of grid.corners) {
+   303→    for (let k = 0; k < 3; k++) {
+   304→      c.corners[k] = c.tiles[k].corners[(pgPosTile(c.tiles[k], c) + 1) % 5]!;
+   305→    }
+   306→  }
+   307→  // new edges
+   308→  let nextEdge = 0;
+   309→  for (const t of grid.tiles) {
+   310→    for (let k = 0; k < 5; k++) {
+   311→      if (t.edges[k] == null) pgAddEdge(nextEdge++, grid, t.id, PG_I_TILES_P[t.id][k]);
+   312→    }
+   313→  }
+   314→  return grid;
+   315→}
+   316→
+   317→function pgSubdividedGrid(prev: PlanetGridData): PlanetGridData {
+   318→  // Java: new PlanetGrid(size+1) → tiles[i] = new Ptile(i, i < 12 ? 5 : 6) over the
+   319→  // combined index space (old tiles first, then old corners as tiles).
+   320→  const grid: PlanetGridData = {
+   321→    size: prev.size + 1,
+   322→    tiles: Array.from({ length: prev.tiles.length + prev.corners.length }, (_, i) => new PTile(i, i < 12 ? 5 : 6)),
+   323→    corners: Array.from({ length: prev.corners.length * 3 }, (_, i) => new PlanetCorner(i)),
+   324→    edges: Array.from({ length: prev.edges.length * 3 }, (_, i) => new PlanetEdge(i)),
+   325→  };
+   326→
+   327→  const prevTiles = prev.tiles.length;
+   328→  const prevCorners = prev.corners.length;
+   329→
+   330→  // old tiles
+   331→  for (let i = 0; i < prevTiles; i++) {
+   332→    grid.tiles[i].v = { ...prev.tiles[i].v };
+   333→    for (let k = 0; k < grid.tiles[i].edgeCount; k++) {
+   334→      grid.tiles[i].tiles[k] = grid.tiles[prev.tiles[i].corners[k]!.id + prevTiles]!;
+   335→    }
+   336→  }
+   337→  // old corners become tiles
+   338→  for (let i = 0; i < prevCorners; i++) {
+   339→    const t = grid.tiles[i + prevTiles]!;
+   340→    t.v = { ...prev.corners[i].v };
+   341→    for (let k = 0; k < 3; k++) {
+   342→      t.tiles[2 * k] = grid.tiles[prev.corners[i].corners[k]!.id + prevTiles]!;
+   343→      t.tiles[2 * k + 1] = grid.tiles[prev.corners[i].tiles[k]!.id]!;
+   344→    }
+   345→  }
+   346→  // new corners
+   347→  let nextCorner = 0;
+   348→  for (const n of prev.tiles) {
+   349→    const t = grid.tiles[n.id]!;
+   350→    for (let k = 0; k < t.edgeCount; k++) {
+   351→      pgAddCorner(nextCorner, grid, t.id, t.tiles[(k + t.edgeCount - 1) % t.edgeCount]!.id, t.tiles[k]!.id);
+   352→      nextCorner++;
+   353→    }
+   354→  }
+   355→  // connect corners
+   356→  for (const c of grid.corners) {
+   357→    for (let k = 0; k < 3; k++) {
+   358→      c.corners[k] = c.tiles[k]!.corners[(pgPosTile(c.tiles[k]!, c) + 1) % c.tiles[k]!.edgeCount]!;
+   359→    }
+   360→  }
+   361→  // new edges
+   362→  let nextEdge = 0;
+   363→  for (const t of grid.tiles) {
+   364→    for (let k = 0; k < t.edgeCount; k++) {
+   365→      if (t.edges[k] == null) {
+   366→        pgAddEdge(nextEdge, grid, t.id, t.tiles[k]!.id);
+   367→        nextEdge++;
+   368→      }
+   369→    }
+   370→  }
+   371→  return grid;
+   372→}
+   373→
+   374→function planetGridCreate(size: number): PlanetGridData {
+   375→  if (size === 0) return pgInitialGrid();
+   376→  return pgSubdividedGrid(planetGridCreate(size - 1));
+   377→}
+   378→
+   379→/** MeshBuilder.buildPlanetGrid(grid, color, 1f) — flat [ax,ay,az,bx,by,bz] line list. */
+   380→function buildPlanetGridSegments(grid: PlanetGridData): number[] {
+   381→  const out: number[] = [];
+   382→  for (const tile of grid.tiles) {
+   383→    const c = tile.corners;
+   384→    for (let i = 0; i < c.length; i++) {
+   385→      const v1 = c[i]!.v;
+   386→      const v2 = c[(i + 1) % c.length]!.v;
+   387→      out.push(v1.x, v1.y, v1.z, v2.x, v2.y, v2.z);
+   388→    }
+   389→  }
+   390→  return out;
+   391→}
+   392→
+   393→// ─────────────────────────────────────────────────────────────────────────────
+   394→// Camera3D projection (arc.graphics.g3d.Camera3D + Mat3D.setToProjection/
+   395→// setToLookAt), specialized for LoadRenderer's fixed camera:
+   396→// position (2, 0, 2), lookAt (0,0,0), fov 42, near 1, far 100, up (0,1,0).
+   397→// ─────────────────────────────────────────────────────────────────────────────
+   398→
+   399→const CAM_EYE: Vec3 = { x: 2, y: 0, z: 2 };
+   400→const CAM_FWD: Vec3 = { x: -Math.SQRT1_2, y: 0, z: -Math.SQRT1_2 }; // normalized (0,0,0) - eye
+   401→const CAM_VEX: Vec3 = { x: Math.SQRT1_2, y: 0, z: -Math.SQRT1_2 }; // fwd × up, normalized
+   402→const CAM_VEY: Vec3 = { x: 0, y: 1, z: 0 }; // vex × fwd
+   403→
+   404→/** Projects a world point to viewport-local y-up pixels; null if behind the camera. */
+   405→function projectToViewport(
+   406→  px: number, py: number, pz: number,
+   407→  fd: number, aspect: number, vw: number, vh: number,
+   408→): { x: number; y: number } | null {
+   409→  const dx = px - CAM_EYE.x, dy = py - CAM_EYE.y, dz = pz - CAM_EYE.z;
+   410→  const xc = dx * CAM_VEX.x + dy * CAM_VEX.y + dz * CAM_VEX.z;
+   411→  const yc = dx * CAM_VEY.x + dy * CAM_VEY.y + dz * CAM_VEY.z;
+   412→  const zc = -(dx * CAM_FWD.x + dy * CAM_FWD.y + dz * CAM_FWD.z);
+   413→  const w = -zc; // clip.w = -z (view space z is negative in front)
+   414→  if (w <= 0.0001) return null;
+   415→  const ndcX = ((fd / aspect) * xc) / w;
+   416→  const ndcY = (fd * yc) / w;
+   417→  return { x: vw * (ndcX + 1) / 2, y: vh * (ndcY + 1) / 2 };
+   418→}
+   419→
+   420→// ─────────────────────────────────────────────────────────────────────────────
+   421→// Convex clipping — replaces the GL stencil of LoadRenderer's four panels.
+   422→// Panel content is clipped to the (convex) panel quad via Sutherland–Hodgman
+   423→// and drawn as polygon fans; results are pixel-identical to the stencil.
+   424→// ─────────────────────────────────────────────────────────────────────────────
+   425→
+   426→/** Sutherland–Hodgman clip of a subject polygon (flat xy) against a convex quad. */
+   427→function clipConvex(subject: number[], clip: number[]): number[] {
+   428→  let out = subject;
+   429→  const n = clip.length / 2;
+   430→  for (let i = 0; i < n; i++) {
+   431→    if (out.length < 4) return [];
+   432→    const x1 = clip[i * 2], y1 = clip[i * 2 + 1];
+   433→    const x2 = clip[((i + 1) % n) * 2], y2 = clip[((i + 1) % n) * 2 + 1];
+   434→    const ex = x2 - x1, ey = y2 - y1;
+   435→    const input = out;
+   436→    out = [];
+   437→    const count = input.length / 2;
+   438→    for (let j = 0; j < count; j++) {
+   439→      const px = input[j * 2], py = input[j * 2 + 1];
+   440→      const qx = input[((j + 1) % count) * 2], qy = input[((j + 1) % count) * 2 + 1];
+   441→      const pSide = ex * (py - y1) - ey * (px - x1);
+   442→      const qSide = ex * (qy - y1) - ey * (qx - x1);
+   443→      if (pSide >= 0) {
+   444→        out.push(px, py);
+   445→        if (qSide < 0) {
+   446→          const t = pSide / (pSide - qSide);
+   447→          out.push(px + (qx - px) * t, py + (qy - py) * t);
+   448→        }
+   449→      } else if (qSide >= 0) {
+   450→        const t = pSide / (pSide - qSide);
+   451→        out.push(px + (qx - px) * t, py + (qy - py) * t);
+   452→      }
+   453→    }
+   454→  }
+   455→  return out;
+   456→}
+   457→
+   458→/** Fills a (already clipped, convex) polygon as a fan with the current color. */
+   459→function fillFan(poly: number[]): void {
+   460→  const n = poly.length / 2;
+   461→  for (let i = 1; i < n - 1; i++) {
+   462→    Fill.tri(poly[0], poly[1], poly[i * 2], poly[i * 2 + 1], poly[(i + 1) * 2], poly[(i + 1) * 2 + 1]);
+   463→  }
+   464→}
+   465→
+   466→/**
+   467→ * Panel drawing context — all coordinates are Java-style y-up viewport-local
+   468→ * values; they are flipped to this port's y-down canvas space and clipped to
+   469→ * the panel quad, exactly like Draw.beginStencil/beginStenciled in LoadRenderer.
+   470→ */
+   471→class PanelClipper {
+   472→  /** panel quad in canvas (y-down) coordinates, convex, positive signed area */
+   473→  clip: number[];
+   474→
+   475→  constructor(
+   476→    clip: number[],
+   477→    /** viewport height for the y flip (canvas y = h - y) */
+   478→    public readonly h: number,
+   479→  ) {
+   480→    // normalize winding to positive signed area so the side tests hold
+   481→    let area = 0;
+   482→    const n = clip.length / 2;
+   483→    for (let i = 0; i < n; i++) {
+   484→      const j = (i + 1) % n;
+   485→      area += clip[i * 2] * clip[j * 2 + 1] - clip[j * 2] * clip[i * 2 + 1];
+   486→    }
+   487→    if (area < 0) {
+   488→      const rev: number[] = [];
+   489→      for (let i = n - 1; i >= 0; i--) rev.push(clip[i * 2], clip[i * 2 + 1]);
+   490→      this.clip = rev;
+   491→    } else {
+   492→      this.clip = clip;
+   493→    }
+   494→    // bbox for quick rejects
+   495→    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+   496→    for (let i = 0; i < this.clip.length; i += 2) {
+   497→      minx = Math.min(minx, this.clip[i]);
+   498→      maxx = Math.max(maxx, this.clip[i]);
+   499→      miny = Math.min(miny, this.clip[i + 1]);
+   500→      maxy = Math.max(maxy, this.clip[i + 1]);
+   501→    }
+   502→    this.minX = minx; this.maxX = maxx; this.minY = miny; this.maxY = maxy;
+   503→  }
+   504→
+   505→  private minX: number; private maxX: number; private minY: number; private maxY: number;
+   506→
+   507→  /** point-in-clip-quad test (canvas coords) */
+   508→  inside(x: number, y: number): boolean {
+   509→    if (x < this.minX || x > this.maxX || y < this.minY || y > this.maxY) return false;
+   510→    const c = this.clip;
+   511→    const n = c.length / 2;
+   512→    for (let i = 0; i < n; i++) {
+   513→      const j = (i + 1) % n;
+   514→      if ((c[j * 2] - c[i * 2]) * (y - c[i * 2 + 1]) - (c[j * 2 + 1] - c[i * 2 + 1]) * (x - c[i * 2]) < 0) return false;
+   515→    }
+   516→    return true;
+   517→  }
+   518→
+   519→  private toCanvas(pts: number[]): number[] {
+   520→    const out: number[] = new Array(pts.length);
+   521→    for (let i = 0; i < pts.length; i += 2) {
+   522→      out[i] = pts[i];
+   523→      out[i + 1] = this.h - pts[i + 1];
+   524→    }
+   525→    return out;
+   526→  }
+   527→
+   528→  /** Fill.quad (Java y-up coords) clipped to the panel. */
+   529→  quad(x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number): void {
+   530→    fillFan(clipConvex(this.toCanvas([x1, y1, x2, y2, x3, y3, x4, y4]), this.clip));
+   531→  }
+   532→
+   533→  /** Fill.rect / Fill.square — centered rect (Java coords). */
+   534→  rect(cx: number, cy: number, w: number, h: number): void {
+   535→    this.quad(cx - w / 2, cy - h / 2, cx + w / 2, cy - h / 2, cx + w / 2, cy + h / 2, cx - w / 2, cy + h / 2);
+   536→  }
+   537→
+   538→  /** Fill.poly — regular polygon (Java coords; rotation mirrored for y-down). */
+   539→  poly(cx: number, cy: number, sides: number, radius: number, rotation = 0): void {
+   540→    const pts: number[] = [];
+   541→    const space = 360 / sides;
+   542→    for (let i = 0; i < sides; i++) {
+   543→      const a = space * i + rotation;
+   544→      pts.push(cx + radius * Mathf.cosDeg(a), cy + radius * Mathf.sinDeg(a));
+   545→    }
+   546→    fillFan(clipConvex(this.toCanvas(pts), this.clip));
+   547→  }
+   548→
+   549→  /** Lines.line — capped thick line (Java coords), current color/stroke. */
+   550→  line(x1: number, y1: number, x2: number, y2: number): void {
+   551→    const stroke = Lines.getStroke();
+   552→    const hstroke = stroke / 2;
+   553→    const len = Mathf.dst(x1, y1, x2, y2);
+   554→    if (len === 0) return;
+   555→    const diffx = ((x2 - x1) / len) * hstroke, diffy = ((y2 - y1) / len) * hstroke;
+   556→    this.quad(
+   557→      x1 - diffx - diffy, y1 - diffy + diffx,
+   558→      x1 - diffx + diffy, y1 - diffy - diffx,
+   559→      x2 + diffx + diffy, y2 + diffy - diffx,
+   560→      x2 + diffx - diffy, y2 + diffy + diffx,
+   561→    );
+   562→  }
+   563→
+   564→  /** Lines.circle (Java coords). */
+   565→  circle(cx: number, cy: number, rad: number): void {
+   566→    const sides = Lines.circleVertices(rad);
+   567→    const space = 360 / sides;
+   568→    let px = cx + rad, py = cy;
+   569→    for (let i = 1; i <= sides; i++) {
+   570→      const a = space * i;
+   571→      const nx = cx + rad * Mathf.cosDeg(a), ny = cy + rad * Mathf.sinDeg(a);
+   572→      this.line(px, py, nx, ny);
+   573→      px = nx; py = ny;
+   574→    }
+   575→  }
+   576→
+   577→  /** Lines.rect / Lines.square outline — 4 stroked edges (Java coords). */
+   578→  rectOutline(x: number, y: number, width: number, height: number): void {
+   579→    const stroke = Lines.getStroke();
+   580→    // Lines.rect = 4 crects (top/bottom/left/right), y-up
+   581→    this.crect(x, y, width, stroke);
+   582→    this.crect(x, y + height, width, -stroke);
+   583→    this.crect(x + width, y, -stroke, height);
+   584→    this.crect(x, y, stroke, height);
+   585→  }
+   586→
+   587→  /** Fill.crect — corner rect (Java coords). */
+   588→  crect(x: number, y: number, w: number, h: number): void {
+   589→    this.quad(x, y, x + w, y, x + w, y + h, x, y + h);
+   590→  }
+   591→
+   592→  /** Draws a laid-out text (Java y-up cap-line y) with per-glyph clipping. */
+   593→  text(font: Font, layout: GlyphLayout, x: number, y: number, base: Color): void {
+   594→    const d = font.data;
+   595→    const sx = d.scaleX, sy = d.scaleY;
+   596→    const batch = Draw.batch;
+   597→    if (!batch) return;
+   598→    let prev: ReturnType<Font['data']['getGlyph']> = null;
+   599→    let curLine = -1;
+   600→    const runColor = new Color();
+   601→    for (const run of layout.runs) {
+   602→      if (run.lineIndex !== curLine) {
+   603→        prev = null;
+   604→        curLine = run.lineIndex;
+   605→      }
+   606→      if (run.markup) {
+   607→        runColor.set(run.color.r, run.color.g, run.color.b, run.color.a * base.a);
+   608→      } else {
+   609→        runColor.set(base.r, base.g, base.b, base.a);
+   610→      }
+   611→      const packed = packColor(runColor.r, runColor.g, runColor.b, runColor.a);
+   612→      const lineCapY = this.h - y + run.y; // flip the block's cap line; run.y is the port's y-down line offset
+   613→      let pen = x + run.x;
+   614→      for (const ch of run.text) {
+   615→        const cp = ch.codePointAt(0)!;
+   616→        const g = d.getGlyph(cp);
+   617→        if (g == null) continue;
+   618→        if (prev == null) {
+   619→          pen += g.fixedWidth ? 0 : -g.xoffset * sx;
+   620→        } else {
+   621→          pen += prev.xadvance * sx;
+   622→        }
+   623→        if (g.texture != null && g.width > 0 && g.height > 0) {
+   624→          const gx = pen + g.xoffset * sx;
+   625→          const gy = lineCapY + g.yoffset * sy;
+   626→          const gw = g.width * sx, gh = g.height * sy;
+   627→          this.glyph(g, gx, gy, gw, gh, packed);
+   628→        }
+   629→        prev = g;
+   630→      }
+   631→    }
+   632→  }
+   633→
+   634→  /** One glyph quad, clipped (canvas coords, y-down). */
+   635→  private glyph(g: NonNullable<ReturnType<Font['data']['getGlyph']>>, gx: number, gy: number, gw: number, gh: number, packed: number): void {
+   636→    // quick rejects
+   637→    if (gx > this.maxX || gx + gw < this.minX || gy > this.maxY || gy + gh < this.minY) return;
+   638→    const c0 = this.inside(gx, gy), c1 = this.inside(gx + gw, gy);
+   639→    const c2 = this.inside(gx + gw, gy + gh), c3 = this.inside(gx, gy + gh);
+   640→    const batch = Draw.batch!;
+   641→    if (c0 && c1 && c2 && c3) {
+   642→      batch.quadTex(g.texture!,
+   643→        gx, gy, gx, gy + gh, gx + gw, gy + gh, gx + gw, gy,
+   644→        g.u, g.v2, g.u, g.v, g.u2, g.v, g.u2, g.v2,
+   645→        packed, packed, packed, packed);
+   646→      return;
+   647→    }
+   648→    if (!c0 && !c1 && !c2 && !c3) {
+   649→      // fully outside is not necessarily true for convex clips — still clip
+   650→    }
+   651→    const poly = clipConvex([gx, gy, gx + gw, gy, gx + gw, gy + gh, gx, gy + gh], this.clip);
+   652→    const n = poly.length / 2;
+   653→    if (n < 3) return;
+   654→    // UV interpolation over the (rectangle) glyph quad
+   655→    const uv = (px: number, py: number): [number, number] => {
+   656→      const s = Mathf.clamp((px - gx) / gw, 0, 1);
+   657→      const t = Mathf.clamp((py - gy) / gh, 0, 1);
+   658→      return [g.u + s * (g.u2 - g.u), g.v2 + t * (g.v - g.v2)];
+   659→    };
+   660→    for (let i = 1; i < n - 1; i++) {
+   661→      const p0x = poly[0], p0y = poly[1];
+   662→      const p1x = poly[i * 2], p1y = poly[i * 2 + 1];
+   663→      const p2x = poly[(i + 1) * 2], p2y = poly[(i + 1) * 2 + 1];
+   664→      const [u0, v0] = uv(p0x, p0y);
+   665→      const [u1, v1] = uv(p1x, p1y);
+   666→      const [u2, v2] = uv(p2x, p2y);
+   667→      batch.quadTex(g.texture!,
+   668→        p0x, p0y, p1x, p1y, p2x, p2y, p2x, p2y,
+   669→        u0, v0, u1, v1, u2, v2, u2, v2,
+   670→        packed, packed, packed, packed);
+   671→    }
+   672→  }
+   673→}
+   674→
+   675→// ─────────────────────────────────────────────────────────────────────────────
+   676→// BootAssets — virtual arc AssetManager state mirroring ClientLauncher.setup()
+   677→// ─────────────────────────────────────────────────────────────────────────────
+   678→
+   679→export interface LoadedAsset {
+   680→  name: string;
+   681→  type: string;
+   682→}
+   683→
+   684→export class BootAssets {
+   685→  private readonly loaded: LoadedAsset[] = [];
+   686→  private total = 0;
+   687→  private count = 0;
+   688→
+   689→  /** assets.getCurrentLoading() — file name of the asset being loaded, or "system". */
+   690→  current = 'system';
+   691→  /** assets.getProgress() — loaded / total. */
+   692→  progress = 0;
+   693→
+   694→  get loadedCount(): number {
+   695→    return this.count;
+   696→  }
+   697→
+   698→  /** AssetManager.load() — registers a pending asset. */
+   699→  queue(name: string, type: string): void {
+   700→    void name; void type;
+   701→    this.total++;
+   702→  }
+   703→
+   704→  /** Marks an asset as loaded (increments getLoadedAssets()). */
+   705→  complete(name: string, type: string): void {
+   706→    this.loaded.push({ name, type });
+   707→    this.count++;
+   708→    this.progress = this.total > 0 ? this.count / this.total : 0;
+   709→  }
+   710→
+   711→  /** assets.getAssetNames() in load order. */
+   712→  get names(): readonly LoadedAsset[] {
+   713→    return this.loaded;
+   714→  }
+   715→}
+   716→
+   717→// ─────────────────────────────────────────────────────────────────────────────
+   718→// LoadRenderer — 1:1 port of mindustry.graphics.LoadRenderer
+   719→// ─────────────────────────────────────────────────────────────────────────────
+   720→
+   721→/** LoadRenderer.Bar */
+   722→interface LoadBar {
+   723→  text: string;
+   724→  valid: () => boolean;
+   725→  value: () => number;
+   726→  red: () => boolean;
+   727→}
+   728→
+   729→function detectOS(): 'windows' | 'linux' | 'mac' | 'other' {
+   730→  if (typeof navigator === 'undefined') return 'other';
+   731→  const ua = navigator.userAgent;
+   732→  if (/Windows/.test(ua)) return 'windows';
+   733→  if (/Macintosh|Mac OS X/.test(ua)) return 'mac';
+   734→  if (/Linux|X11/.test(ua)) return 'linux';
+   735→  return 'other';
+   736→}
+   737→
+   738→function jsHeapMB(): number {
+   739→  const perf = performance as unknown as { memory?: { usedJSHeapSize?: number } };
+   740→  const bytes = perf.memory?.usedJSHeapSize;
+   741→  return typeof bytes === 'number' ? bytes / 1024 / 1024 : 80;
+   742→}
+   743→
+   744→export class LoadRenderer {
+   745→  /** Color = new Color(Pal.accent).lerp(Color.black, 0.5f) */
+   746→  private readonly color = PAL_ACCENT.cpy().lerp(Color.black, 0.5);
+   747→  /** colorRed = Pal.breakInvalid.cpy().lerp(Color.black, 0.3f) */
+   748→  private readonly colorRed = PAL_BREAK_INVALID.cpy().lerp(Color.black, 0.3);
+   749→  private readonly red: string = '';
+   750→  private readonly orange: string = '';
+   751→
+   752→  private readonly renderTimes = new WindowedMean(20);
+   753→  private lastFrameTime = 0;
+   754→  private lastLength = -1;
+   755→  private assetText = '';
+   756→
+   757→  private readonly layout = new GlyphLayout();
+   758→  private readonly barLayout = new GlyphLayout();
+   759→  private readonly readyLayout = new GlyphLayout();
+   760→
+   761→  /** MeshBuilder.buildPlanetGrid(PlanetGrid.create(2), colorRed, 1f) */
+   762→  private readonly gridSegments: number[];
+   763→  private readonly tmpLight = new Color();
+   764→
+   765→  private readonly bars: LoadBar[];
+   766→
+   767→  /** assets.isLoaded("tech") equivalent — set once fonts are built + on GL. */
+   768→  fontsReady = false;
+   769→  /** desktop always gets a stencil buffer; our geometric clipper always works. */
+   770→  private readonly renderStencil = true;
+   771→
+   772→  /**
+   773→   * LoadingFragment-style status block drawn under the chevron band during
+   774→   * world load (null on boot — the desktop LoadRenderer never shows it):
+   775→   * line 1 = `@loading` label + Bar `NN%` text, line 2 = stage status message.
+   776→   * Java: mindustry/ui/fragments/LoadingFragment.java ("@loading", setProgress).
+   777→   */
+   778→  statusText: string | null = null;
+   779→  /** 0..1 progress for the status block's `NN%` (LoadingFragment.Bar text). */
+   780→  statusProgress = 0;
+   781→  /** Font for the status block — LoadingFragment uses the default font. */
+   782→  statusFont: Font | null = null;
+   783→
+   784→  constructor(
+   785→    private readonly gl: GL,
+   786→    private readonly assets: BootAssets,
+   787→  ) {
+   788→    this.red = '[#' + colorHex8(this.colorRed) + ']';
+   789→    this.orange = '[#' + colorHex8(this.color) + ']';
+   790→    this.gridSegments = buildPlanetGridSegments(planetGridCreate(2));
+   791→
+   792→    const os = detectOS();
+   793→    const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+   794→    let glMajor = 2, glMinor = 0;
+   795→    try {
+   796→      const v = this.gl.raw.getParameter(this.gl.raw.VERSION) as string;
+   797→      const m = /(\d+)\.(\d+)/.exec(v);
+   798→      if (m) { glMajor = parseInt(m[1], 10); glMinor = parseInt(m[2], 10); }
+   799→    } catch { /* keep defaults */ }
+   800→    const heap = jsHeapMB();
+   801→
+   802→    this.bars = [
+   803→      { text: 's_proc#', valid: () => true, value: () => cores / 16, red: () => cores < 4 },
+   804→      { text: 'c_aprog', valid: () => true, value: () => this.assets.progress, red: () => false },
+   805→      { text: 'g_vtype', valid: () => true, value: () => 1, red: () => false },
+   806→      { text: 's_mem#', valid: () => true, value: () => heap / 200, red: () => heap > 110 },
+   807→      {
+   808→        text: 'v_ver#', valid: () => Version.build !== 0,
+   809→        value: () => (Version.build === -1 ? 0.3 : (Version.build - 103) / 10),
+   810→        red: () => Version.modifier !== 'release',
+   811→      },
+   812→      {
+   813→        text: 's_osv', valid: () => true,
+   814→        value: () => (os === 'windows' ? 0.35 : os === 'linux' ? 0.9 : os === 'mac' ? 0.5 : 0.2),
+   815→        red: () => os === 'mac',
+   816→      },
+   817→      // v_worlds#: control.saves is not initialized during loading (same as desktop)
+   818→      { text: 'v_worlds#', valid: () => false, value: () => 0, red: () => false },
+   819→      {
+   820→        text: 'c_datas#', valid: () => settings.keySize() > 0,
+   821→        value: () => settings.keySize() / 50,
+   822→        red: () => settings.keySize() > 20,
+   823→      },
+   824→      { text: 'v_alterc', valid: () => true, value: () => 1 / 6, red: () => false },
+   825→      {
+   826→        text: 'g_vcomp#', valid: () => true,
+   827→        value: () => (glMajor + glMinor / 10) / 4.6,
+   828→        red: () => !(glMajor > 3 || (glMajor === 3 && glMinor >= 2)),
+   829→      },
+   830→    ];
+   831→  }
+   832→
+   833→  dispose(): void {
+   834→    // Java disposes the planet mesh + fx buffers; this port holds no GL resources.
+   835→  }
+   836→
+   837→  /** Rebuilds the asset text (Java: when assets.getLoadedAssets() changes). */
+   838→  private rebuildAssetText(): void {
+   839→    const parts: string[] = [];
+   840→    for (const a of this.assets.names) {
+   841→      const isRed =
+   842→        a.name.toLowerCase().includes('mod') ||
+   843→        a.type.toLowerCase().includes('mod') ||
+   844→        a.name.includes('preview');
+   845→      parts.push(
+   846→        (isRed ? this.red : this.orange) +
+   847→        a.name.replace(/\//g, '::') +
+   848→        this.red + '::[]' +
+   849→        a.type + '\n',
+   850→      );
+   851→    }
+   852→    this.assetText = parts.join('');
+   853→  }
+   854→
+   855→  draw(): void {
+   856→    const g = Core.graphics!;
+   857→    const raw = this.gl.raw;
+   858→
+   859→    // frame time bookkeeping (Java: Time.timeSinceMillis)
+   860→    const now = Time.millis();
+   861→    if (this.lastFrameTime === 0) this.lastFrameTime = now;
+   862→    const timespace = Time.timeSinceMillis(this.lastFrameTime) / 1000;
+   863→    this.renderTimes.add(timespace);
+   864→    this.lastFrameTime = now;
+   865→
+   866→    if (this.assets.loadedCount !== this.lastLength) {
+   867→      this.rebuildAssetText();
+   868→      this.lastLength = this.assets.loadedCount;
+   869→    }
+   870→
+   871→    const canvas = raw.canvas as HTMLCanvasElement;
+   872→    const W = g.width, H = g.height;
+   873→    const dpr = W > 0 ? canvas.width / W : 1;
+   874→
+   875→    // Core.graphics.clear(Color.black)
+   876→    raw.clearColor(0, 0, 0, 1);
+   877→    raw.clear(raw.COLOR_BUFFER_BIT | raw.DEPTH_BUFFER_BIT);
+   878→
+   879→    let w = W, h = H;
+   880→    const s = Scl.scl;
+   881→
+   882→    Draw.proj(0, 0, W, H);
+   883→
+   884→    // light
+   885→    const lightVerts = 20;
+   886→    const lightRad = Math.max(w, h) * 0.6;
+   887→    const stroke = 5 * s;
+   888→
+   889→    this.tmpLight.set(this.color.r, this.color.g, this.color.b, 0.15);
+   890→    Fill.light(w / 2, h / 2, lightVerts, lightRad, this.tmpLight, Color.clear);
+   891→
+   892→    // square matrix
+   893→    Draw.colorLerp(PAL_ACCENT, Color.black, 0.9);
+   894→    Lines.stroke(stroke);
+   895→
+   896→    const space = s * 60;
+   897→    const progress = this.assets.progress;
+   898→    const dotw = Math.trunc(w / space / 2) + 1;
+   899→    const doth = Math.trunc(h / space / 2) + 1;
+   900→    for (let cx = -dotw; cx <= dotw; cx++) {
+   901→      for (let cy = -doth; cy <= doth; cy++) {
+   902→        Lines.poly(cx * space + w / 2, cy * space + h / 2, 4, space / 2);
+   903→      }
+   904→    }
+   905→
+   906→    Draw.flush();
+   907→
+   908→    // ── aspect-1.94 viewport ────────────────────────────────────────────────
+   909→    const aspect = 1.94;
+   910→    const fitScale = Math.min(W / W, H / (W / aspect)); // Scaling.fit
+   911→    const sizeX = W * fitScale, sizeY = (W / aspect) * fitScale;
+   912→    let viewportX = Math.trunc(W / 2 - sizeX / 2);
+   913→    let viewportY = Math.trunc(H / 2 - sizeY / 2);
+   914→    let viewportW = Math.trunc(sizeX);
+   915→    let viewportH = Math.trunc(sizeY);
+   916→    if (H > W) { // portrait? no viewport
+   917→      viewportH = H;
+   918→      viewportW = W;
+   919→      viewportX = 0;
+   920→      viewportY = 0;
+   921→    }
+   922→
+   923→    raw.viewport(
+   924→      viewportX * dpr, (H - viewportY - viewportH) * dpr,
+   925→      viewportW * dpr, viewportH * dpr,
+   926→    );
+   927→    Draw.proj(0, 0, viewportW, viewportH);
+   928→
+   929→    w = viewportW;
+   930→    h = viewportH;
+   931→
+   932→    // background text and indicator
+   933→    const rads = 110 * s;
+   934→    const rad = Math.min(Math.min(w, h) / 3.1, Math.min(w, h) / 2 - rads);
+   935→    const rad2 = rad + rads;
+   936→    const epad = 60 * s;
+   937→    const mpad = 100 * s;
+   938→
+   939→    Draw.color(this.color);
+   940→    Lines.stroke(stroke);
+   941→
+   942→    Lines.poly(w / 2, h / 2, 4, rad);
+   943→    Lines.poly(w / 2, h / 2, 4, rad2);
+   944→
+   945→    const font = this.fontsReady ? Fonts.tech : null;
+   946→    if (font != null && this.renderStencil && rad > 0) {
+   947→      font.data.markupEnabled = true;
+   948→
+   949→      let panei = 0;
+   950→      for (const sx of SIGNS) {
+   951→        for (const sy of SIGNS) {
+   952→          const y1 = h / 2 + sy * rad2, y2 = h / 2 + sy * 120;
+   953→          const floats: number[] = [];
+   954→
+   955→          if (w > h) { // non-portrait
+   956→            floats.push(
+   957→              w / 2 + sx * mpad, y1,
+   958→              w / 2 + (w / 2 - epad) * sx, y1,
+   959→              w / 2 + (w / 2 - epad) * sx, y2,
+   960→              w / 2 + sx * mpad + sx * Math.abs(y2 - y1), y2,
+   961→            );
+   962→          } else { // portrait
+   963→            const py2 = h / 2 + (h / 2 - epad) * sy;
+   964→            const testval = sy < 0 ? Math.min(y2, y1) : Math.max(y2, y1);
+   965→            if (py2 * sy < testval * sy) continue;
+   966→            floats.push(
+   967→              w / 2 + sx * mpad, y1,
+   968→              w / 2 + sx * mpad, py2,
+   969→              Mathf.clamp(w / 2 + sx * (mpad + Math.abs(y2 - y1)), stroke / 2, w - stroke / 2), py2,
+   970→              Mathf.clamp(w / 2 + sx * (mpad + Math.abs(y2 - y1)), stroke / 2, w - stroke / 2), y2,
+   971→            );
+   972→          }
+   973→
+   974→          let minx = Infinity, miny = Infinity, maxx = 0, maxy = 0;
+   975→          for (let i = 0; i < floats.length; i += 2) {
+   976→            minx = Math.min(floats[i], minx);
+   977→            miny = Math.min(floats[i + 1], miny);
+   978→            maxx = Math.max(floats[i], maxx);
+   979→            maxy = Math.max(floats[i + 1], maxy);
+   980→          }
+   981→
+   982→          Draw.flush();
+   983→
+   984→          // stencil: content clipped to the panel quad
+   985→          const clipCanvas: number[] = [];
+   986→          for (let i = 0; i < floats.length; i += 2) clipCanvas.push(floats[i], h - floats[i + 1]);
+   987→          const P = new PanelClipper(clipCanvas, h);
+   988→
+   989→          const pad = 4;
+   990→          if (panei === 0) {
+   991→            // Java: markup `[]` resets to the font's color, which is Pal.accent
+   992→            // from frame 2 on (the previous draw() ends with font.setColor(Pal.accent)).
+   993→            this.layout.setText(font, this.assetText, 0, Align.left, PAL_ACCENT);
+   994→            const yTop = maxy - pad + Math.max(0, this.layout.height - (maxy - miny));
+   995→            P.text(font, this.layout, minx + pad, yTop, PAL_ACCENT);
+   996→          } else if (panei === 1) {
+   997→            const height = maxy - miny;
+   998→            const barpad = s * 8;
+   999→            const barsUsed = Math.min(Math.trunc((height - barpad) / (font.lineHeight * 1.4)), this.bars.length);
+  1000→            if (barsUsed > 0) {
+  1001→              const barspace = (height - barpad) / barsUsed;
+  1002→              const barheight = barspace * 0.8;
+  1003→
+  1004→              for (let i = 0; i < barsUsed; i++) {
+  1005→                const bar = this.bars[i]!;
+  1006→                if (!bar.valid()) continue;
+  1007→                Draw.color(bar.red() ? this.colorRed : this.color);
+  1008→                const y = maxy - i * barspace - barpad - barheight;
+  1009→                const width = Mathf.clamp(bar.value(), 0, 1);
+  1010→                const portraitFull = H > W;
+  1011→                const baseWidth = portraitFull ? maxx - minx : (maxx - minx) - (maxy - y) - barpad * 2 - s * 4;
+  1012→                const cx = minx + barpad, cy = y, topY = cy + barheight, botY = cy;
+  1013→
+  1014→                P.rectOutline(cx, botY, barheight, barheight);
+  1015→
+  1016→                P.quad(
+  1017→                  cx + barheight, cy,
+  1018→                  cx + barheight, topY,
+  1019→                  cx + width * baseWidth + barheight, topY,
+  1020→                  cx + width * baseWidth, botY,
+  1021→                );
+  1022→
+  1023→                Draw.color(Color.black);
+  1024→                P.quad(
+  1025→                  cx + width * baseWidth + barheight, topY,
+  1026→                  cx + width * baseWidth, botY,
+  1027→                  cx + baseWidth, botY,
+  1028→                  cx + baseWidth + barheight, topY,
+  1029→                );
+  1030→
+  1031→                this.barLayout.setText(font, bar.text, 0, Align.left, Color.black);
+  1032→                P.text(font, this.barLayout, cx + barheight * 1.5, botY + barheight / 2 + this.barLayout.height / 2, Color.black);
+  1033→              }
+  1034→            }
+  1035→            Draw.color(this.color);
+  1036→          } else if (panei === 2) {
+  1037→            const barw = 30 * s;
+  1038→            const barspace = 40 * s;
+  1039→            const barpad = 10 * s;
+  1040→            const nbars = Math.trunc(maxx - minx / barspace) + 1;
+  1041→            const barmax = Math.trunc((maxy - miny) / barspace);
+  1042→
+  1043→            for (let i = 0; i < nbars; i++) {
+  1044→              const index = i % this.renderTimes.windowSize;
+  1045→              const val = this.renderTimes.get(index);
+  1046→              const scale = Mathf.clamp(
+  1047→                !this.renderTimes.hasEnoughData() ? randomSeed(BigInt(i)) : val / this.renderTimes.meanValue() - 0.5,
+  1048→                0, 1,
+  1049→              );
+  1050→
+  1051→              const dst = scale > 0.8 ? this.colorRed : this.color;
+  1052→              Draw.color(dst);
+  1053→              const barHeight = Math.max(Math.trunc(scale * barmax), 1);
+  1054→              const cx = maxx - barw / 2 - barpad - i * barspace;
+  1055→              for (let j = 0; j < barmax; j++) {
+  1056→                if (j >= barHeight) {
+  1057→                  Draw.colorLerp(this.color, Color.black, 0.7);
+  1058→                } else {
+  1059→                  Draw.color(dst);
+  1060→                }
+  1061→                P.rect(cx, miny + j * barspace + barw / 2 + barpad, barw, barw);
+  1062→              }
+  1063→            }
+  1064→            Draw.color(this.color);
+  1065→          } else if (panei === 3) {
+  1066→            const vx = floats[6]!, vy = floats[7]!;
+  1067→            const vw = maxx - vx, vh = maxy - vy;
+  1068→            const cx = vx + vw / 2, cy = vy + vh / 2;
+  1069→            const vpad = 30 * s;
+  1070→            const vcont = Math.min(vw, vh);
+  1071→            const vsize = vcont - vpad * 2;
+  1072→            const rx = Math.trunc(vx + vw / 2 - vsize / 2);
+  1073→            const ry = Math.trunc(vy + vh / 2 - vsize / 2);
+  1074→            const rw = Math.trunc(vsize), rh = Math.trunc(vsize);
+  1075→
+  1076→            const vrad = vsize / 2 + vpad;
+  1077→
+  1078→            // planet + bars
+  1079→            if (!(H > W)) {
+  1080→              const text = '<<ready>>';
+  1081→              this.readyLayout.setText(font, text, 0, Align.left, this.color);
+  1082→
+  1083→              if (this.readyLayout.width * 1.5 < vw) {
+  1084→                P.circle(cx, cy, vsize / 2);
+  1085→
+  1086→                if (rw > 0 && rh > 0) {
+  1087→                  this.drawPlanet(P, rx, ry, rw, rh);
+  1088→                }
+  1089→
+  1090→                // Java's mesh render (Shaders.mesh) does not touch Draw's color
+  1091→                // state — restore `color` so the markers below are not drawn in
+  1092→                // the planet's colorRed.
+  1093→                Draw.color(this.color);
+  1094→
+  1095→                const points = 4;
+  1096→                for (let i = 0; i < points; i++) {
+  1097→                  const ang = (i * 360) / points + 45;
+  1098→                  P.poly(cx + vrad * Mathf.cosDeg(ang), cy + vrad * Mathf.sinDeg(ang), 3, 20 * s, -ang);
+  1099→                }
+  1100→
+  1101→                Draw.color(Color.black);
+  1102→                P.rect(cx, cy, this.readyLayout.width + 14 * s, this.readyLayout.height + 14 * s);
+  1103→
+  1104→                P.text(font, this.readyLayout, cx - this.readyLayout.width / 2, cy + this.readyLayout.height / 2, this.color);
+  1105→
+  1106→                Draw.color(this.color);
+  1107→
+  1108→                P.rectOutline(cx - vcont / 2, cy - vcont / 2, vcont, vcont);
+  1109→
+  1110→                P.line(vx, vy, vx, vy + vh);
+  1111→
+  1112→                const pspace = 70 * s;
+  1113→                const pcount = Math.trunc(vh / pspace / 2) + 2;
+  1114→                const pw = (vw - vcont) / 2;
+  1115→                const slope = pw / 2;
+  1116→
+  1117→                // side bars for planet
+  1118→                for (const i of SIGNS) {
+  1119→                  const px = cx + i * (vcont / 2 + pw / 2);
+  1120→                  const xleft = px - pw / 2, xright = px + pw / 2;
+  1121→
+  1122→                  for (let j = -2; j < pcount * 2; j++) {
+  1123→                    const py = vy + j * pspace * 2;
+  1124→                    const ybot = py - slope, ytop = py + slope;
+  1125→                    P.quad(
+  1126→                      xleft, ybot,
+  1127→                      xleft, ybot + pspace,
+  1128→                      xright, ytop + pspace,
+  1129→                      xright, ytop,
+  1130→                    );
+  1131→                  }
+  1132→                }
+  1133→              } else {
+  1134→                // X
+  1135→                P.line(vx, vy, vx + vw, vy + vh);
+  1136→                P.line(vx, vy + vh, vx + vw, vy);
+  1137→              }
+  1138→            }
+  1139→
+  1140→            // fill the triangle with some stuff
+  1141→            const trispace = 70 * s, tpad = 5 * s;
+  1142→            const tris = Math.trunc(vh / trispace) + 1;
+  1143→            for (let tx = 0; tx < tris; tx++) {
+  1144→              for (let ty = 0; ty < tris; ty++) {
+  1145→                const trix = vx - trispace / 2 - trispace * tx - tpad;
+  1146→                const triy = vy + vh - trispace / 2 - trispace * ty - tpad;
+  1147→
+  1148→                Draw.color(
+  1149→                  randomSeed(packLongInt(tx + 91, ty + 55)) < 0.5 * (1 - progress)
+  1150→                    ? this.colorRed : this.color,
+  1151→                );
+  1152→                P.rect(trix, triy, trispace / 2.5 * 2, trispace / 2.5 * 2);
+  1153→                Draw.color(Color.black);
+  1154→                P.rect(trix, triy, (trispace / 2.5 / Math.SQRT2) * 2, (trispace / 2.5 / Math.SQRT2) * 2);
+  1155→              }
+  1156→            }
+  1157→            Draw.color(this.color);
+  1158→          }
+  1159→
+  1160→          Draw.flush();
+  1161→          Lines.polyline(P.clip, P.clip.length, true);
+  1162→          panei++;
+  1163→        }
+  1164→      }
+  1165→    }
+  1166→
+  1167→    // middle display always has correct ratio, ignores viewport
+  1168→    Draw.flush();
+  1169→    raw.viewport(0, 0, canvas.width, canvas.height);
+  1170→    Draw.proj(0, 0, W, H);
+  1171→    w = W;
+  1172→    h = H;
+  1173→
+  1174→    const bspace = s * 100;
+  1175→    const bsize = s * 80;
+  1176→    const bars = Math.trunc(w / bspace / 2) + 1;
+  1177→    const pscale = 1 / bars;
+  1178→    const barScale = 1.5;
+  1179→
+  1180→    Draw.color(Color.black);
+  1181→    Fill.rect(w / 2, h / 2, w, bsize * barScale);
+  1182→    Lines.stroke(stroke);
+  1183→    Draw.color(this.color);
+  1184→    // Java: Lines.rect(0, h/2 - bsize*barScale/2, w, bsize*barScale, 10, 0) — symmetric about h/2
+  1185→    Lines.rect(0, h / 2 - (bsize * barScale) / 2, w, bsize * barScale, 10, 0);
+  1186→
+  1187→    for (let i = 1; i < bars; i++) {
+  1188→      const cx = i * bspace;
+  1189→      const fract = 1 - (i - 1) / (bars - 1);
+  1190→      const alpha = progress >= fract ? 1 : Mathf.clamp((pscale - (fract - progress)) / pscale, 0, 1);
+  1191→      Draw.colorLerp(Color.black, this.color, alpha);
+  1192→
+  1193→      for (const dir of SIGNS) {
+  1194→        const width = bsize / 1.7;
+  1195→        const skew = bsize / 2;
+  1196→
+  1197→        const v = w / 2 + cx * dir - width / 2;
+  1198→        // Java (y-up): rects(v + dir*skew, h/2, w, bsize/2, -dir*skew) puts each
+  1199→        // half-band's skewed edge on the CENTER row. Fill.rects shifts its y+h
+  1200→        // edge by +skew in both coordinate systems, so flipping to y-down (which
+  1201→        // swaps which screen half each call covers) must also swap the x offset
+  1202→        // and skew sign between the two calls — otherwise the chevrons mirror.
+  1203→        Fill.rects(v, h / 2 - bsize / 2, width, bsize / 2, dir * skew);
+  1204→        Fill.rects(v + dir * skew, h / 2, width, bsize / 2, -dir * skew);
+  1205→      }
+  1206→    }
+  1207→
+  1208→    // centerpiece has different rendering
+  1209→    const cFract = 1 - -1 / (bars - 1);
+  1210→    const cAlpha = progress >= cFract ? 1 : Mathf.clamp((pscale - (cFract - progress)) / pscale, 0, 1);
+  1211→    Draw.colorLerp(Color.black, this.color, cAlpha);
+  1212→    Fill.squareRot(w / 2, h / 2, bsize / 3, 45);
+  1213→
+  1214→    if (font != null) {
+  1215→      const name = this.assets.current.toLowerCase();
+  1216→      const key =
+  1217→        name.includes('script') ? 'scripts'
+  1218→          : name.includes('content') ? 'content'
+  1219→            : name.includes('mod') ? 'mods'
+  1220→              : name.includes('msav') || name.includes('maps') ? 'map'
+  1221→                : name.includes('ogg') || name.includes('mp3') ? 'sound'
+  1222→                  : name.includes('png') ? 'image'
+  1223→                    : 'system';
+  1224→
+  1225→      font.data.markupEnabled = true;
+  1226→      font.color.set(PAL_ACCENT.r, PAL_ACCENT.g, PAL_ACCENT.b, PAL_ACCENT.a);
+  1227→      const text =
+  1228→        this.red + '[[[[ ' + key + ' ]]\n' +
+  1229→        this.orange + '<' + Version.modifier + '  ' +
+  1230→        (Version.build === 0 ? '[init]' : Version.buildString()) + '>';
+  1231→      font.draw(text, w / 2, h - (h / 2 + 110 * s), PAL_ACCENT, Align.center);
+  1232→    }
+  1233→
+  1234→    // ── world-load status block (LoadingFragment role; null on boot) ──────────
+  1235→    // Java: LoadingFragment.build() — "@loading" label between warning bars,
+  1236→    // Bar text ((int)(progress * 100) + "%"); drawn here under the chevron band
+  1237→    // in the default font (Styles.outlineLabel → Fonts.def).
+  1238→    if (this.statusText != null) {
+  1239→      const sfont = this.statusFont ?? Fonts.def;
+  1240→      if (sfont != null) {
+  1241→        sfont.data.markupEnabled = true;
+  1242→        const label = bundle.has('loading') ? bundle.get('loading') : 'Loading...';
+  1243→        const pct = Math.trunc(Mathf.clamp(this.statusProgress, 0, 1) * 100) + '%';
+  1244→        // Java y-up rows below the band (h/2 - 110s is the band's lower edge):
+  1245→        // status message at h/2 - 150s, label + percent at h/2 - 185s.
+  1246→        sfont.draw(this.statusText, w / 2, h - (h / 2 - 150 * s), this.color, Align.center);
+  1247→        sfont.draw(label + '  ' + pct, w / 2, h - (h / 2 - 185 * s), PAL_ACCENT, Align.center);
+  1248→      }
+  1249→    }
+  1250→
+  1251→    Draw.flush();
+  1252→  }
+  1253→
+  1254→  /** Renders the planet grid wireframe (Shaders.mesh + Gl.lines in Java). */
+  1255→  private drawPlanet(P: PanelClipper, rx: number, ry: number, rw: number, rh: number): void {
+  1256→    Draw.color(this.colorRed);
+  1257→    const fd = 1 / Math.tan(((42 * Math.PI) / 180) / 2);
+  1258→    const aspect = rw / rh;
+  1259→    const segs = this.gridSegments;
+  1260→    for (let i = 0; i < segs.length; i += 6) {
+  1261→      const p1 = projectToViewport(segs[i]!, segs[i + 1]!, segs[i + 2]!, fd, aspect, rw, rh);
+  1262→      const p2 = projectToViewport(segs[i + 3]!, segs[i + 4]!, segs[i + 5]!, fd, aspect, rw, rh);
+  1263→      if (p1 == null || p2 == null) continue;
+  1264→      // sub-viewport → panel viewport coords
+  1265→      P.line(rx + p1.x, ry + p1.y, rx + p2.x, ry + p2.y);
+  1266→    }
+  1267→  }
+  1268→}
+  1269→
+  1270→// ─────────────────────────────────────────────────────────────────────────────
+  1271→// FadeInFragment — port of mindustry.ui.fragments.FadeInFragment
+  1272→// (black overlay fading out over 40 frames, built with the UI on ClientLoad)
+  1273→// ─────────────────────────────────────────────────────────────────────────────
+  1274→
+  1275→const FADE_IN_DURATION = 40;
+  1276→
+  1277→export class FadeInElement extends Element {
+  1278→  private time = 0;
+  1279→
+  1280→  constructor() {
+  1281→    super();
+  1282→    this.setFillParent(true);
+  1283→    this.touchable = 'disabled';
+  1284→  }
+  1285→
+  1286→  draw(_batch: SpriteBatch): void {
+  1287→    void _batch;
+  1288→    const g = Core.graphics;
+  1289→    if (!g) return;
+  1290→    Draw.color(0, 0, 0, Mathf.clamp(1 - this.time, 0, 1));
+  1291→    Fill.crect(0, 0, g.width, g.height);
+  1292→    Draw.color();
+  1293→  }
+  1294→
+  1295→  act(delta: number): void {
+  1296→    void delta;
+  1297→    super.act(delta);
+  1298→    this.time += 1 / FADE_IN_DURATION;
+  1299→    if (this.time > 1) this.remove();
+  1300→  }
+  1301→}
+  1302→
+  1303→// ─────────────────────────────────────────────────────────────────────────────
+  1304→// World-load overlay — the Control.playMap → UI.loadAnd → world.loadMap role
+  1305→// (mindustry/core/Control.java L396-431, mindustry/core/UI.java L296-306).
+  1306→//
+  1307→// Java wraps the whole map-load body in `ui.loadAnd()`: the loading fragment
+  1308→// covers the screen (touchable), the body runs 7 frames later, then the
+  1309→// fragment hides with a 0.5s fade. This port shows the full LoadRenderer
+  1310→// screen instead, driven by staged progress:
+  1311→//   - each stage is a virtual AssetManager entry (assets.getCurrentLoading()
+  1312→//     → the `[[ map ]]` center text; the asset-list pane lists the stages),
+  1313→//   - progress creeps toward the running stage's target while it awaits —
+  1314→//     exactly how assets.getProgress() advances during boot loading,
+  1315→//   - the LoadingFragment's `@loading` label + Bar `NN%` text + a stage
+  1316→//     status message are drawn under the chevron band,
+  1317→//   - on finish the screen fades out via FadeInFragment (LoadingFragment's
+  1318→//     fadeOut(0.5f) reveal).
+  1319→// The main render loop calls worldLoad.renderFrame() every frame after the
+  1320→// scene (ClientLauncher.update()'s `loader.draw()` position).
+  1321→// ─────────────────────────────────────────────────────────────────────────────
+  1322→
+  1323→export interface WorldLoadStage {
+  1324→  /**
+  1325→   * Virtual asset-manager name for the stage — drives assets.getCurrentLoading()
+  1326→   * (the `[[ key ]]` center text: 'maps/x.msav' → "map") and the asset-list pane.
+  1327→   */
+  1328→  key: string;
+  1329→  /** LoadingFragment-style status message shown under the chevron band. */
+  1330→  status: string;
+  1331→  /** The stage body (Java: the matching part of the loadAnd runnable). */
+  1332→  run: () => void | Promise<void>;
+  1333→}
+  1334→
+  1335→/** Resolves after the next animation frame (or 100ms if the tab is hidden). */
+  1336→function nextPaint(): Promise<void> {
+  1337→  return new Promise((resolve) => {
+  1338→    let done = false;
+  1339→    const finish = (): void => {
+  1340→      if (!done) {
+  1341→        done = true;
+  1342→        resolve();
+  1343→      }
+  1344→    };
+  1345→    if (typeof requestAnimationFrame === 'function') {
+  1346→      requestAnimationFrame(() => finish());
+  1347→    }
+  1348→    setTimeout(finish, 100);
+  1349→  });
+  1350→}
+  1351→
+  1352→class WorldLoad {
+  1353→  private loader: LoadRenderer | null = null;
+  1354→  private assets: BootAssets | null = null;
+  1355→  private stageTarget = 0;
+  1356→
+  1357→  /** Whether the loading screen is up (the main render loop asks this). */
+  1358→  get active(): boolean {
+  1359→    return this.loader !== null;
+  1360→  }
+  1361→
+  1362→  /** Per-frame draw from the main render loop (after the scene draw). */
+  1363→  renderFrame(): void {
+  1364→    const loader = this.loader;
+  1365→    const assets = this.assets;
+  1366→    if (loader == null || assets == null) return;
+  1367→    // Creep progress toward the running stage's target — mirrors
+  1368→    // assets.getProgress() advancing as AssetManager.update() completes work.
+  1369→    if (assets.progress < this.stageTarget) {
+  1370→      assets.progress = Math.min(assets.progress + (this.stageTarget - assets.progress) * 0.06, this.stageTarget);
+  1371→    }
+  1372→    loader.statusProgress = assets.progress;
+  1373→    try {
+  1374→      loader.draw();
+  1375→    } catch (e) {
+  1376→      Log.err('worldload', `loading screen frame failed: ${e instanceof Error ? e.message : e}`);
+  1377→    }
+  1378→  }
+  1379→
+  1380→  /**
+  1381→   * Runs the load `stages` under the LoadRenderer screen.
+  1382→   * UI.loadAnd(): fragment up → (7f delay) → body → hide with fade.
+  1383→   */
+  1384→  async run(stages: WorldLoadStage[]): Promise<void> {
+  1385→    if (stages.length === 0) return;
+  1386→    if (this.loader != null) {
+  1387→      // re-entrant call (a load started during a load): run without a
+  1388→      // second overlay — the outer one keeps covering the screen.
+  1389→      for (const s of stages) await s.run();
+  1390→      return;
+  1391→    }
+  1392→    const graphics = Core.graphics;
+  1393→    if (graphics == null || Draw.batch == null || Fonts.tech == null) {
+  1394→      // no GL/fonts yet (early boot): plain run, no animation
+  1395→      for (const s of stages) await s.run();
+  1396→      return;
+  1397→    }
+  1398→
+  1399→    const gl = new GL(graphics.getGL());
+  1400→    const assets = new BootAssets();
+  1401→    for (const s of stages) assets.queue(s.key, 'WorldLoad');
+  1402→    const loader = new LoadRenderer(gl, assets);
+  1403→    loader.fontsReady = true;
+  1404→    loader.statusFont = Fonts.def ?? Fonts.tech;
+  1405→    this.assets = assets;
+  1406→    this.loader = loader;
+  1407→
+  1408→    // Block scene input while the loading screen is up (Java LoadingFragment:
+  1409→    // t.touchable = Touchable.enabled over the whole screen).
+  1410→    const input = Core.input as unknown as {
+  1411→      getProcessor?: () => InputProcessor | null;
+  1412→      setProcessor?: (p: InputProcessor | null) => void;
+  1413→    } | null;
+  1414→    const savedProcessor = input?.getProcessor?.call(input) ?? null;
+  1415→    input?.setProcessor?.call(input, null);
+  1416→
+  1417→    try {
+  1418→      // Time.runTask(7f, ...): the fragment is visible for ~7 frames before
+  1419→      // the load body starts — give the screen ≥2 frames at progress 0.
+  1420→      const first = stages[0]!;
+  1421→      assets.current = first.key;
+  1422→      loader.statusText = first.status;
+  1423→      this.stageTarget = 1 / stages.length;
+  1424→      await nextPaint();
+  1425→      await nextPaint();
+  1426→
+  1427→      for (let i = 0; i < stages.length; i++) {
+  1428→        const stage = stages[i]!;
+  1429→        assets.current = stage.key;
+  1430→        loader.statusText = stage.status;
+  1431→        this.stageTarget = (i + 1) / stages.length;
+  1432→        await stage.run();
+  1433→        assets.complete(stage.key, 'WorldLoad');
+  1434→        await nextPaint(); // ≥1 frame per stage so the chevron band advances
+  1435→      }
+  1436→
+  1437→      this.stageTarget = 1;
+  1438→      assets.progress = 1;
+  1439→      loader.statusProgress = 1;
+  1440→      await nextPaint();
+  1441→      await nextPaint();
+  1442→    } finally {
+  1443→      this.loader = null;
+  1444→      this.assets = null;
+  1445→      input?.setProcessor?.call(input, savedProcessor);
+  1446→      // LoadingFragment.hide(): fadeOut(0.5f) — reveal the game through the
+  1447→      // FadeInFragment's 40-frame black fade.
+  1448→      const scene = Core.scene;
+  1449→      if (scene != null) scene.add(new FadeInElement());
+  1450→    }
+  1451→  }
+  1452→}
+  1453→
+  1454→/** The world-load loading screen singleton (ui.loadAnd role). */
+  1455→export const worldLoad = new WorldLoad();
+  1456→

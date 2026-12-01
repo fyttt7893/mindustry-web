@@ -422,6 +422,9 @@ export class Element {
 
   /** Fire an event: capture from root, then target, then bubble to ancestors. Returns cancelled. */
   fire(event: SceneEvent): boolean {
+    // Java would NPE here with a clear stack trace; the previous behavior was
+    // an opaque "Cannot set properties of undefined (setting 'targetActor')".
+    if (event == null) throw new Error('event cannot be null (Element.fire).');
     event.targetActor = this;
 
     const ancestors: Group[] = [];

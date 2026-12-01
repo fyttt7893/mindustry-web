@@ -1,0 +1,1540 @@
+     1→/**
+     2→ * Table + Cell — the heart of Mindustry UI.
+     3→ * Source: arc/arc-core/src/arc/scene/ui/layout/{Table,Cell,WidgetGroup,Stack}.java
+     4→ *
+     5→ * The two-pass layout algorithm is ported verbatim:
+     6→ *  1. computeSize(): per-column/row min+pref sizes from cell constraints
+     7→ *     (pref clamped to [min,max], colspan distribution, uniform sizing).
+     8→ *  2. layoutImpl(): columns/rows are sized between min and pref weighted by
+     9→ *     (pref-min) "grow"; extra space goes to expand-ed columns; cells are
+    10→ *     positioned with pad/space and aligned inside their box; fill() expands
+    11→ *     the element to the cell box.
+    12→ *
+    13→ * Coordinate system: y-down. Upstream arc computes elementY from the table
+    14→ * top and then flips (height - y - h) into its y-up space; here elementY is
+    15→ * used directly as the y-down position.
+    16→ */
+    17→import { Element, Group, Align } from './element';
+    18→import type { Scene } from './scene';
+    19→import type { Drawable } from './drawable';
+    20→import { Core } from '../../core';
+    21→import { Draw } from '../graphics/batch';
+    22→import type { SpriteBatch } from '../graphics/batch';
+    23→import { Scl, Vec2 } from '../util/math';
+    24→import { Color } from '../graphics/color';
+    25→// type-only widget imports (erased at runtime — no cycle with widgets.ts)
+    26→import type {
+    27→  Button, ButtonStyle, CheckBox, Image, ImageButton, ImageButtonStyle,
+    28→  ScrollPane, ScrollPaneStyle, Slider, TextField, TextButton, TextButtonStyle,
+    29→} from './widgets';
+    30→
+    31→const unset = Number.NEGATIVE_INFINITY;
+    32→
+    33→export type Cons<T> = (t: T) => void;
+    34→
+    35→/** Arguments accepted by Table.add */
+    36→export type AddArg = Element | string | Drawable | null | Cons<Table>;
+    37→
+    38→/**
+    39→ * Late-bound widget constructors — filled by installWidgetFactories() in
+    40→ * widgets.ts (one-way dependency: widgets -> table).
+    41→ */
+    42→export const widgetRegistry: {
+    43→  label: ((text: string) => Element) | null;
+    44→  image: ((drawable: Drawable) => Element) | null;
+    45→} = { label: null, image: null };
+    46→
+    47→/** Minimal Button shape used by Cell helpers (avoids a circular import). */
+    48→interface ButtonLike {
+    49→  setChecked(checked: boolean): void;
+    50→  isChecked(): boolean;
+    51→}
+    52→
+    53→/** arc.scene.ui.layout.Cell */
+    54→export class Cell<T extends Element = Element> {
+    55→  private static defaultsInstance: Cell | null = null;
+    56→  private static creating = false;
+    57→  static readonly unset = unset;
+    58→
+    59→  // constraint fields (@internal — Table reads/writes during layout)
+    60→  minWidthV = unset;
+    61→  minHeightV = unset;
+    62→  maxWidthV = unset;
+    63→  maxHeightV = unset;
+    64→  padTopV = 0;
+    65→  padLeftV = 0;
+    66→  padBottomV = 0;
+    67→  padRightV = 0;
+    68→  /** extra outer spacing (libgdx TableLayout compat; arc has none) */
+    69→  spaceTopV = 0;
+    70→  spaceLeftV = 0;
+    71→  spaceBottomV = 0;
+    72→  spaceRightV = 0;
+    73→  fillXV = 0;
+    74→  fillYV = 0;
+    75→  alignV = 0;
+    76→  expandXV = 0;
+    77→  expandYV = 0;
+    78→  colspanV = 1;
+    79→  uniformXV = false;
+    80→  uniformYV = false;
+    81→
+    82→  element: T | null = null;
+    83→  elementX = 0;
+    84→  elementY = 0;
+    85→  elementWidth = 0;
+    86→  elementHeight = 0;
+    87→  endRow = false;
+    88→  column = 0;
+    89→  /** row index of this cell (arc Cell has a package-private `row` field;
+    90→   *  renamed because `row()` is the public method) */
+    91→  rowIndex = 0;
+    92→  cellAboveIndex = -1;
+    93→  computedPadTop = 0;
+    94→  computedPadLeft = 0;
+    95→  computedPadBottom = 0;
+    96→  computedPadRight = 0;
+    97→  table: Table | null = null;
+    98→
+    99→  constructor(table: Table | null = null) {
+   100→    this.table = table;
+   101→    const defaults = Cell.defaults();
+   102→    if (defaults != null && defaults !== this) this.set(defaults);
+   103→  }
+   104→
+   105→  /** Global defaults applied to every new cell (Cell.defaults() in arc). */
+   106→  static defaults(): Cell | null {
+   107→    if (Cell.defaultsInstance == null && !Cell.creating) {
+   108→      Cell.creating = true;
+   109→      const d = new Cell(null);
+   110→      Cell.creating = false;
+   111→      d.minWidthV = unset; d.minHeightV = unset; d.maxWidthV = unset; d.maxHeightV = unset;
+   112→      d.padTopV = 0; d.padLeftV = 0; d.padBottomV = 0; d.padRightV = 0;
+   113→      d.spaceTopV = 0; d.spaceLeftV = 0; d.spaceBottomV = 0; d.spaceRightV = 0;
+   114→      d.fillXV = 0; d.fillYV = 0; d.alignV = 0; d.expandXV = 0; d.expandYV = 0;
+   115→      d.colspanV = 1; d.uniformXV = false; d.uniformYV = false;
+   116→      Cell.defaultsInstance = d;
+   117→    }
+   118→    return Cell.defaultsInstance;
+   119→  }
+   120→
+   121→  setLayout(table: Table): void { this.table = table; }
+   122→
+   123→  /** Sets the element in this cell, adding it to the table. */
+   124→  setElement<A extends Element>(newElement: A | null): Cell<A> {
+   125→    if (this.element !== newElement) {
+   126→      if (this.element != null) this.element.remove();
+   127→      this.element = newElement as T | null;
+   128→      if (newElement != null) this.table?.addChild(newElement);
+   129→    }
+   130→    return this as unknown as Cell<A>;
+   131→  }
+   132→
+   133→  clearElement(): Cell<T> { return this.setElement(null) as unknown as Cell<T>; }
+   134→
+   135→  with(c: (t: T) => void): Cell<T> {
+   136→    c(this.element as T);
+   137→    return this;
+   138→  }
+   139→
+   140→  self(c: (cell: Cell<T>) => void): Cell<T> {
+   141→    c(this);
+   142→    return this;
+   143→  }
+   144→
+   145→  get(): T {
+   146→    return this.element as T;
+   147→  }
+   148→
+   149→  hasElement(): boolean { return this.element != null; }
+   150→
+   151→  prefWidth(): number { return this.element == null ? 0 : this.element.getPrefWidth(); }
+   152→  prefHeight(): number { return this.element == null ? 0 : this.element.getPrefHeight(); }
+   153→
+   154→  tooltip(text: string): Cell<T> {
+   155→    this.element?.tooltip(text);
+   156→    return this;
+   157→  }
+   158→
+   159→  size(size: number): Cell<T>;
+   160→  size(width: number, height: number): Cell<T>;
+   161→  size(width: number, height?: number): Cell<T> {
+   162→    if (height === undefined) {
+   163→      this.minWidthV = this.minHeightV = this.maxWidthV = this.maxHeightV = this.scl(width);
+   164→    } else {
+   165→      this.minWidthV = this.maxWidthV = this.scl(width);
+   166→      this.minHeightV = this.maxHeightV = this.scl(height);
+   167→    }
+   168→    return this;
+   169→  }
+   170→
+   171→  name(name: string): Cell<T> {
+   172→    (this.get() as Element).name = name;
+   173→    return this;
+   174→  }
+   175→
+   176→  update(updater: (t: T) => void): Cell<T> {
+   177→    const t = this.get();
+   178→    if (t) (t as Element).update(() => updater(t));
+   179→    return this;
+   180→  }
+   181→
+   182→  /** dynamic or static disabled state (buttons / disableables). */
+   183→  disabled(disabled: boolean | ((t: T) => boolean)): Cell<T> {
+   184→    const el = this.get() as unknown as { setDisabled?: (b: boolean) => void } | null;
+   185→    if (el != null && typeof el.setDisabled === 'function') {
+   186→      if (typeof disabled === 'boolean') el.setDisabled(disabled);
+   187→      else {
+   188→        const t = this.get();
+   189→        (this.get() as Element).update(() => el.setDisabled!(disabled(t)));
+   190→      }
+   191→    }
+   192→    return this;
+   193→  }
+   194→
+   195→  scrollX(allowScrollX: boolean): Cell<T> {
+   196→    const el = this.element as unknown as { setScrollingDisabledX?: (b: boolean) => void } | null;
+   197→    el?.setScrollingDisabledX?.(!allowScrollX);
+   198→    return this;
+   199→  }
+   200→
+   201→  scrollY(allowScrollY: boolean): Cell<T> {
+   202→    const el = this.element as unknown as { setScrollingDisabledY?: (b: boolean) => void } | null;
+   203→    el?.setScrollingDisabledY?.(!allowScrollY);
+   204→    return this;
+   205→  }
+   206→
+   207→  touchable(touchable: import('./element').Touchable): Cell<T> {
+   208→    (this.get() as Element).touchable = touchable;
+   209→    return this;
+   210→  }
+   211→
+   212→  visible(visible: boolean | (() => boolean)): Cell<T> {
+   213→    (this.get() as Element).setVisible(visible);
+   214→    return this;
+   215→  }
+   216→
+   217→  scaling(scaling: import('./widgets').Scaling): Cell<T> {
+   218→    const el = this.element as unknown as { setScaling?: (s: import('./widgets').Scaling) => void } | null;
+   219→    el?.setScaling?.(scaling);
+   220→    return this;
+   221→  }
+   222→
+   223→  valid(validator: (text: string) => boolean): Cell<T> {
+   224→    const el = this.element as unknown as { setValidator?: (v: (t: string) => boolean) => void } | null;
+   225→    el?.setValidator?.(validator);
+   226→    return this;
+   227→  }
+   228→
+   229→  maxTextLength(length: number): Cell<T> {
+   230→    const el = this.element as unknown as { setMaxLength?: (n: number) => void } | null;
+   231→    el?.setMaxLength?.(length);
+   232→    return this;
+   233→  }
+   234→
+   235→  wrap(wrapFit = false): Cell<T> {
+   236→    const el = this.element as unknown as { setWrap?: (w: boolean, fit?: boolean) => void } | null;
+   237→    el?.setWrap?.(true, wrapFit);
+   238→    return this;
+   239→  }
+   240→
+   241→  ellipsis(ellipsis: boolean | string): Cell<T> {
+   242→    const el = this.element as unknown as { setEllipsis?: (e: boolean | string) => void } | null;
+   243→    el?.setEllipsis?.(ellipsis);
+   244→    return this;
+   245→  }
+   246→
+   247→  labelAlign(label: number, line?: number): Cell<T> {
+   248→    const el = this.element as unknown as { setAlignment?: (l: number, li?: number) => void } | null;
+   249→    el?.setAlignment?.(label, line ?? label);
+   250→    return this;
+   251→  }
+   252→
+   253→  group<N extends import('./widgets').Button>(group: import('./widgets').ButtonGroup<N>): Cell<T> {
+   254→    const el = this.element as unknown as ButtonLike | null;
+   255→    if (el != null && typeof el.setChecked === 'function') group.add(el as unknown as N);
+   256→    return this;
+   257→  }
+   258→
+   259→  wrapLabel(toggle: boolean): Cell<T> {
+   260→    const el = this.element as unknown as { getLabel?: () => { setWrap: (b: boolean) => void } } | null;
+   261→    el?.getLabel?.().setWrap(toggle);
+   262→    return this;
+   263→  }
+   264→
+   265→  checked(toggle: boolean | ((t: T) => boolean)): Cell<T> {
+   266→    const el = this.get() as unknown as ButtonLike | null;
+   267→    if (el != null && typeof el.setChecked === 'function') {
+   268→      if (typeof toggle === 'boolean') el.setChecked(toggle);
+   269→      else {
+   270→        const t = this.get();
+   271→        (this.get() as Element).update(() => el.setChecked(toggle(t)));
+   272→      }
+   273→    }
+   274→    return this;
+   275→  }
+   276→
+   277→  fontScale(scale: number): Cell<T> {
+   278→    const el = this.element as unknown as { setFontScale?: (s: number) => void } | null;
+   279→    el?.setFontScale?.(scale);
+   280→    return this;
+   281→  }
+   282→
+   283→  color(color: Color): Cell<T> {
+   284→    (this.get() as Element).setColor(color);
+   285→    return this;
+   286→  }
+   287→
+   288→  margin(margin: number): Cell<T> {
+   289→    const el = this.get() as unknown as Table | null;
+   290→    if (el instanceof Table) el.margin(margin);
+   291→    return this;
+   292→  }
+   293→
+   294→  marginTop(margin: number): Cell<T> {
+   295→    const el = this.get() as unknown as Table | null;
+   296→    if (el instanceof Table) el.marginTop(margin);
+   297→    return this;
+   298→  }
+   299→
+   300→  marginBottom(margin: number): Cell<T> {
+   301→    const el = this.get() as unknown as Table | null;
+   302→    if (el instanceof Table) el.marginBottom(margin);
+   303→    return this;
+   304→  }
+   305→
+   306→  marginLeft(margin: number): Cell<T> {
+   307→    const el = this.get() as unknown as Table | null;
+   308→    if (el instanceof Table) el.marginLeft(margin);
+   309→    return this;
+   310→  }
+   311→
+   312→  marginRight(margin: number): Cell<T> {
+   313→    const el = this.get() as unknown as Table | null;
+   314→    if (el instanceof Table) el.marginRight(margin);
+   315→    return this;
+   316→  }
+   317→
+   318→  width(width: number): Cell<T> {
+   319→    this.minWidthV = this.maxWidthV = this.scl(width);
+   320→    return this;
+   321→  }
+   322→
+   323→  height(height: number): Cell<T> {
+   324→    this.minHeightV = this.maxHeightV = this.scl(height);
+   325→    return this;
+   326→  }
+   327→
+   328→  minSize(size: number): Cell<T>;
+   329→  minSize(width: number, height: number): Cell<T>;
+   330→  minSize(width: number, height?: number): Cell<T> {
+   331→    if (height === undefined) {
+   332→      this.minWidthV = this.minHeightV = this.scl(width);
+   333→    } else {
+   334→      this.minWidthV = this.scl(width);
+   335→      this.minHeightV = this.scl(height);
+   336→    }
+   337→    return this;
+   338→  }
+   339→
+   340→  /** accessor/getter overloads (arc: minWidth() / minWidth(value)) */
+   341→  minWidth(): number;
+   342→  minWidth(minWidth: number): Cell<T>;
+   343→  minWidth(minWidth?: number): number | Cell<T> {
+   344→    if (minWidth === undefined) return this.minWidthV === unset ? (this.element == null ? 0 : this.element.getMinWidth()) : this.minWidthV;
+   345→    this.minWidthV = this.scl(minWidth);
+   346→    return this;
+   347→  }
+   348→
+   349→  minHeight(): number;
+   350→  minHeight(minHeight: number): Cell<T>;
+   351→  minHeight(minHeight?: number): number | Cell<T> {
+   352→    if (minHeight === undefined) return this.minHeightV === unset ? (this.element == null ? 0 : this.element.getMinHeight()) : this.minHeightV;
+   353→    this.minHeightV = this.scl(minHeight);
+   354→    return this;
+   355→  }
+   356→
+   357→  maxWidth(): number;
+   358→  maxWidth(maxWidth: number): Cell<T>;
+   359→  maxWidth(maxWidth?: number): number | Cell<T> {
+   360→    if (maxWidth === undefined) return this.maxWidthV === unset ? (this.element == null ? 0 : this.element.getMaxWidth()) : this.maxWidthV;
+   361→    this.maxWidthV = this.scl(maxWidth);
+   362→    return this;
+   363→  }
+   364→
+   365→  maxHeight(): number;
+   366→  maxHeight(maxHeight: number): Cell<T>;
+   367→  maxHeight(maxHeight?: number): number | Cell<T> {
+   368→    if (maxHeight === undefined) return this.maxHeightV === unset ? (this.element == null ? 0 : this.element.getMaxHeight()) : this.maxHeightV;
+   369→    this.maxHeightV = this.scl(maxHeight);
+   370→    return this;
+   371→  }
+   372→
+   373→  maxSize(size: number): Cell<T>;
+   374→  maxSize(width: number, height: number): Cell<T>;
+   375→  maxSize(width: number, height?: number): Cell<T> {
+   376→    if (height === undefined) {
+   377→      this.maxWidthV = this.maxHeightV = this.scl(width);
+   378→    } else {
+   379→      this.maxWidthV = this.scl(width);
+   380→      this.maxHeightV = this.scl(height);
+   381→    }
+   382→    return this;
+   383→  }
+   384→
+   385→  pad(pad: number): Cell<T>;
+   386→  pad(top: number, left: number, bottom: number, right: number): Cell<T>;
+   387→  pad(top: number, left?: number, bottom?: number, right?: number): Cell<T> {
+   388→    if (left === undefined || bottom === undefined || right === undefined) {
+   389→      this.padTopV = this.padLeftV = this.padBottomV = this.padRightV = this.scl(top);
+   390→    } else {
+   391→      this.padTopV = this.scl(top);
+   392→      this.padLeftV = this.scl(left);
+   393→      this.padBottomV = this.scl(bottom);
+   394→      this.padRightV = this.scl(right);
+   395→    }
+   396→    return this;
+   397→  }
+   398→
+   399→  padTop(padTop: number): Cell<T> { this.padTopV = this.scl(padTop); return this; }
+   400→  padLeft(padLeft: number): Cell<T> { this.padLeftV = this.scl(padLeft); return this; }
+   401→  padBottom(padBottom: number): Cell<T> { this.padBottomV = this.scl(padBottom); return this; }
+   402→  padRight(padRight: number): Cell<T> { this.padRightV = this.scl(padRight); return this; }
+   403→
+   404→  space(space: number): Cell<T>;
+   405→  space(top: number, left: number, bottom: number, right: number): Cell<T>;
+   406→  space(top: number, left?: number, bottom?: number, right?: number): Cell<T> {
+   407→    if (left === undefined || bottom === undefined || right === undefined) {
+   408→      this.spaceTopV = this.spaceLeftV = this.spaceBottomV = this.spaceRightV = this.scl(top);
+   409→    } else {
+   410→      this.spaceTopV = this.scl(top);
+   411→      this.spaceLeftV = this.scl(left);
+   412→      this.spaceBottomV = this.scl(bottom);
+   413→      this.spaceRightV = this.scl(right);
+   414→    }
+   415→    return this;
+   416→  }
+   417→
+   418→  spaceTop(v: number): Cell<T> { this.spaceTopV = this.scl(v); return this; }
+   419→  spaceLeft(v: number): Cell<T> { this.spaceLeftV = this.scl(v); return this; }
+   420→  spaceBottom(v: number): Cell<T> { this.spaceBottomV = this.scl(v); return this; }
+   421→  spaceRight(v: number): Cell<T> { this.spaceRightV = this.scl(v); return this; }
+   422→
+   423→  fill(): Cell<T>;
+   424→  fill(x: boolean, y: boolean): Cell<T>;
+   425→  fill(x: number, y: number): Cell<T>;
+   426→  fill(fill: boolean): Cell<T>;
+   427→  fill(): Cell<T>;
+   428→  fill(x?: boolean | number, y?: boolean | number): Cell<T> {
+   429→    if (x === undefined) { this.fillXV = 1; this.fillYV = 1; }
+   430→    else if (typeof x === 'boolean' && y === undefined) {
+   431→      this.fillXV = x ? 1 : 0; this.fillYV = x ? 1 : 0;
+   432→    } else {
+   433→      this.fillXV = typeof x === 'boolean' ? (x ? 1 : 0) : x;
+   434→      this.fillYV = typeof y === 'boolean' ? (y ? 1 : 0) : (y ?? 0);
+   435→    }
+   436→    return this;
+   437→  }
+   438→
+   439→  fillX(): Cell<T> { this.fillXV = 1; return this; }
+   440→  fillY(): Cell<T> { this.fillYV = 1; return this; }
+   441→
+   442→  align(align: number): Cell<T> { this.alignV = align; return this; }
+   443→  center(): Cell<T> { this.alignV = Align.center; return this; }
+   444→  top(): Cell<T> { this.alignV = (this.alignV | Align.top) & ~Align.bottom; return this; }
+   445→  left(): Cell<T> { this.alignV = (this.alignV | Align.left) & ~Align.right; return this; }
+   446→  bottom(): Cell<T> { this.alignV = (this.alignV | Align.bottom) & ~Align.top; return this; }
+   447→  right(): Cell<T> { this.alignV = (this.alignV | Align.right) & ~Align.left; return this; }
+   448→
+   449→  grow(): Cell<T> { this.expandXV = 1; this.expandYV = 1; this.fillXV = 1; this.fillYV = 1; return this; }
+   450→  growX(): Cell<T> { this.expandXV = 1; this.fillXV = 1; return this; }
+   451→  growY(): Cell<T> { this.expandYV = 1; this.fillYV = 1; return this; }
+   452→  expand(): Cell<T>;
+   453→  expand(x: number, y: number): Cell<T>;
+   454→  expand(x: boolean, y: boolean): Cell<T>;
+   455→  expand(x?: number | boolean, y?: number | boolean): Cell<T> {
+   456→    if (x === undefined && y === undefined) {
+   457→      this.expandXV = 1;
+   458→      this.expandYV = 1;
+   459→    } else {
+   460→      this.expandXV = typeof x === 'boolean' ? (x ? 1 : 0) : (x ?? 0);
+   461→      this.expandYV = typeof y === 'boolean' ? (y ? 1 : 0) : (y ?? 0);
+   462→    }
+   463→    return this;
+   464→  }
+   465→  expandX(): Cell<T> { this.expandXV = 1; return this; }
+   466→  expandY(): Cell<T> { this.expandYV = 1; return this; }
+   467→
+   468→  colspan(colspan: number): Cell<T> { this.colspanV = colspan; return this; }
+   469→
+   470→  uniform(): Cell<T>;
+   471→  uniform(x: boolean, y: boolean): Cell<T>;
+   472→  uniform(x?: boolean, y?: boolean): Cell<T> {
+   473→    if (x === undefined && y === undefined) {
+   474→      this.uniformXV = true;
+   475→      this.uniformYV = true;
+   476→    } else {
+   477→      this.uniformXV = x ?? false;
+   478→      this.uniformYV = y ?? false;
+   479→    }
+   480→    return this;
+   481→  }
+   482→  uniformX(): Cell<T> { this.uniformXV = true; return this; }
+   483→  uniformY(): Cell<T> { this.uniformYV = true; return this; }
+   484→
+   485→  setBounds(x: number, y: number, width: number, height: number): void {
+   486→    this.elementX = x;
+   487→    this.elementY = y;
+   488→    this.elementWidth = width;
+   489→    this.elementHeight = height;
+   490→  }
+   491→
+   492→  getActorX(): number { return this.elementX; }
+   493→  getActorY(): number { return this.elementY; }
+   494→  getActorWidth(): number { return this.elementWidth; }
+   495→  getActorHeight(): number { return this.elementHeight; }
+   496→
+   497→  isEndRow(): boolean { return this.endRow; }
+   498→
+   499→  row(): void { this.table?.row(); }
+   500→
+   501→  getTable(): Table | null { return this.table; }
+   502→
+   503→  /** Sets all constraint fields to their defaults. */
+   504→  clear(): void {
+   505→    this.minWidthV = unset;
+   506→    this.minHeightV = unset;
+   507→    this.maxWidthV = unset;
+   508→    this.maxHeightV = unset;
+   509→    this.padTopV = 0;
+   510→    this.padLeftV = 0;
+   511→    this.padBottomV = 0;
+   512→    this.padRightV = 0;
+   513→    this.spaceTopV = 0;
+   514→    this.spaceLeftV = 0;
+   515→    this.spaceBottomV = 0;
+   516→    this.spaceRightV = 0;
+   517→    this.fillXV = 0;
+   518→    this.fillYV = 0;
+   519→    this.alignV = 0;
+   520→    this.expandXV = 0;
+   521→    this.expandYV = 0;
+   522→    this.colspanV = 1;
+   523→    this.uniformXV = false;
+   524→    this.uniformYV = false;
+   525→  }
+   526→
+   527→  scl(value: number): number { return Scl.sclx(value); }
+   528→
+   529→  set(cell: Cell): Cell<T> {
+   530→    this.minWidthV = cell.minWidthV;
+   531→    this.minHeightV = cell.minHeightV;
+   532→    this.maxWidthV = cell.maxWidthV;
+   533→    this.maxHeightV = cell.maxHeightV;
+   534→    this.padTopV = cell.padTopV;
+   535→    this.padLeftV = cell.padLeftV;
+   536→    this.padBottomV = cell.padBottomV;
+   537→    this.padRightV = cell.padRightV;
+   538→    this.spaceTopV = cell.spaceTopV;
+   539→    this.spaceLeftV = cell.spaceLeftV;
+   540→    this.spaceBottomV = cell.spaceBottomV;
+   541→    this.spaceRightV = cell.spaceRightV;
+   542→    this.fillXV = cell.fillXV;
+   543→    this.fillYV = cell.fillYV;
+   544→    this.alignV = cell.alignV;
+   545→    this.expandXV = cell.expandXV;
+   546→    this.expandYV = cell.expandYV;
+   547→    this.colspanV = cell.colspanV;
+   548→    this.uniformXV = cell.uniformXV;
+   549→    this.uniformYV = cell.uniformYV;
+   550→    return this;
+   551→  }
+   552→
+   553→  toString(): string {
+   554→    return this.element != null ? this.element.toString() : 'Cell';
+   555→  }
+   556→}
+   557→
+   558→/** arc.scene.ui.layout.WidgetGroup — a Group participating in layout. */
+   559→export class WidgetGroup extends Group {
+   560→  getMinWidth(): number { return this.getPrefWidth(); }
+   561→  getMinHeight(): number { return this.getPrefHeight(); }
+   562→
+   563→  /**
+   564→   * arc: guard, set the flag, then recurse over children (children invalidate
+   565→   * themselves when re-enabled — plain Element.setLayoutEnabled does that).
+   566→   * Uses the Element-level flag so validate() honors it (1:1 with the single
+   567→   * `layoutEnabled` field in Java).
+   568→   */
+   569→  setLayoutEnabled(enabled: boolean): void {
+   570→    if (this.layoutEnabledFlag === enabled) return;
+   571→    this.layoutEnabledFlag = enabled;
+   572→    if (enabled) this.invalidateHierarchy(); // arc Element.setLayoutEnabled
+   573→    for (const child of this.children) child.setLayoutEnabled(enabled);
+   574→  }
+   575→
+   576→  isLayoutEnabled(): boolean { return this.layoutEnabledFlag; }
+   577→
+   578→  protected childrenChanged(): void { this.invalidateHierarchy(); }
+   579→
+   580→  protected sizeChanged(): void { this.invalidate(); }
+   581→
+   582→  pack(): void {
+   583→    this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   584→    this.validate();
+   585→    if (this.needsLayout()) {
+   586→      this.setSize(this.getPrefWidth(), this.getPrefHeight());
+   587→      this.validate();
+   588→    }
+   589→  }
+   590→
+   591→  draw(batch: SpriteBatch): void {
+   592→    this.validate();
+   593→    super.draw(batch);
+   594→  }
+   595→}
+   596→
+   597→/** arc.scene.ui.layout.Stack — layers children on top of each other. */
+   598→export class Stack extends WidgetGroup {
+   599→  constructor(...actors: Element[]) {
+   600→    super();
+   601→    for (const a of actors) this.addChild(a);
+   602→  }
+   603→
+   604→  /** arc Stack.add(actor) — adds and invalidates. */
+   605→  add(actor: Element): void {
+   606→    this.addChild(actor);
+   607→    this.invalidate();
+   608→  }
+   609→
+   610→  addChild(actor: Element): void {
+   611→    super.addChild(actor);
+   612→    this.invalidate();
+   613→  }
+   614→
+   615→  layout(): void {
+   616→    for (const child of this.children) {
+   617→      child.setBounds(0, 0, this.getWidth(), this.getHeight());
+   618→      if (child instanceof WidgetGroup) (child as WidgetGroup).validate();
+   619→    }
+   620→  }
+   621→
+   622→  getMinWidth(): number {
+   623→    let w = 0;
+   624→    for (const child of this.children) w = Math.max(w, child.getMinWidth());
+   625→    return w;
+   626→  }
+   627→
+   628→  getMinHeight(): number {
+   629→    let h = 0;
+   630→    for (const child of this.children) h = Math.max(h, child.getMinHeight());
+   631→    return h;
+   632→  }
+   633→
+   634→  getPrefWidth(): number {
+   635→    let w = 0;
+   636→    for (const child of this.children) w = Math.max(w, child.getPrefWidth());
+   637→    return w;
+   638→  }
+   639→
+   640→  getPrefHeight(): number {
+   641→    let h = 0;
+   642→    for (const child of this.children) h = Math.max(h, child.getPrefHeight());
+   643→    return h;
+   644→  }
+   645→}
+   646→
+   647→/** arc.scene.ui.layout.Spacer — reserves space with dynamic size. */
+   648→export class Spacer extends Element {
+   649→  constructor(private widthProv: () => number, private heightProv: () => number) {
+   650→    super();
+   651→  }
+   652→  getPrefWidth(): number { return this.widthProv(); }
+   653→  getPrefHeight(): number { return this.heightProv(); }
+   654→}
+   655→
+   656→/**
+   657→ * arc.scene.ui.layout.Table.
+   658→ * Default touchable is childrenOnly (children receive events, the table
+   659→ * itself is transparent to hits).
+   660→ */
+   661→// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- widget factory methods are declared in the interface below and installed on the prototype by widgets.ts
+   662→export class Table extends WidgetGroup {
+   663→  /** Default background applied to every new Table. */
+   664→  static defaultBackground: Drawable | null = null;
+   665→
+   666→  readonly cells: Cell[] = [];
+   667→  protected readonly cellDefaults: Cell;
+   668→
+   669→  marginTopV = unset;
+   670→  marginLeftV = unset;
+   671→  marginBotV = unset;
+   672→  marginRightV = unset;
+   673→  /** alignment of the logical table within the actor (field; use align()) */
+   674→  alignV: number = Align.center;
+   675→  backgroundD: Drawable | null = null;
+   676→  round = true;
+   677→
+   678→  protected columns = 0;
+   679→  protected rows = 0;
+   680→  protected implicitEndRow = false;
+   681→  protected rowDefaults: Cell | null = null;
+   682→  protected sizeInvalid = true;
+   683→  protected columnMinWidth: number[] = [];
+   684→  protected rowMinHeight: number[] = [];
+   685→  protected columnPrefWidth: number[] = [];
+   686→  protected rowPrefHeight: number[] = [];
+   687→  protected tableMinWidth = 0;
+   688→  protected tableMinHeight = 0;
+   689→  protected tablePrefWidth = 0;
+   690→  protected tablePrefHeight = 0;
+   691→  protected columnWidth: number[] = [];
+   692→  protected rowHeight: number[] = [];
+   693→  protected expandWidth: number[] = [];
+   694→  protected expandHeight: number[] = [];
+   695→  protected clip = false;
+   696→
+   697→  constructor(background?: Drawable | null | Cons<Table>) {
+   698→    super();
+   699→    this.touchable = 'childrenOnly';
+   700→    this.cellDefaults = new Cell(this);
+   701→    if (typeof background === 'function') {
+   702→      background(this);
+   703→    } else if (background) {
+   704→      this.background(background);
+   705→    } else if (Table.defaultBackground != null) {
+   706→      this.background(Table.defaultBackground);
+   707→    }
+   708→  }
+   709→
+   710→  /** Adds and fills a new table within this one (arc Table.fill()). */
+   711→  fillNew(): Table {
+   712→    const table = new Table();
+   713→    table.setFillParent(true);
+   714→    this.add(table);
+   715→    return table;
+   716→  }
+   717→
+   718→  draw(batch: SpriteBatch): void {
+   719→    this.validate();
+   720→    if (this.isTransform()) {
+   721→      // arc Table.draw transform branch: children are drawn in this table's
+   722→      // local space under a pushed batch transform; the background is drawn
+   723→      // at the local origin.
+   724→      this.applyTransform(batch);
+   725→      this.drawBackground(batch, 0, 0);
+   726→      if (this.clip) {
+   727→        const padLeft = this.getMarginLeft();
+   728→        const padTop = this.getMarginTop();
+   729→        const w = this.getWidth() - padLeft - this.getMarginRight();
+   730→        const h = this.getHeight() - padTop - this.getMarginBottom();
+   731→        if (this.clipBegin(padLeft, padTop, w, h)) {
+   732→          this.drawChildren(batch);
+   733→          this.clipEnd();
+   734→        }
+   735→      } else {
+   736→        this.drawChildren(batch);
+   737→      }
+   738→      this.resetTransform(batch);
+   739→    } else {
+   740→      this.drawBackground(batch, this.x, this.y);
+   741→      this.drawChildren(batch);
+   742→    }
+   743→  }
+   744→
+   745→  protected drawBackground(batch: SpriteBatch, x: number, y: number): void {
+   746→    if (this.backgroundD == null) return;
+   747→    const prev = Draw.getColor();
+   748→    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+   749→    this.backgroundD.draw(batch, x, y, this.width, this.height);
+   750→    Draw.color(prev);
+   751→  }
+   752→
+   753→  background(d: Drawable | null): Table {
+   754→    this.setBackground(d);
+   755→    return this;
+   756→  }
+   757→
+   758→  getBackground(): Drawable | null { return this.backgroundD; }
+   759→
+   760→  setBackground(background: Drawable | null): void {
+   761→    if (this.backgroundD === background) return;
+   762→    const padTopOld = this.getMarginTop(), padLeftOld = this.getMarginLeft(),
+   763→      padBottomOld = this.getMarginBottom(), padRightOld = this.getMarginRight();
+   764→    this.backgroundD = background;
+   765→    const padTopNew = this.getMarginTop(), padLeftNew = this.getMarginLeft(),
+   766→      padBottomNew = this.getMarginBottom(), padRightNew = this.getMarginRight();
+   767→    if (padTopOld + padBottomOld !== padTopNew + padBottomNew || padLeftOld + padRightOld !== padLeftNew + padRightNew) {
+   768→      this.invalidateHierarchy();
+   769→    } else if (padTopOld !== padTopNew || padLeftOld !== padLeftNew || padBottomOld !== padBottomNew || padRightOld !== padRightNew) {
+   770→      this.invalidate();
+   771→    }
+   772→  }
+   773→
+   774→  hit(x: number, y: number, touchable: boolean): Element | null {
+   775→    if (this.clip) {
+   776→      if (touchable && this.touchable === 'disabled') return null;
+   777→      if (x < 0 || x >= this.getWidth() || y < 0 || y >= this.getHeight()) return null;
+   778→    }
+   779→    return super.hit(x, y, touchable);
+   780→  }
+   781→
+   782→  getClip(): boolean { return this.clip; }
+   783→
+   784→  /**
+   785→   * Causes the contents to be clipped if they exceed the table element's
+   786→   * bounds. Enabling clipping sets transform to true (arc: setClip also
+   787→   * calls setTransform(enabled)).
+   788→   */
+   789→  setClip(enabled: boolean): void {
+   790→    this.clip = enabled;
+   791→    this.setTransform(enabled);
+   792→    this.invalidate();
+   793→  }
+   794→
+   795→  invalidate(): void {
+   796→    this.sizeInvalid = true;
+   797→    super.invalidate();
+   798→  }
+   799→
+   800→  /**
+   801→   * Adds a new cell. Arguments: an Element (cell wraps it), a string (label),
+   802→   * a Drawable (image), null (spacing cell) or a cons (nested table).
+   803→   * One cell per argument; returns the LAST cell.
+   804→   */
+   805→  add(): Cell<Element>;
+   806→  add<T extends Element>(element: T | null): Cell<T>;
+   807→  add(...args: AddArg[]): Cell<Element>;
+   808→  add(...args: AddArg[]): Cell<Element> {
+   809→    let last: Cell<Element> | null = null;
+   810→    if (args.length === 0) args = [null];
+   811→    for (const arg of args) {
+   812→      let element: Element | null = null;
+   813→      if (arg == null) {
+   814→        element = null;
+   815→      } else if (typeof arg === 'string') {
+   816→        element = widgetRegistry.label ? widgetRegistry.label(arg) : null;
+   817→      } else if (typeof arg === 'function') {
+   818→        const t = new Table();
+   819→        (arg as Cons<Table>)(t);
+   820→        element = t;
+   821→      } else if (arg instanceof Element) {
+   822→        element = arg;
+   823→      } else {
+   824→        element = widgetRegistry.image ? widgetRegistry.image(arg as Drawable) : null;
+   825→      }
+   826→      last = this.addCellInternal(element);
+   827→    }
+   828→    return last!;
+   829→  }
+   830→
+   831→  private addCellInternal<T extends Element>(element: T | null): Cell<T> {
+   832→    const cell = new Cell(this);
+   833→    cell.element = element;
+   834→
+   835→    // The row was ended for layout, not by the user, so revert it.
+   836→    if (this.implicitEndRow) {
+   837→      this.implicitEndRow = false;
+   838→      this.rows--;
+   839→      this.cells[this.cells.length - 1].endRow = false;
+   840→    }
+   841→
+   842→    const cellCount = this.cells.length;
+   843→    if (cellCount > 0) {
+   844→      const lastCell = this.cells[cellCount - 1];
+   845→      if (!lastCell.endRow) {
+   846→        cell.column = lastCell.column + lastCell.colspanV;
+   847→        cell.rowIndex = lastCell.rowIndex;
+   848→      } else {
+   849→        cell.column = 0;
+   850→        cell.rowIndex = lastCell.rowIndex + 1;
+   851→      }
+   852→      // Set the index of the cell above.
+   853→      if (cell.rowIndex > 0) {
+   854→        outer:
+   855→        for (let i = cellCount - 1; i >= 0; i--) {
+   856→          const other = this.cells[i];
+   857→          for (let column = other.column, nn = column + other.colspanV; column < nn; column++) {
+   858→            if (column === cell.column) {
+   859→              cell.cellAboveIndex = i;
+   860→              break outer;
+   861→            }
+   862→          }
+   863→        }
+   864→      }
+   865→    } else {
+   866→      cell.column = 0;
+   867→      cell.rowIndex = 0;
+   868→    }
+   869→    this.cells.push(cell);
+   870→
+   871→    // NOTE (1:1 with arc): row() creates rowDefaults but arc's add() never
+   872→    // applies them — applying them here would clobber table defaults() for
+   873→    // every cell after a row() (verified against Table.java: rowDefaults is
+   874→    // only freed/reassigned in row()/clearChildren()).
+   875→    cell.set(this.cellDefaults);
+   876→
+   877→    if (element != null) this.addChild(element);
+   878→
+   879→    return cell as unknown as Cell<T>;
+   880→  }
+   881→
+   882→  /** Nested table builder (Mindustry: table.table(t => {...})). */
+   883→  table(cons: Cons<Table>): Cell<Table>;
+   884→  table(background?: Drawable | null): Cell<Table>;
+   885→  table(background: Drawable | null | undefined, cons?: Cons<Table>): Cell<Table>;
+   886→  table(backgroundOrCons?: Drawable | null | Cons<Table>, cons?: Cons<Table>): Cell<Table> {
+   887→    let bg: Drawable | null = null;
+   888→    let c: Cons<Table> | undefined;
+   889→    if (typeof backgroundOrCons === 'function') c = backgroundOrCons as Cons<Table>;
+   890→    else if (backgroundOrCons != null) bg = backgroundOrCons;
+   891→    if (cons != null) c = cons;
+   892→    const t = new Table(bg);
+   893→    if (c != null) c(t);
+   894→    return this.add(t);
+   895→  }
+   896→
+   897→  /** Adds a cell with a label built by the provider, refreshed every frame. */
+   898→  label(textProv: () => string): Cell<Element> {
+   899→    const cell = this.add('');
+   900→    const setText = (l: Element, t: string) => (l as unknown as { setText(s: string): void }).setText(t);
+   901→    setText(cell.get(), textProv());
+   902→    cell.get().update(() => setText(cell.get(), textProv()));
+   903→    return cell;
+   904→  }
+   905→
+   906→  labelWrap(text: string): Cell<Element> {
+   907→    const cell = this.add(text);
+   908→    (cell.get() as unknown as { setWrap(w: boolean, fit?: boolean): void }).setWrap(true);
+   909→    return cell;
+   910→  }
+   911→
+   912→  /** Adds a cell without an element (arc add()). */
+   913→  addEmpty(): Cell<Element> {
+   914→    return this.add(null as unknown as Element);
+   915→  }
+   916→
+   917→  /** Adds cells wrapping elements in a Stack. */
+   918→  stack(...elements: (Element | null)[]): Cell<Stack> {
+   919→    const stack = new Stack();
+   920→    for (const e of elements) {
+   921→      if (e != null) stack.addChild(e);
+   922→    }
+   923→    return this.add(stack);
+   924→  }
+   925→
+   926→  spacer(width: number, height: number): Cell<Spacer> {
+   927→    return this.add(new Spacer(() => width, () => height));
+   928→  }
+   929→
+   930→  spacerX(width: number): Cell<Spacer> {
+   931→    return this.add(new Spacer(() => width, () => 0));
+   932→  }
+   933→
+   934→  spacerY(height: number): Cell<Spacer> {
+   935→    return this.add(new Spacer(() => 0, () => height));
+   936→  }
+   937→
+   938→  /** Adds a cell that draws a custom rect (arc Table.rect). */
+   939→  rect(draw: (batch: SpriteBatch, x: number, y: number, width: number, height: number) => void): Cell<Element> {
+   940→    class RectElement extends Element {
+   941→      draw(batch: SpriteBatch): void {
+   942→        draw(batch, this.x, this.y, this.getWidth(), this.getHeight());
+   943→      }
+   944→    }
+   945→    return this.add(new RectElement());
+   946→  }
+   947→
+   948→  removeChild(actor: Element): boolean;
+   949→  removeChild(actor: Element, unfocus: boolean): boolean;
+   950→  removeChild(actor: Element, unfocus?: boolean): boolean {
+   951→    if (!super.removeChild(actor, unfocus !== false)) return false;
+   952→    const cell = this.getCell(actor);
+   953→    if (cell != null) cell.element = null;
+   954→    return true;
+   955→  }
+   956→
+   957→  /** Removes all actors and cells from the table. */
+   958→  clearChildren(): void {
+   959→    for (let i = this.cells.length - 1; i >= 0; i--) {
+   960→      const cell = this.cells[i];
+   961→      if (cell.element != null) cell.element.remove();
+   962→    }
+   963→    this.cells.length = 0;
+   964→    this.rows = 0;
+   965→    this.columns = 0;
+   966→    this.rowDefaults = null;
+   967→    this.implicitEndRow = false;
+   968→    super.clearChildren();
+   969→  }
+   970→
+   971→  /** Removes everything and resets all table/cell defaults. */
+   972→  reset(): void {
+   973→    this.clearChildren();
+   974→    this.marginTopV = unset;
+   975→    this.marginLeftV = unset;
+   976→    this.marginBotV = unset;
+   977→    this.marginRightV = unset;
+   978→    this.alignV = Align.center;
+   979→    this.cellDefaults.clear();
+   980→  }
+   981→
+   982→  /** Indicates subsequent cells go on a new row. */
+   983→  row(): Table {
+   984→    if (this.cells.length > 0) {
+   985→      if (!this.implicitEndRow) this.endRow();
+   986→      this.invalidate();
+   987→    }
+   988→    this.implicitEndRow = false;
+   989→    this.rowDefaults = new Cell(null);
+   990→    this.rowDefaults.clear();
+   991→    return this;
+   992→  }
+   993→
+   994→  private endRow(): void {
+   995→    let rowColumns = 0;
+   996→    for (let i = this.cells.length - 1; i >= 0; i--) {
+   997→      const cell = this.cells[i];
+   998→      if (cell.endRow) break;
+   999→      rowColumns += cell.colspanV;
+  1000→    }
+  1001→    this.columns = Math.max(this.columns, rowColumns);
+  1002→    this.rows++;
+  1003→    this.cells[this.cells.length - 1].endRow = true;
+  1004→  }
+  1005→
+  1006→  /** Cell for the specified element, or null. */
+  1007→  getCell<T extends Element = Element>(actor: Element): Cell<T> | null {
+  1008→    for (const c of this.cells) {
+  1009→      if (c.element === actor) return c as unknown as Cell<T>;
+  1010→    }
+  1011→    return null;
+  1012→  }
+  1013→
+  1014→  getCells(): Cell[] { return this.cells; }
+  1015→
+  1016→  getPrefWidth(): number {
+  1017→    if (this.sizeInvalid) this.computeSize();
+  1018→    const width = this.tablePrefWidth;
+  1019→    if (this.backgroundD != null) return Math.max(width, this.backgroundD.getMinWidth());
+  1020→    return width;
+  1021→  }
+  1022→
+  1023→  getPrefHeight(): number {
+  1024→    if (this.sizeInvalid) this.computeSize();
+  1025→    const height = this.tablePrefHeight;
+  1026→    if (this.backgroundD != null) return Math.max(height, this.backgroundD.getMinHeight());
+  1027→    return height;
+  1028→  }
+  1029→
+  1030→  getMinWidth(): number {
+  1031→    if (this.sizeInvalid) this.computeSize();
+  1032→    return this.tableMinWidth;
+  1033→  }
+  1034→
+  1035→  getMinHeight(): number {
+  1036→    if (this.sizeInvalid) this.computeSize();
+  1037→    return this.tableMinHeight;
+  1038→  }
+  1039→
+  1040→  /** The cell values used as defaults for all cells. */
+  1041→  defaults(): Cell { return this.cellDefaults; }
+  1042→
+  1043→  margin(top: number, left: number, bottom: number, right: number): Table;
+  1044→  margin(pad: number): Table;
+  1045→  margin(top: number, left?: number, bottom?: number, right?: number): Table {
+  1046→    if (left === undefined || bottom === undefined || right === undefined) {
+  1047→      this.marginTopV = this.marginLeftV = this.marginBotV = this.marginRightV = Scl.sclx(top);
+  1048→    } else {
+  1049→      this.marginTopV = Scl.sclx(top);
+  1050→      this.marginLeftV = Scl.sclx(left);
+  1051→      this.marginBotV = Scl.sclx(bottom);
+  1052→      this.marginRightV = Scl.sclx(right);
+  1053→    }
+  1054→    this.sizeInvalid = true;
+  1055→    return this;
+  1056→  }
+  1057→
+  1058→  marginTop(padTop: number): Table { this.marginTopV = Scl.sclx(padTop); this.sizeInvalid = true; return this; }
+  1059→  marginLeft(padLeft: number): Table { this.marginLeftV = Scl.sclx(padLeft); this.sizeInvalid = true; return this; }
+  1060→  marginBottom(padBottom: number): Table { this.marginBotV = Scl.sclx(padBottom); this.sizeInvalid = true; return this; }
+  1061→  marginRight(padRight: number): Table { this.marginRightV = Scl.sclx(padRight); this.sizeInvalid = true; return this; }
+  1062→
+  1063→  /** table-level padding aliases (arc margin; Mindustry also calls pad) */
+  1064→  pad(pad: number): Table { return this.margin(pad); }
+  1065→  padTop(v: number): Table { return this.marginTop(v); }
+  1066→  padBottom(v: number): Table { return this.marginBottom(v); }
+  1067→  padLeft(v: number): Table { return this.marginLeft(v); }
+  1068→  padRight(v: number): Table { return this.marginRight(v); }
+  1069→
+  1070→  /** Alignment of the logical table within the actor. */
+  1071→  align(align: number): Table { this.alignV = align; return this; }
+  1072→  center(): Table { this.alignV = Align.center; return this; }
+  1073→  top(): Table { this.alignV |= Align.top; this.alignV &= ~Align.bottom; return this; }
+  1074→  left(): Table { this.alignV |= Align.left; this.alignV &= ~Align.right; return this; }
+  1075→  bottom(): Table { this.alignV |= Align.bottom; this.alignV &= ~Align.top; return this; }
+  1076→  right(): Table { this.alignV |= Align.right; this.alignV &= ~Align.left; return this; }
+  1077→
+  1078→  getMarginTop(): number {
+  1079→    return this.marginTopV !== unset ? this.marginTopV : this.backgroundD == null ? 0 : this.backgroundD.getTopHeight();
+  1080→  }
+  1081→
+  1082→  getMarginLeft(): number {
+  1083→    return this.marginLeftV !== unset ? this.marginLeftV : this.backgroundD == null ? 0 : this.backgroundD.getLeftWidth();
+  1084→  }
+  1085→
+  1086→  getMarginBottom(): number {
+  1087→    return this.marginBotV !== unset ? this.marginBotV : this.backgroundD == null ? 0 : this.backgroundD.getBottomHeight();
+  1088→  }
+  1089→
+  1090→  getMarginRight(): number {
+  1091→    return this.marginRightV !== unset ? this.marginRightV : this.backgroundD == null ? 0 : this.backgroundD.getRightWidth();
+  1092→  }
+  1093→
+  1094→  getAlign(): number { return this.alignV; }
+  1095→
+  1096→  /** Row index for the y coordinate (0 = top of table), or -1 if no cells. */
+  1097→  getRow(y: number): number {
+  1098→    const cells = this.cells;
+  1099→    if (cells.length === 0) return -1;
+  1100→    if (cells.length === 1) return 0;
+  1101→    let row = 0;
+  1102→    y += this.getMarginTop();
+  1103→    let i = 0;
+  1104→    const n = cells.length;
+  1105→    while (i < n) {
+  1106→      const c = cells[i++];
+  1107→      if (c.elementY + c.computedPadTop < y) break;
+  1108→      if (c.endRow) row++;
+  1109→    }
+  1110→    return row;
+  1111→  }
+  1112→
+  1113→  setRound(round: boolean): void { this.round = round; }
+  1114→
+  1115→  getRows(): number { return this.rows; }
+  1116→  getColumns(): number { return this.columns; }
+  1117→
+  1118→  getRowHeight(rowIndex: number): number { return this.rowHeight[rowIndex]; }
+  1119→  getColumnWidth(columnIndex: number): number { return this.columnWidth[columnIndex]; }
+  1120→
+  1121→  private ensureSize(array: number[], size: number): number[] {
+  1122→    if (array.length < size) return new Array(size).fill(0);
+  1123→    array.fill(0);
+  1124→    return array;
+  1125→  }
+  1126→
+  1127→  layout(): void {
+  1128→    const width = this.getWidth();
+  1129→    const height = this.getHeight();
+  1130→
+  1131→    this.layoutImpl(0, 0, width, height);
+  1132→
+  1133→    const cells = this.cells;
+  1134→    if (this.round) {
+  1135→      for (const c of cells) {
+  1136→        const actorWidth = Math.round(c.elementWidth);
+  1137→        const actorHeight = Math.round(c.elementHeight);
+  1138→        const actorX = Math.round(c.elementX);
+  1139→        const actorY = Math.round(c.elementY);
+  1140→        c.setBounds(actorX, actorY, actorWidth, actorHeight);
+  1141→        const actor = c.element;
+  1142→        if (actor != null) actor.setBounds(actorX, actorY, actorWidth, actorHeight);
+  1143→      }
+  1144→    } else {
+  1145→      for (const c of cells) {
+  1146→        const actor = c.element;
+  1147→        if (actor != null) actor.setBounds(c.elementX, c.elementY, c.elementWidth, c.elementHeight);
+  1148→      }
+  1149→    }
+  1150→    // Validate children separately from sizing so actors without a cell are
+  1151→    // also validated.
+  1152→    for (const child of this.children) child.validate();
+  1153→  }
+  1154→
+  1155→  protected computeSize(): void {
+  1156→    this.sizeInvalid = false;
+  1157→
+  1158→    const cells = this.cells;
+  1159→    const cellCount = cells.length;
+  1160→
+  1161→    // Implicitly end the row for layout purposes.
+  1162→    if (cellCount > 0 && !cells[cellCount - 1].endRow) {
+  1163→      this.endRow();
+  1164→      this.implicitEndRow = true;
+  1165→    }
+  1166→
+  1167→    const columns = this.columns, rows = this.rows;
+  1168→    this.columnMinWidth = this.ensureSize(this.columnMinWidth, columns);
+  1169→    this.rowMinHeight = this.ensureSize(this.rowMinHeight, rows);
+  1170→    this.columnPrefWidth = this.ensureSize(this.columnPrefWidth, columns);
+  1171→    this.rowPrefHeight = this.ensureSize(this.rowPrefHeight, rows);
+  1172→    this.columnWidth = this.ensureSize(this.columnWidth, columns);
+  1173→    this.rowHeight = this.ensureSize(this.rowHeight, rows);
+  1174→    this.expandWidth = this.ensureSize(this.expandWidth, columns);
+  1175→    this.expandHeight = this.ensureSize(this.expandHeight, rows);
+  1176→
+  1177→    for (let i = 0; i < cellCount; i++) {
+  1178→      const c = cells[i];
+  1179→      const column = c.column, row = c.rowIndex, colspan = c.colspanV;
+  1180→
+  1181→      // Collect rows that expand and colspan=1 columns that expand.
+  1182→      if (c.expandYV !== 0 && this.expandHeight[row] === 0) this.expandHeight[row] = c.expandYV;
+  1183→      if (colspan === 1 && c.expandXV !== 0 && this.expandWidth[column] === 0) this.expandWidth[column] = c.expandXV;
+  1184→
+  1185→      // Compute padding for cells.
+  1186→      c.computedPadLeft = c.padLeftV + c.spaceLeftV;
+  1187→      c.computedPadTop = c.padTopV + c.spaceTopV;
+  1188→      c.computedPadRight = c.padRightV + c.spaceRightV;
+  1189→      c.computedPadBottom = c.padBottomV + c.spaceBottomV;
+  1190→
+  1191→      // Determine minimum and preferred cell sizes.
+  1192→      let prefWidth = c.prefWidth();
+  1193→      let prefHeight = c.prefHeight();
+  1194→      const minWidth = c.minWidth();
+  1195→      const minHeight = c.minHeight();
+  1196→      const maxWidth = c.maxWidth();
+  1197→      const maxHeight = c.maxHeight();
+  1198→      if (prefWidth < minWidth) prefWidth = minWidth;
+  1199→      if (prefHeight < minHeight) prefHeight = minHeight;
+  1200→      if (maxWidth > 0 && prefWidth > maxWidth) prefWidth = maxWidth;
+  1201→      if (maxHeight > 0 && prefHeight > maxHeight) prefHeight = maxHeight;
+  1202→
+  1203→      if (colspan === 1) {
+  1204→        const hpadding = c.computedPadLeft + c.computedPadRight;
+  1205→        this.columnPrefWidth[column] = Math.max(this.columnPrefWidth[column], prefWidth + hpadding);
+  1206→        this.columnMinWidth[column] = Math.max(this.columnMinWidth[column], minWidth + hpadding);
+  1207→      }
+  1208→      const vpadding = c.computedPadTop + c.computedPadBottom;
+  1209→      this.rowPrefHeight[row] = Math.max(this.rowPrefHeight[row], prefHeight + vpadding);
+  1210→      this.rowMinHeight[row] = Math.max(this.rowMinHeight[row], minHeight + vpadding);
+  1211→    }
+  1212→
+  1213→    let uniformMinWidth = 0, uniformMinHeight = 0;
+  1214→    let uniformPrefWidth = 0, uniformPrefHeight = 0;
+  1215→    for (let i = 0; i < cellCount; i++) {
+  1216→      const c = cells[i];
+  1217→      const column = c.column;
+  1218→
+  1219→      // Colspan with expand expands all spanned columns if none of them have
+  1220→      // expand themselves.
+  1221→      const expandX = c.expandXV;
+  1222→      if (expandX !== 0) {
+  1223→        const nn = column + c.colspanV;
+  1224→        let has = false;
+  1225→        for (let ii = column; ii < nn; ii++) {
+  1226→          if (this.expandWidth[ii] !== 0) { has = true; break; }
+  1227→        }
+  1228→        if (!has) {
+  1229→          for (let ii = column; ii < nn; ii++) this.expandWidth[ii] = expandX;
+  1230→        }
+  1231→      }
+  1232→
+  1233→      // Collect uniform sizes.
+  1234→      if (c.uniformXV && c.colspanV === 1) {
+  1235→        const hpadding = c.computedPadLeft + c.computedPadRight;
+  1236→        uniformMinWidth = Math.max(uniformMinWidth, this.columnMinWidth[column] - hpadding);
+  1237→        uniformPrefWidth = Math.max(uniformPrefWidth, this.columnPrefWidth[column] - hpadding);
+  1238→      }
+  1239→      if (c.uniformYV) {
+  1240→        const vpadding = c.computedPadTop + c.computedPadBottom;
+  1241→        uniformMinHeight = Math.max(uniformMinHeight, this.rowMinHeight[c.rowIndex] - vpadding);
+  1242→        uniformPrefHeight = Math.max(uniformPrefHeight, this.rowPrefHeight[c.rowIndex] - vpadding);
+  1243→      }
+  1244→    }
+  1245→
+  1246→    // Size uniform cells to the same width/height.
+  1247→    if (uniformPrefWidth > 0 || uniformPrefHeight > 0) {
+  1248→      for (let i = 0; i < cellCount; i++) {
+  1249→        const c = cells[i];
+  1250→        if (uniformPrefWidth > 0 && c.uniformXV && c.colspanV === 1) {
+  1251→          const hpadding = c.computedPadLeft + c.computedPadRight;
+  1252→          this.columnMinWidth[c.column] = uniformMinWidth + hpadding;
+  1253→          this.columnPrefWidth[c.column] = uniformPrefWidth + hpadding;
+  1254→        }
+  1255→        if (uniformPrefHeight > 0 && c.uniformYV) {
+  1256→          const vpadding = c.computedPadTop + c.computedPadBottom;
+  1257→          this.rowMinHeight[c.rowIndex] = uniformMinHeight + vpadding;
+  1258→          this.rowPrefHeight[c.rowIndex] = uniformPrefHeight + vpadding;
+  1259→        }
+  1260→      }
+  1261→    }
+  1262→
+  1263→    // Distribute additional min/pref width added by colspan cells.
+  1264→    for (let i = 0; i < cellCount; i++) {
+  1265→      const c = cells[i];
+  1266→      const colspan = c.colspanV;
+  1267→      if (colspan === 1) continue;
+  1268→      const column = c.column;
+  1269→
+  1270→      const minWidth = c.minWidth();
+  1271→      let prefWidth = c.prefWidth();
+  1272→      const maxWidth = c.maxWidth();
+  1273→      if (prefWidth < minWidth) prefWidth = minWidth;
+  1274→      if (maxWidth > 0 && prefWidth > maxWidth) prefWidth = maxWidth;
+  1275→
+  1276→      let spannedMinWidth = -(c.computedPadLeft + c.computedPadRight);
+  1277→      let spannedPrefWidth = spannedMinWidth;
+  1278→      let totalExpandWidth = 0;
+  1279→      for (let ii = column, nn = ii + colspan; ii < nn; ii++) {
+  1280→        spannedMinWidth += this.columnMinWidth[ii];
+  1281→        spannedPrefWidth += this.columnPrefWidth[ii];
+  1282→        totalExpandWidth += this.expandWidth[ii];
+  1283→      }
+  1284→
+  1285→      const extraMinWidth = Math.max(0, minWidth - spannedMinWidth);
+  1286→      const extraPrefWidth = Math.max(0, prefWidth - spannedPrefWidth);
+  1287→      for (let ii = column, nn = ii + colspan; ii < nn; ii++) {
+  1288→        const ratio = totalExpandWidth === 0 ? 1 / colspan : this.expandWidth[ii] / totalExpandWidth;
+  1289→        this.columnMinWidth[ii] += extraMinWidth * ratio;
+  1290→        this.columnPrefWidth[ii] += extraPrefWidth * ratio;
+  1291→      }
+  1292→    }
+  1293→
+  1294→    // Determine table min and pref size.
+  1295→    this.tableMinWidth = 0;
+  1296→    this.tableMinHeight = 0;
+  1297→    this.tablePrefWidth = 0;
+  1298→    this.tablePrefHeight = 0;
+  1299→    for (let i = 0; i < columns; i++) {
+  1300→      this.tableMinWidth += this.columnMinWidth[i];
+  1301→      this.tablePrefWidth += this.columnPrefWidth[i];
+  1302→    }
+  1303→    for (let i = 0; i < rows; i++) {
+  1304→      this.tableMinHeight += this.rowMinHeight[i];
+  1305→      this.tablePrefHeight += Math.max(this.rowMinHeight[i], this.rowPrefHeight[i]);
+  1306→    }
+  1307→    const hpadding = this.getMarginLeft() + this.getMarginRight();
+  1308→    const vpadding = this.getMarginTop() + this.getMarginBottom();
+  1309→    this.tableMinWidth = this.tableMinWidth + hpadding;
+  1310→    this.tableMinHeight = this.tableMinHeight + vpadding;
+  1311→    this.tablePrefWidth = Math.max(this.tablePrefWidth + hpadding, this.tableMinWidth);
+  1312→    this.tablePrefHeight = Math.max(this.tablePrefHeight + vpadding, this.tableMinHeight);
+  1313→  }
+  1314→
+  1315→  /** Positions and sizes children between (x, y, width, height). */
+  1316→  protected layoutImpl(layoutX: number, layoutY: number, layoutWidth: number, layoutHeight: number): void {
+  1317→    const cells = this.cells;
+  1318→    const cellCount = cells.length;
+  1319→
+  1320→    if (this.sizeInvalid) this.computeSize();
+  1321→
+  1322→    const padLeft = this.getMarginLeft();
+  1323→    const hpadding = padLeft + this.getMarginRight();
+  1324→    const padTop = this.getMarginTop();
+  1325→    const vpadding = padTop + this.getMarginBottom();
+  1326→
+  1327→    const columns = this.columns, rows = this.rows;
+  1328→    const expandWidth = this.expandWidth, expandHeight = this.expandHeight;
+  1329→    const columnWidth = this.columnWidth, rowHeight = this.rowHeight;
+  1330→
+  1331→    let totalExpandWidth = 0, totalExpandHeight = 0;
+  1332→    for (let i = 0; i < columns; i++) totalExpandWidth += expandWidth[i];
+  1333→    for (let i = 0; i < rows; i++) totalExpandHeight += expandHeight[i];
+  1334→
+  1335→    // Size columns and rows between min and pref using (pref - min) weighting.
+  1336→    let columnWeightedWidth: number[];
+  1337→    const totalGrowWidth = this.tablePrefWidth - this.tableMinWidth;
+  1338→    if (totalGrowWidth === 0) {
+  1339→      columnWeightedWidth = this.columnMinWidth;
+  1340→    } else {
+  1341→      const extraWidth = Math.min(totalGrowWidth, Math.max(0, layoutWidth - this.tableMinWidth));
+  1342→      columnWeightedWidth = this.ensureSize([], columns);
+  1343→      for (let i = 0; i < columns; i++) {
+  1344→        const growWidth = this.columnPrefWidth[i] - this.columnMinWidth[i];
+  1345→        const growRatio = growWidth / totalGrowWidth;
+  1346→        columnWeightedWidth[i] = this.columnMinWidth[i] + extraWidth * growRatio;
+  1347→      }
+  1348→    }
+  1349→
+  1350→    let rowWeightedHeight: number[];
+  1351→    const totalGrowHeight = this.tablePrefHeight - this.tableMinHeight;
+  1352→    if (totalGrowHeight === 0) {
+  1353→      rowWeightedHeight = this.rowMinHeight;
+  1354→    } else {
+  1355→      const extraHeight = Math.min(totalGrowHeight, Math.max(0, layoutHeight - this.tableMinHeight));
+  1356→      rowWeightedHeight = this.ensureSize([], rows);
+  1357→      for (let i = 0; i < rows; i++) {
+  1358→        const growHeight = this.rowPrefHeight[i] - this.rowMinHeight[i];
+  1359→        const growRatio = growHeight / totalGrowHeight;
+  1360→        rowWeightedHeight[i] = this.rowMinHeight[i] + extraHeight * growRatio;
+  1361→      }
+  1362→    }
+  1363→
+  1364→    // Determine actor and cell sizes (before expand or fill).
+  1365→    for (let i = 0; i < cellCount; i++) {
+  1366→      const c = cells[i];
+  1367→      const column = c.column, row = c.rowIndex;
+  1368→
+  1369→      let spannedWeightedWidth = 0;
+  1370→      const colspan = c.colspanV;
+  1371→      for (let ii = column, nn = ii + colspan; ii < nn; ii++) spannedWeightedWidth += columnWeightedWidth[ii];
+  1372→      const weightedHeight = rowWeightedHeight[row];
+  1373→
+  1374→      let prefWidth = c.prefWidth();
+  1375→      let prefHeight = c.prefHeight();
+  1376→      const minWidth = c.minWidth();
+  1377→      const minHeight = c.minHeight();
+  1378→      const maxWidth = c.maxWidth();
+  1379→      const maxHeight = c.maxHeight();
+  1380→      if (prefWidth < minWidth) prefWidth = minWidth;
+  1381→      if (prefHeight < minHeight) prefHeight = minHeight;
+  1382→      if (maxWidth > 0 && prefWidth > maxWidth) prefWidth = maxWidth;
+  1383→      if (maxHeight > 0 && prefHeight > maxHeight) prefHeight = maxHeight;
+  1384→
+  1385→      c.elementWidth = Math.min(spannedWeightedWidth - c.computedPadLeft - c.computedPadRight, prefWidth);
+  1386→      c.elementHeight = Math.min(weightedHeight - c.computedPadTop - c.computedPadBottom, prefHeight);
+  1387→
+  1388→      if (colspan === 1) columnWidth[column] = Math.max(columnWidth[column], spannedWeightedWidth);
+  1389→      rowHeight[row] = Math.max(rowHeight[row], weightedHeight);
+  1390→    }
+  1391→
+  1392→    // Distribute remaining space to expanding columns/rows.
+  1393→    if (totalExpandWidth > 0) {
+  1394→      let extra = layoutWidth - hpadding;
+  1395→      for (let i = 0; i < columns; i++) extra -= columnWidth[i];
+  1396→      let used = 0;
+  1397→      let lastIndex = 0;
+  1398→      for (let i = 0; i < columns; i++) {
+  1399→        if (expandWidth[i] === 0) continue;
+  1400→        const amount = extra * expandWidth[i] / totalExpandWidth;
+  1401→        columnWidth[i] += amount;
+  1402→        used += amount;
+  1403→        lastIndex = i;
+  1404→      }
+  1405→      columnWidth[lastIndex] += extra - used;
+  1406→    }
+  1407→    if (totalExpandHeight > 0) {
+  1408→      let extra = layoutHeight - vpadding;
+  1409→      for (let i = 0; i < rows; i++) extra -= rowHeight[i];
+  1410→      let used = 0;
+  1411→      let lastIndex = 0;
+  1412→      for (let i = 0; i < rows; i++) {
+  1413→        if (expandHeight[i] === 0) continue;
+  1414→        const amount = extra * expandHeight[i] / totalExpandHeight;
+  1415→        rowHeight[i] += amount;
+  1416→        used += amount;
+  1417→        lastIndex = i;
+  1418→      }
+  1419→      rowHeight[lastIndex] += extra - used;
+  1420→    }
+  1421→
+  1422→    // Distribute additional width added by colspan cells to spanned columns.
+  1423→    for (let i = 0; i < cellCount; i++) {
+  1424→      const c = cells[i];
+  1425→      const colspan = c.colspanV;
+  1426→      if (colspan === 1) continue;
+  1427→
+  1428→      let extraWidth = 0;
+  1429→      for (let column = c.column, nn = column + colspan; column < nn; column++) {
+  1430→        extraWidth += columnWeightedWidth[column] - columnWidth[column];
+  1431→      }
+  1432→      extraWidth -= Math.max(0, c.computedPadLeft + c.computedPadRight);
+  1433→      extraWidth /= colspan;
+  1434→      if (extraWidth > 0) {
+  1435→        for (let column = c.column, nn = column + colspan; column < nn; column++) {
+  1436→          columnWidth[column] += extraWidth;
+  1437→        }
+  1438→      }
+  1439→    }
+  1440→
+  1441→    // Determine table size.
+  1442→    let tableWidth = hpadding, tableHeight = vpadding;
+  1443→    for (let i = 0; i < columns; i++) tableWidth += columnWidth[i];
+  1444→    for (let i = 0; i < rows; i++) tableHeight += rowHeight[i];
+  1445→
+  1446→    // Position table within the container.
+  1447→    let align = this.alignV;
+  1448→    let x = layoutX + padLeft;
+  1449→    if ((align & Align.right) !== 0) x += layoutWidth - tableWidth;
+  1450→    else if ((align & Align.left) === 0) x += (layoutWidth - tableWidth) / 2;
+  1451→
+  1452→    let y = layoutY + padTop;
+  1453→    if ((align & Align.bottom) !== 0) y += layoutHeight - tableHeight;
+  1454→    else if ((align & Align.top) === 0) y += (layoutHeight - tableHeight) / 2;
+  1455→
+  1456→    // Position actors within cells. y-down: elementY measured from row top.
+  1457→    let currentX = x, currentY = y;
+  1458→    for (let i = 0; i < cellCount; i++) {
+  1459→      const c = cells[i];
+  1460→
+  1461→      let spannedCellWidth = 0;
+  1462→      for (let column = c.column, nn = column + c.colspanV; column < nn; column++) {
+  1463→        spannedCellWidth += columnWidth[column];
+  1464→      }
+  1465→      spannedCellWidth -= c.computedPadLeft + c.computedPadRight;
+  1466→
+  1467→      currentX += c.computedPadLeft;
+  1468→
+  1469→      const fillX = c.fillXV, fillY = c.fillYV;
+  1470→      if (fillX > 0) {
+  1471→        c.elementWidth = Math.max(spannedCellWidth * fillX, c.minWidth());
+  1472→        const maxWidth = c.maxWidthV;
+  1473→        if (maxWidth > 0) c.elementWidth = Math.min(c.elementWidth, maxWidth);
+  1474→      }
+  1475→      if (fillY > 0) {
+  1476→        c.elementHeight = Math.max(rowHeight[c.rowIndex] * fillY - c.computedPadTop - c.computedPadBottom, c.minHeight());
+  1477→        const maxHeight = c.maxHeightV;
+  1478→        if (maxHeight > 0) c.elementHeight = Math.min(c.elementHeight, maxHeight);
+  1479→      }
+  1480→
+  1481→      align = c.alignV;
+  1482→      if ((align & Align.left) !== 0) c.elementX = currentX;
+  1483→      else if ((align & Align.right) !== 0) c.elementX = currentX + spannedCellWidth - c.elementWidth;
+  1484→      else c.elementX = currentX + (spannedCellWidth - c.elementWidth) / 2;
+  1485→
+  1486→      // y-down: top-aligned sits at the row's top padding.
+  1487→      if ((align & Align.top) !== 0) c.elementY = currentY + c.computedPadTop;
+  1488→      else if ((align & Align.bottom) !== 0) c.elementY = currentY + rowHeight[c.rowIndex] - c.elementHeight - c.computedPadBottom;
+  1489→      else c.elementY = currentY + (rowHeight[c.rowIndex] - c.elementHeight + c.computedPadTop - c.computedPadBottom) / 2;
+  1490→
+  1491→      if (c.endRow) {
+  1492→        currentX = x;
+  1493→        currentY += rowHeight[c.rowIndex];
+  1494→      } else {
+  1495→        currentX += spannedCellWidth + c.computedPadRight;
+  1496→      }
+  1497→    }
+  1498→  }
+  1499→}
+  1500→
+  1501→// ─────────────────────────────────────────────────────────────────────────────
+  1502→// Mindustry widget factory methods — declared here (class/interface merging)
+  1503→// and implemented on the prototype by installWidgetFactories() in widgets.ts.
+  1504→// ─────────────────────────────────────────────────────────────────────────────
+  1505→
+  1506→// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- intentional: runtime impls installed by widgets.ts installWidgetFactories()
+  1507→export interface Table {
+  1508→  button(text: string, listener: () => void): Cell<TextButton>;
+  1509→  button(text: string, style: TextButtonStyle, listener: () => void): Cell<TextButton>;
+  1510→  button(cons: (b: Button) => void, listener: () => void): Cell<Button>;
+  1511→  button(cons: (b: Button) => void, style: ButtonStyle, listener: () => void): Cell<Button>;
+  1512→  button(icon: Drawable, listener: () => void): Cell<ImageButton>;
+  1513→  button(icon: Drawable, isize: number, listener: () => void): Cell<ImageButton>;
+  1514→  button(icon: Drawable, style: ImageButtonStyle, isize: number, listener: () => void): Cell<ImageButton>;
+  1515→  button(icon: Drawable, style: ImageButtonStyle, listener: () => void): Cell<ImageButton>;
+  1516→  button(text: string, image: Drawable, clicked: () => void): Cell<TextButton>;
+  1517→  button(text: string, image: Drawable, imagesize: number, clicked: () => void): Cell<TextButton>;
+  1518→  image(drawable?: Drawable | import('../graphics/region').TextureRegion | string | null): Cell<Image>;
+  1519→  image(drawable: Drawable | import('../graphics/region').TextureRegion | string | null, color: Color): Cell<Image>;
+  1520→  field(text: string, listener: (text: string) => void): Cell<TextField>;
+  1521→  area(text: string, listener: (text: string) => void): Cell<TextField>;
+  1522→  slider(min: number, max: number, step: number, listener: (value: number) => void): Cell<Slider>;
+  1523→  slider(min: number, max: number, step: number, defvalue: number, listener: (value: number) => void): Cell<Slider>;
+  1524→  check(text: string, listener: (checked: boolean) => void): Cell<CheckBox>;
+  1525→  check(text: string, checked: boolean, listener: (checked: boolean) => void): Cell<CheckBox>;
+  1526→  check(text: string, imagesize: number, checked: boolean, listener: (checked: boolean) => void): Cell<CheckBox>;
+  1527→  pane(element?: Element | null): Cell<ScrollPane>;
+  1528→  pane(style: ScrollPaneStyle, element: Element): Cell<ScrollPane>;
+  1529→  pane(cons: (t: Table) => void): Cell<ScrollPane>;
+  1530→  pane(style: ScrollPaneStyle, cons: (t: Table) => void): Cell<ScrollPane>;
+  1531→}
+  1532→
+  1533→// Install the Group.fill(cons) table factory hook (element.ts late binding).
+  1534→import { elementHooks } from './element';
+  1535→elementHooks.createTable = () => new Table();
+  1536→
+  1537→// keep Vec2 referenced for coordinate helpers used by subclasses
+  1538→void Vec2;
+  1539→void Core;
+  1540→

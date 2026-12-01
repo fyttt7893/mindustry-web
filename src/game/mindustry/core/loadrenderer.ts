@@ -8,19 +8,28 @@
  * 159.7>` center text. Boot (WebLauncher) drives it with a virtual
  * AssetManager (BootAssets) whose queue mirrors ClientLauncher.setup().
  *
- * The world-load driver (`worldLoad`) re-uses the same screen for map loading
- * — Control.playMap → UI.loadAnd → world.loadMap in Java: the loading
- * fragment covers the screen while the world generates, showing progress
- * (LoadingFragment Bar text `NN%` + `@loading` label) and stage status
- * messages, then fades into the game the way LoadingFragment.hide() does
- * (fadeOut 0.5s ≈ FadeInFragment's 40-frame fade).
+ * The whole screen is rendered through an FxProcessor + BloomFilter chain
+ * (arc/fx) exactly like Java: scene → FBO, threshold pass-through, gaussian
+ * blur at 1/4 resolution, combine = src1*(1-src2) + src2 — the characteristic
+ * soft glow of the original boot screen.
+ *
+ * The world-load driver (`worldLoad`) ports the ACTUAL Java map-load overlay:
+ * Control.playMap → UI.loadAnd → LoadingFragment — a black8 (80% black) fill
+ * table with two WarningBars (Pal.accent hazard stripes) around an
+ * `[accent]Loading...` outline-font label (no progress bar for map loads —
+ * Java never calls setProgress in playMap), the body running after
+ * Time.runTask(7f) = 7 ticks ≈ 117ms, then LoadingFragment.hide()'s 0.5s
+ * fadeOut revealing the game (FadeInFragment is boot-only: UI.java L254).
  *
  * Java sources mirrored:
  *   mindustry/graphics/LoadRenderer.java            (whole file, 1:1)
+ *   arc/fx/FxProcessor.java + BloomFilter.java + GaussianBlurFilter.java
+ *     + Convolve2dFilter.java + threshold/combine/convolve-1d .frag (bloom)
  *   mindustry/core/ClientLauncher.java L215-253     (loader.draw() in the app loop)
- *   mindustry/ui/fragments/LoadingFragment.java     (@loading label + Bar NN%)
+ *   mindustry/ui/fragments/LoadingFragment.java     (the map-load overlay)
+ *   mindustry/ui/WarningBar.java                    (hazard stripe element)
  *   mindustry/core/UI.java L296-306                 (UI.loadAnd)
- *   mindustry/ui/fragments/FadeInFragment.java      (fade into the game)
+ *   mindustry/ui/fragments/FadeInFragment.java      (boot fade into the menu)
  */
 import { Core } from '@/game/core';
 import { GL } from '@/game/arc/graphics/gl';
@@ -34,10 +43,12 @@ import { Log } from '@/game/arc/util/struct';
 import { Mathf, Scl } from '@/game/arc/util/math';
 import { settings } from '@/game/arc/settings';
 import { Element } from '@/game/arc/scene/element';
-import type { InputProcessor } from '@/game/arc/input/input';
+import { Table } from '@/game/arc/scene/table';
+import { Label } from '@/game/arc/scene/widgets';
 import { Version } from './vars';
 import { bundle } from './bundles';
 import { Fonts } from '@/game/mindustry/ui/ui';
+import { Styles } from '@/game/mindustry/ui/styles';
 
 const SIGNS = [-1, 1];
 
@@ -161,6 +172,310 @@ class WindowedMean {
 
   get windowSize(): number {
     return this.values.length;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FxProcessor + BloomFilter — port of arc/fx (the LoadRenderer post chain).
+//
+// Java LoadRenderer: fx = new FxProcessor(rgba8888, 2, 2, false, true);
+// fx.addEffect(bloom = new BloomFilter()) — every frame:
+//   fx.begin() … scene … fx.end(); fx.applyEffects(); fx.render();
+//
+// BloomFilter (arc/fx/filters/BloomFilter.java):
+//   scaling 4 (quarter-res buffers), threshold.gamma = 0 → the threshold
+//   shader `(tex - treshold) * tresholdInvTx` is an IDENTITY pass, so the
+//   whole frame is bloomed; GaussianBlurFilter(gaussian5x5, amount 10, 2
+//   passes — each pass = horizontal + vertical Convolve1dFilter); CombineFilter
+//   with src1int=1, src1sat=1, src2int=2, src2sat=2 and combine.frag:
+//     src1 *= (1.0 - src2); gl_FragColor = src1 + src2;
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface FxTarget {
+  fb: WebGLFramebuffer;
+  tex: WebGLTexture;
+  w: number;
+  h: number;
+}
+
+const BLOOM_SCALING = 4; // BloomFilter.scaling
+const BLOOM_PASSES = 2; // blur.setPasses(2)
+const BLOOM_AMOUNT = 10; // blur.setAmount(10f)
+const BLUR_RADIUS = 2; // gaussian5x5 → Convolve2dFilter(tap5x5.radius = 2)
+
+const FX_VERT = `
+attribute vec2 a_position;
+varying vec2 v_texCoords;
+void main(){
+  v_texCoords = a_position * 0.5 + 0.5;
+  gl_Position = vec4(a_position, 0.0, 1.0);
+}`;
+
+// threshold.frag with treshold = 0, tresholdInvTx = 1 (gamma 0)
+const FX_THRESHOLD_FRAG = `
+precision mediump float;
+varying vec2 v_texCoords;
+uniform sampler2D u_texture0;
+void main(){
+  vec4 tex = texture2D(u_texture0, v_texCoords);
+  gl_FragColor = (tex - 0.0) * 1.0;
+}`;
+
+// convolve-1d.frag with LENGTH = 5
+const FX_CONVOLVE_FRAG = `
+precision mediump float;
+varying vec2 v_texCoords;
+uniform sampler2D u_texture0;
+uniform vec2 SampleOffsets[5];
+uniform float SampleWeights[5];
+void main(){
+  vec4 c = vec4(0.0);
+  for (int i = 0; i < 5; i++){
+    c += texture2D(u_texture0, v_texCoords + SampleOffsets[i]) * SampleWeights[i];
+  }
+  gl_FragColor = c;
+}`;
+
+// combine.frag (arc/fx assets/vfxshaders/combine.frag)
+const FX_COMBINE_FRAG = `
+precision mediump float;
+varying vec2 v_texCoords;
+uniform sampler2D u_texture0;
+uniform sampler2D u_texture1;
+uniform float u_src1Intensity;
+uniform float u_src2Intensity;
+uniform float u_src1Saturation;
+uniform float u_src2Saturation;
+const vec3 GRAYSCALE = vec3(0.3, 0.59, 0.11);
+vec3 adjustSaturation(vec3 color, float saturation){
+  vec3 grey = vec3(dot(color, GRAYSCALE));
+  return mix(grey, color, saturation);
+}
+void main(){
+  vec4 src1 = texture2D(u_texture0, v_texCoords) * u_src1Intensity;
+  vec4 src2 = texture2D(u_texture1, v_texCoords) * u_src2Intensity;
+  src1.rgb = adjustSaturation(src1.rgb, u_src1Saturation);
+  src2.rgb = adjustSaturation(src2.rgb, u_src2Saturation);
+  src1 *= (1.0 - src2);
+  gl_FragColor = src1 + src2;
+}`;
+
+/** GaussianBlurFilter.computeKernel(gaussian5x5, amount=10) — normalized 5 taps. */
+function bloomWeights(): number[] {
+  const radius = BLUR_RADIUS;
+  const sigma = BLOOM_AMOUNT;
+  const twoSigmaSquare = 2 * sigma * sigma;
+  const sigmaRoot = Math.sqrt(twoSigmaSquare * Math.PI);
+  const kernel: number[] = [];
+  let total = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const w = Math.exp(-(i * i) / twoSigmaSquare) / sigmaRoot;
+    kernel.push(w);
+    total += w;
+  }
+  return kernel.map((w) => w / total);
+}
+
+/**
+ * The fx chain: full-res scene FBO + two quarter-res ping-pong buffers and the
+ * threshold/convolve/combine programs. Mirrors FxProcessor.begin/end +
+ * BloomFilter.render + FxProcessor.render for the single-effect case.
+ */
+class BloomFx {
+  private scene: FxTarget | null = null;
+  private pp1: FxTarget | null = null;
+  private pp2: FxTarget | null = null;
+  private w = 0;
+  private h = 0;
+
+  private readonly quadVao: WebGLVertexArrayObject;
+  private readonly thresholdProg: WebGLProgram;
+  private readonly convolveProg: WebGLProgram;
+  private readonly combineProg: WebGLProgram;
+  private readonly weights: number[] = bloomWeights();
+
+  constructor(private readonly gl: GL) {
+    const raw = gl.raw;
+    // fullscreen triangle strip
+    const vao = raw.createVertexArray();
+    if (!vao) throw new Error('BloomFx: createVertexArray failed');
+    raw.bindVertexArray(vao);
+    const vbo = raw.createBuffer();
+    if (!vbo) throw new Error('BloomFx: createBuffer failed');
+    raw.bindBuffer(raw.ARRAY_BUFFER, vbo);
+    raw.bufferData(raw.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), raw.STATIC_DRAW);
+    raw.enableVertexAttribArray(0);
+    raw.vertexAttribPointer(0, 2, raw.FLOAT, false, 0, 0);
+    raw.bindVertexArray(null);
+    this.quadVao = vao;
+
+    this.thresholdProg = gl.createProgram(FX_VERT, FX_THRESHOLD_FRAG);
+    this.convolveProg = gl.createProgram(FX_VERT, FX_CONVOLVE_FRAG);
+    this.combineProg = gl.createProgram(FX_VERT, FX_COMBINE_FRAG);
+  }
+
+  private makeTarget(w: number, h: number): FxTarget {
+    const raw = this.gl.raw;
+    const tex = raw.createTexture();
+    if (!tex) throw new Error('BloomFx: createTexture failed');
+    raw.bindTexture(raw.TEXTURE_2D, tex);
+    raw.texImage2D(raw.TEXTURE_2D, 0, raw.RGBA, w, h, 0, raw.RGBA, raw.UNSIGNED_BYTE, null);
+    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.LINEAR);
+    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.LINEAR);
+    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_S, raw.CLAMP_TO_EDGE);
+    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_T, raw.CLAMP_TO_EDGE);
+    const fb = raw.createFramebuffer();
+    if (!fb) throw new Error('BloomFx: createFramebuffer failed');
+    raw.bindFramebuffer(raw.FRAMEBUFFER, fb);
+    raw.framebufferTexture2D(raw.FRAMEBUFFER, raw.COLOR_ATTACHMENT0, raw.TEXTURE_2D, tex, 0);
+    if (!this.gl.checkFramebufferStatus()) {
+      throw new Error('BloomFx: framebuffer incomplete');
+    }
+    raw.bindFramebuffer(raw.FRAMEBUFFER, null);
+    return { fb, tex, w, h };
+  }
+
+  private deleteTarget(t: FxTarget | null): void {
+    if (t == null) return;
+    this.gl.raw.deleteFramebuffer(t.fb);
+    this.gl.raw.deleteTexture(t.tex);
+  }
+
+  /** FxProcessor.resize + BloomFilter.resize (quarter-res bloom buffers). */
+  resize(width: number, height: number): void {
+    if (this.w === width && this.h === height && this.scene != null) return;
+    this.w = width;
+    this.h = height;
+    this.deleteTarget(this.scene);
+    this.deleteTarget(this.pp1);
+    this.deleteTarget(this.pp2);
+    this.scene = this.makeTarget(width, height);
+    this.pp1 = this.makeTarget(Math.max(1, Math.trunc(width / BLOOM_SCALING)), Math.max(1, Math.trunc(height / BLOOM_SCALING)));
+    this.pp2 = this.makeTarget(Math.max(1, Math.trunc(width / BLOOM_SCALING)), Math.max(1, Math.trunc(height / BLOOM_SCALING)));
+  }
+
+  /** FxProcessor.begin() — capture the scene into the full-res buffer. */
+  begin(): void {
+    const raw = this.gl.raw;
+    const scene = this.scene;
+    if (scene == null) return;
+    Draw.flush();
+    raw.bindFramebuffer(raw.FRAMEBUFFER, scene.fb);
+    raw.viewport(0, 0, scene.w, scene.h);
+  }
+
+  /** FxProcessor.end() — stop capturing. */
+  end(): void {
+    Draw.flush();
+    this.gl.raw.bindFramebuffer(this.gl.raw.FRAMEBUFFER, null);
+  }
+
+  /** Draws the fullscreen quad with `prog` into the currently bound target. */
+  private drawQuad(prog: WebGLProgram): void {
+    const raw = this.gl.raw;
+    raw.useProgram(prog);
+    raw.bindVertexArray(this.quadVao);
+    raw.drawArrays(raw.TRIANGLE_STRIP, 0, 4);
+    raw.bindVertexArray(null);
+  }
+
+  private blit(prog: WebGLProgram, srcTex: WebGLTexture, dst: FxTarget): void {
+    const raw = this.gl.raw;
+    raw.bindFramebuffer(raw.FRAMEBUFFER, dst.fb);
+    raw.viewport(0, 0, dst.w, dst.h);
+    raw.activeTexture(raw.TEXTURE0);
+    raw.bindTexture(raw.TEXTURE_2D, srcTex);
+    this.drawQuad(prog);
+  }
+
+  /** One Convolve2dFilter pass: horizontal then vertical 5-tap. */
+  private convolve(src: FxTarget, dst: FxTarget): void {
+    const raw = this.gl.raw;
+    const gl = this.gl;
+    const mid = src === this.pp1 ? this.pp2! : this.pp1!;
+    // horizontal: offsets i/bufferW
+    gl.useProgram(this.convolveProg);
+    const offsetsH = new Float32Array(10);
+    const offsetsV = new Float32Array(10);
+    for (let i = 0; i < 5; i++) {
+      offsetsH[i * 2] = (i - BLUR_RADIUS) / mid.w;
+      offsetsH[i * 2 + 1] = 0;
+      offsetsV[i * 2] = 0;
+      offsetsV[i * 2 + 1] = (i - BLUR_RADIUS) / mid.h;
+    }
+    const wLoc = gl.getUniformLocationCached(this.convolveProg, 'SampleWeights[0]');
+    const ohLoc = gl.getUniformLocationCached(this.convolveProg, 'SampleOffsets[0]');
+    if (wLoc) raw.uniform1fv(wLoc, new Float32Array(this.weights));
+    raw.bindTexture(raw.TEXTURE_2D, src.tex);
+    if (ohLoc) raw.uniform2fv(ohLoc, offsetsH);
+    this.blit(this.convolveProg, src.tex, mid);
+    // vertical: offsets i/bufferH (Convolve1dFilter shares the weights array)
+    if (ohLoc) raw.uniform2fv(ohLoc, offsetsV);
+    this.blit(this.convolveProg, mid.tex, dst);
+  }
+
+  /**
+   * FxProcessor.applyEffects() + render() for the single BloomFilter chain:
+   * threshold → 2× (hor+vert blur) at quarter res → combine to the screen.
+   */
+  applyAndRender(): void {
+    const raw = this.gl.raw;
+    const scene = this.scene;
+    const ppB = this.pp2;
+    if (scene == null || this.pp1 == null || ppB == null) return;
+
+    const prevBlend = raw.isEnabled(raw.BLEND);
+    raw.disable(raw.BLEND);
+
+    // threshold (identity) into the small ping-pong buffer
+    this.blit(this.thresholdProg, scene.tex, ppB);
+
+    // GaussianBlurFilter.render: BLOOM_PASSES × (hor + vert); result in ppB
+    for (let i = 0; i < BLOOM_PASSES; i++) this.convolve(ppB, ppB);
+
+    // combine → screen (src1 = scene, src2 = bloom×2 sat×2)
+    raw.bindFramebuffer(raw.FRAMEBUFFER, null);
+    raw.viewport(0, 0, this.w, this.h);
+    raw.activeTexture(raw.TEXTURE0);
+    raw.bindTexture(raw.TEXTURE_2D, scene.tex);
+    raw.activeTexture(raw.TEXTURE1);
+    raw.bindTexture(raw.TEXTURE_2D, ppB.tex);
+    raw.useProgram(this.combineProg);
+    raw.uniform1i(this.uniformLoc('u_texture0'), 0);
+    raw.uniform1i(this.uniformLoc('u_texture1'), 1);
+    raw.uniform1f(this.uniformLoc('u_src1Intensity'), 1);
+    raw.uniform1f(this.uniformLoc('u_src2Intensity'), 2);
+    raw.uniform1f(this.uniformLoc('u_src1Saturation'), 1);
+    raw.uniform1f(this.uniformLoc('u_src2Saturation'), 2);
+    raw.bindVertexArray(this.quadVao);
+    raw.drawArrays(raw.TRIANGLE_STRIP, 0, 4);
+    raw.bindVertexArray(null);
+
+    // restore state (Java: Gl.activeTexture(texture0))
+    raw.activeTexture(raw.TEXTURE0);
+    if (prevBlend) raw.enable(raw.BLEND);
+  }
+
+  private uniformLoc(name: string): WebGLUniformLocation | null {
+    let loc = this.locCache.get(name);
+    if (loc === undefined) {
+      loc = this.gl.raw.getUniformLocation(this.combineProg, name);
+      this.locCache.set(name, loc);
+    }
+    return loc;
+  }
+
+  private readonly locCache = new Map<string, WebGLUniformLocation | null>();
+
+  dispose(): void {
+    this.deleteTarget(this.scene);
+    this.deleteTarget(this.pp1);
+    this.deleteTarget(this.pp2);
+    this.scene = this.pp1 = this.pp2 = null;
+    const raw = this.gl.raw;
+    raw.deleteProgram(this.thresholdProg);
+    raw.deleteProgram(this.convolveProg);
+    raw.deleteProgram(this.combineProg);
   }
 }
 
@@ -769,17 +1084,8 @@ export class LoadRenderer {
   /** desktop always gets a stencil buffer; our geometric clipper always works. */
   private readonly renderStencil = true;
 
-  /**
-   * LoadingFragment-style status block drawn under the chevron band during
-   * world load (null on boot — the desktop LoadRenderer never shows it):
-   * line 1 = `@loading` label + Bar `NN%` text, line 2 = stage status message.
-   * Java: mindustry/ui/fragments/LoadingFragment.java ("@loading", setProgress).
-   */
-  statusText: string | null = null;
-  /** 0..1 progress for the status block's `NN%` (LoadingFragment.Bar text). */
-  statusProgress = 0;
-  /** Font for the status block — LoadingFragment uses the default font. */
-  statusFont: Font | null = null;
+  /** FxProcessor + BloomFilter (Java LoadRenderer's `fx`/`bloom` fields). */
+  private fx: BloomFx | null;
 
   constructor(
     private readonly gl: GL,
@@ -788,6 +1094,15 @@ export class LoadRenderer {
     this.red = '[#' + colorHex8(this.colorRed) + ']';
     this.orange = '[#' + colorHex8(this.color) + ']';
     this.gridSegments = buildPlanetGridSegments(planetGridCreate(2));
+    // Java: fx = new FxProcessor(rgba8888, …) + fx.addEffect(bloom) — on GL
+    // failure the desktop falls back to progressively simpler configs; here a
+    // failed post chain just renders without bloom.
+    try {
+      this.fx = new BloomFx(gl);
+    } catch (e) {
+      Log.err('loadrenderer', `bloom unavailable (rendering without fx): ${e instanceof Error ? e.message : e}`);
+      this.fx = null;
+    }
 
     const os = detectOS();
     const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
@@ -831,7 +1146,8 @@ export class LoadRenderer {
   }
 
   dispose(): void {
-    // Java disposes the planet mesh + fx buffers; this port holds no GL resources.
+    // Java: mesh.dispose(); fx.dispose(); bloom.dispose();
+    this.fx?.dispose();
   }
 
   /** Rebuilds the asset text (Java: when assets.getLoadedAssets() changes). */
@@ -871,6 +1187,19 @@ export class LoadRenderer {
     const canvas = raw.canvas as HTMLCanvasElement;
     const W = g.width, H = g.height;
     const dpr = W > 0 ? canvas.width / W : 1;
+
+    // Java: fx.resize(graphics.getWidth(), graphics.getHeight()); fx.begin();
+    // — the scene (including this clear) is captured into the fx framebuffer.
+    if (this.fx != null) {
+      try {
+        this.fx.resize(canvas.width, canvas.height);
+        this.fx.begin();
+      } catch (e) {
+        Log.err('loadrenderer', `fx begin failed (disabling bloom): ${e instanceof Error ? e.message : e}`);
+        try { this.fx.dispose(); } catch { /* already gone */ }
+        this.fx = null;
+      }
+    }
 
     // Core.graphics.clear(Color.black)
     raw.clearColor(0, 0, 0, 1);
@@ -1095,7 +1424,11 @@ export class LoadRenderer {
                 const points = 4;
                 for (let i = 0; i < points; i++) {
                   const ang = (i * 360) / points + 45;
-                  P.poly(cx + vrad * Mathf.cosDeg(ang), cy + vrad * Mathf.sinDeg(ang), 3, 20 * s, -ang);
+                  // Java: Fill.poly(cx + Angles.trnsx(ang, vrad), cy + Angles.trnsy(ang, vrad), 3, 20*s, ang)
+                  // — P.poly builds vertices in Java y-up space (then flips y), so
+                  // the rotation is +ang exactly like the original (the earlier
+                  // -ang mirrored every marker triangle about its own center).
+                  P.poly(cx + vrad * Mathf.cosDeg(ang), cy + vrad * Mathf.sinDeg(ang), 3, 20 * s, ang);
                 }
 
                 Draw.color(Color.black);
@@ -1231,24 +1564,19 @@ export class LoadRenderer {
       font.draw(text, w / 2, h - (h / 2 + 110 * s), PAL_ACCENT, Align.center);
     }
 
-    // ── world-load status block (LoadingFragment role; null on boot) ──────────
-    // Java: LoadingFragment.build() — "@loading" label between warning bars,
-    // Bar text ((int)(progress * 100) + "%"); drawn here under the chevron band
-    // in the default font (Styles.outlineLabel → Fonts.def).
-    if (this.statusText != null) {
-      const sfont = this.statusFont ?? Fonts.def;
-      if (sfont != null) {
-        sfont.data.markupEnabled = true;
-        const label = bundle.has('loading') ? bundle.get('loading') : 'Loading...';
-        const pct = Math.trunc(Mathf.clamp(this.statusProgress, 0, 1) * 100) + '%';
-        // Java y-up rows below the band (h/2 - 110s is the band's lower edge):
-        // status message at h/2 - 150s, label + percent at h/2 - 185s.
-        sfont.draw(this.statusText, w / 2, h - (h / 2 - 150 * s), this.color, Align.center);
-        sfont.draw(label + '  ' + pct, w / 2, h - (h / 2 - 185 * s), PAL_ACCENT, Align.center);
+    Draw.flush();
+
+    // Java: fx.end(); fx.applyEffects(); fx.render(); — bloom composite to screen.
+    if (this.fx != null) {
+      try {
+        this.fx.end();
+        this.fx.applyAndRender();
+      } catch (e) {
+        Log.err('loadrenderer', `fx render failed (disabling bloom): ${e instanceof Error ? e.message : e}`);
+        try { this.fx.dispose(); } catch { /* already gone */ }
+        this.fx = null;
       }
     }
-
-    Draw.flush();
   }
 
   /** Renders the planet grid wireframe (Shaders.mesh + Gl.lines in Java). */
@@ -1301,32 +1629,137 @@ export class FadeInElement extends Element {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// World-load overlay — the Control.playMap → UI.loadAnd → world.loadMap role
-// (mindustry/core/Control.java L396-431, mindustry/core/UI.java L296-306).
+// LoadingFragment — the in-game map-load overlay, 1:1 port of
+// mindustry/ui/fragments/LoadingFragment.java + mindustry/ui/WarningBar.java.
 //
-// Java wraps the whole map-load body in `ui.loadAnd()`: the loading fragment
-// covers the screen (touchable), the body runs 7 frames later, then the
-// fragment hides with a 0.5s fade. This port shows the full LoadRenderer
-// screen instead, driven by staged progress:
-//   - each stage is a virtual AssetManager entry (assets.getCurrentLoading()
-//     → the `[[ map ]]` center text; the asset-list pane lists the stages),
-//   - progress creeps toward the running stage's target while it awaits —
-//     exactly how assets.getProgress() advances during boot loading,
-//   - the LoadingFragment's `@loading` label + Bar `NN%` text + a stage
-//     status message are drawn under the chevron band,
-//   - on finish the screen fades out via FadeInFragment (LoadingFragment's
-//     fadeOut(0.5f) reveal).
-// The main render loop calls worldLoad.renderFrame() every frame after the
-// scene (ClientLauncher.update()'s `loader.draw()` position).
+// Java Control.playMap → ui.loadAnd() (UI.java L296-306):
+//     loadfrag.show("@loading");               // black8 + 2 WarningBars + label
+//     Time.runTask(7f, () -> { call.run(); loadfrag.hide(); });  // 7 ticks ≈ 117ms
+//
+// The fragment is a fill-parent Table over the scene: a full-screen 80% black
+// rect (Styles.black8), a 133f spacer row, WarningBar (growX, h24), the
+// `@loading` outline-font label (`[accent]Loading...`), another WarningBar —
+// the progress Bar/cancel button exist in Java but stay INVISIBLE for map
+// loads (playMap never calls setProgress). hide() = fadeOut(0.5s); there is
+// NO extra FadeInFragment black fade on map entry (UI.java builds that one
+// exactly once, at client load).
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** mindustry.ui.WarningBar — Pal.accent hazard stripes between 3px rules. */
+export class WarningBar extends Element {
+  barWidth = 40;
+  spacing = this.barWidth * 2;
+  skew = this.barWidth;
+
+  constructor() {
+    super();
+    this.color.setc(PAL_ACCENT); // setColor(Pal.accent)
+  }
+
+  draw(_batch: SpriteBatch): void {
+    void _batch;
+    // Java: Draw.color(color); Draw.alpha(parentAlpha);
+    Draw.color(this.color.r, this.color.g, this.color.b, this.parentAlpha);
+
+    const amount = Math.trunc(this.width / this.spacing) + 2;
+
+    for (let i = 0; i < amount; i++) {
+      const rx = this.x + (i - 1) * this.spacing;
+      // Java (y-up): Fill.quad(rx, y, rx+skew, y+h, rx+skew+bw, y+h, rx+bw, y)
+      // — the top edge shifts +skew. This scene is y-down, so the shift goes
+      // on the y edge to keep the same "///" lean on screen.
+      Fill.quad(
+        rx + this.skew, this.y,
+        rx + this.skew + this.barWidth, this.y,
+        rx + this.barWidth, this.y + this.height,
+        rx, this.y + this.height,
+      );
+    }
+    Lines.stroke(Scl.sclx(3)); // Java: Lines.stroke(Scl.scl(3f)) — port Scl.scl is the raw scale value
+    Lines.line(this.x, this.y, this.x + this.width, this.y);
+    Lines.line(this.x, this.y + this.height, this.x + this.width, this.y + this.height);
+
+    Draw.reset();
+  }
+}
+
+/** Java LoadingFragment.build()'s fill table (black8 backdrop + rows). */
+class LoadFragTable extends Table {
+  private fading = false;
+
+  constructor() {
+    super();
+    this.setFillParent(true);
+    this.touchable = 'enabled'; // Java: t.touchable = Touchable.enabled
+    this.visible = false;
+
+    // Java rows (LoadingFragment.build): rect(black8); add().height(133f);
+    // WarningBar(growX, 24); label("@loading", pad 10); WarningBar(growX, 24);
+    // Bar().pad(3).padTop(6).size(500, 40).visible(false); button("@cancel")
+    // .pad(20).size(250, 70).visible(false). The bar/button are INVISIBLE for
+    // map loads (playMap never calls setProgress / setButton), but their cells
+    // still take layout space (arc Cell.prefHeight ignores element visibility),
+    // which pushes the visible block ~81px up from screen center — without
+    // these rows the overlay's bars/label sit too low. Empty cells with the
+    // same pads/sizes are pixel-identical to Java's invisible widgets.
+    this.add().height(133).row();
+    this.add(new WarningBar()).growX().height(24).row();
+    this.add(new Label(LOADING_TEXT(), Styles.outlineLabel)).pad(10).row();
+    this.add(new WarningBar()).growX().height(24).row();
+    this.add().pad(3).padTop(6).size(500, 40).row();
+    this.add().pad(20).size(250, 70).row();
+  }
+
+  draw(batch: SpriteBatch): void {
+    // Java: t.rect((x, y, w, h) -> { Draw.alpha(t.color.a);
+    //      Styles.black8.draw(0, 0, width, height); }) — black 0.8 full screen,
+    // faded by the table's own alpha (fadeOut), drawn under the children.
+    const g = Core.graphics;
+    if (g != null) {
+      const prev = Draw.getColor();
+      Draw.color(0, 0, 0, 0.8 * this.color.a * this.parentAlpha);
+      Fill.crect(0, 0, g.width, g.height);
+      Draw.color(prev);
+    }
+    super.draw(batch);
+  }
+
+  act(delta: number): void {
+    super.act(delta);
+    if (!this.fading) return;
+    // Java hide(): actions(fadeOut(0.5f), visible(false))
+    this.color.a = Math.max(0, this.color.a - delta / 0.5);
+    if (this.color.a <= 0) {
+      this.fading = false;
+      this.visible = false;
+      this.remove();
+    }
+  }
+
+  /** Java LoadingFragment.show(): visible, alpha 1, on top. */
+  show(): void {
+    this.fading = false;
+    this.color.a = 1;
+    this.visible = true;
+    this.toFront();
+  }
+
+  /** Java LoadingFragment.hide(): fade out 0.5s then stop drawing. */
+  hide(): void {
+    this.fading = true;
+  }
+}
+
+/** Java: nameLabel = t.add("@loading") — bundle `loading = [accent]Loading...`. */
+const LOADING_TEXT = (): string => (bundle.has('loading') ? bundle.get('loading') : 'Loading...');
 
 export interface WorldLoadStage {
   /**
-   * Virtual asset-manager name for the stage — drives assets.getCurrentLoading()
-   * (the `[[ key ]]` center text: 'maps/x.msav' → "map") and the asset-list pane.
+   * Stage id (Java has a single synchronous runnable — kept for the port's
+   * staged async driver; the visible overlay never shows it).
    */
   key: string;
-  /** LoadingFragment-style status message shown under the chevron band. */
+  /** Unused by the 1:1 fragment (kept for the existing call sites' shape). */
   status: string;
   /** The stage body (Java: the matching part of the loadAnd runnable). */
   run: () => void | Promise<void>;
@@ -1349,104 +1782,53 @@ function nextPaint(): Promise<void> {
   });
 }
 
+/** Resolves after `ms` milliseconds of real time (Java Timer.schedule). */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 class WorldLoad {
-  private loader: LoadRenderer | null = null;
-  private assets: BootAssets | null = null;
-  private stageTarget = 0;
+  private fragment: LoadFragTable | null = null;
 
-  /** Whether the loading screen is up (the main render loop asks this). */
-  get active(): boolean {
-    return this.loader !== null;
-  }
-
-  /** Per-frame draw from the main render loop (after the scene draw). */
-  renderFrame(): void {
-    const loader = this.loader;
-    const assets = this.assets;
-    if (loader == null || assets == null) return;
-    // Creep progress toward the running stage's target — mirrors
-    // assets.getProgress() advancing as AssetManager.update() completes work.
-    if (assets.progress < this.stageTarget) {
-      assets.progress = Math.min(assets.progress + (this.stageTarget - assets.progress) * 0.06, this.stageTarget);
-    }
-    loader.statusProgress = assets.progress;
-    try {
-      loader.draw();
-    } catch (e) {
-      Log.err('worldload', `loading screen frame failed: ${e instanceof Error ? e.message : e}`);
-    }
-  }
+  /** Kept for the main loop's call site — the fragment lives in the scene now. */
+  renderFrame(): void { /* LoadingFragment is a scene element (Java: ui.loadfrag) */ }
 
   /**
-   * Runs the load `stages` under the LoadRenderer screen.
-   * UI.loadAnd(): fragment up → (7f delay) → body → hide with fade.
+   * UI.loadAnd(): fragment up → (Time.runTask(7f) ≈ 117ms) → body → hide().
    */
   async run(stages: WorldLoadStage[]): Promise<void> {
     if (stages.length === 0) return;
-    if (this.loader != null) {
+    if (this.fragment != null) {
       // re-entrant call (a load started during a load): run without a
       // second overlay — the outer one keeps covering the screen.
       for (const s of stages) await s.run();
       return;
     }
-    const graphics = Core.graphics;
-    if (graphics == null || Draw.batch == null || Fonts.tech == null) {
-      // no GL/fonts yet (early boot): plain run, no animation
+    const scene = Core.scene;
+    if (scene == null || Draw.batch == null) {
+      // no scene yet (early boot): plain run, no overlay
       for (const s of stages) await s.run();
       return;
     }
 
-    const gl = new GL(graphics.getGL());
-    const assets = new BootAssets();
-    for (const s of stages) assets.queue(s.key, 'WorldLoad');
-    const loader = new LoadRenderer(gl, assets);
-    loader.fontsReady = true;
-    loader.statusFont = Fonts.def ?? Fonts.tech;
-    this.assets = assets;
-    this.loader = loader;
-
-    // Block scene input while the loading screen is up (Java LoadingFragment:
-    // t.touchable = Touchable.enabled over the whole screen).
-    const input = Core.input as unknown as {
-      getProcessor?: () => InputProcessor | null;
-      setProcessor?: (p: InputProcessor | null) => void;
-    } | null;
-    const savedProcessor = input?.getProcessor?.call(input) ?? null;
-    input?.setProcessor?.call(input, null);
+    const fragment = new LoadFragTable();
+    scene.add(fragment);
+    fragment.show();
+    this.fragment = fragment;
 
     try {
-      // Time.runTask(7f, ...): the fragment is visible for ~7 frames before
-      // the load body starts — give the screen ≥2 frames at progress 0.
-      const first = stages[0]!;
-      assets.current = first.key;
-      loader.statusText = first.status;
-      this.stageTarget = 1 / stages.length;
       await nextPaint();
-      await nextPaint();
+      // Java: Time.runTask(7f, …) → Timer.schedule(r, 7f / 60f) — the
+      // fragment is up ~7 frames before the load body starts.
+      await delay(Number(new URLSearchParams(typeof location !== 'undefined' ? location.search : '').get('slowload') ?? '') * 1000 || (7 / 60) * 1000);
 
-      for (let i = 0; i < stages.length; i++) {
-        const stage = stages[i]!;
-        assets.current = stage.key;
-        loader.statusText = stage.status;
-        this.stageTarget = (i + 1) / stages.length;
+      for (const stage of stages) {
         await stage.run();
-        assets.complete(stage.key, 'WorldLoad');
-        await nextPaint(); // ≥1 frame per stage so the chevron band advances
+        await nextPaint(); // ≥1 frame per stage so the overlay stays live
       }
-
-      this.stageTarget = 1;
-      assets.progress = 1;
-      loader.statusProgress = 1;
-      await nextPaint();
-      await nextPaint();
     } finally {
-      this.loader = null;
-      this.assets = null;
-      input?.setProcessor?.call(input, savedProcessor);
-      // LoadingFragment.hide(): fadeOut(0.5f) — reveal the game through the
-      // FadeInFragment's 40-frame black fade.
-      const scene = Core.scene;
-      if (scene != null) scene.add(new FadeInElement());
+      this.fragment = null;
+      fragment.hide(); // fadeOut(0.5f) — reveals the game, no black fade
     }
   }
 }

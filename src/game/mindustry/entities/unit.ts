@@ -341,9 +341,14 @@ export class Unit implements BulletOwner {
     return mult * this.speedMultiplier;
   }
 
-  /** Java UnitComp.speed — speed with boost & floor multipliers factored in. */
+  /** Java UnitComp.speed — UnitComp.java L187-191.
+   *  Ground units and non-player units have no strafe penalty; flying player
+   *  units scale between 1 and type.strafePenalty (default 0.5) by how far the
+   *  movement vector points backwards relative to the unit's facing. */
   speed(): number {
-    const strafePenalty = this.isGrounded() || !this.isPlayer() ? 1 : 0.5;
+    const strafePenalty = this.isGrounded() || !this.isPlayer()
+      ? 1
+      : 1 + (this.type.strafePenalty - 1) * (Angles2.angleDist(this.vel.angle(), this.rotation) / 180);
     const boost = 1 + (this.type.canBoost ? this.type.boostMultiplier - 1 : 0) * this.elevation;
     return this.type.speed * strafePenalty * boost * this.floorSpeedMultiplier();
   }
@@ -767,11 +772,19 @@ export class Unit implements BulletOwner {
     this.remove();
   }
 
-  /** Java UnitComp.remove (entity removal + team count bookkeeping). */
+  /** Java UnitComp.remove (entity removal + team count bookkeeping) +
+   *  WeaponsComp.remove (WeaponsComp.java L78-89): continuous mount bullets
+   *  expire ~10 ticks later instead of damaging from the dead unit's spot. */
   remove(): void {
     if (!this.added) return;
     this.added = false;
     this.team.data().updateCount(this.type, -1);
+    for (const mount of this.mounts) {
+      if (mount.weapon.continuous && mount.bullet != null && mount.bullet.owner === this) {
+        mount.bullet.time = mount.bullet.lifetime - 10;
+        mount.bullet = null;
+      }
+    }
     Groups.unit.remove(this);
   }
 
@@ -884,14 +897,25 @@ export class Unit implements BulletOwner {
     return this.team.core() as Building | null;
   }
 
-  /** Java UnitComp.closestEnemyCore (simplified: first enemy core found). */
+  /**
+   * Java UnitComp.closestEnemyCore (UnitComp.java) → Teams.closestEnemyCore
+   * (Teams.java L39-49): the CLOSEST core over ALL enemy teams, by dst2 —
+   * not merely the first enemy team's first core.
+   */
   closestEnemyCore(): Building | null {
+    let best: Building | null = null;
+    let bestDist = Infinity;
     for (const data of state.teams.active) {
-      if (data.team !== this.team && data.cores.length > 0) {
-        return data.cores[0] as Building;
+      if (data.team === this.team) continue;
+      for (const core of data.cores) {
+        const d = Angles2.dist2(this.x, this.y, core.x, core.y);
+        if (d < bestDist) {
+          bestDist = d;
+          best = core as Building;
+        }
       }
     }
-    return null;
+    return best;
   }
 
   // ---------------------------------------------------------------------------
@@ -907,6 +931,55 @@ export class Unit implements BulletOwner {
       case 'retreat':
         this.updateMove(); break;
       default: break; // idle
+    }
+  }
+
+  /**
+   * Java AIController.moveTo (AIController.java L379-432, no arrive/offset
+   * variants): approach `target`, slowing down inside `circleLength` (scaled by
+   * `smooth`), and — when `keepDistance` — backing off (rotate 180°) once well
+   * inside it. NOTE arc Vec2.setLength(len) = setLength2(len*len) squares away
+   * the sign, so the scaled vector always points TOWARD the target with
+   * magnitude |speed*length| regardless of the sign of `length`.
+   */
+  private moveToTarget(target: { x: number; y: number }, circleLength: number, smooth: number, keepDistance: boolean): void {
+    const speed = this.speed(); // prefSpeed()
+    const vx = target.x - this.x, vy = target.y - this.y;
+    const vlen = Math.sqrt(vx * vx + vy * vy);
+    if (vlen === 0) return;
+
+    const length = circleLength <= 0.001 ? 1 : Math.max(-1, Math.min(1, (this.dstTo(target.x, target.y) - circleLength) / smooth));
+    const scl = Math.abs(speed * length);
+    let mx = (vx / vlen) * scl, my = (vy / vlen) * scl;
+
+    if (length < -0.5) {
+      if (keepDistance) {
+        mx = -mx; // rotate 180°: retreat
+      } else {
+        mx = 0; my = 0;
+      }
+    } else if (length < 0) {
+      mx = 0; my = 0;
+    }
+
+    if (mx === 0 && my === 0) return;
+    this.movePref(new Vec2(mx, my));
+  }
+
+  /**
+   * Java AIController.faceTarget (AIController.java L121-129): omni units look
+   * at the (valid) target, else their movement heading.
+   */
+  private faceTargetOrMovement(): void {
+    if (!this.type.omniMovement) return; // (no Mechc units in this port)
+    const t = this.target;
+    const valid = t != null && t.team !== this.team &&
+      Angles2.within(this.x, this.y, t.x, t.y, this.range() + targetHitSize(t) / 2) &&
+      (!isUnitTarget(t) || (!t.dead && t.added));
+    if (valid && this.type.faceTarget && this.hasWeapons()) {
+      this.lookAtPos(t!.x, t!.y);
+    } else if (this.vel.len() > 0.1) {
+      this.lookAt(this.vel.angle());
     }
   }
 
@@ -929,25 +1002,32 @@ export class Unit implements BulletOwner {
       }
     }
 
-    if (this.target != null && this.hasWeapons()) {
-      const t = this.target;
-      if (this.type.circleTarget) {
-        // Java FlyingAI.updateMovement: circleAttack(unit.type.circleTargetRadius)
-        this.circleAttack(this.type.circleTargetRadius);
-      } else {
-        const stopAt = this.type.range * 0.8;
-        if (!this.within(t.x, t.y, stopAt)) {
-          if (this.isGrounded() && !this.type.hovering) {
-            // Java GroundAI: flow-field pathfinding toward the enemy core
-            this.pathfindTowardCore();
-          } else {
-            // Java FlyingAI: straight-line moveTo(target)
-            const ang = this.angleTo(t.x, t.y);
-            this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
-          }
-        }
-        if (this.type.faceTarget) this.lookAtPos(t.x, t.y);
+    // Java GroundAI.java L26-36: ground units within range()/1.3 + half the
+    // core block size of the enemy core attack it directly.
+    if (this.isGrounded() && !this.type.hovering) {
+      const core = this.closestEnemyCore();
+      if (core != null && this.within(core.x, core.y, this.range() / 1.3 + core.block!.size * Vars.tilesize / 2)) {
+        this.target = core;
       }
+    }
+
+    // movement (Java AIController.updateUnit: updateTargeting → updateMovement)
+    if (this.hasWeapons() && this.type.circleTarget && this.target != null) {
+      // Java FlyingAI.updateMovement: circleAttack(circleTargetRadius)
+      this.circleAttack(this.type.circleTargetRadius);
+    } else if (this.isGrounded() && !this.type.hovering) {
+      // Java GroundAI.updateMovement L38-55: pathfind toward the enemy core
+      // unless already within range*0.5 of it.
+      const core = this.closestEnemyCore();
+      if (core == null || !this.within(core.x, core.y, this.type.range * 0.5)) {
+        this.pathfindTowardCore();
+      }
+      this.faceTargetOrMovement();
+    } else if (this.target != null) {
+      // Java FlyingAI.updateMovement L23-24: moveTo(target, range*0.8) — smooth
+      // approach, flyers keep their distance — then face the target.
+      this.moveToTarget(this.target, this.type.range * 0.8, 100, this.isFlying());
+      this.lookAtPos(this.target.x, this.target.y);
     }
 
     // aim + fire
@@ -961,17 +1041,6 @@ export class Unit implements BulletOwner {
       this.controlWeapons(inRange, inRange && this.canShoot());
     } else {
       this.controlWeapons(false, false);
-      // no target: advance toward the enemy core (GroundAI/FlyingAI main-target behavior)
-      const core = this.closestEnemyCore();
-      if (core != null && !this.within(core.x, core.y, this.type.range * 0.8)) {
-        if (this.isGrounded() && !this.type.hovering) {
-          this.pathfindTowardCore();
-        } else {
-          const ang = this.angleTo(core.x, core.y);
-          this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
-        }
-        this.lookAtPos(core.x, core.y);
-      }
     }
   }
 

@@ -1,0 +1,1067 @@
+     1→/**
+     2→ * Tech tree runtime + research logic — port of:
+     3→ *   - mindustry/content/TechTree.java (TechNode runtime class, roots/all graph,
+     4→ *     requirements + researchCostMultipliers application, auto-objectives)
+     5→ *   - mindustry/ctype/UnlockableContent.java (unlocked / alwaysUnlocked /
+     6→ *     unlockedHost / unlock() / clearUnlock() semantics + settings persistence)
+     7→ *   - mindustry/game/Objectives.java (Research / Produce / SectorComplete /
+     8→ *     OnSector / OnPlanet complete() + display())
+     9→ *   - mindustry/ui/dialogs/ResearchDialog.java (selectable / locked / canSpend /
+    10→ *     spend / unlock cascade + ResearchEvent)
+    11→ *   - mindustry/core/Control.java checkAutoUnlocks (L350-360), playNewSector
+    12→ *     hasBase semantics (L567-584) and core-item unlocking (L717-720)
+    13→ *   - mindustry/core/Logic.java sector capture (L395-410)
+    14→ *
+    15→ * Persistence (localStorage via appSettings() — the port's Core.settings):
+    16→ *   - "<contentName>-unlocked"     bool   (Java UnlockableContent ctor + unlock())
+    17→ *   - "req-<content>-<item>"       number (Java TechNode.setupRequirements/save)
+    18→ *   - "sector-base-<planet>-<id>"  bool   (port equivalent of Java sector saves:
+    19→ *                                         playNewSector → saveSector → hasBase())
+    20→ *   - "sector-captured-<planet>-<id>" bool (Java Sector.info.wasCaptured)
+    21→ * Like Java, research state is GLOBAL across campaigns (settings-keyed), not
+    22→ * per-universe.
+    23→ *
+    24→ * The UI layer (ResearchDialog, W9-T2) consumes the exported `TechTree` graph
+    25→ * and the research/spend functions; the placement menu gates on
+    26→ * `contentUnlockedNow()` (Java PlacementFragment.unlocked → unlockedNowHost).
+    27→ */
+    28→import { ContentType, content, UnlockableContent } from '@/game/mindustry/core/content';
+    29→import {
+    30→  ItemStack, Item, Liquid, Planet, SectorPreset, ItemModule,
+    31→} from '@/game/mindustry/type/types';
+    32→import { UnitType } from '@/game/mindustry/content/units';
+    33→import { Block, ConsumeItems } from '@/game/mindustry/world/block';
+    34→import { SerpuloTechTree, ErekirTechTree } from '@/game/mindustry/content/techtree';
+    35→import type { TechNode as TechNodeData, TechObjective } from '@/game/mindustry/content/techtree';
+    36→import { state } from '@/game/mindustry/core/state';
+    37→import { appSettings } from '@/game/mindustry/core/vars';
+    38→import {
+    39→  Events, UnlockEvent, ResearchEvent, SectorCaptureEvent, WinEvent, PlayEvent, Trigger,
+    40→} from '@/game/mindustry/core/events';
+    41→import { bundle } from '@/game/mindustry/core/bundles';
+    42→
+    43→// ---------------------------------------------------------------------------
+    44→// Objective — mindustry.game.Objectives (data-driven subset)
+    45→// ---------------------------------------------------------------------------
+    46→
+    47→/** One evaluated unlock prerequisite (Java mindustry.game.Objectives.*). */
+    48→export class TechTreeObjective {
+    49→  constructor(
+    50→    /** Java objective class — the data union plus the runtime-only 'produce'. */
+    51→    public readonly type: TechObjective['type'] | 'produce',
+    52→    /** content name referenced by the objective (preset/item/planet name). */
+    53→    public readonly contentName: string,
+    54→  ) {}
+    55→
+    56→  /** Java Objective.complete(). */
+    57→  complete(): boolean {
+    58→    switch (this.type) {
+    59→      case 'research':
+    60→      case 'produce': {
+    61→        // Java Research/Produce: content.unlockedHost()
+    62→        const c = resolveContent(this.contentName);
+    63→        return c !== null && contentUnlocked(c);
+    64→      }
+    65→      case 'sectorComplete':
+    66→        // Java SectorComplete: preset.sector.save != null && isCaptured() && hasBase()
+    67→        return presetCaptured(this.contentName);
+    68→      case 'onSector':
+    69→        // Java OnSector: preset.sector.hasBase()
+    70→        return presetHasBase(this.contentName);
+    71→      case 'onPlanet':
+    72→        // Java OnPlanet: planet.sectors.contains(Sector::hasBase)
+    73→        return planetHasBase(this.contentName);
+    74→      default:
+    75→        return false;
+    76→    }
+    77→  }
+    78→
+    79→  /**
+    80→   * Java Objective.display() (bundle keys requirement.research / .produce /
+    81→   * .capture / .onsector / .onplanet). `parentNode` is the objective's owning
+    82→   * node (used for the Research "???" masking, Java Objectives.Research.display).
+    83→   */
+    84→  display(parentNode: TechNode | null): string {
+    85→    switch (this.type) {
+    86→      case 'research': {
+    87→        const node = TechTree.nodeByName(this.contentName);
+    88→        // Java: (content.techNode == null || content.techNode.parent == null ||
+    89→        //        content.techNode.parent.content.unlockedHost()) ? emoji+name : "???"
+    90→        const visible = node === null || node.parent === null || contentUnlocked(node.parent.content);
+    91→        const c = resolveContent(this.contentName);
+    92→        const label = visible && c !== null ? c.localizedName : '???';
+    93→        return bundle.format('requirement.research', [label]);
+    94→      }
+    95→      case 'produce': {
+    96→        const c = resolveContent(this.contentName);
+    97→        const label = c !== null && contentUnlocked(c) ? c.localizedName : '???';
+    98→        return bundle.format('requirement.produce', [label]);
+    99→      }
+   100→      case 'sectorComplete': {
+   101→        const preset = presetByName(this.contentName);
+   102→        return bundle.format('requirement.capture', [preset !== null ? preset.localizedName : this.contentName]);
+   103→      }
+   104→      case 'onSector': {
+   105→        const preset = presetByName(this.contentName);
+   106→        return bundle.format('requirement.onsector', [preset !== null ? preset.localizedName : this.contentName]);
+   107→      }
+   108→      case 'onPlanet': {
+   109→        const planet = content.getByName<Planet>(ContentType.planet, this.contentName);
+   110→        return bundle.format('requirement.onplanet', [planet !== null ? planet.localizedName : this.contentName]);
+   111→      }
+   112→      default:
+   113→        return this.contentName;
+   114→    }
+   115→  }
+   116→
+   117→  toString(): string {
+   118→    return `${this.type}: ${this.contentName}`;
+   119→  }
+   120→}
+   121→
+   122→// ---------------------------------------------------------------------------
+   123→// TechNode — Java mindustry.content.TechTree.TechNode (runtime)
+   124→// ---------------------------------------------------------------------------
+   125→
+   126→/** Runtime tech tree node (Java TechTree.TechNode). */
+   127→export class TechNode {
+   128→  /** Requirement node. */
+   129→  parent: TechNode | null;
+   130→  /** Root of this node's tree (self for roots). */
+   131→  rootNode: TechNode;
+   132→  /** Nodes that depend on this node. */
+   133→  readonly children: TechNode[] = [];
+   134→  /** Depth in the tech tree. */
+   135→  readonly depth: number;
+   136→  /** Content to be researched. */
+   137→  readonly content: UnlockableContent;
+   138→  /** Name for root node — used in tech tree selector ('serpulo'/'erekir'). */
+   139→  name: string | null = null;
+   140→  /** For roots only: must be unlocked before selectable in the research dialog. */
+   141→  requiresUnlock = false;
+   142→  /** Planet associated with this node. */
+   143→  planet: Planet | null = null;
+   144→  /** Item requirements (final research cost — multipliers already applied). */
+   145→  requirements: ItemStack[] = ItemStack.empty;
+   146→  /** Fulfilled requirement amounts, parallel to `requirements`. */
+   147→  finishedRequirements: number[] = [];
+   148→  /** Extra objectives needed to research this (data + auto-generated). */
+   149→  objectives: TechTreeObjective[] = [];
+   150→  /** nodeProduce(...) entry — content production node, no research cost. */
+   151→  produce = false;
+   152→
+   153→  constructor(parent: TechNode | null, content: UnlockableContent) {
+   154→    this.parent = parent;
+   155→    this.content = content;
+   156→    this.depth = parent === null ? 0 : parent.depth + 1;
+   157→    this.rootNode = parent === null ? this : parent.rootNode;
+   158→    if (parent !== null) {
+   159→      parent.children.push(this);
+   160→      this.planet = parent.planet;
+   161→    }
+   162→  }
+   163→
+   164→  /** Root localizedName: bundle key "techtree.<name>" (Java TechNode.localizedName). */
+   165→  localizedName(): string {
+   166→    if (this.name === null) return this.content.localizedName;
+   167→    return bundle.getOr(`techtree.${this.name}`, this.name);
+   168→  }
+   169→
+   170→  /** Persists finished requirements (Java TechNode.save, L194-202). */
+   171→  save(): void {
+   172→    const settings = appSettings();
+   173→    for (let i = 0; i < this.requirements.length; i++) {
+   174→      const key = `req-${this.content.name}-${this.requirements[i].item.name}`;
+   175→      if (settings.getInt(key, 0) !== this.finishedRequirements[i]) {
+   176→        settings.putInt(key, this.finishedRequirements[i]);
+   177→      }
+   178→    }
+   179→  }
+   180→
+   181→  /** Resets finished requirements and saves (Java TechNode.reset). */
+   182→  reset(): void {
+   183→    this.finishedRequirements = this.finishedRequirements.map(() => 0);
+   184→    this.save();
+   185→  }
+   186→
+   187→  /** Recursively iterates through everything that is a child of this node, including itself (Java each()). */
+   188→  each(consumer: (node: TechNode) => void): void {
+   189→    consumer(this);
+   190→    for (const child of this.children) child.each(consumer);
+   191→  }
+   192→}
+   193→
+   194→// ---------------------------------------------------------------------------
+   195→// Tree registry (Java TechTree.all / TechTree.roots / content.techNode)
+   196→// ---------------------------------------------------------------------------
+   197→
+   198→const nodeByContent = new Map<UnlockableContent, TechNode>();
+   199→const nodesByContent = new Map<UnlockableContent, TechNode[]>();
+   200→const nodeByNameMap = new Map<string, TechNode>();
+   201→const planetRoots = new Map<string, TechNode>();
+   202→
+   203→/** Java TechTree statics, ported as a namespace object. */
+   204→export const TechTree = {
+   205→  /** All registered nodes (Java TechTree.all). */
+   206→  all: [] as TechNode[],
+   207→  /** Tree roots (Java TechTree.roots). */
+   208→  roots: [] as TechNode[],
+   209→
+   210→  /** Java content.techNode — the (last) node for this content. */
+   211→  node(c: UnlockableContent | null | undefined): TechNode | null {
+   212→    return c == null ? null : nodeByContent.get(c) ?? null;
+   213→  },
+   214→
+   215→  /** Node lookup by registered content name. */
+   216→  nodeByName(name: string): TechNode | null {
+   217→    return nodeByNameMap.get(name) ?? null;
+   218→  },
+   219→
+   220→  /** Java content.techNodes — every tree this content appears in. */
+   221→  nodesOf(c: UnlockableContent): TechNode[] {
+   222→    return nodesByContent.get(c) ?? [];
+   223→  },
+   224→
+   225→  /** Root node of a planet's tree (Java Planet.techTree). */
+   226→  rootForPlanet(planetName: string): TechNode | null {
+   227→    return planetRoots.get(planetName) ?? null;
+   228→  },
+   229→
+   230→  /** Names of planets with trees (for the tree selector). */
+   231→  planets(): string[] {
+   232→    return [...planetRoots.keys()];
+   233→  },
+   234→};
+   235→
+   236→// ---------------------------------------------------------------------------
+   237→// Content helpers
+   238→// ---------------------------------------------------------------------------
+   239→
+   240→/**
+   241→ * Resolves a registered content name to its UnlockableContent. Tech tree data
+   242→ * references blocks, units, items, liquids and sector presets (in that
+   243→ * priority — no vanilla name collisions across these types in tree data).
+   244→ */
+   245→export function resolveContent(name: string): UnlockableContent | null {
+   246→  for (const type of [ContentType.block, ContentType.unit, ContentType.item, ContentType.liquid, ContentType.sector]) {
+   247→    const hit = content.getByName<UnlockableContent>(type, name);
+   248→    if (hit !== null) return hit;
+   249→  }
+   250→  return null;
+   251→}
+   252→
+   253→function presetByName(name: string): SectorPreset | null {
+   254→  return content.getByName<SectorPreset>(ContentType.sector, name);
+   255→}
+   256→
+   257→function itemByName(name: string): Item | null {
+   258→  return content.getByName<Item>(ContentType.item, name);
+   259→}
+   260→
+   261→// ---------------------------------------------------------------------------
+   262→// Unlock state — UnlockableContent semantics (singleplayer host)
+   263→// ---------------------------------------------------------------------------
+   264→
+   265→/** Java UnlockableContent.unlockedHost() (singleplayer): unlocked || alwaysUnlocked. */
+   266→export function contentUnlocked(c: UnlockableContent): boolean {
+   267→  return c.unlocked || (c as unknown as { alwaysUnlocked?: boolean }).alwaysUnlocked === true;
+   268→}
+   269→
+   270→/**
+   271→ * Java UnlockableContent.unlockedNowHost():
+   272→ * `!state.isCampaign() || unlockedHost()` — everything is unlocked outside the
+   273→ * campaign; inside it, only researched/always-unlocked content. This is the
+   274→ * gate the build menu (PlacementFragment.unlocked) and core database use.
+   275→ */
+   276→export function contentUnlockedNow(c: UnlockableContent): boolean {
+   277→  return !state.isCampaign || contentUnlocked(c);
+   278→}
+   279→
+   280→/**
+   281→ * Java UnlockableContent.unlock() / quietUnlock(): makes this content unlocked
+   282→ * and persists "<name>-unlocked". Fires UnlockEvent unless quiet. Returns
+   283→ * whether the state changed.
+   284→ */
+   285→export function unlockContent(c: UnlockableContent, opts: { quiet?: boolean } = {}): boolean {
+   286→  const always = (c as unknown as { alwaysUnlocked?: boolean }).alwaysUnlocked === true;
+   287→  if (opts.quiet) {
+   288→    // Java quietUnlock: skips alwaysUnlocked check but not the unlocked one.
+   289→    if (c.unlocked) return false;
+   290→    c.unlocked = true;
+   291→    appSettings().putBool(`${c.name}-unlocked`, true);
+   292→    return true;
+   293→  }
+   294→  if (c.unlocked || always) return false;
+   295→  c.unlocked = true;
+   296→  appSettings().putBool(`${c.name}-unlocked`, true);
+   297→  Events.fire(new UnlockEvent(c));
+   298→  return true;
+   299→}
+   300→
+   301→/** Java UnlockableContent.clearUnlock(): locks this content again. */
+   302→export function clearUnlockContent(c: UnlockableContent): void {
+   303→  if (c.unlocked) {
+   304→    c.unlocked = false;
+   305→    appSettings().putBool(`${c.name}-unlocked`, false);
+   306→  }
+   307→}
+   308→
+   309→/** All researched content names (debug/inspect helper). */
+   310→export function researchedContentNames(): string[] {
+   311→  const out: string[] = [];
+   312→  content.each((c) => {
+   313→    if (c instanceof UnlockableContent && c.unlocked) out.push(c.name);
+   314→  });
+   315→  return out;
+   316→}
+   317→
+   318→/** Clears all research + progress (debug; no vanilla equivalent). */
+   319→export function resetAllResearch(): void {
+   320→  const settings = appSettings();
+   321→  content.each((c) => {
+   322→    if (!(c instanceof UnlockableContent)) return;
+   323→    if (c.unlocked) {
+   324→      c.unlocked = false;
+   325→      settings.putBool(`${c.name}-unlocked`, false);
+   326→    }
+   327→  });
+   328→  for (const node of TechTree.all) node.reset();
+   329→}
+   330→
+   331→// ---------------------------------------------------------------------------
+   332→// Research requirements — Java getRequirements formula
+   333→// ---------------------------------------------------------------------------
+   334→
+   335→/** Java Mathf.round(value, step): integer floor-to-multiple. */
+   336→function roundStepInt(value: number, step: number): number {
+   337→  return Math.trunc(value / step) * step;
+   338→}
+   339→
+   340→/** Java UI.roundAmount (core/UI.java L811-826) — exact. */
+   341→export function roundAmount(number: number): number {
+   342→  if (number >= 1_000_000_000) return roundStepInt(number, 100_000_000);
+   343→  if (number >= 1_000_000) return roundStepInt(number, 100_000);
+   344→  if (number >= 10_000) return roundStepInt(number, 1000);
+   345→  if (number >= 1000) return roundStepInt(number, 100);
+   346→  if (number >= 100) return roundStepInt(number, 100);
+   347→  if (number >= 10) return roundStepInt(number, 10);
+   348→  return number;
+   349→}
+   350→
+   351→/** Block stats shapes needed for unit research costs (world/blocks/units.ts). */
+   352→interface PlanHolder { plans?: { unit: string; requirements: ItemStack[] }[] }
+   353→/** UnitAssembler plans — PayloadStack entries (unit?/block? + amount). */
+   354→interface AssemblerPlanHolder { plans?: { unit: string; requirements: { unit?: string; block?: string; amount: number }[] }[] }
+   355→interface UpgradeHolder { upgrades?: [string, string][] }
+   356→
+   357→/** Java UnitType.getRequirements (L1321-1346) — raw producing-structure stacks. */
+   358→function unitPlanRequirements(unit: UnitType): ItemStack[] | null {
+   359→  const blocks = content.byType(ContentType.block) as Block[];
+   360→
+   361→  // 1. reconstructor whose upgrades produce this unit → its ConsumeItems
+   362→  for (const b of blocks) {
+   363→    const upgrades = (b as unknown as UpgradeHolder).upgrades;
+   364→    if (upgrades !== undefined && upgrades.some(([, to]) => to === unit.name)) {
+   365→      const ci = b.findConsumer((c) => c instanceof ConsumeItems) as ConsumeItems | undefined;
+   366→      if (ci != null) return ci.items;
+   367→    }
+   368→  }
+   369→
+   370→  // 2. factory plan requirements (UnitFactory.UnitPlan — ItemStack costs).
+   371→  //    Structural guard: UnitAssembler blocks also carry `plans`, but with
+   372→  //    PayloadStack entries ({unit|block, amount}) — handled in step 3.
+   373→  for (const b of blocks) {
+   374→    const plans = (b as unknown as PlanHolder).plans;
+   375→    if (plans === undefined) continue;
+   376→    const plan = plans.find(
+   377→      (p) => p.unit === unit.name && p.requirements.every((s) => (s as { item?: unknown }).item != null),
+   378→    );
+   379→    if (plan != null) return plan.requirements;
+   380→  }
+   381→
+   382→  // 3. assembler plan (UnitAssembler.AssemblerUnitPlan): PayloadStacks are
+   383→  //    expanded — block payloads contribute their build requirements × amount,
+   384→  //    unit payloads contribute that unit's TOTAL requirements × amount
+   385→  //    (Java L1339-1353). ItemSeq.add sums duplicate items.
+   386→  for (const b of blocks) {
+   387→    const plans = (b as unknown as AssemblerPlanHolder).plans;
+   388→    if (plans === undefined) continue;
+   389→    const plan = plans.find((p) => p.unit === unit.name);
+   390→    if (plan == null) continue;
+   391→    const seq = new Map<Item, number>();
+   392→    for (const stack of plan.requirements) {
+   393→      if (stack.block !== undefined) {
+   394→        const block = content.getByName<Block>(ContentType.block, stack.block);
+   395→        if (block == null) continue;
+   396→        for (const req of block.requirements) {
+   397→          seq.set(req.item, (seq.get(req.item) ?? 0) + req.amount * stack.amount);
+   398→        }
+   399→      } else if (stack.unit !== undefined) {
+   400→        const dep = content.getByName<UnitType>(ContentType.unit, stack.unit);
+   401→        if (dep == null) continue;
+   402→        for (const req of unitTotalRequirements(dep)) {
+   403→          seq.set(req.item, (seq.get(req.item) ?? 0) + req.amount * stack.amount);
+   404→        }
+   405→      }
+   406→    }
+   407→    return [...seq.entries()].map(([item, amount]) => new ItemStack(item, amount));
+   408→  }
+   409→
+   410→  return null;
+   411→}
+   412→
+   413→const totalRequirementsCache = new Map<string, ItemStack[]>();
+   414→
+   415→/**
+   416→ * Java UnitType.getTotalRequirements (L1319-1343): plan requirements plus the
+   417→ * previous unit's total (reconstructor chain), memoized; empty while
+   418→ * recursing to guard against circular chains.
+   419→ */
+   420→function unitTotalRequirements(unit: UnitType): ItemStack[] {
+   421→  const hit = totalRequirementsCache.get(unit.name);
+   422→  if (hit !== undefined) return hit;
+   423→  // cycle guard (Java: totalRequirements = ItemStack.empty before recursion)
+   424→  totalRequirementsCache.set(unit.name, ItemStack.empty);
+   425→
+   426→  const seq = new Map<Item, number>();
+   427→  let result = unitPlanRequirements(unit);
+   428→
+   429→  if (result !== null) {
+   430→    // the reconstructor that produces this unit also names its PREDECESSOR —
+   431→    // find the upgrade entry to chain totals (Java prevReturn)
+   432→    let prev: UnitType | null = null;
+   433→    for (const b of content.byType(ContentType.block) as Block[]) {
+   434→      const upgrades = (b as unknown as UpgradeHolder).upgrades;
+   435→      const pair = upgrades?.find(([, to]) => to === unit.name);
+   436→      if (pair !== undefined) {
+   437→        prev = content.getByName<UnitType>(ContentType.unit, pair[0]);
+   438→        break;
+   439→      }
+   440→    }
+   441→    for (const s of result) seq.set(s.item, (seq.get(s.item) ?? 0) + s.amount);
+   442→    if (prev !== null) {
+   443→      for (const s of unitTotalRequirements(prev)) seq.set(s.item, (seq.get(s.item) ?? 0) + s.amount);
+   444→    }
+   445→    result = [...seq.entries()].map(([item, amount]) => new ItemStack(item, amount));
+   446→  }
+   447→
+   448→  totalRequirementsCache.set(unit.name, result ?? ItemStack.empty);
+   449→  return result ?? ItemStack.empty;
+   450→}
+   451→
+   452→/**
+   453→ * Java UnitType.researchRequirements (L1403-1427): raw plan stacks ×
+   454→ * researchCostMultiplier (default 50), UI.roundAmount'd, zero-cost entries
+   455→ * filtered out. Returns ItemStack.empty when the unit has no producing
+   456→ * structure (Java falls back to UnlockableContent's empty).
+   457→ */
+   458→function unitResearchRequirements(unit: UnitType): ItemStack[] {
+   459→  const stacks = unitPlanRequirements(unit);
+   460→  if (stacks === null) return ItemStack.empty;
+   461→
+   462→  // defensive: drop stacks with unresolved items (unported content in plans)
+   463→  const valid = stacks.filter((s) => s.item != null);
+   464→  if (valid.length !== stacks.length) {
+   465→    console.warn(`[techtree] unit '${unit.name}' production structure has unresolved requirement items`);
+   466→  }
+   467→  const out = valid
+   468→    .map((s) => new ItemStack(s.item, roundAmount(Math.trunc(s.amount * unit.researchCostMultiplier))))
+   469→    .filter((s) => s.amount > 0);
+   470→  return out;
+   471→}
+   472→
+   473→/**
+   474→ * Java UnlockableContent.researchRequirements() dispatch: blocks derive from
+   475→ * build requirements (Block.researchRequirements — already ported 1:1 in
+   476→ * world/block.ts L1534-1546), units from their production structure, and
+   477→ * everything else (items, liquids, presets) is free.
+   478→ */
+   479→export function researchRequirementsFor(c: UnlockableContent): ItemStack[] {
+   480→  if (c instanceof Block) return c.researchRequirements();
+   481→  if (c instanceof UnitType) return unitResearchRequirements(c);
+   482→  return ItemStack.empty;
+   483→}
+   484→
+   485→/** Per-item multiplier lookup for a subtree (data 'default' key convention). */
+   486→function multiplierFor(mults: Record<string, number> | null, item: Item): number {
+   487→  if (mults === null) return 1;
+   488→  const direct = mults[item.name];
+   489→  if (direct !== undefined) return direct;
+   490→  return mults['default'] ?? 1;
+   491→}
+   492→
+   493→// ---------------------------------------------------------------------------
+   494→// Tree building (from content/techtree.ts data — SerpuloTechTree + ErekirTechTree)
+   495→// ---------------------------------------------------------------------------
+   496→
+   497→function makeObjectives(data: TechNodeData, node: TechNode): TechTreeObjective[] {
+   498→  const objectives: TechTreeObjective[] = [];
+   499→
+   500→  // explicit data objectives (node(content, requirements, objectives, ...))
+   501→  for (const o of data.objectives ?? []) {
+   502→    objectives.push(new TechTreeObjective(o.type, o.content));
+   503→  }
+   504→
+   505→  // Java TechTree.node (L46-48): insert missing sector parent dependency at
+   506→  // index 0 — when the parent node is a SectorPreset, SectorComplete(parent)
+   507→  // gates this node (skipped when the data already declares it).
+   508→  if (
+   509→    node.parent !== null &&
+   510→    node.parent.content instanceof SectorPreset &&
+   511→    !objectives.some((o) => o.type === 'sectorComplete' && o.contentName === node.parent!.content.name)
+   512→  ) {
+   513→    objectives.unshift(new TechTreeObjective('sectorComplete', node.parent.content.name));
+   514→  }
+   515→
+   516→  // Java nodeProduce (L66-68): Produce(content) appended to the objectives.
+   517→  if (data.produce === true) {
+   518→    node.produce = true;
+   519→    objectives.push(new TechTreeObjective('produce', node.content.name));
+   520→  }
+   521→
+   522→  // Java TechNode ctor (L127-134): content dependencies become Research
+   523→  // objectives. Blocks: build + consumed items (Block.getDependencies);
+   524→  // units: every reconstructor that upgrades into this unit, plus the
+   525→  // items of its research requirements (UnitType.getDependencies L764-780).
+   526→  const seen = new Set<string>();
+   527→  const pushDep = (d: UnlockableContent | null | undefined): void => {
+   528→    if (d != null && typeof (d as { name?: unknown }).name === 'string' && !seen.has(d.name)) {
+   529→      seen.add(d.name);
+   530→      objectives.push(new TechTreeObjective('research', d.name));
+   531→    }
+   532→  };
+   533→  if (node.content instanceof Block) {
+   534→    node.content.getDependencies((dep) => pushDep(dep as UnlockableContent | null));
+   535→  } else if (node.content instanceof UnitType) {
+   536→    for (const b of content.byType(ContentType.block) as Block[]) {
+   537→      const upgrades = (b as unknown as UpgradeHolder).upgrades;
+   538→      if (upgrades !== undefined && upgrades.some(([, to]) => to === node.content.name)) {
+   539→        pushDep(b);
+   540→      }
+   541→    }
+   542→    for (const stack of researchRequirementsFor(node.content)) {
+   543→      pushDep(stack.item as unknown as UnlockableContent);
+   544→    }
+   545→  }
+   546→
+   547→  return objectives;
+   548→}
+   549→
+   550→function loadFinishedRequirements(node: TechNode): void {
+   551→  // Java TechNode.setupRequirements (L167-175): finished amounts come from
+   552→  // settings "req-<content>-<item>".
+   553→  const settings = appSettings();
+   554→  node.finishedRequirements = node.requirements.map(
+   555→    (r) => settings.getInt(`req-${node.content.name}-${r.item.name}`, 0),
+   556→  );
+   557→}
+   558→
+   559→function registerNode(node: TechNode): void {
+   560→  TechTree.all.push(node);
+   561→  nodeByNameMap.set(node.content.name, node);
+   562→  nodeByContent.set(node.content, node);
+   563→  const list = nodesByContent.get(node.content);
+   564→  if (list === undefined) nodesByContent.set(node.content, [node]);
+   565→  else list.push(node);
+   566→}
+   567→
+   568→/**
+   569→ * Builds one runtime node from data. Returns null when the content is not
+   570→ * registered (unported block/unit); children of a missing node are re-attached
+   571→ * to the nearest surviving ancestor so no subtree is lost.
+   572→ */
+   573→function buildNode(
+   574→  data: TechNodeData,
+   575→  parent: TechNode | null,
+   576→  mults: Record<string, number> | null,
+   577→  planet: Planet | null,
+   578→): TechNode | null {
+   579→  const c = resolveContent(data.content);
+   580→  if (c === null) {
+   581→    console.warn(`[techtree] skipping node '${data.content}' — content not registered`);
+   582→    // re-attach children to the current parent (flatten over the gap)
+   583→    let attached = 0;
+   584→    for (const child of data.children ?? []) {
+   585→      if (buildNode(child, parent, mults, planet) !== null) attached++;
+   586→    }
+   587→    return null;
+   588→  }
+   589→
+   590→  const node = new TechNode(parent, c);
+   591→  if (parent === null) {
+   592→    node.name = data.rootName ?? null;
+   593→    node.requiresUnlock = data.requireUnlock === true;
+   594→    node.planet = planet;
+   595→  }
+   596→
+   597→  // ---- requirements (Java TechNode ctor L104-139) ----
+   598→  let reqs: ItemStack[];
+   599→  if (data.requirements !== undefined) {
+   600→    // explicit override: node(content, ItemStack[], ...)
+   601→    reqs = [];
+   602→    for (const r of data.requirements) {
+   603→      const item = itemByName(r.item);
+   604→      if (item !== null) reqs.push(new ItemStack(item, r.amount));
+   605→    }
+   606→  } else {
+   607→    // node(content) form: derived from the content itself
+   608→    reqs = researchRequirementsFor(c);
+   609→  }
+   610→
+   611→  // Per-item multipliers apply to every node below the root that declared
+   612→  // them (Java: inherited via context().researchCostMultipliers; the root
+   613→  // itself is constructed before the map is assigned, so roots stay unmultiplied).
+   614→  // Defensive: skip requirement stacks whose item failed to resolve.
+   615→  const validReqs = reqs.filter((r) => r.item != null);
+   616→  if (validReqs.length !== reqs.length) {
+   617→    console.warn(`[techtree] node '${c.name}' has unresolved requirement items (${reqs.length - validReqs.length} dropped)`);
+   618→  }
+   619→  reqs = validReqs;
+   620→  const hasMults = mults !== null && Object.keys(mults).length > 0;
+   621→  if (hasMults) {
+   622→    reqs = reqs.map((r) => new ItemStack(r.item, Math.trunc(r.amount * multiplierFor(mults, r.item))));
+   623→  }
+   624→  node.requirements = reqs;
+   625→
+   626→  node.objectives = makeObjectives(data, node);
+   627→  loadFinishedRequirements(node);
+   628→  registerNode(node);
+   629→
+   630→  // children inherit this node's multiplier map (data may re-declare one)
+   631→  const childMults = data.researchCostMultipliers ?? mults;
+   632→  for (const child of data.children ?? []) {
+   633→    buildNode(child, node, childMults, planet);
+   634→  }
+   635→  return node;
+   636→}
+   637→
+   638→function buildTree(roots: TechNodeData[], planetName: string): void {
+   639→  const planet = content.getByName<Planet>(ContentType.planet, planetName);
+   640→  if (planet === null) {
+   641→    console.warn(`[techtree] planet '${planetName}' not registered — tree skipped`);
+   642→    return;
+   643→  }
+   644→  for (const rootData of roots) {
+   645→    const root = buildNode(rootData, null, null, planet);
+   646→    if (root === null) continue;
+   647→    TechTree.roots.push(root);
+   648→    planetRoots.set(planetName, root);
+   649→    // Java: Planets.<planet>.techTree = root (types.ts keeps the data-typed
+   650→    // field; the runtime registry lives in TechTree.rootForPlanet).
+   651→  }
+   652→}
+   653→
+   654→// ---------------------------------------------------------------------------
+   655→// Sector progress — persistence (port equivalent of Java sector saves)
+   656→// ---------------------------------------------------------------------------
+   657→
+   658→/** Parses state.rules.sector ("planetName-sectorId") into its parts. */
+   659→export function parseSectorKey(sector: string | null): { planet: string; id: number } | null {
+   660→  if (typeof sector !== 'string' || sector.length === 0) return null;
+   661→  const idx = sector.lastIndexOf('-');
+   662→  if (idx === -1) return null;
+   663→  const id = Number.parseInt(sector.substring(idx + 1), 10);
+   664→  if (!Number.isFinite(id)) return null;
+   665→  return { planet: sector.substring(0, idx), id };
+   666→}
+   667→
+   668→/** Java Sector.hasBase() equivalent: a base save exists for this sector. */
+   669→export function hasSectorBase(planetName: string, sectorId: number): boolean {
+   670→  return appSettings().getBool(`sector-base-${planetName}-${sectorId}`, false);
+   671→}
+   672→
+   673→/** Java Sector.isCaptured() equivalent (Sector.info.wasCaptured). */
+   674→export function isSectorCaptured(planetName: string, sectorId: number): boolean {
+   675→  return appSettings().getBool(`sector-captured-${planetName}-${sectorId}`, false);
+   676→}
+   677→
+   678→/** Marks a sector as having a base (Java playNewSector → saves.saveSector). */
+   679→export function markSectorBase(planetName: string, sectorId: number): void {
+   680→  const key = `sector-base-${planetName}-${sectorId}`;
+   681→  if (!appSettings().getBool(key, false)) appSettings().putBool(key, true);
+   682→}
+   683→
+   684→/**
+   685→ * Java Logic sector capture (L395-410): marks wasCaptured, fires
+   686→ * SectorCaptureEvent (initialCapture on first capture). Returns whether this
+   687→ * was the initial capture.
+   688→ */
+   689→export function captureSector(planetName: string, sectorId: number): boolean {
+   690→  const initial = !isSectorCaptured(planetName, sectorId);
+   691→  markSectorBase(planetName, sectorId);
+   692→  appSettings().putBool(`sector-captured-${planetName}-${sectorId}`, true);
+   693→  if (initial) {
+   694→    Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId } as never, true));
+   695→  }
+   696→  return initial;
+   697→}
+   698→
+   699→/** Java Objectives.OnSector / SectorComplete preset lookups. */
+   700→export function presetHasBase(presetName: string): boolean {
+   701→  const preset = presetByName(presetName);
+   702→  if (preset === null || preset.planet === null) return false;
+   703→  // the sector currently being played counts as having a base
+   704→  const current = parseSectorKey(state.rules.sector);
+   705→  if (current !== null && current.planet === preset.planet.name && current.id === preset.sector) {
+   706→    return state.isGame;
+   707→  }
+   708→  return hasSectorBase(preset.planet.name, preset.sector);
+   709→}
+   710→
+   711→export function presetCaptured(presetName: string): boolean {
+   712→  const preset = presetByName(presetName);
+   713→  if (preset === null || preset.planet === null) return false;
+   714→  return isSectorCaptured(preset.planet.name, preset.sector);
+   715→}
+   716→
+   717→/** Java Objectives.OnPlanet: planet.sectors.contains(Sector::hasBase). */
+   718→export function planetHasBase(planetName: string): boolean {
+   719→  for (const p of content.byType(ContentType.sector) as SectorPreset[]) {
+   720→    if (p.planet !== null && p.planet.name === planetName && hasSectorBase(p.planet.name, p.sector)) {
+   721→      return true;
+   722→    }
+   723→  }
+   724→  // numbered sectors: the current campaign sector, if on this planet
+   725→  const current = parseSectorKey(state.rules.sector);
+   726→  return current !== null && current.planet === planetName && state.isGame;
+   727→}
+   728→
+   729→/** Number of captured sectors on a planet (planet dialog stats). */
+   730→export function planetCapturedCount(planetName: string): number {
+   731→  let n = 0;
+   732→  for (const p of content.byType(ContentType.sector) as SectorPreset[]) {
+   733→    if (p.planet !== null && p.planet.name === planetName && isSectorCaptured(p.planet.name, p.sector)) n++;
+   734→  }
+   735→  return n;
+   736→}
+   737→
+   738→// ---------------------------------------------------------------------------
+   739→// Research dialog logic — selectable / locked / canSpend / spend (Java L403-625)
+   740→// ---------------------------------------------------------------------------
+   741→
+   742→/**
+   743→ * Java ResearchDialog.selectable(node) (L403-406): content unlocked, or every
+   744→ * objective complete.
+   745→ */
+   746→export function selectableNode(node: TechNode): boolean {
+   747→  return contentUnlocked(node.content) || node.objectives.every((o) => o.complete());
+   748→}
+   749→
+   750→/** Java ResearchDialog.locked(node) (L408-410). */
+   751→export function lockedNode(node: TechNode): boolean {
+   752→  return !contentUnlocked(node.content);
+   753→}
+   754→
+   755→/** Item source for research spending (Java ItemSeq of all sector storage). */
+   756→export interface ItemPool {
+   757→  get(item: Item): number;
+   758→  remove(item: Item, amount: number): void;
+   759→}
+   760→
+   761→/**
+   762→ * The campaign research item pool. Java ResearchDialog.rebuildItems (L213-260)
+   763→ * sums the storage of every sector with a base on the tree's planets; the port
+   764→ * has a single active sector, so this aggregates the player's core items.
+   765→ * Null when not in a campaign game.
+   766→ */
+   767→export function campaignItemPool(): ItemPool | null {
+   768→  if (!state.isGame || !state.isCampaign) return null;
+   769→  const cores = state.teams.playerCores() as unknown as { items: ItemModule | null }[];
+   770→  if (cores.length === 0) return null;
+   771→  return {
+   772→    get(item: Item): number {
+   773→      let n = 0;
+   774→      for (const c of cores) n += c.items !== null ? c.items.get(item) : 0;
+   775→      return n;
+   776→    },
+   777→    remove(item: Item, amount: number): void {
+   778→      let left = amount;
+   779→      for (const c of cores) {
+   780→        if (left <= 0) break;
+   781→        const m = c.items;
+   782→        if (m === null) continue;
+   783→        const take = Math.min(left, m.get(item));
+   784→        if (take > 0) {
+   785→          m.remove(item, take);
+   786→          left -= take;
+   787→        }
+   788→      }
+   789→    },
+   790→  };
+   791→}
+   792→
+   793→/** An infinite pool (debug / cheats / programmatic research). */
+   794→export const unlimitedItemPool: ItemPool = {
+   795→  get: () => Number.MAX_SAFE_INTEGER,
+   796→  remove: () => { /* nothing to deduct */ },
+   797→};
+   798→
+   799→/** Java ResearchDialog.canSpend (L551-565). */
+   800→export function canSpend(node: TechNode, pool: ItemPool | null): boolean {
+   801→  if (!selectableNode(node)) return false;
+   802→  if (node.requirements.length === 0) return true;
+   803→  // can spend when there's at least 1 item that can be spent (non complete)
+   804→  for (let i = 0; i < node.requirements.length; i++) {
+   805→    const hasItem = pool !== null && pool.get(node.requirements[i].item) > 0;
+   806→    if (node.finishedRequirements[i] < node.requirements[i].amount && hasItem) return true;
+   807→  }
+   808→  // can always spend when locked (zero-cost completion path)
+   809→  return !contentUnlocked(node.content);
+   810→}
+   811→
+   812→export interface SpendResult {
+   813→  /** All requirements reached (content was unlocked). */
+   814→  complete: boolean;
+   815→  /** Items actually taken from the pool. */
+   816→  used: { item: Item; amount: number }[];
+   817→}
+   818→
+   819→/**
+   820→ * Java ResearchDialog.spend (L567-600): takes as many items as possible from
+   821→ * the pool, records progress, and unlocks the content (plus its parent chain,
+   822→ * Java unlock(node) L602-625) when complete. Fires ResearchEvent + persists.
+   823→ */
+   824→export function spendNode(node: TechNode, pool: ItemPool | null): SpendResult {
+   825→  const used: { item: Item; amount: number }[] = [];
+   826→  let complete = true;
+   827→
+   828→  for (let i = 0; i < node.requirements.length; i++) {
+   829→    const req = node.requirements[i];
+   830→    const finished = node.finishedRequirements[i];
+   831→    const available = pool !== null ? pool.get(req.item) : 0;
+   832→    // amount actually taken from inventory
+   833→    const use = Math.max(Math.min(req.amount - finished, available), 0);
+   834→    if (use > 0) {
+   835→      (pool as ItemPool).remove(req.item, use);
+   836→      node.finishedRequirements[i] = finished + use;
+   837→      used.push({ item: req.item, amount: use });
+   838→    }
+   839→    if (node.finishedRequirements[i] < req.amount) complete = false;
+   840→  }
+   841→
+   842→  if (complete) {
+   843→    unlockNode(node);
+   844→  }
+   845→
+   846→  node.save();
+   847→  return { complete, used };
+   848→}
+   849→
+   850→/**
+   851→ * Java ResearchDialog.unlock(node) (L602-625): unlocks the content and every
+   852→ * parent node's content, fires ResearchEvent.
+   853→ */
+   854→export function unlockNode(node: TechNode): void {
+   855→  unlockContent(node.content);
+   856→  // Java: unlock parent nodes (comment says multiplayer; code is unconditional)
+   857→  let parent = node.parent;
+   858→  while (parent !== null) {
+   859→    unlockContent(parent.content);
+   860→    parent = parent.parent;
+   861→  }
+   862→  Events.fire(new ResearchEvent(node.content));
+   863→}
+   864→
+   865→/**
+   866→ * Fully researches a node without an item source (cheats / auto-unlock /
+   867→ * programmatic testing): fills finished requirements and unlocks.
+   868→ */
+   869→export function researchNode(node: TechNode): void {
+   870→  node.finishedRequirements = node.requirements.map((r) => r.amount);
+   871→  node.save();
+   872→  unlockNode(node);
+   873→}
+   874→
+   875→/** Research progress fraction for the node's info box (Java L684-695). */
+   876→export function researchProgress(node: TechNode): { used: number; sum: number; pct: number } {
+   877→  let sum = 0;
+   878→  let used = 0;
+   879→  for (let i = 0; i < node.requirements.length; i++) {
+   880→    sum += node.requirements[i].item.cost * node.requirements[i].amount;
+   881→    used += node.requirements[i].item.cost * Math.min(node.finishedRequirements[i], node.requirements[i].amount);
+   882→  }
+   883→  return { used, sum, pct: sum > 0 ? Math.min(used / sum, 1) : 1 };
+   884→}
+   885→
+   886→/**
+   887→ * Java Control.checkAutoUnlocks (L350-360): unlocks everything with no
+   888→ * requirements, an unlocked parent and complete objectives (sector presets,
+   889→ * free items). Called at load, on UnlockEvent and on SectorCaptureEvent.
+   890→ */
+   891→export function checkAutoUnlocks(): void {
+   892→  for (const node of TechTree.all) {
+   893→    if (
+   894→      !contentUnlocked(node.content) &&
+   895→      node.requirements.length === 0 &&
+   896→      (node.parent === null || contentUnlocked(node.parent.content)) &&
+   897→      node.objectives.every((o) => o.complete())
+   898→    ) {
+   899→      unlockContent(node.content);
+   900→    }
+   901→  }
+   902→}
+   903→
+   904→/**
+   905→ * Nodes that just became available after a sector capture — for the
+   906→ * "@available" toast (Java Control UnlockEvent handler L166-176).
+   907→ */
+   908→export function nodesNewlyAvailable(presetName: string): TechNode[] {
+   909→  return TechTree.all.filter(
+   910→    (node) =>
+   911→      !contentUnlocked(node.content) &&
+   912→      node.objectives.some((o) => o.type === 'sectorComplete' && o.contentName === presetName) &&
+   913→      node.objectives.every((o) => o.complete()),
+   914→  );
+   915→}
+   916→
+   917→// ---------------------------------------------------------------------------
+   918→// Campaign integration (auto-wired event listeners)
+   919→// ---------------------------------------------------------------------------
+   920→
+   921→let listenersRegistered = false;
+   922→
+   923→function registerCampaignListeners(): void {
+   924→  if (listenersRegistered) return;
+   925→  listenersRegistered = true;
+   926→
+   927→  // Java Control UnlockEvent handler (L166-176): cascade auto-unlocks.
+   928→  Events.on(UnlockEvent, () => {
+   929→    checkAutoUnlocks();
+   930→  });
+   931→
+   932→  // Java Control SectorCaptureEvent handler (L178-183).
+   933→  Events.on(SectorCaptureEvent, () => {
+   934→    checkAutoUnlocks();
+   935→  });
+   936→
+   937→  // Java playNewSector (Control L567-584): landing in a sector gives it a base
+   938→  // (saveSector). Hooked on PlayEvent (logic.play): unlike WorldLoadEvent it
+   939→  // fires after state.rules is assigned (beginRun), so isCampaign/sector are
+   940→  // correct. unlockedOnLand content unlocks quietly here too (Java processes
+   941→  // it in the Accelerator launch path — Accelerator.java L278; the port's
+   942→  // campaign launches via the planet dialog instead).
+   943→  Events.on(PlayEvent, () => {
+   944→    if (!state.isCampaign) return;
+   945→    const current = parseSectorKey(state.rules.sector);
+   946→    if (current !== null) markSectorBase(current.planet, current.id);
+   947→
+   948→    const planet = current !== null ? content.getByName<Planet>(ContentType.planet, current.planet) : null;
+   949→    if (planet !== null) {
+   950→      for (const name of planet.unlockedOnLand) {
+   951→        const c = resolveContent(name);
+   952→        if (c !== null) unlockContent(c, { quiet: true });
+   953→      }
+   954→    }
+   955→
+   956→    checkAutoUnlocks();
+   957→  });
+   958→
+   959→  // Java Control.update (L717-720): in a campaign, every item present in the
+   960→  // player's core is unlocked (item content "research" — copper in your core
+   961→  // makes copper show as researched). Runs each game update; unlock() no-ops
+   962→  // on already-unlocked content.
+   963→  Events.run(Trigger.afterGameUpdate, () => {
+   964→    if (!state.isCampaign || state.gameOver) return;
+   965→    const core = state.rules.defaultTeam.core() as unknown as { items: ItemModule | null } | null;
+   966→    if (core === null || core.items === null) return;
+   967→    core.items.each((item) => {
+   968→      unlockContent(item);
+   969→    });
+   970→  });
+   971→
+   972→  // Java Logic sector capture (L395-410): winning a campaign sector captures
+   973→  // it (wasCaptured = true, SectorCaptureEvent).
+   974→  Events.on(WinEvent, () => {
+   975→    if (!state.isCampaign || !state.won) return;
+   976→    const current = parseSectorKey(state.rules.sector);
+   977→    if (current === null) return;
+   978→    captureSector(current.planet, current.id);
+   979→  });
+   980→}
+   981→
+   982→// ---------------------------------------------------------------------------
+   983→// Initialization
+   984→// ---------------------------------------------------------------------------
+   985→
+   986→let initialized = false;
+   987→
+   988→/**
+   989→ * Builds the tech tree graph from the data module (SerpuloTechTree +
+   990→ * ErekirTechTree) after content is registered, restores persisted unlock
+   991→ * state (Java UnlockableContent ctor reads "<name>-unlocked" from settings)
+   992→ * and runs checkAutoUnlocks (Java ClientLoadEvent handler). Idempotent.
+   993→ */
+   994→export function initTechTree(): void {
+   995→  if (initialized) return;
+   996→  initialized = true;
+   997→
+   998→  // 1. restore unlock flags (Java UnlockableContent constructor)
+   999→  const settings = appSettings();
+  1000→  content.each((c) => {
+  1001→    if (c instanceof UnlockableContent) {
+  1002→      c.unlocked = settings.getBool(`${c.name}-unlocked`, false);
+  1003→    }
+  1004→  });
+  1005→
+  1006→  // 2. build the graph
+  1007→  buildTree(SerpuloTechTree, 'serpulo');
+  1008→  buildTree(ErekirTechTree, 'erekir');
+  1009→
+  1010→  // 3. campaign event wiring
+  1011→  registerCampaignListeners();
+  1012→
+  1013→  // 4. Java Control ClientLoadEvent → checkAutoUnlocks()
+  1014→  checkAutoUnlocks();
+  1015→
+  1016→  console.log(
+  1017→    `[techtree] initialized: ${TechTree.all.length} nodes, ${TechTree.roots.length} roots ` +
+  1018→    `(serpulo ${countNodes('serpulo')}, erekir ${countNodes('erekir')}); ` +
+  1019→    `${researchedContentNames().length} researched`,
+  1020→  );
+  1021→}
+  1022→
+  1023→function countNodes(planetName: string): number {
+  1024→  const root = TechTree.rootForPlanet(planetName);
+  1025→  let n = 0;
+  1026→  if (root !== null) root.each(() => { n++; });
+  1027→  return n;
+  1028→}
+  1029→
+  1030→/**
+  1031→ * Debug / integration surface exposed as `__game.research` (launcher.ts) for
+  1032→ * the UI agent (W9-T2) and browser-eval verification. Not used by game logic.
+  1033→ */
+  1034→export const researchApi = {
+  1035→  TechTree,
+  1036→  init: initTechTree,
+  1037→  resolveContent,
+  1038→  contentUnlocked,
+  1039→  contentUnlockedNow,
+  1040→  unlockContent,
+  1041→  clearUnlockContent,
+  1042→  researchedContentNames,
+  1043→  resetAllResearch,
+  1044→  researchRequirementsFor,
+  1045→  selectableNode,
+  1046→  lockedNode,
+  1047→  canSpend,
+  1048→  spendNode,
+  1049→  unlockNode,
+  1050→  researchNode,
+  1051→  researchProgress,
+  1052→  checkAutoUnlocks,
+  1053→  nodesNewlyAvailable,
+  1054→  campaignItemPool,
+  1055→  unlimitedItemPool,
+  1056→  hasSectorBase,
+  1057→  isSectorCaptured,
+  1058→  markSectorBase,
+  1059→  captureSector,
+  1060→  presetHasBase,
+  1061→  presetCaptured,
+  1062→  planetHasBase,
+  1063→  planetCapturedCount,
+  1064→  parseSectorKey,
+  1065→  TechTreeObjective,
+  1066→};
+  1067→

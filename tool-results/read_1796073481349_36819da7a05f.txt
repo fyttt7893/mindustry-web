@@ -1,0 +1,2002 @@
+     1→/**
+     2→ * Dialogs — 1:1 ports of the Mindustry dialogs needed for the singleplayer
+     3→ * core loop (mindustry.ui.dialogs/*):
+     4→ *
+     5→ *   SettingsMenuDialog (+ SettingsTable inner class) — settings categories
+     6→ *   LanguageDialog      — bundle switching (hot-reloads the bundle)
+     7→ *   CustomGameDialog    — MapListDialog grid (search + filter + card grid) +
+     8→ *                         MapPlayDialog (gamemode grid / rules / play)
+     9→ *   LoadDialog          — save slots (name/date/map/wave meta + Play/Delete/
+    10→ *                         autosave/export buttons; whole-card click = play,
+    11→ *                         guarded by arc Button.childrenPressed)
+    12→ *   SaveDialog          — name field + Save (SaveIO), in-dialog status/error
+    13→ *                         label, click a slot to overwrite after confirm
+    14→ *   PausedDialog        — pause menu (back/settings/save/load/restart/quit;
+    15→ *                         shouldPause ↔ state paused/playing; sandbox rules
+    16→ *                         book overlay like Java)
+    17→ *   GameOverDialog      — win/lose + animated stat rows + restart/menu
+    18→ *   JoinDialog          — adapted for the multiplayer PROXY (see
+    19→ *                         GAME_ARCHITECTURE "Multiplayer proxy"): proxy URL,
+    20→ *                         target host/port, transport, connect/test.
+    21→ *
+    22→ * Every BaseDialog shell passes `Styles.defaultDialog` explicitly — the exact
+    23→ * object Java resolves via `Core.scene.getStyle(DialogStyle.class)` (see
+    24→ * javaDialogStyle()). The Database/ContentInfo dialog lives in dialogs-info.ts.
+    25→ */
+    26→import { Core } from '@/game/core';
+    27→import { Group, Align } from '@/game/arc/scene/element';
+    28→import type { Scene } from '@/game/arc/scene/scene';
+    29→import { Table, Stack } from '@/game/arc/scene/table';
+    30→import type { Cell } from '@/game/arc/scene/table';
+    31→import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
+    32→import type { DialogStyle } from '@/game/arc/scene/dialog';
+    33→import {
+    34→  Label, TextButton, Image, Button, ButtonGroup, Slider, CheckBox, TextField, ScrollPane, ImageButton,
+    35→} from '@/game/arc/scene/widgets';
+    36→import type { TextButtonStyle } from '@/game/arc/scene/widgets';
+    37→import type { Drawable } from '@/game/arc/scene/drawable';
+    38→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    39→import { Color } from '@/game/arc/graphics/color';
+    40→import { Vec2 } from '@/game/arc/util/math';
+    41→import { Texture } from '@/game/arc/graphics/texture';
+    42→import { TextureRegion } from '@/game/arc/graphics/region';
+    43→import { Pixmap } from '@/game/arc/graphics/pixmap';
+    44→import { Draw, Fill } from '@/game/arc/graphics/batch';
+    45→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    46→import { Time } from '@/game/arc/util/time';
+    47→import { KeyCode } from '@/game/arc/input/input';
+    48→import { settings as sharedSettings } from '@/game/arc/settings';
+    49→import type { Settings } from '@/game/arc/settings';
+    50→import { Fi } from '@/game/arc/files/fi';
+    51→import { audio } from '@/game/arc/audio/audio';
+    52→import {
+    53→  state, State, GameRules, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden,
+    54→} from '@/game/mindustry/core/state';
+    55→import { Vars, platform } from '@/game/mindustry/core/vars';
+    56→import { Events, ResetEvent } from '@/game/mindustry/core/events';
+    57→import { maps } from '@/game/mindustry/maps/maps';
+    58→import type { GameMap } from '@/game/mindustry/maps/maps';
+    59→import { SaveIO } from '@/game/mindustry/io/saveio';
+    60→import type { SaveMeta } from '@/game/mindustry/io/saveio';
+    61→import { Team } from '@/game/mindustry/core/teams';
+    62→import { startGame, loadSave, quitToMenu } from '@/game/mindustry/core/game';
+    63→import { UI, buttonOf, labelStyle } from './ui';
+    64→import { Styles, Pal, defFont } from './styles';
+    65→import { Icon } from './icons';
+    66→import { loadBundles } from '@/game/mindustry/core/bundles';
+    67→import { renderer } from '@/game/mindustry/graphics/renderer';
+    68→import { soundctl } from '@/game/mindustry/audio/soundctl';
+    69→import { testProxyConnection, connectProxy, DEFAULT_PROXY_URL, type ProxyTransport } from '@/game/mindustry/net/net-client';
+    70→
+    71→// ---------------------------------------------------------------------------
+    72→// shared helpers
+    73→// ---------------------------------------------------------------------------
+    74→
+    75→function appSettings(): Settings {
+    76→  return (Core.settings as Settings | null) ?? sharedSettings;
+    77→}
+    78→
+    79→export function bundleGet(key: string, def?: string): string {
+    80→  const b = Core.bundle;
+    81→  if (b == null) return def ?? key;
+    82→  if (b.has(key)) return b.get(key);
+    83→  return def ?? key;
+    84→}
+    85→
+    86→export function bundleFormat(key: string, args: (string | number)[]): string {
+    87→  const b = Core.bundle;
+    88→  if (b == null) return key;
+    89→  if (!b.has(key)) return key;
+    90→  return b.get(key, args);
+    91→}
+    92→
+    93→/** arc Table.fill(cons) — a fill-parent table configured by the consumer. */
+    94→function fillTable(parent: Group, cons?: (t: Table) => void): Table {
+    95→  const table = new Table();
+    96→  table.setFillParent(true);
+    97→  parent.addChild(table);
+    98→  cons?.(table);
+    99→  return table;
+   100→}
+   101→void fillTable; // used by sibling waves through this module's conventions
+   102→
+   103→/** Converts a Pixmap into a GL TextureRegion (map previews). */
+   104→export function pixmapRegion(pixmap: Pixmap): TextureRegion {
+   105→  const gl = Draw.batch?.gl;
+   106→  if (gl == null) throw new Error('pixmapRegion: no GL context');
+   107→  const data = pixmap.toImageData();
+   108→  let canvas: HTMLCanvasElement | OffscreenCanvas;
+   109→  let ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+   110→  if (typeof OffscreenCanvas !== 'undefined') {
+   111→    canvas = new OffscreenCanvas(data.width, data.height);
+   112→    ctx = canvas.getContext('2d');
+   113→  } else {
+   114→    canvas = document.createElement('canvas');
+   115→    canvas.width = data.width;
+   116→    canvas.height = data.height;
+   117→    ctx = canvas.getContext('2d');
+   118→  }
+   119→  if (ctx == null) throw new Error('pixmapRegion: no 2d context');
+   120→  ctx.putImageData(data, 0, 0);
+   121→  const texture = Texture.fromImage(gl.raw, canvas as unknown as TexImageSource);
+   122→  const region = new TextureRegion();
+   123→  region.texture = texture;
+   124→  region.u = 0; region.v = 0; region.u2 = 1; region.v2 = 1;
+   125→  region.width = texture.width;
+   126→  region.height = texture.height;
+   127→  return region;
+   128→}
+   129→
+   130→/** Gamemode localized name (Gamemode.toString → "mode.<name>.name"). */
+   131→function gamemodeName(mode: Gamemode): string {
+   132→  return bundleGet(`mode.${Gamemode[mode]}.name`, Gamemode[mode]);
+   133→}
+   134→
+   135→/** SaveSlot.mode()-lite: derives the gamemode from save rules. */
+   136→function gamemodeFromRules(rules: GameRules): Gamemode {
+   137→  if (rules.editor) return Gamemode.editor;
+   138→  if (rules.infiniteResources) return Gamemode.sandbox;
+   139→  if (rules.pvp) return Gamemode.pvp;
+   140→  if (rules.attackMode) return Gamemode.attack;
+   141→  return Gamemode.survival;
+   142→}
+   143→
+   144→/** Strings.capitalize (arc). */
+   145→function capitalize(s: string): string {
+   146→  return s.length === 0 ? s : s[0].toUpperCase() + s.substring(1);
+   147→}
+   148→
+   149→/**
+   150→ * arc Button.childrenPressed() 1:1 — whether the pointer currently rests on a
+   151→ * descendant Button. Java guards slot-card clicks with this
+   152→ * ("if(button.childrenPressed()) return;") so the inner slot buttons
+   153→ * (play/autosave/delete/export) never trigger the card's own click handler —
+   154→ * touch events bubble from children to the card's ClickListener otherwise.
+   155→ */
+   156→function childrenPressed(element: Group): boolean {
+   157→  const scene = element.getScene();
+   158→  const input = Core.input;
+   159→  if (scene == null || input == null) return false;
+   160→  let pressed = false;
+   161→  element.forEach((e) => {
+   162→    if (pressed || !(e instanceof Button)) return;
+   163→    const v = e.stageToLocalCoordinates(new Vec2(input.mouseX, input.mouseY));
+   164→    if (e.getClickListener().isOver(e, v.x, v.y)) pressed = true;
+   165→  });
+   166→  return pressed;
+   167→}
+   168→
+   169→// ---------------------------------------------------------------------------
+   170→// Java shell/widget helpers shared by every dialog below
+   171→// ---------------------------------------------------------------------------
+   172→
+   173→/**
+   174→ * Java `BaseDialog(title)` → `this(title, Core.scene.getStyle(DialogStyle.class))`
+   175→ * — the style Tex.loadStyles installs under "dialog" (= Styles.defaultDialog:
+   176→ * windowEmpty shell background + black9 stage backdrop + def/accent title).
+   177→ *
+   178→ * The port's boot order runs `Styles.load()` (launcher.ts) before `Core.scene`
+   179→ * exists, so the scene style registry is EMPTY and the Dialog fallback style
+   180→ * (no windowEmpty background → the shell loses its 4/4/2/2 ninepatch padding
+   181→ * and min sizes) would be used instead. Passing the same style object
+   182→ * explicitly is the identical resolution Java performs, dialog-for-dialog.
+   183→ */
+   184→function javaDialogStyle(): DialogStyle | undefined {
+   185→  return Styles.defaultDialog ?? undefined;
+   186→}
+   187→
+   188→/**
+   189→ * mindustry.ui.BorderImage 1:1 — an Image that strokes a border around the
+   190→ * drawn image (Java: Lines.stroke(thickness) + Lines.rect; the stroke
+   191→ * straddles the rect path, hence the ±thickness/2 fill rects here).
+   192→ */
+   193→class BorderImage extends Image {
+   194→  thickness = 4;
+   195→  pad = 0;
+   196→  borderColor: Color = Pal.gray.cpy();
+   197→
+   198→  constructor(drawable?: Drawable | TextureRegion | string | null, thickness = 4) {
+   199→    super(drawable ?? null);
+   200→    this.thickness = thickness;
+   201→  }
+   202→
+   203→  draw(batch: SpriteBatch): void {
+   204→    super.draw(batch);
+   205→    const t = this.thickness;
+   206→    if (t <= 0 || this.getDrawable() == null) return;
+   207→    const x = this.x + this.imageX - this.pad;
+   208→    const y = this.y + this.imageY - this.pad;
+   209→    const w = this.imageW * this.scaleX + this.pad * 2;
+   210→    const h = this.imageH * this.scaleY + this.pad * 2;
+   211→    const prev = Draw.getColor();
+   212→    Draw.color(this.borderColor.r, this.borderColor.g, this.borderColor.b, this.parentAlpha);
+   213→    Fill.crect(x - t / 2, y - t / 2, w + t, t); // top edge
+   214→    Fill.crect(x - t / 2, y + h - t / 2, w + t, t); // bottom edge
+   215→    Fill.crect(x - t / 2, y + t / 2, t, h - t); // left edge
+   216→    Fill.crect(x + w - t / 2, y + t / 2, t, h - t); // right edge
+   217→    Draw.color(prev);
+   218→    void batch;
+   219→  }
+   220→}
+   221→
+   222→/** arc Strings.formatMillis — "H:MM:SS" (Java SaveSlot.getPlayTime). */
+   223→function formatMillis(val: number): string {
+   224→  let sgn = '';
+   225→  if (val < 0) sgn = '-';
+   226→  let v = Math.abs(val);
+   227→  const append = (pfx: string, dgt: number, num: number): string => {
+   228→    let out = pfx;
+   229→    if (dgt > 1) {
+   230→      let pad = dgt - 1;
+   231→      for (let xa = num; xa > 9 && pad > 0; xa = Math.floor(xa / 10)) pad--;
+   232→      for (let xa = 0; xa < pad; xa++) out += '0';
+   233→    }
+   234→    return out + num;
+   235→  };
+   236→  let out = append(sgn, 0, Math.floor(v / 3600000));
+   237→  v %= 3600000;
+   238→  out += append(':', 2, Math.floor(v / 60000));
+   239→  v %= 60000;
+   240→  out += append(':', 2, Math.floor(v / 1000));
+   241→  return out;
+   242→}
+   243→
+   244→/**
+   245→ * Java Maps.defaultMapNames — the ONLY built-in maps that exist in Java's map
+   246→ * list (desktop client loads exactly these from maps/default/, then sorts by
+   247→ * name; campaign sector maps load on demand via loadInternalMap instead).
+   248→ * `canyon` ships in assets/maps/default/ but is NOT in the Java list.
+   249→ */
+   250→const DEFAULT_MAP_NAMES = new Set([
+   251→  'maze', 'fortress', 'labyrinth', 'islands', 'tendrils', 'caldera', 'wasteland', 'shattered',
+   252→  'fork', 'triad', 'mudFlats', 'moltenLake', 'archipelago', 'debrisField', 'domain', 'veins',
+   253→  'glacier', 'passage',
+   254→]);
+   255→
+   256→/** Java Maps.defaultMaps() — !custom && mod == null over the Java map list. */
+   257→function defaultMapsJava(): GameMap[] {
+   258→  return maps.all.filter((m) => !m.custom && m.fi !== null
+   259→    && DEFAULT_MAP_NAMES.has(m.fi.nameWithoutExtension()));
+   260→}
+   261→
+   262→/** Java Map.getHightScore() — tags "highscore", 0 when missing/unparsable. */
+   263→function mapHighScore(map: GameMap): number {
+   264→  const raw = map.tags.get('highscore');
+   265→  if (raw == null) return 0;
+   266→  const v = parseInt(raw, 10);
+   267→  return Number.isFinite(v) ? v : 0;
+   268→}
+   269→
+   270→/**
+   271→ * Simplified rules editor — the web-port subset of CustomRulesDialog's
+   272→ * "waves" + "resources" rows (Java edits the passed rules object live, and so
+   273→ * does this). Shared by MapPlayDialog's "@customize" button and the paused
+   274→ * menu's sandbox rules-book overlay.
+   275→ */
+   276→function buildSimplifiedRules(table: Table, rules: GameRules): void {
+   277→  table.margin(10);
+   278→  table.defaults().left();
+   279→
+   280→  const wavesCheck = new CheckBox(bundleGet('rules.waves'));
+   281→  wavesCheck.setChecked(rules.waves);
+   282→  wavesCheck.changed(() => {
+   283→    rules.waves = wavesCheck.isChecked;
+   284→    rules.waveTimer = wavesCheck.isChecked;
+   285→  });
+   286→  table.add(wavesCheck).left().padBottom(6);
+   287→  table.row();
+   288→
+   289→  table.add(bundleGet('rules.wavespacing')).left();
+   290→  const spacing = new Slider(10, 5 * 60 * 10, 60, false);
+   291→  spacing.setValue(Math.round(rules.waveSpacing / 60));
+   292→  const spacingLabel = new Label(`${Math.round(rules.waveSpacing / 60)}s`, Styles.outlineLabel);
+   293→  spacing.moved((v) => {
+   294→    rules.waveSpacing = Math.round(v) * 60;
+   295→    spacingLabel.setText(`${Math.round(v)}s`);
+   296→  });
+   297→  table.add(spacing).growX().padLeft(10);
+   298→  table.add(spacingLabel).padLeft(8);
+   299→  table.row();
+   300→
+   301→  const infiniteCheck = new CheckBox(bundleGet('rules.infiniteresources'));
+   302→  infiniteCheck.setChecked(rules.infiniteResources);
+   303→  infiniteCheck.changed(() => {
+   304→    rules.infiniteResources = infiniteCheck.isChecked;
+   305→  });
+   306→  table.add(infiniteCheck).left().padBottom(6);
+   307→  table.row();
+   308→
+   309→  table.add(bundleGet('editor.teams')).left();
+   310→  const teamGroup = new ButtonGroup<Button>();
+   311→  for (const team of Team.baseTeams) {
+   312→    if (team == null) continue;
+   313→    const btn = new ImageButton(null, Styles.clearNoneTogglei);
+   314→    const btnStyle = btn.getStyle();
+   315→    if (btnStyle != null) {
+   316→      btnStyle.imageUp = Styles.whiteui;
+   317→      btnStyle.imageUpColor = team.color.cpy();
+   318→    }
+   319→    btn.resizeImage(24);
+   320→    btn.clicked(() => {
+   321→      rules.defaultTeam = team;
+   322→    });
+   323→    btn.update(() => btn.setChecked(rules.defaultTeam === team));
+   324→    table.add(btn).size(40).pad(2);
+   325→    teamGroup.add(btn);
+   326→  }
+   327→}
+   328→
+   329→/** CustomRulesDialog-lite — "@mode.custom" dialog wrapping buildSimplifiedRules. */
+   330→function showSimplifiedRulesDialog(rules: GameRules): BaseDialog {
+   331→  const dialog = new BaseDialog(bundleGet('mode.custom', 'Custom Rules'), javaDialogStyle());
+   332→  dialog.addCloseButton();
+   333→  dialog.cont.pane((t) => {
+   334→    buildSimplifiedRules(t, rules);
+   335→  });
+   336→  return dialog;
+   337→}
+   338→
+   339→/**
+   340→ * arc `Table.button(text, image, style, clicked)` (Table.java L552-554 →
+   341→ * L544-550): a TextButton in `style` with a leading `image` cell sized to
+   342→ * `image.imageSize()`, cells reversed so the icon sits left of the text.
+   343→ * The port's Table interface does not declare the typed overload (only the
+   344→ * runtime factory implements it), so this helper calls it with exact types.
+   345→ */
+   346→function javaTextIconButton(
+   347→  table: Table, text: string, image: Drawable | null, style: TextButtonStyle, clicked: () => void,
+   348→): Cell<TextButton> {
+   349→  return (table as unknown as {
+   350→    button(t: string, i: Drawable | null, s: TextButtonStyle, c: () => void): Cell<TextButton>;
+   351→  }).button(text, image, style, clicked);
+   352→}
+   353→
+   354→/**
+   355→ * UI.showConfirm 1:1 (Java UI.java L582-604, desktop branch): BaseDialog +
+   356→ * 500-wide wrapped centered text + 200x54 Cancel/OK buttons with icons.
+   357→ * The (String, Drawable, Runnable) button overload resolves the scene default
+   358→ * TextButtonStyle (= Styles.defaultt, the bordered "button" ninepatch) — the
+   359→ * borderless look the web port showed came from an EMPTY scene style registry
+   360→ * (Styles.load ran before the scene existed); this port passes the style
+   361→ * explicitly so the dialog is correct regardless of registry state.
+   362→ */
+   363→export function showConfirmDialog(title: string, text: string, onConfirmed: () => void): BaseDialog {
+   364→  const dialog = new BaseDialog(title, javaDialogStyle());
+   365→  const cell = dialog.cont.add(text).width(500).wrap().pad(4);
+   366→  (cell.get() as Label).setAlignment(Align.center, Align.center);
+   367→  dialog.buttons.defaults().size(200, 54).pad(2);
+   368→  dialog.setFillParent(false);
+   369→  javaTextIconButton(dialog.buttons, bundleGet('cancel'), Icon.cancel, Styles.defaultt as TextButtonStyle, () => dialog.hide());
+   370→  javaTextIconButton(dialog.buttons, bundleGet('ok'), Icon.ok, Styles.defaultt as TextButtonStyle, () => {
+   371→    dialog.hide();
+   372→    onConfirmed();
+   373→  });
+   374→  dialog.keyDown(KeyCode.enter, () => {
+   375→    dialog.hide();
+   376→    onConfirmed();
+   377→  });
+   378→  dialog.keyDown(KeyCode.escape, () => dialog.hide());
+   379→  dialog.keyDown(KeyCode.back, () => dialog.hide());
+   380→  dialog.show();
+   381→  return dialog;
+   382→}
+   383→
+   384→// ---------------------------------------------------------------------------
+   385→// SettingsTable (SettingsMenuDialog.SettingsTable)
+   386→// ---------------------------------------------------------------------------
+   387→
+   388→type StringProcessor = (i: number) => string;
+   389→
+   390→interface SettingEntry {
+   391→  name: string;
+   392→  /** Title bundle-key override (Java Setting: "setting.<name>.name"). */
+   393→  titleKey?: string;
+   394→  add: (table: SettingsTable) => void;
+   395→}
+   396→
+   397→/** Java Setting constructor: bundle.get("setting.<name>.name", name). */
+   398→function settingTitle(name: string, titleKey?: string): string {
+   399→  return bundleGet(titleKey ?? `setting.${name}.name`, name);
+   400→}
+   401→
+   402→/** Java Setting constructor: bundle.getOrNull("setting.<name>.description"). */
+   403→function settingDescription(name: string): string | null {
+   404→  const b = Core.bundle;
+   405→  if (b == null) return null;
+   406→  return b.has(`setting.${name}.description`) ? b.get(`setting.${name}.description`) : null;
+   407→}
+   408→
+   409→/** The Mindustry settings list widget (check/slider/text rows). */
+   410→export class SettingsTable extends Table {
+   411→  protected list: SettingEntry[] = [];
+   412→
+   413→  constructor() {
+   414→    super();
+   415→    this.left();
+   416→  }
+   417→
+   418→  /** Java sliderPref(name, def, min, max, step, s, changed). */
+   419→  sliderPref(name: string, def: number, min: number, max: number, step: number,
+   420→    s: StringProcessor, changed?: (v: number) => void): void {
+   421→    this.list.push({
+   422→      name,
+   423→      add: (table) => {
+   424→        const title = settingTitle(name);
+   425→        const description = settingDescription(name);
+   426→        const slider = new Slider(min, max, step, false);
+   427→        slider.setValue(appSettings().getInt(name, def));
+   428→
+   429→        const value = new Label('', Styles.outlineLabel);
+   430→        const content = new Table();
+   431→        labelStyle(content.add(title).left().growX().wrap(), Styles.outlineLabel);
+   432→        content.add(value).padLeft(10).right();
+   433→        content.margin(3, 33, 3, 33);
+   434→        content.touchable = 'disabled';
+   435→
+   436→        slider.changed(() => {
+   437→          const v = Math.round(slider.getValue());
+   438→          appSettings().putInt(name, v);
+   439→          value.setText(s(v));
+   440→          changed?.(v);
+   441→        });
+   442→        value.setText(s(appSettings().getInt(name, def)));
+   443→
+   444→        // Java SettingsTable.sliderPref L680: `new Stack(slider, content)` —
+   445→        // the title/value table is an OVERLAY on the slider (Stack stretches
+   446→        // both children to the full cell; a plain Table would put them
+   447→        // side-by-side and halve the slider width).
+   448→        const stack = new Stack(slider, content);
+   449→        const elem = table.add(stack).width(Math.min((Core.graphics?.width ?? 500) / 1.2, 500)).left().padTop(4).get();
+   450→        if (description != null && elem != null) elem.tooltipText = description;
+   451→        table.row();
+   452→      },
+   453→    });
+   454→    appSettings().defaults(name, def);
+   455→    this.rebuild();
+   456→  }
+   457→
+   458→  checkPref(name: string, def: boolean, changed?: (v: boolean) => void): void {
+   459→    this.list.push({
+   460→      name,
+   461→      add: (table) => {
+   462→        const title = settingTitle(name);
+   463→        const description = settingDescription(name);
+   464→        const box = new Button(Styles.grayt);
+   465→        box.background(Styles.grayPanel);
+   466→        box.margin(10);
+   467→
+   468→        const checkboxImage = new Image(Styles.checkOff ?? null);
+   469→        box.add(checkboxImage).update((i) => {
+   470→          const drawable = box.isOver()
+   471→            ? (box.isChecked ? Styles.checkOnOver : Styles.checkOver)
+   472→            : box.isChecked ? Styles.checkOn : Styles.checkOff;
+   473→          i.setDrawable(drawable ?? null);
+   474→        }).size(32).padRight(8).padLeft(-4);
+   475→
+   476→        box.add(title);
+   477→
+   478→        box.update(() => box.setChecked(appSettings().getBool(name, def)));
+   479→
+   480→        box.clicked(() => {
+   481→          appSettings().putBool(name, box.isChecked);
+   482→          changed?.(box.isChecked);
+   483→        });
+   484→
+   485→        box.left();
+   486→        const elem = table.add(box).minWidth(Math.min((Core.graphics?.width ?? 500) / 1.2, 500)).fillX().height(45).left().padTop(7).get();
+   487→        if (description != null && elem != null) elem.tooltipText = description;
+   488→        table.row();
+   489→      },
+   490→    });
+   491→    appSettings().defaults(name, def);
+   492→    this.rebuild();
+   493→  }
+   494→
+   495→  textPref(name: string, def: string, changed?: (v: string) => void, titleKey?: string): void {
+   496→    this.list.push({
+   497→      name, titleKey,
+   498→      add: (table) => {
+   499→        const title = settingTitle(name, titleKey);
+   500→        const field = new TextField(appSettings().getString(name, def));
+   501→        // Java TextSetting: field.update(() -> field.setText(settings.getString(name)))
+   502→        field.update(() => {
+   503→          const cur = appSettings().getString(name, def);
+   504→          if (field.getText() !== cur) field.setText(cur);
+   505→        });
+   506→        field.changed(() => {
+   507→          appSettings().putString(name, field.getText());
+   508→          changed?.(field.getText());
+   509→        });
+   510→        const prefTable = table.table().left().padTop(3).get();
+   511→        prefTable.add(field);
+   512→        prefTable.label(() => settingTitle(name, titleKey));
+   513→        table.row();
+   514→      },
+   515→    });
+   516→    appSettings().defaults(name, def);
+   517→    this.rebuild();
+   518→  }
+   519→
+   520→  rebuild(): void {
+   521→    this.clearChildren();
+   522→
+   523→    for (const setting of this.list) {
+   524→      setting.add(this);
+   525→    }
+   526→
+   527→    this.button(bundleGet('settings.reset', 'Reset to Defaults'), () => {
+   528→      for (const setting of this.list) {
+   529→        appSettings().remove(setting.name);
+   530→      }
+   531→      this.rebuild();
+   532→    }).margin(14).width(240).pad(6);
+   533→  }
+   534→}
+   535→
+   536→// ---------------------------------------------------------------------------
+   537→// SettingsMenuDialog
+   538→// ---------------------------------------------------------------------------
+   539→
+   540→/**
+   541→ * Java guard for the mirror-key puts inside the uiscale/lasersopacity/zoom
+   542→ * string processors (`if(ui.settings != null)` — false while the dialog is
+   543→ * still constructing, so defaults are not materialized into storage).
+   544→ */
+   545→let settingsUiBuilt = false;
+   546→
+   547→/**
+   548→ * Java Renderer.update() applies these settings every frame; the port pushes
+   549→ * them instead: at construction, on dialog show, and from changed handlers.
+   550→ */
+   551→function applyGraphicsSettings(): void {
+   552→  const s = appSettings();
+   553→  renderer.unitLaserOpacity = s.getInt('unitlaseropacity', 100) / 100;
+   554→  renderer.laserOpacity = s.getInt('lasersopacity', 100) / 100;
+   555→  renderer.bridgeOpacity = s.getInt('bridgeopacity', 100) / 100;
+   556→  renderer.drawStatus = s.getBool('blockstatus', false);
+   557→  renderer.enableEffects = s.getBool('effects', true);
+   558→  renderer.drawLight = s.getBool('drawlight', true);
+   559→  renderer.drawWeather = s.getBool('showweather', true);
+   560→  renderer.maxZoomInGame = s.getFloat('maxzoomingamemultiplier', 1) * renderer.maxZoom;
+   561→  renderer.minZoomInGame = renderer.minZoom / s.getFloat('minzoomingamemultiplier', 1);
+   562→}
+   563→
+   564→/** Java SettingsMenuDialog's @settings.data dialog — web subset (cleardata +
+   565→ *  clearsaves; the zip export/import, planet/research/campaign clears need
+   566→ *  FileChooser/TechTree/sectors which are not ported). */
+   567→function dataDialog(): BaseDialog {
+   568→  const dialog = new BaseDialog(bundleGet('settings.data'), javaDialogStyle());
+   569→  dialog.addCloseButton();
+   570→  dialog.shown(() => {
+   571→    dialog.title.setText(bundleGet('settings.data'));
+   572→    dialog.cont.clearChildren();
+   573→    dialog.cont.table(Styles.button, (t) => {
+   574→      t.defaults().size(280, 60).left();
+   575→      const style = Styles.flatt as TextButtonStyle;
+   576→
+   577→      t.add(buttonOf(bundleGet('settings.cleardata'), Icon.trash, style, 30, () => {
+   578→        showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearall.confirm'), () => {
+   579→          // Java: keep usid/uuid keys, clear settings, wipe the data directory, exit
+   580→          const s = appSettings();
+   581→          const keep = new Map<string, unknown>();
+   582→          for (const key of s.keys()) {
+   583→            if (key.includes('usid') || key.includes('uuid')) keep.set(key, s.getObject(key, null));
+   584→          }
+   585→          s.clearAll();
+   586→          for (const [key, value] of keep) s.put(key, value);
+   587→          void Vars.dataDirectory.deleteDirectory().catch(() => { /* already empty */ });
+   588→          // Java Core.app.exit(); the web equivalent is a page reload
+   589→          if (typeof location !== 'undefined') location.reload();
+   590→        });
+   591→      })).marginLeft(4).row();
+   592→
+   593→      t.add(buttonOf(bundleGet('settings.clearsaves'), Icon.trash, style, 30, () => {
+   594→        showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearsaves.confirm'), () => {
+   595→          // Java control.saves.deleteAll()
+   596→          void Vars.saveDirectory.deleteDirectory().catch(() => { /* nothing to delete */ });
+   597→        });
+   598→      })).marginLeft(4).row();
+   599→    });
+   600→  });
+   601→  return dialog;
+   602→}
+   603→
+   604→export function settingsDialog(): BaseDialog {
+   605→  const dialog = new BaseDialog(bundleGet('settings', 'Settings'), javaDialogStyle());
+   606→
+   607→  const game = new SettingsTable();
+   608→  const graphics = new SettingsTable();
+   609→  const sound = new SettingsTable();
+   610→  const dev = new SettingsTable();
+   611→
+   612→  const prefs = new Table();
+   613→  prefs.top();
+   614→  prefs.margin(14);
+   615→
+   616→  const menu = new Table(Styles.button);
+   617→  const data = dataDialog();
+   618→
+   619→  const back = (): void => {
+   620→    rebuildMenu();
+   621→    prefs.clearChildren();
+   622→    prefs.add(menu);
+   623→  };
+   624→
+   625→  const visible = (index: number): void => {
+   626→    prefs.clearChildren();
+   627→    const tables = [game, graphics, sound, dev];
+   628→    prefs.add(tables[index] ?? game);
+   629→  };
+   630→
+   631→  const rebuildMenu = (): void => {
+   632→    menu.clearChildren();
+   633→
+   634→    const style = Styles.flatt as TextButtonStyle;
+   635→    const marg = 8;
+   636→    const isize = 30;
+   637→
+   638→    menu.defaults().size(300, 60);
+   639→    menu.add(buttonOf(bundleGet('settings.game'), Icon.settings, style, isize, () => visible(0))).marginLeft(marg).row();
+   640→    menu.add(buttonOf(bundleGet('settings.graphics'), Icon.image, style, isize, () => visible(1))).marginLeft(marg).row();
+   641→    menu.add(buttonOf(bundleGet('settings.sound'), Icon.volumeUp, style, isize, () => visible(2))).marginLeft(marg).row();
+   642→    menu.add(buttonOf(bundleGet('settings.language'), Icon.chat, style, isize, () => UI.language.show())).marginLeft(marg).row();
+   643→    // Java: "@settings.controls" (ui.controls) shown when !mobile — the
+   644→    // KeybindDialog is not ported (recorded gap).
+   645→    menu.add(buttonOf(bundleGet('settings.data'), Icon.save, style, isize, () => data.show())).marginLeft(marg).row();
+   646→    menu.add(buttonOf(bundleGet('settings.dev'), Icon.fileCode, style, isize, () => visible(3))).marginLeft(marg).row();
+   647→  };
+   648→
+   649→  // Java structure: cont/buttons removed, prefs pane + buttons re-added
+   650→  dialog.cont.remove();
+   651→  dialog.buttons.remove();
+   652→  dialog.row();
+   653→  const pane = new ScrollPane(prefs);
+   654→  pane.setFadeScrollBars(false);
+   655→  dialog.add(pane).grow().top();
+   656→  dialog.row();
+   657→  dialog.add(dialog.buttons).fillX();
+   658→
+   659→  rebuildMenu();
+   660→  prefs.add(menu);
+   661→
+   662→  dialog.shown(() => {
+   663→    back();
+   664→    rebuildMenu(); // Java: shown(() -> { back(); rebuildMenu(); })
+   665→    // Java applies these continuously (Renderer.update / SoundControl) — push
+   666→    soundctl.setVolumes();
+   667→    applyGraphicsSettings();
+   668→  });
+   669→
+   670→  // SettingsMenuDialog.addCloseButton override (back navigation)
+   671→  dialog.buttons.defaults().size(210, 64).pad(3);
+   672→  dialog.buttons.add(buttonOf(bundleGet('back'), Icon.left, Styles.defaultt as TextButtonStyle, 30, () => {
+   673→    const first = prefs.getChildren()[0];
+   674→    if (first !== menu) back();
+   675→    else dialog.hide();
+   676→  }));
+   677→  dialog.keyDown((key) => {
+   678→    if (key === KeyCode.escape || key === KeyCode.back) {
+   679→      const first = prefs.getChildren()[0];
+   680→      if (first !== menu) back();
+   681→      else dialog.hide();
+   682→    }
+   683→  });
+   684→
+   685→  // ---- addSettings() (Java SettingsMenuDialog.addSettings, desktop subset) ----
+   686→  // Sound tab (Java order: alwaysmusic, musicvol, sfxvol, ambientvol)
+   687→  sound.checkPref('alwaysmusic', false);
+   688→  sound.sliderPref('musicvol', 100, 0, 100, 1, (i) => `${i}%`, (i) => {
+   689→    audio.musicVolume = i / 100; // live-apply to the music bus
+   690→  });
+   691→  sound.sliderPref('sfxvol', 100, 0, 100, 1, (i) => `${i}%`, (i) => {
+   692→    audio.soundVolume = i / 100; // live-apply to the sfx bus
+   693→  });
+   694→  sound.sliderPref('ambientvol', 100, 0, 100, 1, (i) => `${i}%`);
+   695→
+   696→  // Game tab. Java v7 has no 'name' row (it lives in Join/HostDialog, both
+   697→  // writing the same 'name' setting); kept here per task spec, v6-style.
+   698→  game.textPref('name', '', undefined, 'name');
+   699→  game.sliderPref('saveinterval', 60, 10, 5 * 120, 10, (i) => bundleFormat('setting.seconds', [i]));
+   700→  game.checkPref('communityservers', true);
+   701→  game.checkPref('savecreate', true);
+   702→  game.checkPref('blockreplace', true);
+   703→  game.checkPref('conveyorpathfinding', true);
+   704→  game.checkPref('hints', true);
+   705→  game.checkPref('backgroundpause', true);
+   706→  game.checkPref('buildautopause', false);
+   707→  game.checkPref('distinctcontrolgroups', true);
+   708→  game.checkPref('doubletapmine', false);
+   709→  game.checkPref('commandmodehold', true);
+   710→
+   711→  // Graphics tab (Java order)
+   712→  graphics.sliderPref('uiEdgePadding', 0, 0, 100, 1, (s) => `${s}px`);
+   713→  const lastUiScale = [appSettings().getInt('uiscale', 100)];
+   714→  graphics.sliderPref('uiscale', 100, 25, 300, 5, (s) => {
+   715→    // Java: only a real change counts as 'uiscalechanged'
+   716→    appSettings().putBool('uiscalechanged', s !== lastUiScale[0]);
+   717→    return `${s}%`;
+   718→  });
+   719→  graphics.sliderPref('screenshake', 4, 0, 8, 1, (i) => `${i / 4}x`);
+   720→  graphics.sliderPref('bloomintensity', 6, 0, 16, 1, (i) => `${Math.trunc((i / 4) * 100)}%`);
+   721→  graphics.sliderPref('bloomblur', 2, 1, 16, 1, (i) => `${i}x`);
+   722→  graphics.sliderPref('fpscap', 240, 10, 245, 5, (s) =>
+   723→    s > 240 ? bundleGet('setting.fpscap.none') : bundleFormat('setting.fpscap.text', [s]));
+   724→  graphics.sliderPref('chatopacity', 100, 0, 100, 5, (s) => `${s}%`);
+   725→  graphics.sliderPref('lasersopacity', 100, 0, 100, 5, (s) => {
+   726→    if (settingsUiBuilt) appSettings().putInt('preferredlaseropacity', s);
+   727→    return `${s}%`;
+   728→  }, () => applyGraphicsSettings());
+   729→  graphics.sliderPref('unitlaseropacity', 100, 0, 100, 5, (s) => `${s}%`, () => applyGraphicsSettings());
+   730→  graphics.sliderPref('bridgeopacity', 100, 0, 100, 5, (s) => `${s}%`, () => applyGraphicsSettings());
+   731→  graphics.sliderPref('maxmagnificationmultiplierpercent', 100, 100, 200, 25, (s) => {
+   732→    if (settingsUiBuilt) appSettings().putFloat('maxzoomingamemultiplier', s / 100);
+   733→    return `${s}%`;
+   734→  }, () => applyGraphicsSettings());
+   735→  graphics.sliderPref('minmagnificationmultiplierpercent', 100, 100, 300, 25, (s) => {
+   736→    if (settingsUiBuilt) appSettings().putFloat('minzoomingamemultiplier', s / 100);
+   737→    return `${s}%`;
+   738→  }, () => applyGraphicsSettings());
+   739→
+   740→  graphics.checkPref('vsync', true); // Java changed-handler setVSync: no web API (gap)
+   741→  graphics.checkPref('fullscreen', false, (b) => {
+   742→    Core.graphics?.setFullscreen(b);
+   743→  });
+   744→  graphics.checkPref('effects', true, () => applyGraphicsSettings());
+   745→  graphics.checkPref('atmosphere', true);
+   746→  graphics.checkPref('drawlight', true, () => applyGraphicsSettings());
+   747→  graphics.checkPref('destroyedblocks', true);
+   748→  graphics.checkPref('blockstatus', false, () => applyGraphicsSettings());
+   749→  graphics.checkPref('playerchat', true);
+   750→  graphics.checkPref('coreitems', true); // Java: !mobile (desktop)
+   751→  graphics.checkPref('minimap', true); // Java default: !mobile → true
+   752→  graphics.checkPref('smoothcamera', true);
+   753→  graphics.checkPref('detach-camera', false); // Java: !mobile
+   754→  graphics.checkPref('position', false);
+   755→  graphics.checkPref('mouseposition', false); // Java: !mobile
+   756→  graphics.checkPref('fps', false);
+   757→  graphics.checkPref('playerindicators', true);
+   758→  graphics.checkPref('showpings', true);
+   759→  graphics.checkPref('showotherbuildplans', true);
+   760→  graphics.checkPref('indicators', true);
+   761→  graphics.checkPref('showweather', true, () => applyGraphicsSettings());
+   762→  graphics.checkPref('animatedwater', true);
+   763→  graphics.checkPref('animatedshields', true); // Java: present when Shaders.shield != null
+   764→  graphics.checkPref('bloom', true); // Java: changed → renderer.toggleBloom (bloom pipeline unported — gap)
+   765→  graphics.checkPref('pixelate', false); // Pixelator unported — gap
+   766→  graphics.checkPref('linear', true); // Java: re-filters atlas textures live (gap)
+   767→  graphics.checkPref('skipcoreanimation', false);
+   768→  graphics.checkPref('hidedisplays', false);
+   769→
+   770→  dev.checkPref('console', false);
+   771→  dev.checkPref('drawhitboxes', false);
+   772→  dev.checkPref('showperformance', false);
+   773→  // Java: dev.checkPref("modcrashdisable", true) when !ios — no mod loader (gap)
+   774→
+   775→  // Java applies settings continuously (per-frame reads); the port pushes them
+   776→  // at construction and on show (see shown() above).
+   777→  settingsUiBuilt = true;
+   778→  soundctl.setVolumes();
+   779→  applyGraphicsSettings();
+   780→
+   781→  // hot-reload the labels when the language dialog swaps the bundle
+   782→  onLocaleReloaded(() => {
+   783→    game.rebuild();
+   784→    graphics.rebuild();
+   785→    sound.rebuild();
+   786→    dev.rebuild();
+   787→    back();
+   788→    rebuildMenu();
+   789→    dialog.title.setText(bundleGet('settings', 'Settings'));
+   790→    applyGraphicsSettings();
+   791→  });
+   792→
+   793→  return dialog;
+   794→}
+   795→
+   796→// ---------------------------------------------------------------------------
+   797→// LanguageDialog
+   798→// ---------------------------------------------------------------------------
+   799→
+   800→/** Locale-reload subscribers (settings dialog refreshes its labels). */
+   801→type LocaleReloadListener = () => void;
+   802→const localeReloadListeners: LocaleReloadListener[] = [];
+   803→
+   804→/** Subscribes to bundle hot-reloads triggered by LanguageDialog selections. */
+   805→export function onLocaleReloaded(listener: LocaleReloadListener): void {
+   806→  localeReloadListeners.push(listener);
+   807→}
+   808→
+   809→function fireLocaleReloaded(): void {
+   810→  for (const listener of [...localeReloadListeners]) {
+   811→    try {
+   812→      listener();
+   813→    } catch (e) {
+   814→      console.error('[locale-reload]', e);
+   815→    }
+   816→  }
+   817→}
+   818→
+   819→/** LanguageDialog.displayNames (exact v159.7 map). */
+   820→export const LanguageDisplayNames: Record<string, string> = {
+   821→  ca: 'Català', id_ID: 'Bahasa Indonesia', da: 'Dansk', de: 'Deutsch', et: 'Eesti',
+   822→  en: 'English', es: 'Español', eu: 'Euskara', fil: 'Filipino', fr: 'Français',
+   823→  it: 'Italiano', lt: 'Lietuvių', hu: 'Magyar', nl: 'Nederlands', nl_BE: 'Nederlands (België)',
+   824→  pl: 'Polski', pt_BR: 'Português (Brasil)', pt_PT: 'Português (Portugal)', ro: 'Română',
+   825→  fi: 'Suomi', sv: 'Svenska', vi: 'Tiếng Việt', tk: 'Türkmen dili', tr: 'Türkçe',
+   826→  cs: 'Čeština', be: 'Беларуская', bg: 'Български', ru: 'Русский', sr: 'Српски',
+   827→  uk_UA: 'Українська', th: 'ไทย', zh_CN: '简体中文', zh_TW: '正體中文', ja: '日本語',
+   828→  ko: '한국어', router: 'router',
+   829→};
+   830→
+   831→export function languageDisplayName(locale: string): string {
+   832→  return LanguageDisplayNames[locale.replace('in_ID', 'id_ID')] ?? locale;
+   833→}
+   834→
+   835→/**
+   836→ * Lists the available bundle locales (suffixes of bundle_*.properties).
+   837→ * 'en' — the default bundle's locale — is always included (Java's generated
+   838→ * `locales` file lists it; there is no bundle_en.properties). Java also
+   839→ * appends the joke 'router' locale, which has no bundle in the web assets.
+   840→ */
+   841→async function availableLocales(): Promise<string[]> {
+   842→  const out: string[] = [];
+   843→  try {
+   844→    const children = await new Fi('bundles', 'internal').list();
+   845→    for (const c of children) {
+   846→      const name = c.name();
+   847→      if (name.startsWith('bundle_') && name.endsWith('.properties')) {
+   848→        out.push(name.substring('bundle_'.length, name.length - '.properties'.length));
+   849→      }
+   850→    }
+   851→  } catch { /* no bundles dir */ }
+   852→  if (!out.includes('en')) out.push('en'); // the default bundle is English
+   853→  out.sort((a, b) => languageDisplayName(a).localeCompare(languageDisplayName(b)));
+   854→  return out;
+   855→}
+   856→
+   857→export function languageDialog(): BaseDialog {
+   858→  const dialog = new BaseDialog(bundleGet('settings.language'), javaDialogStyle());
+   859→  dialog.addCloseButton();
+   860→
+   861→  const host = new Table();
+   862→  const pane = new ScrollPane(host);
+   863→  pane.setScrollingDisabled(true, false);
+   864→  dialog.cont.add(pane).grow();
+   865→
+   866→  /** Applies a locale selection: persist + hot-reload + refresh labels. */
+   867→  const applyLocale = (loc: string, label: string): void => {
+   868→    appSettings().putString('locale', loc);
+   869→    // no override: loadBundles reads the 'locale' setting ('default' resolves
+   870→    // through the browser languages, like Java findClosestLocale)
+   871→    void loadBundles()
+   872→      .then(() => {
+   873→        rebuild(); // re-check the buttons + relabel with the new bundle
+   874→        dialog.title.setText(bundleGet('settings.language'));
+   875→        fireLocaleReloaded(); // settings dialog etc. relabel
+   876→        UI.showInfoFade(`[lightgray]${label}[]`); // Java: "@language.restart" (we hot-swap)
+   877→      })
+   878→      .catch(() => UI.showInfoFade('[scarlet]failed[]'));
+   879→  };
+   880→
+   881→  const rebuild = (): void => {
+   882→    host.clearChildren();
+   883→    const group = new ButtonGroup<TextButton>();
+   884→    const current = appSettings().getString('locale', 'default');
+   885→
+   886→    const defButton = new TextButton(bundleGet('default', 'Default'), Styles.flatTogglet as TextButtonStyle);
+   887→    defButton.clicked(() => {
+   888→      if (appSettings().getString('locale', 'default') === 'default') return;
+   889→      applyLocale('default', bundleGet('default', 'Default'));
+   890→    });
+   891→    defButton.setChecked(current === 'default');
+   892→    host.add(defButton).size(400, 50).row();
+   893→    group.add(defButton);
+   894→
+   895→    void availableLocales().then((locales) => {
+   896→      for (const loc of locales) {
+   897→        const button = new TextButton(languageDisplayName(loc), Styles.flatTogglet as TextButtonStyle);
+   898→        button.clicked(() => {
+   899→          if (appSettings().getString('locale', 'default') === loc) return;
+   900→          applyLocale(loc, languageDisplayName(loc));
+   901→        });
+   902→        button.setChecked(current === loc);
+   903→        host.add(button).size(400, 50).row();
+   904→        group.add(button);
+   905→      }
+   906→    });
+   907→  };
+   908→
+   909→  rebuild();
+   910→  dialog.shown(rebuild);
+   911→  return dialog;
+   912→}
+   913→
+   914→// ---------------------------------------------------------------------------
+   915→// CustomGameDialog (MapListDialog grid + MapPlayDialog)
+   916→// ---------------------------------------------------------------------------
+   917→
+   918→class CustomGameDialogImpl extends BaseDialog {
+   919→  private searchString: string | null = null;
+   920→  private readonly mapTable = new Table();
+   921→  private selectedGamemode = Gamemode.survival;
+   922→  private searchField: TextField | null = null;
+   923→  /** Java MapListDialog.activeDialog (the open filter dialog, hidden on resize). */
+   924→  private activeDialog: BaseDialog | null = null;
+   925→
+   926→  /** Java MapListDialog filter state (persisted settings keys). */
+   927→  private readonly modes = new Set<Gamemode>();
+   928→  private showBuiltIn = true;
+   929→  private showCustom = true;
+   930→  private searchAuthor = false;
+   931→  private searchDescription = false;
+   932→  private prioritizeCustom = false;
+   933→
+   934→  constructor() {
+   935→    super(bundleGet('customgame'), javaDialogStyle());
+   936→
+   937→    this.buttons.remove();
+   938→    this.addCloseListener();
+   939→
+   940→    this.shown(() => this.setup());
+   941→    this.resized(() => {
+   942→      if (this.activeDialog != null) this.activeDialog.hide();
+   943→      this.setup();
+   944→    });
+   945→  }
+   946→
+   947→  /** Java MapListDialog.show(): focus the search field after showing. */
+   948→  show(stage?: Scene): Dialog {
+   949→    super.show(stage);
+   950→    if (this.searchField != null) Core.scene?.setKeyboardFocus(this.searchField);
+   951→    return this;
+   952→  }
+   953→
+   954→  /** MapListDialog.setup(): buttons overlay + search row + scrolling map grid. */
+   955→  private setup(): void {
+   956→    this.makeButtonOverlay();
+   957→    this.buttons.clearChildren();
+   958→
+   959→    this.searchString = null;
+   960→
+   961→    javaTextIconButton(this.buttons, bundleGet('back'), Icon.left, Styles.defaultt as TextButtonStyle, () => this.hide())
+   962→      .size(210, 64);
+   963→
+   964→    this.cont.clearChildren();
+   965→    this.rebuildMaps();
+   966→
+   967→    const pane = new ScrollPane(this.mapTable);
+   968→    pane.setFadeScrollBars(false);
+   969→    pane.setScrollingDisabledX(true);
+   970→
+   971→    const search = new Table();
+   972→    search.add(new Image(Icon.zoom ?? null));
+   973→    this.searchField = search.field('', (t) => {
+   974→      this.searchString = t.length > 0 ? t.toLowerCase() : null;
+   975→      this.rebuildMaps();
+   976→    }).maxTextLength(50).growX().get();
+   977→    this.searchField.setMessageText(bundleGet('editor.search', 'Search maps...'));
+   978→
+   979→    // random map (web-port addition, kept as a compact icon button next to
+   980→    // Java's filter button — Java has no equivalent in MapListDialog)
+   981→    search.button(Icon.map ?? null, Styles.emptyi, () => {
+   982→      this.hide();
+   983→      void startGame(null, { mode: this.selectedGamemode });
+   984→    }).tooltip(bundleGet('map.random', 'Random Map'));
+   985→
+   986→    // Java: search.button(Icon.filter, Styles.emptyi, this::showMapFilters)
+   987→    search.button(Icon.filter ?? null, Styles.emptyi, () => this.showMapFilters())
+   988→      .tooltip(bundleGet('editor.filters', 'Filter Maps'));
+   989→
+   990→    this.cont.add(search).growX();
+   991→    this.cont.row();
+   992→    this.cont.add(pane).padLeft(28).uniformX().grow().padBottom(64);
+   993→  }
+   994→
+   995→  /** MapListDialog.rebuildMaps() — the card grid (Java 1:1 card structure). */
+   996→  private rebuildMaps(): void {
+   997→    this.mapTable.clearChildren();
+   998→    this.mapTable.marginRight(12);
+   999→
+  1000→    const graphics = Core.graphics;
+  1001→    const maxwidth = graphics != null ? Math.max(Math.floor(graphics.width / 230), 1) : 4;
+  1002→    const mapsize = 200;
+  1003→    let noMapsShown = true;
+  1004→
+  1005→    // Java: showCustom → customMaps(), showBuiltIn → defaultMaps(), distinct,
+  1006→    // then prioritizeCustom ? customs-first : plainName sort
+  1007→    let mapList: GameMap[] = [];
+  1008→    if (this.showCustom) mapList = mapList.concat(maps.customMaps());
+  1009→    if (this.showBuiltIn) mapList = mapList.concat(defaultMapsJava());
+  1010→    mapList = [...new Set(mapList)];
+  1011→    if (this.prioritizeCustom) {
+  1012→      mapList = [
+  1013→        ...mapList.filter((m) => m.custom).sort((a, b) => a.plainName().localeCompare(b.plainName())),
+  1014→        ...mapList.filter((m) => !m.custom).sort((a, b) => a.plainName().localeCompare(b.plainName())),
+  1015→      ];
+  1016→    } else {
+  1017→      mapList.sort((a, b) => a.plainName().localeCompare(b.plainName()));
+  1018→    }
+  1019→
+  1020→    let i = 0;
+  1021→    for (const map of mapList) {
+  1022→      let invalid = false;
+  1023→      for (const mode of this.modes) {
+  1024→        invalid = invalid || !gamemodeValid(mode, { spawns: map.spawns, teams: map.teams.size });
+  1025→      }
+  1026→      if (invalid || (this.searchString != null
+  1027→        && !map.plainName().toLowerCase().includes(this.searchString)
+  1028→        && (!this.searchAuthor || !map.plainAuthor().toLowerCase().includes(this.searchString))
+  1029→        && (!this.searchDescription || !map.plainDescription().toLowerCase().includes(this.searchString)))) {
+  1030→        continue;
+  1031→      }
+  1032→
+  1033→      noMapsShown = false;
+  1034→
+  1035→      if (i % maxwidth === 0) this.mapTable.row();
+  1036→
+  1037→      const button = this.mapTable.button('', Styles.grayt as TextButtonStyle, () => this.showMap(map))
+  1038→        .width(mapsize).bottom().pad(8).get();
+  1039→      button.clearChildren();
+  1040→      button.margin(9);
+  1041→      button.bottom();
+  1042→
+  1043→      // gamemode icons row (Java: mode<Name>Small icons at 16px, pad 4)
+  1044→      button.table((t) => {
+  1045→        t.left();
+  1046→        for (const mode of GamemodeAll) {
+  1047→          if (gamemodeHidden(mode)) continue;
+  1048→          const icon = Icon.icons.get(`mode${capitalize(Gamemode[mode])}Small`);
+  1049→          if (icon != null && gamemodeValid(mode, { spawns: map.spawns, teams: map.teams.size })) {
+  1050→            t.add(new Image(icon)).size(16).pad(4);
+  1051→          }
+  1052→        }
+  1053→        if (t.getChildren().length === 0) t.add().size(16).pad(4);
+  1054→      }).left().row();
+  1055→
+  1056→      const nameCell = button.add(map.name()).width(mapsize - 18).center();
+  1057→      (nameCell.get() as Label).setEllipsis(true);
+  1058→      button.row();
+  1059→      // Java button.image() — a whiteui Image (arc Image() defaults to whiteui)
+  1060→      button.add(new Image(Styles.whiteui)).growX().pad(4).color(Pal.gray);
+  1061→      button.row();
+  1062→      // preview + 4px gray border (Java: stack(Image, BorderImage), both fit)
+  1063→      const preview = new Image(Core.atlas?.opt('nomap') ?? null, 'fit');
+  1064→      const border = new BorderImage(null, 4);
+  1065→      border.setScaling('fit');
+  1066→      button.stack(preview, border).size(mapsize - 20);
+  1067→      void maps.getPreview(map).then((pixmap) => {
+  1068→        try {
+  1069→          const drawable = new TextureRegionDrawable(pixmapRegion(pixmap));
+  1070→          preview.setDrawable(drawable);
+  1071→          border.setDrawable(drawable);
+  1072→        } catch { /* GL not ready */ }
+  1073→      }).catch(() => undefined); // virtual/broken map — keep the nomap placeholder
+  1074→      // (Java CustomGameDialog passes displayType=false → no type label row)
+  1075→
+  1076→      i++;
+  1077→    }
+  1078→
+  1079→    if (noMapsShown) {
+  1080→      this.mapTable.add(bundleGet('maps.none', 'No maps found.'));
+  1081→    }
+  1082→  }
+  1083→
+  1084→  /** MapListDialog.showMapFilters() — web subset (no mods / planet filters). */
+  1085→  private showMapFilters(): void {
+  1086→    const settings = appSettings();
+  1087→    this.showBuiltIn = settings.getBool('editorshowbuiltinmaps', true);
+  1088→    this.showCustom = settings.getBool('editorshowcustommaps', true);
+  1089→    this.searchAuthor = settings.getBool('editorsearchauthor', false);
+  1090→    this.searchDescription = settings.getBool('editorsearchdescription', false);
+  1091→    this.prioritizeCustom = settings.getBool('editorprioritizecustom', false);
+  1092→
+  1093→    const dialog = this.activeDialog = new BaseDialog(bundleGet('editor.filters', 'Filter Maps'), javaDialogStyle());
+  1094→    dialog.addCloseButton();
+  1095→
+  1096→    dialog.cont.table((menu) => {
+  1097→      menu.table((tab) => {
+  1098→        // Gamemodes
+  1099→        tab.table((t) => {
+  1100→          t.add(bundleGet('editor.filters.mode')).padBottom(6).row();
+  1101→          t.table(Styles.button, (left) => {
+  1102→            for (const mode of GamemodeAll) {
+  1103→              if (gamemodeHidden(mode)) continue;
+  1104→              const icon = Icon.icons.get(`mode${capitalize(Gamemode[mode])}`);
+  1105→              if (icon == null) continue;
+  1106→              left.button(icon, Styles.emptyTogglei, () => {
+  1107→                if (this.modes.has(mode)) this.modes.delete(mode);
+  1108→                else this.modes.add(mode);
+  1109→                this.rebuildMaps();
+  1110→              }).left().size(60).checked(this.modes.has(mode))
+  1111→                .tooltip(bundleGet(`mode.${Gamemode[mode]}.name`));
+  1112→            }
+  1113→          });
+  1114→        }).expandX().pad(5);
+  1115→        // Priorities (web subset: custom priority only — no modded maps)
+  1116→        tab.table((t) => {
+  1117→          t.add(bundleGet('editor.filters.priorities')).padBottom(6).row();
+  1118→          t.table(Styles.button, (right) => {
+  1119→            right.button(Icon.players ?? null, Styles.emptyTogglei, () => {
+  1120→              this.prioritizeCustom = !this.prioritizeCustom;
+  1121→              settings.putBool('editorprioritizecustom', this.prioritizeCustom);
+  1122→              this.rebuildMaps();
+  1123→            }).size(60).checked(this.showCustom && this.prioritizeCustom)
+  1124→              .tooltip(bundleGet('editor.filters.prioritizecustom'))
+  1125→              .disabled(!this.showCustom);
+  1126→          });
+  1127→        }).expandX().pad(5);
+  1128→      }).padBottom(10);
+  1129→      menu.row();
+  1130→
+  1131→      menu.add(bundleGet('editor.filters.type')).width(120).left().row();
+  1132→      menu.table(Styles.button, (t) => {
+  1133→        t.button(bundleGet('custom'), Styles.flatTogglet as TextButtonStyle, () => {
+  1134→          this.showCustom = !this.showCustom;
+  1135→          settings.putBool('editorshowcustommaps', this.showCustom);
+  1136→          if (!this.showCustom) {
+  1137→            this.prioritizeCustom = false;
+  1138→            settings.putBool('editorprioritizecustom', false);
+  1139→          }
+  1140→          this.rebuildMaps();
+  1141→        }).size(150, 60).checked(this.showCustom);
+  1142→        t.button(bundleGet('builtin'), Styles.flatTogglet as TextButtonStyle, () => {
+  1143→          this.showBuiltIn = !this.showBuiltIn;
+  1144→          settings.putBool('editorshowbuiltinmaps', this.showBuiltIn);
+  1145→          this.rebuildMaps();
+  1146→        }).size(150, 60).checked(this.showBuiltIn);
+  1147→      }).padBottom(10);
+  1148→      menu.row();
+  1149→
+  1150→      menu.add(bundleGet('editor.filters.search')).width(120).left().row();
+  1151→      menu.table(Styles.button, (t) => {
+  1152→        t.button(bundleGet('editor.filters.author'), Styles.flatTogglet as TextButtonStyle, () => {
+  1153→          this.searchAuthor = !this.searchAuthor;
+  1154→          settings.putBool('editorsearchauthor', this.searchAuthor);
+  1155→          this.rebuildMaps();
+  1156→        }).size(150, 60).checked(this.searchAuthor);
+  1157→        t.button(bundleGet('editor.filters.description'), Styles.flatTogglet as TextButtonStyle, () => {
+  1158→          this.searchDescription = !this.searchDescription;
+  1159→          settings.putBool('editorsearchdescription', this.searchDescription);
+  1160→          this.rebuildMaps();
+  1161→        }).size(150, 60).checked(this.searchDescription);
+  1162→      });
+  1163→    });
+  1164→
+  1165→    dialog.hidden(() => {
+  1166→      if (this.activeDialog === dialog) this.activeDialog = null;
+  1167→    });
+  1168→    dialog.show();
+  1169→  }
+  1170→
+  1171→  private showMap(map: GameMap): void {
+  1172→    // Java: a single MapPlayDialog instance; show(map) rebuilds its content
+  1173→    mapPlayDialog().showMap(map, (mode) => {
+  1174→      this.selectedGamemode = mode;
+  1175→    });
+  1176→  }
+  1177→}
+  1178→
+  1179→let customDialogInstance: CustomGameDialogImpl | null = null;
+  1180→
+  1181→export function customGameDialog(): BaseDialog {
+  1182→  if (customDialogInstance == null) customDialogInstance = new CustomGameDialogImpl();
+  1183→  return customDialogInstance;
+  1184→}
+  1185→
+  1186→/**
+  1187→ * MapPlayDialog — single instance (Java pattern: one dialog, `show(map)`
+  1188→ * replaces the title text and rebuilds every content table, so no stale
+  1189→ * labels from a previously shown map can remain). Layout is the Java 1:1
+  1190→ * port: "Gamemode:" label (colspan 2) over a Tex.button 2-column grid of
+  1191→ * 140x54 flatToggleMenut buttons + "?" (50px, fillY) beside it; "@customize"
+  1192→ * opens the rules dialog (CustomRulesDialog-lite — see
+  1193→ * showSimplifiedRulesDialog); 250px BorderImage(3) preview; high-score label;
+  1194→ * Back + Play buttons.
+  1195→ */
+  1196→class MapPlayDialogImpl extends BaseDialog {
+  1197→  private selectedGamemode = Gamemode.survival;
+  1198→  private rules = new GameRules();
+  1199→  private lastMap: GameMap | null = null;
+  1200→  private onModeSelected: ((mode: Gamemode) => void) | null = null;
+  1201→
+  1202→  constructor() {
+  1203→    super('', javaDialogStyle());
+  1204→    this.setFillParent(false);
+  1205→    this.addCloseListener(); // back/escape — registered once; content rebuilt per show
+  1206→
+  1207→    // Java onResize: re-show the last map, restoring the edited rules
+  1208→    this.resized(() => {
+  1209→      if (this.lastMap != null) {
+  1210→        const rules = this.rules;
+  1211→        this.rebuild(this.lastMap);
+  1212→        this.rules = rules;
+  1213→      }
+  1214→    });
+  1215→  }
+  1216→
+  1217→  /** MapPlayDialog.show(map) — rebuilds the whole dialog for this map. */
+  1218→  showMap(map: GameMap, onModeSelected?: (mode: Gamemode) => void): void {
+  1219→    this.lastMap = map;
+  1220→    if (onModeSelected != null) this.onModeSelected = onModeSelected;
+  1221→    this.rebuild(map);
+  1222→
+  1223→    this.pack();
+  1224→    this.centerWindow();
+  1225→    this.show();
+  1226→  }
+  1227→
+  1228→  private rebuild(map: GameMap): void {
+  1229→    // title is replaced (never stacked on a stale dialog)
+  1230→    this.title.setText(map.name());
+  1231→    this.cont.clearChildren();
+  1232→    this.buttons.clearChildren();
+  1233→
+  1234→    const valid = (mode: Gamemode): boolean =>
+  1235→      gamemodeValid(mode, { spawns: map.spawns, teams: map.teams.size });
+  1236→
+  1237→    // reset to any valid mode after switching to attack (one must exist)
+  1238→    if (!valid(this.selectedGamemode)) {
+  1239→      this.selectedGamemode = GamemodeAll.find(valid) ?? Gamemode.survival;
+  1240→    }
+  1241→    this.rules = map.applyRules(this.selectedGamemode);
+  1242→
+  1243→    // ---- gamemode selection (Java 1:1) ----
+  1244→    const selmode = new Table();
+  1245→    selmode.add(bundleGet('level.mode')).colspan(2);
+  1246→    selmode.row();
+  1247→
+  1248→    selmode.table(Styles.button, (modes) => {
+  1249→      let i = 0;
+  1250→      for (const mode of GamemodeAll) {
+  1251→        if (gamemodeHidden(mode)) continue;
+  1252→        modes.button(gamemodeName(mode), Styles.flatToggleMenut as TextButtonStyle, () => {
+  1253→          this.selectedGamemode = mode;
+  1254→          this.rules = map.applyRules(mode);
+  1255→          this.onModeSelected?.(mode);
+  1256→        }).update((b) => b.setChecked(this.selectedGamemode === mode))
+  1257→          .size(140, 54)
+  1258→          .disabled(!valid(mode));
+  1259→        if (i++ % 2 === 1) modes.row();
+  1260→      }
+  1261→    });
+  1262→
+  1263→    selmode.button('?', Styles.defaultt as TextButtonStyle, () => this.displayGameModeHelp())
+  1264→      .width(50).fillY().padLeft(18);
+  1265→
+  1266→    this.cont.add(selmode);
+  1267→    this.cont.row();
+  1268→
+  1269→    // ---- rules (Java: "@customize" opens CustomRulesDialog on the live rules) ----
+  1270→    javaTextIconButton(this.cont, bundleGet('customize'), Icon.settings, Styles.defaultt as TextButtonStyle, () => {
+  1271→      showSimplifiedRulesDialog(this.rules).show();
+  1272→    }).height(50).width(230);
+  1273→    this.cont.row();
+  1274→
+  1275→    // ---- map preview (Java: new BorderImage(map.safeTexture(), 3f), Scaling.fit) ----
+  1276→    const preview = new BorderImage(Core.atlas?.opt('nomap') ?? null, 3);
+  1277→    this.cont.add(preview).size(250).get().setScaling('fit');
+  1278→    void maps.getPreview(map).then((pixmap) => {
+  1279→      try {
+  1280→        preview.setDrawable(new TextureRegionDrawable(pixmapRegion(pixmap)));
+  1281→      } catch { /* GL not ready */ }
+  1282→    }).catch(() => undefined); // virtual/broken map — keep the nomap placeholder
+  1283→
+  1284→    // only maps with survival are valid for high scores (Java: always shown)
+  1285→    if (valid(Gamemode.survival)) {
+  1286→      this.cont.row();
+  1287→      this.cont.label(() => bundleFormat('level.highscore', [mapHighScore(map)])).pad(3);
+  1288→    }
+  1289→
+  1290→    // ---- buttons (Java: addCloseButton() then Play) ----
+  1291→    this.buttons.defaults().size(210, 64).pad(3);
+  1292→    javaTextIconButton(this.buttons, bundleGet('back'), Icon.left, Styles.defaultt as TextButtonStyle, () => this.hide())
+  1293→      .size(210, 64);
+  1294→    javaTextIconButton(this.buttons, bundleGet('play'), Icon.play, Styles.defaultt as TextButtonStyle, () => {
+  1295→      this.hide();
+  1296→      UI.custom.hide();
+  1297→      void startGame(map, { rules: this.rules, mode: this.selectedGamemode });
+  1298→    }).size(210, 64);
+  1299→  }
+  1300→
+  1301→  /** MapPlayDialog.displayGameModeHelp(). */
+  1302→  private displayGameModeHelp(): void {
+  1303→    const d = new BaseDialog(bundleGet('mode.help.title', 'Description of modes'), javaDialogStyle());
+  1304→    d.setFillParent(false);
+  1305→
+  1306→    const table = new Table();
+  1307→    table.defaults().pad(1);
+  1308→    for (const mode of GamemodeAll) {
+  1309→      if (gamemodeHidden(mode)) continue;
+  1310→      const desc = bundleGet(`mode.${Gamemode[mode]}.description`, '');
+  1311→      labelStyle(table.labelWrap(`[accent]${gamemodeName(mode)}:[] [lightgray]${desc}[]`).width(400), Styles.outlineLabel);
+  1312→      table.row();
+  1313→    }
+  1314→
+  1315→    const pane = new ScrollPane(table);
+  1316→    pane.setFadeScrollBars(false);
+  1317→    d.cont.add(pane);
+  1318→    d.buttons.button(bundleGet('ok'), Styles.defaultt as TextButtonStyle, () => d.hide()).size(110, 50).pad(10);
+  1319→    d.show();
+  1320→  }
+  1321→}
+  1322→
+  1323→let mapPlayDialogInstance: MapPlayDialogImpl | null = null;
+  1324→
+  1325→/** The singleton MapPlayDialog (ui.custom's play dialog). */
+  1326→export function mapPlayDialog(): MapPlayDialogImpl {
+  1327→  if (mapPlayDialogInstance == null) mapPlayDialogInstance = new MapPlayDialogImpl();
+  1328→  return mapPlayDialogInstance;
+  1329→}
+  1330→
+  1331→// ---------------------------------------------------------------------------
+  1332→// LoadDialog (save slots)
+  1333→// ---------------------------------------------------------------------------
+  1334→
+  1335→interface SaveSlotInfo {
+  1336→  fi: Fi;
+  1337→  meta: SaveMeta;
+  1338→  autosave: boolean;
+  1339→}
+  1340→
+  1341→async function listSaves(): Promise<SaveSlotInfo[]> {
+  1342→  const dir = Vars.saveDirectory;
+  1343→  const out: SaveSlotInfo[] = [];
+  1344→  let children: Fi[];
+  1345→  try {
+  1346→    if (!(await dir.exists())) return out;
+  1347→    children = await dir.list();
+  1348→  } catch {
+  1349→    return out; // local storage unavailable (no IndexedDB / private mode)
+  1350→  }
+  1351→  for (const fi of children) {
+  1352→    if (!fi.extEquals('msav')) continue;
+  1353→    if (fi.name().includes('-backup')) continue;
+  1354→    try {
+  1355→      const meta = await SaveIO.loadMeta(fi);
+  1356→      out.push({ fi, meta, autosave: false });
+  1357→    } catch { /* not a save */ }
+  1358→  }
+  1359→  out.sort((a, b) => b.meta.saved - a.meta.saved);
+  1360→  return out;
+  1361→}
+  1362→
+  1363→class LoadDialogImpl extends BaseDialog {
+  1364→  private readonly slots = new Table();
+  1365→  private searchString: string | null = null;
+  1366→  private readonly hiddenModes = new Set<Gamemode>();
+  1367→
+  1368→  constructor() {
+  1369→    super(bundleGet('loadgame'), javaDialogStyle());
+  1370→    this.setup();
+  1371→    this.shown(() => this.setup());
+  1372→    this.resized(() => this.setup()); // Java onResize(this::setup)
+  1373→    this.addCloseButton();
+  1374→    this.addSetup();
+  1375→  }
+  1376→
+  1377→  private setup(): void {
+  1378→    this.cont.clearChildren();
+  1379→    this.slots.clearChildren();
+  1380→    const pane = new ScrollPane(this.slots);
+  1381→
+  1382→    void this.rebuild();
+  1383→
+  1384→    const search = new Table();
+  1385→    search.add(new Image(Icon.zoom ?? null));
+  1386→    const field = new TextField('');
+  1387→    field.changed(() => {
+  1388→      const text = field.getText().trim().toLowerCase();
+  1389→      this.searchString = text.length > 0 ? text : null;
+  1390→      void this.rebuild();
+  1391→    });
+  1392→    field.setMaxLength(50);
+  1393→    field.setMessageText(bundleGet('save.search', 'search'));
+  1394→    search.add(field).growX();
+  1395→
+  1396→    // gamemode filter icons (icon font "mode<Name>" glyphs)
+  1397→    for (const mode of GamemodeAll) {
+  1398→      if (gamemodeHidden(mode)) continue;
+  1399→      const iconName = `mode${capitalize(Gamemode[mode])}`;
+  1400→      const icon = Icon.icons.get(iconName) ?? (mode === Gamemode.sandbox ? Icon.terrain : null);
+  1401→      if (icon == null) continue;
+  1402→      const btn = new ImageButton(icon, Styles.emptyTogglei);
+  1403→      btn.clicked(() => {
+  1404→        if (this.hiddenModes.has(mode)) this.hiddenModes.delete(mode);
+  1405→        else this.hiddenModes.add(mode);
+  1406→        btn.setChecked(!this.hiddenModes.has(mode));
+  1407→        void this.rebuild();
+  1408→      });
+  1409→      btn.setChecked(!this.hiddenModes.has(mode));
+  1410→      btn.tooltipText = bundleGet(`mode.${Gamemode[mode]}.name`);
+  1411→      search.add(btn).size(60).padLeft(-12);
+  1412→    }
+  1413→
+  1414→    pane.setFadeScrollBars(false);
+  1415→    pane.setScrollingDisabled(true, false);
+  1416→
+  1417→    this.cont.add(search).growX();
+  1418→    this.cont.row();
+  1419→    this.cont.add(pane).growY();
+  1420→  }
+  1421→
+  1422→  private async rebuild(): Promise<void> {
+  1423→    this.slots.clearChildren();
+  1424→    this.slots.marginRight(24).marginLeft(20);
+  1425→
+  1426→    const saves = await listSaves();
+  1427→    const graphics = Core.graphics;
+  1428→    const maxwidth = graphics != null ? Math.max(Math.floor(graphics.width / 470), 1) : 1;
+  1429→
+  1430→    let i = 0;
+  1431→    let any = false;
+  1432→
+  1433→    for (const slot of saves) {
+  1434→      // Java SaveSlot.getName(): the file name without extension
+  1435→      const plainName = slot.fi.nameWithoutExtension();
+  1436→      if (this.searchString != null && !plainName.toLowerCase().includes(this.searchString)) continue;
+  1437→      const mode = gamemodeFromRules(slot.meta.rules);
+  1438→      if (this.hiddenModes.has(mode)) continue;
+  1439→
+  1440→      any = true;
+  1441→
+  1442→      const button = new TextButton('', Styles.grayt as TextButtonStyle);
+  1443→      button.getLabel().remove();
+  1444→      button.clearChildren();
+  1445→      button.defaults().left();
+  1446→
+  1447→      button.table((title) => {
+  1448→        labelStyle(title.add(`[accent]${plainName}`).left().growX().width(230).wrap(), Styles.defaultLabel);
+  1449→        title.table((t) => {
+  1450→          t.right();
+  1451→          t.defaults().size(40);
+  1452→
+  1453→          // explicit Play button (web-port spec: name + date + Play + Delete
+  1454→          // per slot; Java loads on whole-card click, kept below)
+  1455→          const playBtn = new ImageButton(Icon.play ?? null, Styles.emptyi);
+  1456→          playBtn.name = 'play';
+  1457→          playBtn.tooltipText = bundleGet('loadgame');
+  1458→          playBtn.clicked(() => this.runLoadSave(slot));
+  1459→          t.add(playBtn).right();
+  1460→
+  1461→          const autosaveBtn = new ImageButton(Icon.save ?? null, Styles.emptyTogglei);
+  1462→          autosaveBtn.setChecked(slot.autosave);
+  1463→          autosaveBtn.clicked(() => {
+  1464→            slot.autosave = !slot.autosave;
+  1465→            autosaveBtn.setChecked(slot.autosave);
+  1466→          });
+  1467→          t.add(autosaveBtn).right();
+  1468→
+  1469→          const delBtn = new ImageButton(Icon.trash ?? null, Styles.emptyi);
+  1470→          delBtn.name = 'delete';
+  1471→          delBtn.clicked(() => {
+  1472→            showConfirmDialog(bundleGet('confirm'), bundleGet('save.delete.confirm'), () => {
+  1473→              // Java SaveSlot.delete(): the file and its -backup sibling
+  1474→              void slot.fi.delete()
+  1475→                .then(() => SaveIO.backupFileFor(slot.fi).delete().catch(() => undefined))
+  1476→                .then(() => this.rebuild());
+  1477→            });
+  1478→          });
+  1479→          t.add(delBtn).right();
+  1480→
+  1481→          const exportBtn = new ImageButton(Icon.export ?? null, Styles.emptyi);
+  1482→          exportBtn.clicked(() => {
+  1483→            void slot.fi.readBytes().then((bytes) =>
+  1484→              platform.shareFile({ name: `${plainName}.${Vars.saveExtension}`, bytes }));
+  1485→          });
+  1486→          t.add(exportBtn).right();
+  1487→        }).padRight(-10).growX();
+  1488→      }).growX().colspan(2);
+  1489→      button.row();
+  1490→
+  1491→      const previewImage = new Image(Core.atlas?.opt('nomap') ?? null, 'fit');
+  1492→      button.left().add(previewImage).left().size(160).padRight(6);
+  1493→
+  1494→      button.table((meta) => {
+  1495→        meta.left().top();
+  1496→        meta.defaults().padBottom(-2).left().width(290);
+  1497→        const color = '[lightgray]';
+  1498→        meta.row();
+  1499→        meta.add(bundleFormat('save.map', [color + (slot.meta.mapName || bundleGet('unknown'))])).wrap().left();
+  1500→        meta.row();
+  1501→        meta.add(`${gamemodeName(mode)} / ${color} ${bundleFormat('save.wave', [color + slot.meta.wave])}`).wrap().left();
+  1502→        meta.row();
+  1503→        meta.add(bundleFormat('save.autosave', [color + bundleGet(slot.autosave ? 'on' : 'off')])).wrap().left();
+  1504→        meta.row();
+  1505→        meta.add(bundleFormat('save.playtime', [color + formatMillis(slot.meta.playtime)])).wrap().left();
+  1506→        meta.row();
+  1507→        meta.add(color + new Date(slot.meta.saved).toLocaleString()).wrap().left();
+  1508→        meta.row();
+  1509→      }).left().growX().width(250);
+  1510→
+  1511→      button.clicked(() => {
+  1512→        // Java: "if(!button.childrenPressed()) runLoadSave(slot)"
+  1513→        if (childrenPressed(button)) return;
+  1514→        this.runLoadSave(slot);
+  1515→      });
+  1516→      button.name = 'save-slot';
+  1517→      this.slots.add(button).uniformX().fillX().pad(4).padRight(8).margin(10);
+  1518→
+  1519→      if (++i % maxwidth === 0) this.slots.row();
+  1520→    }
+  1521→
+  1522→    if (!any) {
+  1523→      this.slots.add(bundleGet('save.none', 'No saves found.'));
+  1524→    }
+  1525→    this.slots.pack();
+  1526→    // re-pack the dialog: the slots were added asynchronously (listSaves), so
+  1527→    // the pane's pref width changed after the show-time pack — without this,
+  1528→    // the pane keeps its empty-list width (Java's synchronous setup +
+  1529→    // Dialog.show pack do this implicitly)
+  1530→    this.pack();
+  1531→  }
+  1532→
+  1533→  /** LoadDialog.runLoadSave: hide both dialogs, load the slot, corrupted fallback. */
+  1534→  private runLoadSave(slot: SaveSlotInfo): void {
+  1535→    this.hide();
+  1536→    UI.paused.hide();
+  1537→    void (async () => {
+  1538→      // Java SaveIO.load(is, context) opens with logic.reset() — our
+  1539→      // SaveIO.loadBytes only state.reset()s, so clear the entities/world
+  1540→      // here for the same semantics (dynamic import: logic → inputhandler →
+  1541→      // this module would be a static cycle, same as game.ts).
+  1542→      const { logic } = await import('@/game/mindustry/game/logic');
+  1543→      logic.reset();
+  1544→      await loadSave(slot.fi);
+  1545→    })().catch((e: unknown) => {
+  1546→      console.error('[load]', e);
+  1547→      UI.showInfo(bundleGet('save.corrupted', 'Corrupted save.'));
+  1548→    });
+  1549→  }
+  1550→
+  1551→  private addSetup(): void {
+  1552→    this.buttons.add(buttonOf(bundleGet('save.import'), Icon.add, Styles.defaultt as TextButtonStyle, 30, () => {
+  1553→      platform.showFileChooser({
+  1554→        filters: ['.msav'],
+  1555→        multiple: true,
+  1556→        onSelect: (file: File) => {
+  1557→          void (async () => {
+  1558→            try {
+  1559→              const bytes = new Uint8Array(await file.arrayBuffer());
+  1560→              await SaveIO.getMetaFromBytes(bytes); // validates
+  1561→              const name = file.name.replace(/\.[^.]+$/, '');
+  1562→              const dest = Vars.saveDirectory.child(`${name || 'imported'}.${Vars.saveExtension}`);
+  1563→              await dest.writeBytes(bytes);
+  1564→              await this.rebuild();
+  1565→            } catch (e) {
+  1566→              console.error('[save-import]', e);
+  1567→              UI.showInfo(bundleGet('save.import.invalid', 'Invalid save.'));
+  1568→            }
+  1569→          })();
+  1570→        },
+  1571→      });
+  1572→    })).fillX().margin(10);
+  1573→  }
+  1574→}
+  1575→
+  1576→let loadDialogInstance: LoadDialogImpl | null = null;
+  1577→
+  1578→export function loadDialog(): BaseDialog {
+  1579→  if (loadDialogInstance == null) loadDialogInstance = new LoadDialogImpl();
+  1580→  return loadDialogInstance;
+  1581→}
+  1582→
+  1583→// ---------------------------------------------------------------------------
+  1584→// SaveDialog — Java SaveDialog extends LoadDialog (slots + "@save.new")
+  1585→// ---------------------------------------------------------------------------
+  1586→
+  1587→/**
+  1588→ * Java Saves.addSave(name): saveDirectory.child(name + "." + saveExtension).
+  1589→ * The name is user text — path separators are stripped so a slot can never
+  1590→ * escape the saves/ prefix; empty names fall back to a timestamp slot.
+  1591→ */
+  1592→function saveFileFor(name: string): Fi {
+  1593→  const clean = name.replace(/[\\/]/g, '').trim().slice(0, 30);
+  1594→  return Vars.saveDirectory.child(`${clean.length > 0 ? clean : Date.now()}.${Vars.saveExtension}`);
+  1595→}
+  1596→
+  1597→class SaveDialogImpl extends BaseDialog {
+  1598→  private readonly slots = new Table();
+  1599→  private readonly nameField = new TextField('');
+  1600→  /** In-dialog save status ("@saving" while writing, "@savefail" + reason on error — never a browser alert). */
+  1601→  private status: Label | null = null;
+  1602→
+  1603→  constructor() {
+  1604→    super(bundleGet('savegame'), javaDialogStyle());
+  1605→    this.addCloseButton();
+  1606→    // Java SaveDialog: "if(state.isMenu() && isShown()) hide()"
+  1607→    this.update(() => {
+  1608→      if (state.isMenu && this.isShown()) this.hide();
+  1609→    });
+  1610→    this.shown(() => this.setup());
+  1611→    this.setup();
+  1612→  }
+  1613→
+  1614→  /** LoadDialog.setup() with the new-save row carrying the name field + Save button. */
+  1615→  private setup(): void {
+  1616→    this.cont.clearChildren();
+  1617→
+  1618→    // Java "@save.new" asks for a name via ui.showTextInput("@save", "@save.newslot",
+  1619→    // 30, "", ...) and then saves — inlined here as a name field + Save button
+  1620→    // (web-port spec), defaulting to the current map name.
+  1621→    const row = new Table();
+  1622→    this.nameField.setText(state.map.name);
+  1623→    this.nameField.setMaxLength(30);
+  1624→    this.nameField.setMessageText(bundleGet('save.newslot'));
+  1625→    row.add(this.nameField).growX().padRight(8);
+  1626→    row.button(bundleGet('save'), () => {
+  1627→      void this.saveTo(saveFileFor(this.nameField.getText()));
+  1628→    }).size(130, 54);
+  1629→    this.cont.add(row).fillX().padBottom(8);
+  1630→    this.cont.row();
+  1631→
+  1632→    // in-dialog status line (Java shows "@saving" via the ui.loadfrag overlay)
+  1633→    this.status = new Label('', Styles.defaultLabel);
+  1634→    this.status.name = 'save-status';
+  1635→    this.cont.add(this.status).growX().padBottom(4).wrap();
+  1636→    this.cont.row();
+  1637→
+  1638→    // existing slots — click = overwrite after confirm (Java modifyButton)
+  1639→    const pane = new ScrollPane(this.slots);
+  1640→    pane.setFadeScrollBars(false);
+  1641→    this.cont.add(pane).grow();
+  1642→
+  1643→    void this.rebuild();
+  1644→  }
+  1645→
+  1646→  /** Shows a status/error line inside the dialog (task spec: in-dialog error label, never alert). */
+  1647→  private setStatus(text: string, error = false): void {
+  1648→    const label = this.status;
+  1649→    if (label == null) return;
+  1650→    label.setText(text);
+  1651→    label.color.setHex(error ? '#ff8a8a' : '#ffd37f');
+  1652→    this.pack();
+  1653→  }
+  1654→
+  1655→  /** SaveDialog.save(slot): SaveIO.save with "@saving"/"@savefail" feedback. */
+  1656→  private async saveTo(fi: Fi): Promise<void> {
+  1657→    this.setStatus(bundleGet('saving', 'Saving...'));
+  1658→    try {
+  1659→      await SaveIO.save(fi);
+  1660→      this.setStatus('');
+  1661→      UI.showInfoFade(bundleGet('editor.saved', 'Saved!'));
+  1662→      this.hide();
+  1663→    } catch (e) {
+  1664→      console.error('[save]', e);
+  1665→      const reason = e instanceof Error ? e.message : String(e);
+  1666→      this.setStatus(`${bundleGet('savefail', 'Failed to save game!')} ${reason}`, true);
+  1667→    }
+  1668→  }
+  1669→
+  1670→  private async rebuild(): Promise<void> {
+  1671→    this.slots.clearChildren();
+  1672→    const saves = await listSaves();
+  1673→    for (const slot of saves) {
+  1674→      const button = new TextButton('', Styles.grayt as TextButtonStyle);
+  1675→      button.getLabel().remove();
+  1676→      button.clearChildren();
+  1677→      button.defaults().left();
+  1678→      button.add(`[accent]${slot.fi.nameWithoutExtension()}`).left().growX().width(230);
+  1679→      button.row();
+  1680→      button.add(`[lightgray]${bundleFormat('save.wave', [slot.meta.wave])} / ${new Date(slot.meta.saved).toLocaleString()}`).left();
+  1681→      button.clicked(() => {
+  1682→        // Java: "if(button.childrenPressed()) return;" + showConfirm(
+  1683→        // "@overwrite", "@save.overwrite", () -> save(slot))
+  1684→        if (childrenPressed(button)) return;
+  1685→        showConfirmDialog(bundleGet('overwrite'), bundleGet('save.overwrite'), () => {
+  1686→          void this.saveTo(slot.fi);
+  1687→        });
+  1688→      });
+  1689→      button.name = 'save-slot';
+  1690→      this.slots.add(button).fillX().pad(4).margin(10).row();
+  1691→    }
+  1692→
+  1693→    if (saves.length === 0) {
+  1694→      this.slots.add(bundleGet('save.none'));
+  1695→    }
+  1696→    this.slots.pack();
+  1697→    this.pack(); // async slot list → re-pack (see LoadDialogImpl.rebuild)
+  1698→  }
+  1699→}
+  1700→
+  1701→let saveDialogInstance: SaveDialogImpl | null = null;
+  1702→
+  1703→/** The singleton SaveDialog (PausedDialog.save). */
+  1704→export function saveDialog(): BaseDialog {
+  1705→  if (saveDialogInstance == null) saveDialogInstance = new SaveDialogImpl();
+  1706→  return saveDialogInstance;
+  1707→}
+  1708→
+  1709→// ---------------------------------------------------------------------------
+  1710→// PausedDialog
+  1711→// ---------------------------------------------------------------------------
+  1712→
+  1713→class PausedDialogImpl extends BaseDialog {
+  1714→  constructor() {
+  1715→    super(bundleGet('menu'), javaDialogStyle());
+  1716→
+  1717→    // Java PausedDialog ctor: the dialog table is rebuilt as
+  1718→    // title row + stack(cont, sandbox rules-book overlay) — NO buttons row
+  1719→    // (the buttons table from the Dialog ctor is discarded).
+  1720→    this.clearChildren();
+  1721→    this.add(this.titleTable).growX().row();
+  1722→    this.stack(this.cont, (() => {
+  1723→      const overlay = new Table();
+  1724→      overlay.bottom().left();
+  1725→      overlay.button(Icon.book ?? null, Styles.defaulti, () => {
+  1726→        // Java: rulesDialog.show(state.rules.copy()); applied on hide
+  1727→        const toEdit = state.rules.copy();
+  1728→        const rulesDialog = showSimplifiedRulesDialog(toEdit);
+  1729→        rulesDialog.hidden(() => {
+  1730→          state.rules = toEdit;
+  1731→        });
+  1732→        rulesDialog.show();
+  1733→      }).size(70).tooltip(bundleGet('customize'));
+  1734→      // Java: visible when allowEditRules && (server || !net.active())
+  1735→      overlay.setVisible(() => state.rules.allowEditRules);
+  1736→      return overlay;
+  1737→    })()).grow().row();
+  1738→
+  1739→    this.shown(() => {
+  1740→      // Java BaseDialog.show: "if(shouldPause && state.isPlaying()) state.set(State.paused)"
+  1741→      if (state.isPlaying) state.set(State.paused);
+  1742→      this.rebuild();
+  1743→    });
+  1744→    this.hidden(() => {
+  1745→      // Java BaseDialog.hideBegin: "if(shouldPause && state.isPaused()) state.set(State.playing)"
+  1746→      if (state.isPaused) state.set(State.playing);
+  1747→    });
+  1748→
+  1749→    this.addCloseListener();
+  1750→  }
+  1751→
+  1752→  /** PausedDialog.rebuild() — the desktop (non-campaign) menu. */
+  1753→  private rebuild(): void {
+  1754→    this.cont.clearChildren();
+  1755→    this.update(() => {
+  1756→      if (state.isMenu && this.isShown()) this.hide();
+  1757→    });
+  1758→
+  1759→    const dw = 220;
+  1760→    this.cont.defaults().width(dw).height(55).pad(5);
+  1761→
+  1762→    javaTextIconButton(this.cont, bundleGet('back'), Icon.left, Styles.defaultt as TextButtonStyle, () => this.hide())
+  1763→      .name('back');
+  1764→    javaTextIconButton(this.cont, bundleGet('settings'), Icon.settings, Styles.defaultt as TextButtonStyle, () => UI.settings.show())
+  1765→      .name('settings');
+  1766→
+  1767→    if (!state.isCampaign && !state.isEditor) {
+  1768→      this.cont.row();
+  1769→      javaTextIconButton(this.cont, bundleGet('savegame'), Icon.save, Styles.defaultt as TextButtonStyle, () => {
+  1770→        saveDialog().show();
+  1771→      }).name('save');
+  1772→      javaTextIconButton(this.cont, bundleGet('loadgame'), Icon.upload, Styles.defaultt as TextButtonStyle, () => UI.loadGame.show())
+  1773→        .name('load');
+  1774→
+  1775→      // restart (Java has "@hostserver" here — Host Multiplayer Game, colspan
+  1776→      // 2, width dw*2+10; the web port cannot host, so the task-listed
+  1777→      // restart button takes its exact slot, replaying the map with the
+  1778→      // current rules)
+  1779→      this.cont.row();
+  1780→      javaTextIconButton(this.cont, bundleGet('restart', 'Restart'), Icon.play, Styles.defaultt as TextButtonStyle, () => {
+  1781→        this.restartGame();
+  1782→      }).colspan(2).width(dw * 2 + 10).name('restart');
+  1783→    }
+  1784→
+  1785→    this.cont.row();
+  1786→    javaTextIconButton(this.cont, bundleGet('quit'), Icon.exit, Styles.defaultt as TextButtonStyle, () => {
+  1787→      this.showQuitConfirm();
+  1788→    }).colspan(2).width(dw + 10).name('quit');
+  1789→  }
+  1790→
+  1791→  /** Restarts the current map with the current rules (same path as GameOverDialog). */
+  1792→  private restartGame(): void {
+  1793→    this.hide();
+  1794→    const rules = state.rules;
+  1795→    const map = maps.byName(state.map.name);
+  1796→    void (async () => {
+  1797→      // logic.reset() first so no entities leak from the abandoned run into
+  1798→      // the restarted one (startGame only state.reset()s; see runLoadSave)
+  1799→      const { logic } = await import('@/game/mindustry/game/logic');
+  1800→      logic.reset();
+  1801→      await startGame(map, { rules, mode: gamemodeFromRules(rules) });
+  1802→    })();
+  1803→  }
+  1804→
+  1805→  /** PausedDialog.showQuitConfirm(). */
+  1806→  private showQuitConfirm(): void {
+  1807→    const quit = (): void => {
+  1808→      this.hide();
+  1809→      // Java runExitSave tail: logic.reset() — clears entities + world +
+  1810→      // state → menu, then the menu music/HUD switch (game.ts quitToMenu:
+  1811→      // hideAll + hideHUD + state.reset + playMenuMusic; its state.reset is
+  1812→      // idempotent after logic.reset). UI.showMenu() makes the menu switch
+  1813→      // explicit — the idempotent state.set(State.menu).
+  1814→      void (async () => {
+  1815→        const { logic } = await import('@/game/mindustry/game/logic');
+  1816→        logic.reset();
+  1817→        await quitToMenu();
+  1818→        UI.showMenu();
+  1819→      })();
+  1820→    };
+  1821→    showConfirmDialog(bundleGet('confirm'), bundleGet('quit.confirm'), quit);
+  1822→  }
+  1823→}
+  1824→
+  1825→let pausedDialogInstance: PausedDialogImpl | null = null;
+  1826→
+  1827→export function pausedDialog(): BaseDialog {
+  1828→  if (pausedDialogInstance == null) pausedDialogInstance = new PausedDialogImpl();
+  1829→  return pausedDialogInstance;
+  1830→}
+  1831→
+  1832→/**
+  1833→ * The in-game ESC entry point (desktop Mindustry binding). Raw ESC taps are
+  1834→ * already routed here by the HUD fragment (hud.ts `menu/pause button` table:
+  1835→ * `input.keyTap(KeyCode.escape) && !hasDialog() && !hasField() &&
+  1836→ * state.isPlaying → UI.paused.show()`); inputhandler.ts consumes ESC only to
+  1837→ * cancel placement/breaking/command mode. If the HUD route is ever removed,
+  1838→ * the one-line wiring for inputhandler.ts is:
+  1839→ *   `if (input.keyTap(KeyCode.escape) && !(scene?.hasDialog() ?? false)) showPauseMenu();`
+  1840→ */
+  1841→export function showPauseMenu(): void {
+  1842→  pausedDialog().show();
+  1843→}
+  1844→
+  1845→/** ESC toggle behavior: shown → hide (resume), hidden → show (pause). */
+  1846→export function togglePauseMenu(): void {
+  1847→  pausedDialog().toggle();
+  1848→}
+  1849→
+  1850→// ---------------------------------------------------------------------------
+  1851→// GameOverDialog
+  1852→// ---------------------------------------------------------------------------
+  1853→
+  1854→/**
+  1855→ * GameOverDialog.StatLabel — one stat row: outlined stat/value labels on a
+  1856→ * whiteui panel that flashes Pal.accent → darkestGray and counts the value up
+  1857→ * (Java Actions.scaleTo/color/delay sequence; the horizontal scale-wipe is
+  1858→ * omitted — transform-clipped tables are not ported).
+  1859→ */
+  1860→class StatLabel extends Table {
+  1861→  constructor(stat: string, value: number, delay: number) {
+  1862→    super();
+  1863→    this.background(Styles.whiteui);
+  1864→    this.setColor(Pal.accent.cpy());
+  1865→    this.margin(2);
+  1866→
+  1867→    const statLabel = new Label(stat, Styles.outlineLabel);
+  1868→    statLabel.setWrap(true);
+  1869→    const valueLabel = new Label('0', Styles.outlineLabel);
+  1870→    valueLabel.setAlignment(Align.right);
+  1871→
+  1872→    this.add(statLabel).left().growX().uniformX().padLeft(5);
+  1873→    this.add(valueLabel).right().growX().uniformX().padRight(5);
+  1874→
+  1875→    // Java: 0.3s scale-in + color(darkestGray) + delayed value count-up
+  1876→    let elapsed = -delay - 0.3;
+  1877→    let progress = 0;
+  1878→    this.update(() => {
+  1879→      elapsed += Time.delta / 60;
+  1880→      if (elapsed < 0) return;
+  1881→      progress = Math.min(1, progress + Time.delta / 60);
+  1882→      this.color.lerp(Pal.darkestGray, Math.min(1, (Time.delta / 60) / 0.3));
+  1883→      const shown = value < 10 ? progress * value : slowFast(progress) * value;
+  1884→      valueLabel.setText(String(Math.floor(shown)));
+  1885→    });
+  1886→  }
+  1887→}
+  1888→
+  1889→/** Interp.slowFast — smooth start, fast end (used for values ≥ 10). */
+  1890→function slowFast(t: number): number {
+  1891→  const t2 = t - 1;
+  1892→  return t2 * t2 * t2 * t2 + 1;
+  1893→}
+  1894→
+  1895→class GameOverDialogImpl extends BaseDialog {
+  1896→  private winner: Team | null = null;
+  1897→  private hudShown = true;
+  1898→
+  1899→  constructor() {
+  1900→    super(bundleGet('gameover'), javaDialogStyle());
+  1901→    this.setFillParent(true);
+  1902→    this.titleTable.remove();
+  1903→
+  1904→    this.shown(() => {
+  1905→      this.hudShown = UI.hudfrag?.shown ?? true;
+  1906→      if (UI.hudfrag != null) UI.hudfrag.shown = false;
+  1907→      this.rebuild();
+  1908→    });
+  1909→    this.hidden(() => {
+  1910→      if (UI.hudfrag != null) UI.hudfrag.shown = this.hudShown;
+  1911→    });
+  1912→
+  1913→    Events.on(ResetEvent, () => this.hide());
+  1914→  }
+  1915→
+  1916→  showGameOver(winner: Team | null): void {
+  1917→    this.winner = winner;
+  1918→    state.afterGameOver = true;
+  1919→    this.show();
+  1920→  }
+  1921→
+  1922→  private rebuild(): void {
+  1923→    this.buttons.clearChildren();
+  1924→    this.cont.clearChildren();
+  1925→    this.buttons.margin(10);
+  1926→
+  1927→    this.cont.table((t) => {
+  1928→      if (state.rules.pvp && this.winner != null) {
+  1929→        t.add(bundleFormat('gameover.pvp', [this.winner.coloredName()])).center().pad(6);
+  1930→      } else {
+  1931→        t.add(bundleGet('gameover')).center().pad(6);
+  1932→      }
+  1933→      t.row();
+  1934→
+  1935→      t.pane((p) => {
+  1936→        p.margin(13);
+  1937→        p.left().defaults().left();
+  1938→        p.background(Styles.black3);
+  1939→
+  1940→        p.table((stats) => {
+  1941→          const addStat = (name: string, value: number, delay: number): void => {
+  1942→            stats.add(new StatLabel(name, value, delay)).top().pad(5).growX().height(50).row();
+  1943→          };
+  1944→          if (state.rules.waves) addStat(bundleGet('stats.wave'), state.stats.wavesLasted, 0);
+  1945→          addStat(bundleGet('stats.unitsCreated'), state.stats.unitsCreated, 0.05);
+  1946→          addStat(bundleGet('stats.enemiesDestroyed'), state.stats.enemyUnitsDestroyed, 0.1);
+  1947→          addStat(bundleGet('stats.built'), state.stats.buildingsBuilt, 0.15);
+  1948→          addStat(bundleGet('stats.destroyed'), state.stats.buildingsDestroyed, 0.2);
+  1949→          addStat(bundleGet('stats.deconstructed'), state.stats.buildingsDeconstructed, 0.25);
+  1950→        }).top().grow().row();
+  1951→        // Java: playtime row only when control.saves.getCurrent() != null —
+  1952→        // the port has no current-slot tracking (gap).
+  1953→      }).grow().pad(12).top();
+  1954→    }).center().minWidth(370).maxWidth(600).maxHeight(550).grow();
+  1955→
+  1956→    // Java (non-campaign): a single "@menu" 140x60 button; restart is the
+  1957→    // web-port addition that keeps the task-listed replay behavior.
+  1958→    this.buttons.button(bundleGet('restart', 'Restart'), Styles.defaultt as TextButtonStyle, () => {
+  1959→      this.hide();
+  1960→      const rules = state.rules;
+  1961→      const map = maps.byName(state.map.name);
+  1962→      void startGame(map, { rules, mode: gamemodeFromRules(rules) });
+  1963→    }).size(140, 60);
+  1964→
+  1965→    this.buttons.button(bundleGet('menu'), Styles.defaultt as TextButtonStyle, () => {
+  1966→      this.hide();
+  1967→      void quitToMenu();
+  1968→    }).size(140, 60);
+  1969→  }
+  1970→}
+  1971→
+  1972→let gameOverInstance: GameOverDialogImpl | null = null;
+  1973→
+  1974→export function gameOverDialog(): BaseDialog {
+  1975→  if (gameOverInstance == null) gameOverInstance = new GameOverDialogImpl();
+  1976→  return gameOverInstance;
+  1977→}
+  1978→
+  1979→/** GameOverDialog.show(Team) entry point. */
+  1980→export function showGameOver(winner: Team | null): void {
+  1981→  const dialog = gameOverDialog() as GameOverDialogImpl;
+  1982→  dialog.showGameOver(winner);
+  1983→}
+  1984→
+  1985→// ---------------------------------------------------------------------------
+  1986→// JoinDialog (proxy configuration)
+  1987→// ---------------------------------------------------------------------------
+  1988→
+  1989→const TRANSPORTS: { id: ProxyTransport; label: string }[] = [
+  1990→  { id: 'websocket', label: 'WebSocket' },
+  1991→  { id: 'webtransport', label: 'WebTransport' },
+  1992→  { id: 'http-poll', label: 'HTTP Poll' },
+  1993→];
+  1994→
+  1995→class JoinDialogImpl extends BaseDialog {
+  1996→  private readonly status = new Label('', Styles.outlineLabel);
+  1997→
+  1998→  constructor() {
+  1999→    super(bundleGet('joingame'), javaDialogStyle());
+  2000→    // Java JoinDialog ctor: makeButtonOverlay() — the content scrolls under
+
+[showing lines 1-2000 of 2136; use offset=2001 with limit to continue reading]

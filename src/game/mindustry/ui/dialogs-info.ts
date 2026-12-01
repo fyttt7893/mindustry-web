@@ -2361,7 +2361,10 @@ class ContentInfoDialogImpl extends BaseDialog {
 
   /**
    * ContentInfoDialog.show(UnlockableContent) — rebuilds the content view
-   * and re-shows the dialog (Java keeps it open with a fade when shown).
+   * and re-shows the dialog. Java: `if(isShown()) show(scene,
+   * Actions.fadeIn(0f)) else show()` — an ALREADY-OPEN dialog re-shows
+   * instantly (0-duration fade), a closed one fades in normally; the
+   * previous content is never stale because cont is cleared first.
    */
   showContent(content: UnlockableContent): void {
     this.cont.clearChildren();
@@ -2370,10 +2373,13 @@ class ContentInfoDialogImpl extends BaseDialog {
     const pane = new ScrollPane(table);
     table.marginRight(30);
     this.cont.add(pane);
-    if (this.isShown()) {
-      this.show();
-    } else {
-      this.show();
+    const wasShown = this.isShown();
+    this.show();
+    // Java Actions.fadeIn(0f): skip the fade when the dialog was already open
+    // (e.g. clicking '?' for a second block while the dialog is up).
+    if (wasShown) {
+      this.color.a = 1;
+      this.fadeTarget = 1;
     }
   }
 }
