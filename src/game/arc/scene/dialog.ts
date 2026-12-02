@@ -470,7 +470,13 @@ export class BaseDialog extends Dialog {
   addCloseButton(width = 210): void {
     this.buttons.defaults().size(width, 64);
     const text = (Core.bundle != null && Core.bundle.has('back')) ? Core.bundle.get('back') : 'Back';
-    this.buttons.button(text, () => this.hide()).size(width, 64);
+    // Java BaseDialog.addCloseButton: buttons.button("@back", Icon.left, this::hide)
+    // — the arc layer can't import mindustry's Icon, so ui.ts assigns the
+    // resolved drawable into this static hook after icons load (W10-R3 #3).
+    this.buttons.button(text, BaseDialog.backIcon, () => this.hide()).size(width, 64);
     this.addCloseListener();
   }
+
+  /** Set by ui.ts to Icon.left once icons are loaded (arc can't import Icon). */
+  static backIcon: import('./drawable').Drawable | null = null;
 }

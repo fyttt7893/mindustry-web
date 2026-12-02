@@ -17,7 +17,16 @@
  * sphere from the seed with tangent `top`/`right` basis vectors of the same
  * radius Java derives from the sector size — so every 3D noise call
  * (rawHeight / rawTemp / ridges) carries over verbatim. Generation is fully
- * deterministic for a given seed (seeded arc Rand + stateless arc Simplex).
+ * deterministic for a given seed (seeded arc Rand — the bit-exact xorshift128+
+ * GenRand in this file, verified against arc/math/Rand.java on a JVM — plus
+ * the stateless arc Simplex/Ridged ports).
+ *
+ * Rand draw order matches Java exactly (W10-F5): the generator stream is arc
+ * Rand (PlanetGenerator.generate L188 `rand.setSeed(sec.id + seedOffset +
+ * baseSeed)`); Room.join draws the nscl float (SerpuloPlanetGenerator L257)
+ * before the stroke; Erekir draws minVents before vent pass 1 (L308); the
+ * wave layout gets a FRESH rand (L741 `new Rand(sector.id)`), not the
+ * consumed generator stream.
  *
  * DEVIATIONS (documented; carried over from the previous revision):
  * - No A* pathfinding between rooms (BasicGenerator.pathfind → mindustry.ai.
@@ -43,12 +52,11 @@ import { content, ContentType } from '@/game/mindustry/core/content';
 import { state, SpawnGroup, Env, defaultEnv, GameRules } from '@/game/mindustry/core/state';
 import { Events, SaveLoadEvent } from '@/game/mindustry/core/events';
 import { world } from '@/game/mindustry/world/world';
-import { Tiles, Tile, Geometry, Point2, airBlock } from '@/game/mindustry/world/tile';
+import { Tiles, Tile, Geometry, airBlock } from '@/game/mindustry/world/tile';
 import { Blocks } from '@/game/mindustry/content/blocks';
 import { FloorBlock, OverlayFloorBlock, OreBlock, SteamVentBlock, TallBlockDef } from '@/game/mindustry/content/blocks-def';
 import { BlockFlag } from '@/game/mindustry/world/block';
 import { mapFallback, modContentNameMap } from '@/game/mindustry/io/saveio';
-import { randomSeedFloat } from '@/game/mindustry/graphics/layer';
 import type { Block } from '@/game/mindustry/world/block';
 import { generateSpawns, setGeneratedSpawns } from '@/game/mindustry/game/waves';
 import { Liquids } from '@/game/mindustry/content/liquids';
@@ -144,6 +152,84 @@ interface Vec3 {
   z: number;
 }
 
+/**
+ * arc.math.Rand — bit-exact xorshift128+ port for the generator streams
+ * (Rand.java). WHY LOCAL (W10-F5): the two shared "arc-exact" Rand copies
+ * (entities/effects.ts ArcRand, graphics/layer.ts ArcRand) are missing the
+ * `s1 ^= s1 << 23` shift-XOR step of xorshift128+ (they do `s1 = s1 << 23`),
+ * so their streams are NOT arc's — disproven with a Java cross-check against
+ * arc/math/Rand.java (see the W10-F5 report; one-line fixes for the shared
+ * copies go to the orchestrator). Verified bit-exact for every generator
+ * draw kind: setSeed, nextLong, nextLong(n) rejection, nextFloat, nextDouble.
+ */
+class GenRand {
+  private seed0 = 0n;
+  private seed1 = 0n;
+
+  /** Rand.murmurHash3 (Rand.java L53-61) — unsigned >>> shifts, 64-bit wrap. */
+  private static murmurHash3(x: bigint): bigint {
+    let h = BigInt.asIntN(64, x);
+    h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+    h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xff51afd7ed558ccdn));
+    h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+    h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xc4ceb9fe1a85ec53n));
+    h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
+    return h;
+  }
+
+  /** Rand.setSeed (Rand.java L180-184): murmur(seed or Long.MIN), then again. */
+  setSeed(seed: bigint): void {
+    const s0 = GenRand.murmurHash3(seed === 0n ? 0x8000000000000000n : seed);
+    this.seed0 = s0;
+    this.seed1 = GenRand.murmurHash3(s0);
+  }
+
+  /** Rand.nextLong (Rand.java L69-75) — the xorshift128+ step. */
+  nextLong(): bigint {
+    let s1 = this.seed0;
+    const s0 = this.seed1;
+    this.seed0 = s0;
+    s1 = BigInt.asIntN(64, s1 ^ BigInt.asIntN(64, s1 << 23n)); // s1 ^= s1 << 23
+    const next = BigInt.asIntN(64,
+      s1 ^ s0 ^ (BigInt.asUintN(64, s1) >> 17n) ^ (BigInt.asUintN(64, s0) >> 26n));
+    this.seed1 = next;
+    return BigInt.asIntN(64, next + s0);
+  }
+
+  /** Rand.nextLong(n) (Rand.java L115-122) — the rejection rule; nextInt(n) delegates here. */
+  nextIntBound(n: number): number {
+    const bn = BigInt(n);
+    for (;;) {
+      const bits = BigInt.asUintN(64, this.nextLong()) >> 1n; // >>> 1
+      const value = bits % bn;
+      if (BigInt.asIntN(64, bits - value + (bn - 1n)) >= 0n) return Number(value);
+    }
+  }
+
+  /** Rand.nextFloat (Rand.java L142-144): (nextLong() >>> 40) * NORM_FLOAT. */
+  nextFloat(): number {
+    // 2^-24 as `2 ** -24`: `1 / (1 << 24)` would work too (24 < 32), but see
+    // the nextDouble note below for why exponent form is used consistently.
+    return Number(BigInt.asUintN(64, this.nextLong()) >> 40n) * 2 ** -24;
+  }
+
+  /** Rand.nextDouble (Rand.java L131-133): (nextLong() >>> 11) * NORM_DOUBLE. */
+  nextDouble(): number {
+    // NORM_DOUBLE = 2^-53. NOT `1 / (1 << 53)`: JS `<<` truncates to 32 bits,
+    // so `1 << 53` is 2^21 (the trap logic/logic.ts ArcRand fell into).
+    return Number(BigInt.asUintN(64, this.nextLong()) >> 11n) * 2 ** -53;
+  }
+
+  /** Rand.random(float max) (Rand.java L194-196): nextFloat() * max. */
+  random(max: number): number;
+  /** Rand.random(float min, float max) (Rand.java L203-205). */
+  random(min: number, max: number): number;
+  random(minOrMax: number, max?: number): number {
+    if (max === undefined) return this.nextFloat() * minOrMax;
+    return minOrMax + (max - minOrMax) * this.nextFloat();
+  }
+}
+
 function dst3(a: Vec3, x: number, y: number, z: number): number {
   const dx = a.x - x, dy = a.y - y, dz = a.z - z;
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
@@ -163,7 +249,10 @@ class SectorPatch {
 
   /** Deterministic patch from a seed (planet radius = 1, Planets.java L123). */
   static fromSeed(seed: number, radius: number): SectorPatch {
-    const prand = new Rand(BigInt(seed) + 0x5f3759dfn);
+    // port-synthesized stream (no Java counterpart) — arc Rand for uniformity
+    // with the generator stream (see class docs).
+    const prand = new GenRand();
+    prand.setSeed(BigInt(seed) + 0x5f3759dfn);
     // random point on the unit sphere (rejection on degenerate length)
     let cx = 0, cy = 0, cz = 0, len = 0;
     for (let i = 0; i < 8 && len < 1e-4; i++) {
@@ -226,14 +315,15 @@ class Generator {
   readonly width: number;
   readonly height: number;
   readonly tiles: Tiles;
-  readonly rand: Rand;
+  /** arc.math.Rand (xorshift128+) — BasicGenerator.rand / PlanetGenerator L188. */
+  readonly rand: GenRand;
   readonly planet: 'serpulo' | 'erekir';
   /** PlanetGenerator.seed = params.seedOffset + baseSeed (L184). */
   readonly seed: number;
   private readonly patch: SectorPatch;
   private readonly ps: PassState;
 
-  constructor(tiles: Tiles, planet: 'serpulo' | 'erekir', seed: number, rand: Rand) {
+  constructor(tiles: Tiles, planet: 'serpulo' | 'erekir', seed: number, rand: GenRand) {
     this.tiles = tiles;
     this.width = tiles.width;
     this.height = tiles.height;
@@ -249,7 +339,9 @@ class Generator {
 
   // -- rand helpers (arc Rand semantics) --------------------------------------
 
-  /** arc Rand.chance (Rand.java L186-188): nextDouble() < chance. */
+  /**
+   * arc Rand.chance (Rand.java L186-188): nextDouble() < chance.
+   */
   chance(p: number): boolean {
     return this.rand.nextDouble() < p;
   }
@@ -269,13 +361,17 @@ class Generator {
 
   /**
    * PlanetGenerator.noise: project (x, y) into 3D and sample seeded simplex.
-   * SerpuloPlanetGenerator scales the projection by 5 (its override L236-240);
-   * ErekirPlanetGenerator uses the raw projection.
+   * The BASE implementation (PlanetGenerator.java L167-170) samples simplex
+   * seed 0 over the raw projection — ErekirPlanetGenerator does NOT override
+   * it, so every Erekir pass-noise uses seed 0. SerpuloPlanetGenerator
+   * overrides it (L236-240): projection scaled by 5, simplex seed `seed`.
    */
   noise(x: number, y: number, octaves: number, falloff: number, scl: number, mag = 1): number {
-    const s = this.planet === 'serpulo' ? 5 : 1;
     const v = this.patch.project(x, y);
-    return Simplex.noise3d(this.seed, octaves, falloff, 1 / scl, v.x * s, v.y * s, v.z * s) * mag;
+    if (this.planet === 'serpulo') {
+      return Simplex.noise3d(this.seed, octaves, falloff, 1 / scl, v.x * 5, v.y * 5, v.z * 5) * mag;
+    }
+    return Simplex.noise3d(0, octaves, falloff, 1 / scl, v.x, v.y, v.z) * mag;
   }
 
   /** arc Vec2 rotation (CCW, degrees). */
@@ -565,12 +661,12 @@ class Generator {
     return false;
   }
 
-  /** BasicGenerator.near (L377-390). */
+  /** BasicGenerator.near (L377-390) — Mathf.within(x, y, rad) is STRICT < (the boundary ring is excluded). */
   near(cx: number, cy: number, rad: number, block: Block): boolean {
     for (let x = -rad; x <= rad; x++) {
       for (let y = -rad; y <= rad; y++) {
         const wx = cx + x, wy = cy + y;
-        if (this.tiles.in(wx, wy) && x * x + y * y <= rad * rad) {
+        if (this.tiles.in(wx, wy) && x * x + y * y < rad * rad) {
           if (this.tiles.getn(wx, wy).block === block) return true;
         }
       }
@@ -578,12 +674,12 @@ class Generator {
     return false;
   }
 
-  /** BasicGenerator.removeWall (L363-375). */
+  /** BasicGenerator.removeWall (L363-375) — Mathf.within(x, y, rad) is STRICT <. */
   removeWall(cx: number, cy: number, rad: number, pred: (b: Block) => boolean): void {
     for (let x = -rad; x <= rad; x++) {
       for (let y = -rad; y <= rad; y++) {
         const wx = cx + x, wy = cy + y;
-        if (this.tiles.in(wx, wy) && x * x + y * y <= rad * rad) {
+        if (this.tiles.in(wx, wy) && x * x + y * y < rad * rad) {
           const other = this.tiles.getn(wx, wy);
           if (pred(other.block)) other.setBlock(Blocks.air);
         }
@@ -595,6 +691,10 @@ class Generator {
 
   /** Room.join (L256-260) — pathfind replaced by a straight line (deviation). */
   private join(x1: number, y1: number, x2: number, y2: number): void {
+    // Java draws nscl = rand.random(100f, 140f) * 6f BEFORE the stroke (L257).
+    // nscl only feeds the (unported) A* heuristic, but the float draw keeps
+    // the rand stream in sync with Java.
+    this.rand.random(100, 140);
     const stroke = this.randInt(3, 9);
     this.brushPath(this.straightPath(x1, y1, x2, y2), stroke);
   }
@@ -928,7 +1028,10 @@ class Generator {
       for (let rx = -waterCheckRad; rx <= waterCheckRad; rx++) {
         for (let ry = -waterCheckRad; ry <= waterCheckRad; ry++) {
           const tile = this.tiles.get(cx + rx, cy + ry);
-          if (tile === null || tile.floor.liquidDrop === Liquids.water) {
+          // Java L364: `tile.floor().liquidDrop != null` — at this stage every
+          // liquid floor in the palette drops water (rivers/tar come later),
+          // so the water test is equivalent (R4-audited).
+          if (tile === null || (tile.floor as FloorBlock).liquidDrop === Liquids.water) {
             waterTiles++;
           }
         }
@@ -988,7 +1091,8 @@ class Generator {
       const tile = this.tiles.geti(i);
       if (tile.block.isAir()) {
         total++;
-        if (tile.floor.liquidDrop === Liquids.water) {
+        // Java L411: tile.floor().liquidDrop == Liquids.water
+        if ((tile.floor as FloorBlock).liquidDrop === Liquids.water) {
           waters++;
         }
       }
@@ -1271,7 +1375,7 @@ class Generator {
     // around the rim; approximated with a two-segment path via a perpendicular
     // rim point.
     {
-      const side = this.rand.nextBoolean() ? 1 : -1;
+      const side = (this.rand.nextLong() & 1n) !== 0n ? 1 : -1; // arc Rand.nextBoolean (Rand.java L152-154)
       const rimAngle = angle + 90 * side;
       const rimX = Mathf.clamp(Math.trunc(w / 2 + Mathf.cosDeg(rimAngle) * length), 3, w - 4);
       const rimY = Mathf.clamp(Math.trunc(h / 2 + Mathf.sinDeg(rimAngle) * length), 3, h - 4);
@@ -1405,8 +1509,12 @@ class Generator {
     // L306
     this.trimDark();
 
-    // L308-332: vents pass 1 — rhyolite fields
+    // L308: minVents is drawn BEFORE vent pass 1 (Java L308 precedes the pass-1
+    // loop at L311-332) — draw order matters for the shared rand stream.
+    const minVents = this.randInt(6, 9);
     let ventCount = 0;
+
+    // L311-332: vents pass 1 — rhyolite fields
     ventLoop1:
     for (const tile of this.tiles) {
       const floor = tile.floor;
@@ -1426,8 +1534,7 @@ class Generator {
       }
     }
 
-    // L334-413: vents pass 2 — bring the count up to rand(6, 9)
-    const minVents = this.randInt(6, 9);
+    // L334-413: vents pass 2 — bring the count up to minVents (drawn at L308)
     let iterations = 0;
     const maxIterations = 5;
 
@@ -1558,7 +1665,13 @@ export async function generateWorld(opts: GenOptions = {}): Promise<void> {
   const seed = opts.seed ?? Math.floor(Math.random() * 100000);
   const planet = opts.planet ?? 'serpulo';
 
-  const rand = new Rand(BigInt(seed));
+  // Java: PlanetGenerator.generate L188 `rand.setSeed(sec.id + params.seedOffset
+  // + baseSeed)` on the arc.math.Rand (xorshift128+) — the port has no sector
+  // id, so the world seed is the stand-in. GenRand (this file) is the
+  // bit-exact arc/math/Rand.java port (the shared arc/util/math Rand is the
+  // java.util.Random LCG, a completely different stream; see GenRand docs).
+  const rand = new GenRand();
+  rand.setSeed(BigInt(seed));
   // Java difficulty = sector.threat (0..1 by campaign distance); the port has
   // no sector graph — draw a stable early/mid-game threat from the seed.
   const difficulty = 0.25 + rand.nextFloat() * 0.35;
@@ -1582,7 +1695,12 @@ export async function generateWorld(opts: GenOptions = {}): Promise<void> {
     };
   });
 
-  applyGeneratedRules(planet, difficulty, rand, naval);
+  // Java: Waves.generate(difficulty, new Rand(sector.id), ...) gets a FRESH
+  // rand (SerpuloPlanetGenerator L741), not the consumed generator stream.
+  // The world seed is the sector-id stand-in; generateSpawns (waves.ts) takes
+  // the shared Rand class, so the fresh stream is that type (see W10-F5 report
+  // for the waves.ts xorshift follow-up).
+  applyGeneratedRules(planet, difficulty, new Rand(BigInt(seed)), naval);
   // survive startGame's rules replacement (see stashRulesTail)
   stashRulesTail(planet, difficulty);
 
@@ -1623,6 +1741,8 @@ function applyRulesTail(rules: GameRules, planet: 'serpulo' | 'erekir', difficul
 /**
  * Sets serpulo/erekir rules + spawn layout on `state.rules` and stashes the
  * layout for the WaveSpawner (rules objects are replaced by startGame()).
+ * `rand` must be a FRESH stream — Java L741 seeds a new one with sector.id;
+ * generateWorld passes `new Rand(seed)` (world-seed stand-in).
  */
 export function applyGeneratedRules(planet: 'serpulo' | 'erekir', difficulty: number, rand: Rand, naval = false): SpawnGroup[] {
   applyRulesTail(state.rules, planet, difficulty);
@@ -1677,6 +1797,23 @@ export function tileHash(tiles: Tiles = world.tiles): number {
 // (applied by World.FilterContext after a map file is read; see mapio.ts
 //  MapIO.loadMap. Java sources: GenerateFilter.java + the filter classes.)
 // ===========================================================================
+
+/**
+ * Lazily-created seeded rand for chanceAt (self-contained — no shared state).
+ */
+let filterSeedRand: GenRand | null = null;
+
+/**
+ * Mathf.randomSeed(long) (arc Mathf.java L311-314): `seedr.setSeed(seed *
+ * 99999); return seedr.nextFloat();` — the 64-bit-seed variant used by
+ * GenerateFilter.chance (its input is a Pack.longInt). Java's `seedr` is a
+ * single static Rand re-seeded per call, so a module-local instance is
+ * equivalent.
+ */
+function randomSeedFloatBig(seed: bigint): number {
+  (filterSeedRand ??= new GenRand()).setSeed(BigInt.asIntN(64, seed * 99999n));
+  return filterSeedRand.nextFloat();
+}
 
 /** Tile provider for filter queries (GenerateFilter.GenerateInput.TileProvider). */
 type TileProvider = (x: number, y: number) => Tile;
@@ -1781,14 +1918,19 @@ export abstract class GenerateFilter {
   }
 
   /**
-   * Java chance(x, y) = Mathf.randomSeed(Pack.longInt(x, y + seed)). Renamed
-   * from `chance` to `chanceAt`: ScatterFilter has a `chance` FIELD (the JSON
-   * option "chance", ScatterFilter.java L10) and a TS class field would shadow
-   * this method ("this.chance is not a function"); Java allows the field/method
-   * name collision, JavaScript does not.
+   * Java chance(x, y) = Mathf.randomSeed(Pack.longInt(x, y + seed))
+   * (GenerateFilter.java L132-134). Pack.longInt packs two 32-bit halves into
+   * a long (Pack.java L35-37): `(((long)x) << 32) | (y & 0xffffffffL)` — NOT
+   * Point2.pack's 16-bit halves. Renamed from `chance` to `chanceAt`:
+   * ScatterFilter has a `chance` FIELD (the JSON option "chance",
+   * ScatterFilter.java L10) and a TS class field would shadow this method
+   * ("this.chance is not a function"); Java allows the field/method name
+   * collision, JavaScript does not.
    */
   protected chanceAt(x: number, y: number): number {
-    return randomSeedFloat(Point2.pack(x, y + this.seed));
+    const packed = BigInt.asIntN(64,
+      (BigInt(x | 0) << 32n) | BigInt.asUintN(32, BigInt((y + this.seed) | 0)));
+    return randomSeedFloatBig(packed);
   }
 
   // -- JSON field IO (arc Json readFields against this class) ---------------

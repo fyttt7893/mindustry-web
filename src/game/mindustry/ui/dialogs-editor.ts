@@ -73,7 +73,7 @@ import { Label, TextButton, Button, ImageButton, ScrollPane, ButtonGroup, Image,
 import type { TextButtonStyle, ButtonStyle, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
-import { Draw, Fill } from '@/game/arc/graphics/batch';
+import { Draw, Fill, ScissorStack } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
@@ -927,7 +927,10 @@ const toolDefs: Record<EditorToolName, EditorToolDef> = {
           const dest = tile.block;
           if (dest === drawBlock) return;
           tester = (t) => t.block === dest;
-          setter = (t) => editor.mutate(t, (tt) => tt.setBlock(drawBlock, editor.drawTeam, editor.rotation));
+          // Java: EditorTool.java L146 — `t.setBlock(editor.drawBlock,
+          // editor.drawTeam)` → rotation 0 (fill never inherits the editor
+          // rotation; rotated blocks come out unrotated).
+          setter = (t) => editor.mutate(t, (tt) => tt.setBlock(drawBlock, editor.drawTeam));
         }
 
         floodFill(x, y, this.mode === 0, tester, setter);
@@ -1034,8 +1037,12 @@ const EditorToolAll: EditorToolDef[] = [
 // ---------------------------------------------------------------------------
 
 class MapView extends Element {
-  private tool: EditorToolDef = toolDefs.pencil;
-  private gridOn = true;
+  // Java MapView.java L21/L24: `EditorTool tool = EditorTool.zoom` and
+  // `private boolean grid = false` — the editor opens in pan/zoom mode with
+  // no grid; the pencil must be selected (or a palette block clicked after
+  // switching) before the first click draws anything.
+  private tool: EditorToolDef = toolDefs.zoom;
+  private gridOn = false;
 
   /** pixels per tile. */
   private scale = 8;
@@ -1198,6 +1205,16 @@ class MapView extends Element {
 
     const prev = Draw.getColor();
 
+    // Java: MapView.java L247-249 + L328 — the entire map view render is
+    // clipped to the element bounds (ScissorStack.push(rect.set(x, y, width,
+    // height))), so a zoomed-in map quad never overflows into the tool/block
+    // columns; a failed push (zero clip area) skips drawing entirely.
+    const stageOrigin = this.localToStageCoordinates(new Vec2(0, 0));
+    if (!ScissorStack.push(stageOrigin.x, stageOrigin.y, this.getWidth(), this.getHeight())) {
+      Draw.color(prev);
+      return;
+    }
+
     // map quad — the FLIP_Y-uploaded texture puts tile y=0 at the quad's
     // bottom edge, so draw from the map's top edge (y-down scene coords)
     const left = this.x + this.sx(0);
@@ -1260,6 +1277,7 @@ class MapView extends Element {
     }
 
     Draw.color(prev);
+    ScissorStack.pop();
   }
 
   // -- input handling (MapView.touched / touchUp / scrolled) -------------------
@@ -1572,9 +1590,10 @@ class WaveInfoDialogImpl extends BaseDialog {
       this.groups = (state.rules.spawns.length === 0 ? defaultSpawns() : state.rules.spawns).map((g) => g.copy());
       this.rebuildGroups();
     });
-    // Java hidden(): state.rules.spawns = groups
+    // Java: WaveInfoDialog.java L48 — hidden(() -> state.rules.spawns = groups) — UNCONDITIONAL.
+    // Assigning only when non-empty would silently discard a cleared wave list.
     this.hidden(() => {
-      if (this.groups.length > 0) state.rules.spawns = this.groups;
+      state.rules.spawns = this.groups;
     });
   }
 
@@ -2718,21 +2737,22 @@ class MapEditorDialogImpl extends BaseDialog {
     menu.cont.table((t) => {
       t.defaults().size(swidth, 60).padBottom(5).padRight(5).padLeft(5);
 
-      t.button(bundleGet('editor.savemap', 'Save Map'), () => { void this.save(); });
+      // icons 1:1 with Java MapEditorDialog.java L73-139
+      t.button(bundleGet('editor.savemap', 'Save Map'), Icon.save, () => { void this.save(); });
 
-      t.button(bundleGet('editor.mapinfo', 'Map Info'), () => {
+      t.button(bundleGet('editor.mapinfo', 'Map Info'), Icon.pencil, () => {
         this.infoDialog.show();
         menu.hide();
       });
 
       t.row();
 
-      t.button(bundleGet('editor.generate', 'Generate'), () => {
+      t.button(bundleGet('editor.generate', 'Generate'), Icon.terrain, () => {
         this.generateDialog.show();
         menu.hide();
       });
 
-      t.button(bundleGet('editor.resize', 'Resize'), () => {
+      t.button(bundleGet('editor.resize', 'Resize'), Icon.resize, () => {
         this.resizeDialog.show();
         menu.hide();
       });
@@ -2740,8 +2760,8 @@ class MapEditorDialogImpl extends BaseDialog {
       t.row();
 
       // Java: import menu (createDialog) — Import Map / Import File / Import
-      // Image File (MapEditorDialog.java L94-121)
-      t.button(bundleGet('editor.import', 'Import'), () => {
+      // Image File (MapEditorDialog.java L94-121; outer button Icon.download)
+      t.button(bundleGet('editor.import', 'Import'), Icon.download, () => {
         createMenuDialog(bundleGet('editor.import', 'Import'), [
           {
             name: bundleGet('editor.importmap', 'Import Map'),
@@ -2765,8 +2785,8 @@ class MapEditorDialogImpl extends BaseDialog {
       });
 
       // Java: export menu (createDialog) — Export File (.msav) / Export
-      // Terrain Image (.png) (MapEditorDialog.java L122-132)
-      t.button(bundleGet('editor.export', 'Export'), () => {
+      // Terrain Image (.png) (MapEditorDialog.java L122-132; Icon.upload)
+      t.button(bundleGet('editor.export', 'Export'), Icon.upload, () => {
         createMenuDialog(bundleGet('editor.export', 'Export'), [
           {
             name: bundleGet('editor.exportfile', 'Export File'),
@@ -2794,26 +2814,26 @@ class MapEditorDialogImpl extends BaseDialog {
       // Java: editInGame (L326-365) — plays the map in editor mode with a
       // player unit; the in-game editor renderer/input is not ported, so the
       // button keeps the honest Java-disabled visual (no toast).
-      const ingame = t.button(bundleGet('editor.ingame', 'Edit In-Game'), () => {
+      const ingame = t.button(bundleGet('editor.ingame', 'Edit In-Game'), Icon.right, () => {
         console.warn('[editor] in-game editing is not ported');
       });
       ingame.get()?.setDisabled(true);
 
-      t.button(bundleGet('editor.playtest', 'Play Test'), () => {
+      t.button(bundleGet('editor.playtest', 'Play Test'), Icon.play, () => {
         void this.playtest();
       });
     });
 
     menu.cont.row();
 
-    menu.cont.button(bundleGet('editor.sectorgenerate', 'Sector Generate'), () => {
+    menu.cont.button(bundleGet('editor.sectorgenerate', 'Sector Generate'), Icon.terrain, () => {
       menu.hide();
       this.sectorGenDialog.show();
     }).padTop(-3).size(swidth * 2 + 10, 60);
 
     menu.cont.row();
 
-    menu.cont.button(bundleGet('quit', 'Quit'), () => {
+    menu.cont.button(bundleGet('quit', 'Quit'), Icon.exit, () => {
       this.tryExit();
       menu.hide();
     }).padTop(1).size(swidth * 2 + 10, 60);
@@ -3108,39 +3128,45 @@ class MapEditorDialogImpl extends BaseDialog {
    * / allowEditRules flags never leak into the saved rules.
    */
   private async save(): Promise<GameMap | null> {
-    const name = (editor.tags.get('name') ?? '').trim();
-
-    if (name.length === 0) {
-      this.infoDialog.show();
-      showErrorMessage(bundleGet('editor.save.noname', 'Please name the map before saving.'));
-      return null;
-    }
-
-    // don't overwrite built-in maps (Maps.saveMap would reuse their file)
-    const existing = maps.all.find((m) => m.name().toLowerCase() === name.toLowerCase()) ?? null;
-    if (existing !== null && !existing.custom) {
-      showErrorMessage(bundleGet('editor.save.overwrite', 'A built-in map with this name already exists.'));
-      return null;
-    }
-
-    // Java: isEditor trick — editor/allowEditRules are stripped for the JSON
-    // write, then the editor flag is restored.
-    const isEditor = state.rules.editor;
-    state.rules.editor = false;
-    state.rules.allowEditRules = false;
-    editor.tags.set('rules', state.rules.toJson());
-    editor.tags.delete('width');
-    editor.tags.delete('height');
-    state.rules.editor = isEditor;
-
     try {
-      const map = await maps.saveMap(editor.tags);
-      showInfoFade(bundleGet('editor.saved', 'Map saved.'));
-      return map;
-    } catch (e) {
-      console.error('[editor] save failed', e);
-      showErrorMessage(bundleGet('editor.errorload', 'Failed to save map.'));
-      return null;
+      const name = (editor.tags.get('name') ?? '').trim();
+
+      if (name.length === 0) {
+        this.infoDialog.show();
+        showErrorMessage(bundleGet('editor.save.noname', 'Please name the map before saving.'));
+        return null;
+      }
+
+      // don't overwrite built-in maps (Maps.saveMap would reuse their file)
+      const existing = maps.all.find((m) => m.name().toLowerCase() === name.toLowerCase()) ?? null;
+      if (existing !== null && !existing.custom) {
+        showErrorMessage(bundleGet('editor.save.overwrite', 'A built-in map with this name already exists.'));
+        return null;
+      }
+
+      // Java: isEditor trick — editor/allowEditRules are stripped for the JSON
+      // write, then the editor flag is restored.
+      const isEditor = state.rules.editor;
+      state.rules.editor = false;
+      state.rules.allowEditRules = false;
+      editor.tags.set('rules', state.rules.toJson());
+      editor.tags.delete('width');
+      editor.tags.delete('height');
+      state.rules.editor = isEditor;
+
+      try {
+        const map = await maps.saveMap(editor.tags);
+        showInfoFade(bundleGet('editor.saved', 'Map saved.'));
+        return map;
+      } catch (e) {
+        console.error('[editor] save failed', e);
+        showErrorMessage(bundleGet('editor.errorload', 'Failed to save map.'));
+        return null;
+      }
+    } finally {
+      // Java: menu.hide() runs on every save() path (MapEditorDialog.java
+      // L439, after the name/builtin checks and the write).
+      this.menu.hide();
     }
   }
 

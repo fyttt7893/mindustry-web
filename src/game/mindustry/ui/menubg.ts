@@ -665,7 +665,6 @@ export class MenuRenderer {
   // ── render (Java L211-240) ───────────────────────────────────────────────
 
   // W8-B TEMP DIAGNOSTIC — remove before final
-  private diagFrame = 0;
 
   render(): void {
     const graphics = Core.graphics;
@@ -673,49 +672,6 @@ export class MenuRenderer {
     if (graphics == null || atlas == null || Draw.batch == null) return;
 
     this.time += Time.delta;
-
-    // W8-B TEMP DIAGNOSTIC — log the first 2 frames' draw parameters
-    if (this.diagFrame < 2) {
-      this.diagFrame++;
-      const nm = (r: TextureRegion | null): string => r == null ? 'null'
-        : `${(r as unknown as { name?: string }).name ?? 'anon'}@${r.width}x${r.height}`;
-      const batch = Draw.batch as unknown as { transformIsIdentity: boolean; transform: ArrayLike<number> };
-      const log: string[] = [
-        `[W8B diag] frame=${this.diagFrame} screen=${graphics.width}x${graphics.height} ts=${Vars.tilesize}`,
-        `scaling=${Math.max(Scl.sclx(4), Math.max(graphics.width / ((this.width - 1) * Vars.tilesize), graphics.height / ((this.height - 1) * Vars.tilesize)))} Draw.scl=${Draw.scl}`,
-        `batch.transformIsIdentity=${batch.transformIsIdentity} transform=${batch.transformIsIdentity ? 'identity' : JSON.stringify(Array.from(batch.transform))}`,
-        `flyerType=${this.flyerType.name} flyerCount=${this.flyerCount}`,
-      ];
-      // visible-area category census + samples
-      const scaling0 = Math.max(Scl.sclx(4),
-        Math.max(graphics.width / ((this.width - 1) * Vars.tilesize), graphics.height / ((this.height - 1) * Vars.tilesize)));
-      const viewW0 = graphics.width / scaling0, viewH0 = graphics.height / scaling0;
-      const camX0 = this.width * Vars.tilesize / 2, camY0 = this.height * Vars.tilesize / 2;
-      const x0 = Math.max(0, Math.floor((camX0 - viewW0 / 2) / Vars.tilesize));
-      const x1 = Math.min(this.width - 1, Math.ceil((camX0 + viewW0 / 2) / Vars.tilesize));
-      const y0 = Math.max(0, Math.floor((camY0 - viewH0 / 2) / Vars.tilesize));
-      const y1 = Math.min(this.height - 1, Math.ceil((camY0 + viewH0 / 2) / Vars.tilesize));
-      let nf = 0, ne = 0, no = 0, nw = 0;
-      const sf: string[] = [], se: string[] = [], so: string[] = [], sw: string[] = [];
-      for (let y = y0; y <= y1 && (sf.length < 3 || se.length < 3); y++) {
-        for (let x = x0; x <= x1; x++) {
-          const c = this.cache[x + y * this.width]!;
-          if (c.floorRegion != null) { nf++; if (sf.length < 3) sf.push(`${nm(c.floorRegion)}@(${x},${y})`); }
-          ne += c.edgeRegions.length;
-          if (c.edgeRegions.length > 0 && se.length < 3) se.push(`${c.edgeRegions.length}x ${nm(c.edgeRegions[0])}@(${x},${y})`);
-          if (c.overlayRegion != null) { no++; if (so.length < 3) so.push(`${nm(c.overlayRegion)}@(${x},${y})`); }
-          if (c.wallRegion != null) { nw++; if (sw.length < 3) sw.push(`${nm(c.wallRegion)}@(${x},${y})`); }
-        }
-      }
-      log.push(`visible tiles x${x0}-${x1} y${y0}-${y1} => floors=${nf} edgeQuads=${ne} overlays=${no} walls=${nw}`);
-      log.push(`floor samples: ${sf.join(' | ')}`);
-      log.push(`edge samples: ${se.join(' | ')}`);
-      log.push(`overlay samples: ${so.join(' | ')}`);
-      log.push(`wall samples: ${sw.join(' | ')}`);
-      const logoR = atlas.opt('logo');
-      log.push(`logo region: ${logoR == null ? 'MISSING' : nm(logoR)}`);
-      console.log(log.join('\n'));
-    }
 
     const screenW = graphics.width, screenH = graphics.height;
     const ts = Vars.tilesize;

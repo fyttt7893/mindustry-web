@@ -448,6 +448,9 @@ export class WebInput implements InputApi {
   private justTouchedFlag = false;
   private pointerIndex = 0;
   private readonly pointerIds = new Map<number, number>(); // DOM pointerId → index
+  // mouse-type pointerIds that lost pointer 0 to a newer mouse/pen while a
+  // button was held — their later pointerups still release button key state
+  private readonly evictedMousePids = new Set<number>();
 
   // wheel accumulation (px)
   private wheelAccX = 0;
@@ -518,22 +521,49 @@ export class WebInput implements InputApi {
     }
   };
 
-  private readonly onPointerUp = (e: PointerEvent): void => {
+  private readonly onPointerUp = (e: PointerEvent): void => { this.emitPointerUp(e, false); };
+
+  private readonly onPointerCancel = (e: PointerEvent): void => { this.emitPointerUp(e, true); };
+
+  /**
+   * Java/arc: the SDL backend queues ONE touchUp per released mouse button, always with
+   * pointer 0 and that button's KeyCode (SdlInput.java L48-66; KeyboardDevice.java L52-61
+   * keeps per-button key state). Browsers instead share a single pointerId for the whole
+   * mouse and fire pointerup once per button, so:
+   *  - the released button must come from e.button (the changed one), never from the
+   *    single `touched` entry (which holds the LAST pressed button);
+   *  - the pid→0 mapping must NOT be deleted on the first release — the release of a
+   *    still-held earlier button would find no index and be dropped entirely
+   *    (stuck mouseLeft → stuck shooting; W10-R1 H1).
+   * `e.buttons` on pointerup already excludes the released button, so 0 = last button.
+   */
+  private emitPointerUp(e: PointerEvent, cancel: boolean): void {
     if (!this.canvas) return;
     const [x, y] = this.localCoords(e);
-    const idx = this.pointerIds.get(e.pointerId);
-    if (idx !== undefined) {
-      const state = this.touched.get(idx);
-      const button = state ? state.button : mouseButtonToKeyCode(e.button);
+    const mouse = e.pointerType === 'mouse' || e.pointerType === 'pen';
+    let idx = this.pointerIds.get(e.pointerId);
+    if (idx === undefined && mouse && this.evictedMousePids.has(e.pointerId)) {
+      // this pointer lost pointer 0 to another mouse-type pointer (pen/mouse
+      // swap) while one of its buttons was held — still release the button
+      // key state; SDL merges all mouse devices into pointer 0 anyway
+      idx = 0;
+    }
+    if (idx === undefined) return;
+    const state = this.touched.get(idx);
+    const button = mouse
+      ? mouseButtonToKeyCode(e.button)
+      : (state ? state.button : mouseButtonToKeyCode(e.button));
+    if (!mouse) {
       this.touched.delete(idx);
       this.releasePointerIndex(e.pointerId);
-      this.queue.push(evTouch(Ev.TouchUp, x, y, idx, button));
+    } else if (cancel || e.buttons === 0) {
+      // last mouse button released (or the pointer was cancelled): pointer 0
+      // is no longer touched. The pid→0 mapping is kept — the next pointerdown
+      // reuses it, and acquirePointerIndex evicts it if a new mouse pid wins 0.
+      this.touched.delete(idx);
     }
-  };
-
-  private readonly onPointerCancel = (e: PointerEvent): void => {
-    this.onPointerUp(e);
-  };
+    this.queue.push(evTouch(Ev.TouchUp, x, y, idx, button));
+  }
 
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();
@@ -662,6 +692,7 @@ export class WebInput implements InputApi {
     this.justReleased.clear();
     this.touched.clear();
     this.pointerIds.clear();
+    this.evictedMousePids.clear();
     this.pointerIndex = 0;
     this.justTouchedFlag = false;
     this.wheelAccX = 0;
@@ -741,8 +772,14 @@ export class WebInput implements InputApi {
     // across click cycles, or right-button click handlers fire on left clicks).
     if (mouse) {
       for (const [pid, idx] of this.pointerIds) {
-        if (idx === 0 && pid !== pointerId) this.pointerIds.delete(pid);
+        if (idx === 0 && pid !== pointerId) {
+          this.pointerIds.delete(pid);
+          // remember it: a still-held button on that pointer must still be
+          // released (its pointerup now maps to no index → stuck key state)
+          this.evictedMousePids.add(pid);
+        }
       }
+      this.evictedMousePids.delete(pointerId);
       this.pointerIds.set(pointerId, 0);
       return 0;
     }

@@ -1,0 +1,683 @@
+     1→     1→/**
+     2→     2→ * renderer.ts — port of mindustry.core.Renderer (the frame orchestrator).
+     3→     3→ *
+     4→     4→ * Java reference (v159.7 @ c9686eb5): mindustry/core/src/mindustry/core/Renderer.java
+     5→     5→ * plus the camera plumbing of arc.graphics.Camera + InputHandler zoom handling.
+     6→     6→ *
+     7→     7→ * ─── Coordinate system (READ THIS — it drives everything) ───────────────────
+     8→     8→ * The game world is Y-UP, exactly like desktop Mindustry: tile (0,0) is the
+     9→     9→ * bottom-left, tile.y grows northward, `Camera.yDown = false`. The arc batch
+    10→    10→ * port (arc/graphics/batch.ts) is y-DOWN native (its region UVs assume
+    11→    11→ * flip-Y uploads — see the batch header), so rendering the y-up world with
+    12→    12→ * sprites right side up requires the atlas regions' v/v2 to be swapped for
+    13→    13→ * the duration of the world pass. `beginWorldPass()/endWorldPass()` below
+    14→    14→ * flips every atlas region once per frame (≈5k regions × 2 float swaps —
+    15→    15→ * negligible) around the world draw. Everything that draws world content
+    16→    16→ * (this module, blockrenderer, unitrenderer, effects.ts Fx, block behavior
+    17→    17→ * draw hooks, and the input handler's `drawOverlays` callbacks) runs INSIDE
+    18→    18→ * that bracket and can use plain Mindustry coordinates and rotations
+    19→    19→ * (`Draw.rect(region, x, y, rotation - 90)` etc.).
+    20→    20→ *
+    21→    21→ * The UI/scene pass runs OUTSIDE the bracket with the unflipped atlas (the
+    22→    22→ * scene draws top-left y-down, browser native).
+    23→    23→ *
+    24→    24→ * ─── Zoom model (Java) ─────────────────────────────────────────────────────
+    25→    25→ * targetscale is the user zoom target (default Scl.scl(4)); camerascale is
+    26→    26→ * the smoothed value actually applied (lerp 0.1/frame). camera.width =
+    27→    27→ * graphicsWidth / camerascale. Zoom bounds: minZoom 1.5 / maxZoom 6 for
+    28→    28→ * cutscenes, minZoomInGame 0.5 / maxZoomInGame 6 in gameplay.
+    29→    29→ *
+    30→    30→ * ─── Frame maintenance (R-E fix) ────────────────────────────────────────────
+    31→    31→ * Java drives Renderer.update() from the application loop; our launcher's
+    32→    32→ * render callback calls renderer.draw() only — so draw() runs the same
+    33→    33→ * per-frame maintenance first (zoom lerp, camera viewport, minimap update,
+    34→    34→ * screen-shake decay), guarded to run at most once per Time tick. update()
+    35→    35→ * remains as the Java-compatible entry (maintenance + draw).
+    36→    36→ *
+    37→    37→ * ─── Not ported (documented deviations) ────────────────────────────────────
+    38→    38→ *  - Launch/landing cutscene (LaunchAnimator), bloom, Pixelator, fog of war,
+    39→    39→ *    weather, env renderers (space background) — other waves.
+    40→    40→ *  - World edge: out-of-map space is drawn by drawOutOfBoundsDarkness() below
+    41→    41→ *    (Java's full-viewport darkness quad, net-equivalent strips).
+    42→    42→ *  - Draw.sort: our batch has no sort mode; the frame is a fixed pass
+    43→    43→ *    sequence in Layer order instead (see draw()).
+    44→    44→ *  - Camera pixel snapping: Mindustry v159.7 has none.
+    45→    45→ *  - Menu background: state.isMenu clears to black; the UI wave draws the
+    46→    46→ *    planet/menu on top.
+    47→    47→ */
+    48→    48→import { Draw, Fill, SpriteBatch } from '@/game/arc/graphics/batch';
+    49→    49→import { Core } from '@/game/core';
+    50→    50→import { Camera } from '@/game/arc/graphics/camera';
+    51→    51→import type { GL } from '@/game/arc/graphics/gl';
+    52→    52→import { Color } from '@/game/arc/graphics/color';
+    53→    53→import { Mathf, Vec2 } from '@/game/arc/util/math';
+    54→    54→import { Log } from '@/game/arc/util/struct';
+    55→    55→import { Time } from '@/game/arc/util/time';
+    56→    56→import { world } from '../world/world';
+    57→    57→import { state } from '../core/state';
+    58→    58→import { Events, ResetEvent } from '../core/events';
+    59→    59→import { Effect } from '../entities/effects';
+    60→    60→import { registerRegionProvider } from '../world/blocks/behavior-bridge';
+    61→    61→import { Vars } from '../core/vars';
+    62→    62→import { blockrenderer } from './blockrenderer';
+    63→    63→import { unitrenderer } from './unitrenderer';
+    64→    64→import { minimap } from './minimap';
+    65→    65→import { Layer, flushZ, clearZ } from './layer';
+    66→    66→import { flushStaticZ } from './blockrenderer';
+    67→    67→
+    68→    68→// ---------------------------------------------------------------------------
+    69→    69→// world-pass atlas region flip (see module header)
+    70→    70→// ---------------------------------------------------------------------------
+    71→    71→
+    72→    72→let regionsFlipped = false;
+    73→    73→
+    74→    74→function setWorldFlip(on: boolean): void {
+    75→    75→  const atlas = Core.atlas;
+    76→    76→  if (atlas === null || regionsFlipped === on) return;
+    77→    77→  regionsFlipped = on;
+    78→    78→  const regions = atlas.regions;
+    79→    79→  for (let i = 0; i < regions.length; i++) {
+    80→    80→    regions[i].flip(false, true);
+    81→    81→  }
+    82→    82→}
+    83→    83→
+    84→    84→/** Whether the atlas is currently in world-pass (y-up) mode. Tests + asserts. */
+    85→    85→export function atlasWorldFlipped(): boolean {
+    86→    86→  return regionsFlipped;
+    87→    87→}
+    88→    88→
+    89→    89→// ---------------------------------------------------------------------------
+    90→    90→// Renderer
+    91→    91→// ---------------------------------------------------------------------------
+    92→    92→
+    93→    93→class RendererImpl {
+    94→    94→  /** Java Renderer members. */
+    95→    95→  readonly blocks = blockrenderer;
+    96→    96→  readonly minimap = minimap;
+    97→    97→  readonly units = unitrenderer;
+    98→    98→
+    99→    99→  /** minZoom = zooming out, maxZoom = zooming in, used by cutscenes. */
+   100→   100→  minZoom = 1.5;
+   101→   101→  maxZoom = 6;
+   102→   102→  /** gameplay zoom bounds (settings multipliers land here later). */
+   103→   103→  minZoomInGame = 0.5;
+   104→   104→  maxZoomInGame = 6;
+   105→   105→
+   106→   106→  /** global laser opacities (Java statics, read by power drawing). */
+   107→   107→  laserOpacity = 0.5;
+   108→   108→  unitLaserOpacity = 1;
+   109→   109→  bridgeOpacity = 0.75;
+   110→   110→
+   111→   111→  /** toggles mirrored by settings (wired by the UI wave). */
+   112→   112→  drawStatus = false;
+   113→   113→  enableEffects = true;
+   114→   114→  drawLight = false;
+   115→   115→  drawWeather = true;
+   116→   116→
+   117→   117→  clearColor = new Color(0, 0, 0, 1);
+   118→   118→
+   119→   119→  /** target camera scale that is lerped to (Java targetscale = Scl.scl(4)). */
+   120→   120→  targetscale = 4;
+   121→   121→  /** current actual camera scale. */
+   122→   122→  camerascale = this.targetscale;
+   123→   123→  /** screen shake state (Java). */
+   124→   124→  shakeIntensity = 0;
+   125→   125→  shakeReduction = 0;
+   126→   126→  shakeTime = 0;
+   127→   127→  landTime = 0;
+   128→   128→
+   129→   129→  /**
+   130→   130→   * World-space overlay callbacks (block selection, build plan ghosts, laser
+   131→   131→   * links, range circles...) — the input handler (W4-S) pushes callbacks here.
+   132→   132→   * They run at Layer.overlayUI inside the world pass.
+   133→   133→   */
+   134→   134→  drawOverlays: (() => void)[] = [];
+   135→   135→
+   136→   136→  /** The world camera. Y-UP (see module header); position = view center. */
+   137→   137→  readonly camera = new Camera();
+   138→   138→
+   139→   139→  /**
+   140→   140→   * Frame instrumentation (R-E): per-frame counters of the last draw().
+   141→   141→   * drawMs is the CPU time of the world passes; meshDraws ≈ chunks × layers
+   142→   142→   * drawn by the terrain cache; batchDrawCalls is the SpriteBatch draw-call
+   143→   143→   * delta (the live-draw metric available without a batch subclass).
+   144→   144→   */
+   145→   145→  readonly stats = {
+   146→   146→    frames: 0,
+   147→   147→    /** CPU milliseconds of the last draw() world passes. */
+   148→   148→    drawMs: 0,
+   149→   149→    /** rolling average of drawMs. */
+   150→   150→    drawMsAvg: 0,
+   151→   151→    /** SpriteBatch.totalDrawCalls delta of the last frame (live draws). */
+   152→   152→    batchDrawCalls: 0,
+   153→   153→    /** terrain cache segment draws of the last frame (≈ chunks × layers). */
+   154→   154→    meshDraws: 0,
+   155→   155→    /** cached terrain quads referenced by the last frame. */
+   156→   156→    meshQuads: 0,
+   157→   157→    /** cached quads held in total. */
+   158→   158→    cacheQuads: 0,
+   159→   159→    /** dynamic tiles iterated by the block pass. */
+   160→   160→    dynamicTiles: 0,
+   161→   161→  };
+   162→   162→
+   163→   163→  private gl: GL | null = null;
+   164→   164→  private camShakeOffset = new Vec2();
+   165→   165→  private warnedNoGl = false;
+   166→   166→  private inited = false;
+   167→   167→  /** maintenance/shake guards (see module header). */
+   168→   168→  private lastMaintainedRaw = -Infinity;
+   169→   169→  private shakeApplied = false;
+   170→   170→  private lastDrawCalls = 0;
+   171→   171→  private drawMsAvgAcc = 0;
+   172→   172→  private drawMsAvgN = 0;
+   173→   173→
+   174→   174→  // ── init ─────────────────────────────────────────────────────────────────
+   175→   175→
+   176→   176→  /**
+   177→   177→   * Graphics bootstrap. Call once after the atlas + batch exist.
+   178→   178→   * `gl` null = headless mode (event wiring + math only, no drawing).
+   179→   179→   */
+   180→   180→  initGL(gl: GL | null): void {
+   181→   181→    this.gl = gl;
+   182→   182→    this.camera.yDown = false; // y-up world (arc/Mindustry convention)
+   183→   183→
+   184→   184→    if (this.inited) return;
+   185→   185→    this.inited = true;
+   186→   186→
+   187→   187→    // Java ClientLauncher: Draw.scl = 1 / atlas.find("scale_marker").width
+   188→   188→    // (the release atlas is packed at 4× → Draw.scl 0.25, so a 32px block
+   189→   189→    // region draws at 8 world units).
+   190→   190→    const marker = Core.atlas !== null ? Core.atlas.opt('scale_marker') : null;
+   191→   191→    if (marker !== null && marker.width > 0) {
+   192→   192→      Draw.scl = 1 / marker.width;
+   193→   193→    } else {
+   194→   194→      Draw.scl = 0.25;
+   195→   195→    }
+   196→   196→
+   197→   197→    // renderer camera access for the sub-renderers (breaks import cycles)
+   198→   198→    blockrenderer.cameraProvider = () => this.camera;
+   199→   199→    minimap.cameraProvider = () => this.camera;
+   200→   200→    blockrenderer.init(gl);
+   201→   201→    minimap.init(gl);
+   202→   202→
+   203→   203→    // behavior-bridge region provider (block behaviors draw via findRegion)
+   204→   204→    registerRegionProvider((name) => (Core.atlas !== null ? Core.atlas.opt(name) : null));
+   205→   205→
+   206→   206→    // Fx screen shake → renderer.shake (Java Effect.shakeHandler wiring)
+   207→   207→    Effect.shakeHandler = (intensity, duration) => this.shake(intensity, duration);
+   208→   208→
+   209→   209→    Events.on(ResetEvent, () => {
+   210→   210→      this.shakeTime = 0;
+   211→   211→      this.shakeIntensity = 0;
+   212→   212→      this.shakeReduction = 0;
+   213→   213→      this.camShakeOffset.set(0, 0);
+   214→   214→      clearZ();
+   215→   215→    });
+   216→   216→
+   217→   217→    // initial camera placement (world may already be loaded)
+   218→   218→    this.resize(graphicsWidth(), graphicsHeight());
+   219→   219→    if (world.width() > 0) {
+   220→   220→      this.camera.position.set(world.unitWidth() / 2, world.unitHeight() / 2);
+   221→   221→      this.camera.update();
+   222→   222→    }
+   223→   223→  }
+   224→   224→
+   225→   225→  // ── resize / scale ───────────────────────────────────────────────────────
+   226→   226→
+   227→   227→  /** Canvas resize: recompute the camera viewport (Java: camera.width = ...). */
+   228→   228→  resize(width: number, height: number): void {
+   229→   229→    if (width <= 0 || height <= 0) return;
+   230→   230→    this.camera.screenWidth = width;
+   231→   231→    this.camera.screenHeight = height;
+   232→   232→    this.camera.width = width / this.camerascale;
+   233→   233→    this.camera.height = height / this.camerascale;
+   234→   234→    this.camera.update();
+   235→   235→  }
+   236→   236→
+   237→   237→  /** current pixel width (Core.graphics or the last resize). */
+   238→   238→  pixelWidth(): number {
+   239→   239→    return Core.graphics !== null ? Core.graphics.width : this.camera.screenWidth;
+   240→   240→  }
+   241→   241→
+   242→   242→  pixelHeight(): number {
+   243→   243→    return Core.graphics !== null ? Core.graphics.height : this.camera.screenHeight;
+   244→   244→  }
+   245→   245→
+   246→   246→  /** Java minScale()/maxScale() (Scl.scl = 1 on the web port). */
+   247→   247→  minScale(): number {
+   248→   248→    return this.minZoomInGame;
+   249→   249→  }
+   250→   250→
+   251→   251→  maxScale(): number {
+   252→   252→    return Math.round(this.maxZoomInGame);
+   253→   253→  }
+   254→   254→
+   255→   255→  /** Java scaleCamera — multiplicative zoom step (amount 1 → ×1.25). */
+   256→   256→  scaleCamera(amount: number): void {
+   257→   257→    this.targetscale *= (amount / 4) + 1;
+   258→   258→    this.clampScale();
+   259→   259→  }
+   260→   260→
+   261→   261→  /** Java clampScale. */
+   262→   262→  clampScale(): void {
+   263→   263→    this.targetscale = Mathf.clamp(this.targetscale, this.minScale(), this.maxScale());
+   264→   264→  }
+   265→   265→
+   266→   266→  /** Java getScale/setScale. */
+   267→   267→  getScale(): number {
+   268→   268→    return this.targetscale;
+   269→   269→  }
+   270→   270→
+   271→   271→  setScale(scl: number): void {
+   272→   272→    this.targetscale = scl;
+   273→   273→    this.clampScale();
+   274→   274→  }
+   275→   275→
+   276→   276→  /**
+   277→   277→   * Zoom by a multiplicative factor (wheel: use 1.25 / 0.8). Without a screen
+   278→   278→   * anchor this mirrors Java DesktopInput (zoom toward the camera center,
+   279→   279→   * smoothed by the camerascale lerp). With (sx, sy) the world point under
+   280→   280→   * that pixel stays fixed (instant zoom, like most RTS wheels) — screen
+   281→   281→   * coordinates use the same space as screenToWorld (see below).
+   282→   282→   */
+   283→   283→  zoomBy(factor: number, sx?: number, sy?: number): void {
+   284→   284→    if (sx !== undefined && sy !== undefined) {
+   285→   285→      const before = this.screenToWorld(sx, sy);
+   286→   286→      this.targetscale = Mathf.clamp(this.targetscale * factor, this.minScale(), this.maxScale());
+   287→   287→      this.camerascale = this.targetscale;
+   288→   288→      this.applyCameraScale();
+   289→   289→      const after = this.screenToWorld(sx, sy);
+   290→   290→      this.camera.position.x += before.x - after.x;
+   291→   291→      this.camera.position.y += before.y - after.y;
+   292→   292→      this.camera.update();
+   293→   293→      this.clamp();
+   294→   294→    } else {
+   295→   295→      this.targetscale = Mathf.clamp(this.targetscale * factor, this.minScale(), this.maxScale());
+   296→   296→      this.applyCameraScale();
+   297→   297→    }
+   298→   298→  }
+   299→   299→
+   300→   300→  /** Apply camerascale to the camera viewport (Java update() lines). */
+   301→   301→  private applyCameraScale(): void {
+   302→   302→    this.camera.width = this.pixelWidth() / this.camerascale;
+   303→   303→    this.camera.height = this.pixelHeight() / this.camerascale;
+   304→   304→    this.camera.update();
+   305→   305→  }
+   306→   306→
+   307→   307→  // ── camera movement (input agent API) ────────────────────────────────────
+   308→   308→
+   309→   309→  /**
+   310→   310→   * Move the camera by world units (right = +x, up = +y) and clamp it to the
+   311→   311→   * map. The input handler calls this with (dx, -dy) of screen-space drags.
+   312→   312→   */
+   313→   313→  camMove(dx: number, dy: number): void {
+   314→   314→    this.camera.position.x += dx;
+   315→   315→    this.camera.position.y += dy;
+   316→   316→    this.clamp();
+   317→   317→    this.camera.update();
+   318→   318→  }
+   319→   319→
+   320→   320→  /**
+   321→   321→   * Keep the camera view inside the map (view smaller than map: classic edge
+   322→   322→   * clamp; view larger: center). Mindustry desktop does not hard-clamp (it
+   323→   323→   * follows the player); this port clamps so edge/WASD panning stops at the
+   324→   324→   * borders — required by the W4 contract.
+   325→   325→   */
+   326→   326→  clamp(): void {
+   327→   327→    const w = world.unitWidth();
+   328→   328→    const h = world.unitHeight();
+   329→   329→    if (w <= 0 || h <= 0) return;
+   330→   330→    const hw = this.camera.width / 2;
+   331→   331→    const hh = this.camera.height / 2;
+   332→   332→    if (w >= this.camera.width) {
+   333→   333→      this.camera.position.x = Mathf.clamp(this.camera.position.x, hw, w - hw);
+   334→   334→    } else {
+   335→   335→      this.camera.position.x = w / 2;
+   336→   336→    }
+   337→   337→    if (h >= this.camera.height) {
+   338→   338→      this.camera.position.y = Mathf.clamp(this.camera.position.y, hh, h - hh);
+   339→   339→    } else {
+   340→   340→      this.camera.position.y = h / 2;
+   341→   341→    }
+   342→   342→  }
+   343→   343→
+   344→   344→  // ── screen ↔ world (input agent API) ─────────────────────────────────────
+   345→   345→
+   346→   346→  /**
+   347→   347→   * Screen (pixels) → world. Screen origin is the TOP-LEFT, y DOWN — the same
+   348→   348→   * space as DOM events and Core.input.mouseX/mouseY (the y flip to the arc
+   349→   349→   * bottom-left camera convention happens here). Default viewport is
+   350→   350→   * Core.graphics (the canvas drawing buffer, device pixels); pass CSS sizes
+   351→   351→   * as (vw, vh) when converting element coordinates.
+   352→   352→   */
+   353→   353→  screenToWorld(sx: number, sy: number, vw?: number, vh?: number): Vec2 {
+   354→   354→    const w = vw ?? this.pixelWidth();
+   355→   355→    const h = vh ?? this.pixelHeight();
+   356→   356→    const v = new Vec2(sx, h - sy);
+   357→   357→    return this.camera.unproject(v, 0, 0, w, h) as Vec2;
+   358→   358→  }
+   359→   359→
+   360→   360→  /** X component of screenToWorld. */
+   361→   361→  screenWorldX(sx: number, vw?: number, vh?: number): number {
+   362→   362→    return this.screenToWorld(sx, 0, vw, vh).x;
+   363→   363→  }
+   364→   364→
+   365→   365→  /** Y component (world, y-up) of screenToWorld at screen y = sy. */
+   366→   366→  screenWorldY(sx: number, sy: number, vw?: number, vh?: number): number {
+   367→   367→    return this.screenToWorld(sx, sy, vw, vh).y;
+   368→   368→  }
+   369→   369→
+   370→   370→  /** World → screen pixels (top-left origin, y down — inverse of the above). */
+   371→   371→  worldToScreen(wx: number, wy: number, vw?: number, vh?: number): Vec2 {
+   372→   372→    const w = vw ?? this.pixelWidth();
+   373→   373→    const h = vh ?? this.pixelHeight();
+   374→   374→    const v = new Vec2(wx, wy);
+   375→   375→    this.camera.project(v, 0, 0, w, h);
+   376→   376→    v.y = h - v.y;
+   377→   377→    return v;
+   378→   378→  }
+   379→   379→
+   380→   380→  worldToScreenX(wx: number, wy: number, vw?: number, vh?: number): number {
+   381→   381→    return this.worldToScreen(wx, wy, vw, vh).x;
+   382→   382→  }
+   383→   383→
+   384→   384→  worldToScreenY(wx: number, wy: number, vw?: number, vh?: number): number {
+   385→   385→    return this.worldToScreen(wx, wy, vw, vh).y;
+   386→   386→  }
+   387→   387→
+   388→   388→  // ── shake (Java Renderer.shake) ──────────────────────────────────────────
+   389→   389→
+   390→   390→  shake(intensity: number, duration: number): void {
+   391→   391→    this.shakeIntensity = Math.max(this.shakeIntensity, Mathf.clamp(intensity, 0, 100));
+   392→   392→    this.shakeTime = Math.max(this.shakeTime, duration);
+   393→   393→    this.shakeReduction = this.shakeIntensity / Math.max(this.shakeTime, 0.0001);
+   394→   394→  }
+   395→   395→
+   396→   396→  // ── per-frame update (Java Renderer.update) ──────────────────────────────
+   397→   397→
+   398→   398→  /**
+   399→   399→   * Java Renderer.update body (minus draw): zoom lerp, camera viewport,
+   400→   400→   * minimap update, screen-shake decay. Runs at most once per Time tick.
+   401→   401→   */
+   402→   402→  private maintainCamera(): void {
+   403→   403→    if (this.lastMaintainedRaw === Time.timeRaw) return;
+   404→   404→    this.lastMaintainedRaw = Time.timeRaw;
+   405→   405→
+   406→   406→    const dest = Mathf.clamp(this.targetscale, this.minScale(), this.maxScale());
+   407→   407→    this.camerascale = Mathf.lerpDelta(this.camerascale, dest, 0.1);
+   408→   408→    if (Mathf.equal(this.camerascale, dest, 0.001)) this.camerascale = dest;
+   409→   409→
+   410→   410→    this.camera.width = this.pixelWidth() / this.camerascale;
+   411→   411→    this.camera.height = this.pixelHeight() / this.camerascale;
+   412→   412→
+   413→   413→    if (state.isMenu) {
+   414→   414→      this.landTime = 0;
+   415→   415→    } else {
+   416→   416→      this.minimap.update();
+   417→   417→      if (this.shakeTime > 0) {
+   418→   418→        this.shakeIntensity -= this.shakeReduction * Time.delta;
+   419→   419→        this.shakeTime -= Time.delta;
+   420→   420→        this.shakeIntensity = Mathf.clamp(this.shakeIntensity, 0, 100);
+   421→   421→      } else {
+   422→   422→        this.camShakeOffset.set(0, 0);
+   423→   423→        this.shakeIntensity = 0;
+   424→   424→      }
+   425→   425→    }
+   426→   426→  }
+   427→   427→
+   428→   428→  /** Adds the random shake offset to the camera position (once per draw). */
+   429→   429→  private applyShake(): void {
+   430→   430→    if (this.shakeApplied || this.shakeTime <= 0) return;
+   431→   431→    this.shakeApplied = true;
+   432→   432→    // Vec2.setToRandomDirection (arc): random angle, random 0..1 length
+   433→   433→    const ang = Math.random() * Math.PI * 2;
+   434→   434→    const len = Math.random() * (Mathf.random(this.shakeIntensity) * 0.75);
+   435→   435→    this.camShakeOffset.set(Math.cos(ang) * len, Math.sin(ang) * len);
+   436→   436→    this.camera.position.add(this.camShakeOffset.x, this.camShakeOffset.y);
+   437→   437→  }
+   438→   438→
+   439→   439→  /** Removes the shake offset added by applyShake (once per draw). */
+   440→   440→  private removeShake(): void {
+   441→   441→    if (!this.shakeApplied) return;
+   442→   442→    this.shakeApplied = false;
+   443→   443→    this.camera.position.sub(this.camShakeOffset.x, this.camShakeOffset.y);
+   444→   444→  }
+   445→   445→
+   446→   446→  /** Java Renderer.update — maintenance + draw. The launcher's render loop
+   447→   447→   *  calls draw() directly; mixing both entry points is safe. */
+   448→   448→  update(): void {
+   449→   449→    this.maintainCamera();
+   450→   450→    this.draw();
+   451→   451→  }
+   452→   452→
+   453→   453→  // ── the frame (Java Renderer.draw) ───────────────────────────────────────
+   454→   454→
+   455→   455→  /**
+   456→   456→   * THE FRAME. Assumes the batch is idle. Pass order (Layer values):
+   457→   457→   *   1. frame maintenance (zoom lerp / camera viewport / shake — Java update)
+   458→   458→   *   2. clear (black)
+   459→   459→   *   3. world projection (y-up camera)
+   460→   460→   *   4. [world-pass atlas flip ON]
+   461→   461→   *   5. blockrenderer.draw()     — floor cache layers(0) → shadows(29) →
+   462→   462→   *                                  walls layer(29.91) → blocks(30) →
+   463→   463→   *                                  cracks(30.1) → darkness(80, map rect)
+   464→   464→   *   5b. drawOutOfBoundsDarkness() — world-edge black space beyond the map
+   465→   465→   *                                  (Java darkness quad's clamped portion;
+   466→   466→   *                                  between ground units 60 and bullets 100)
+   467→   467→   *   6. unitrenderer.drawUnder() — unit shadows
+   468→   468→   *   7. unitrenderer.drawGround()— ground units (60), y-sorted
+   469→   469→   *   8. unitrenderer.drawBullets() — bullets (100)
+   470→   470→   *   9. Effect.render()          — effects (110, per-effect layers approximated)
+   471→   471→   *  10. flushZ()                 — queued z-sorted draws (Layer module)
+   472→   472→   *  11. unitrenderer.drawFlying()— flying units (115)
+   473→   473→   *  12. drawOverlays callbacks   — input handler world overlays (120)
+   474→   474→   *  13. [world-pass atlas flip OFF] + flush + stats bookkeeping
+   475→   475→   */
+   476→   476→  draw(): void {
+   477→   477→    const gl = this.gl;
+   478→   478→    if (gl === null || Core.atlas === null || Draw.batch === null) {
+   479→   479→      if (!this.warnedNoGl) {
+   480→   480→        this.warnedNoGl = true;
+   481→   481→        Log.warn('renderer', 'no GL/atlas/batch — draw skipped (headless?)');
+   482→   482→      }
+   483→   483→      return;
+   484→   484→    }
+   485→   485→
+   486→   486→    // Java Renderer.update maintenance (launcher calls draw() directly)
+   487→   487→    this.maintainCamera();
+   488→   488→
+   489→   489→    this.camera.update();
+   490→   490→    if (!Number.isFinite(this.camera.position.x) || !Number.isFinite(this.camera.position.y)) {
+   491→   491→      this.camera.position.set(world.unitWidth() / 2, world.unitHeight() / 2);
+   492→   492→      this.camera.update();
+   493→   493→    }
+   494→   494→
+   495→   495→    const raw = gl.raw;
+   496→   496→    raw.clearColor(this.clearColor.r, this.clearColor.g, this.clearColor.b, this.clearColor.a);
+   497→   497→    raw.clear(raw.COLOR_BUFFER_BIT);
+   498→   498→
+   499→   499→    Draw.reset();
+   500→   500→    Draw.projMat(this.camera.combined);
+   501→   501→
+   502→   502→    if (state.isMenu) {
+   503→   503→      Draw.flush();
+   504→   504→      this.recordStats(0);
+   505→   505→      return;
+   506→   506→    }
+   507→   507→
+   508→   508→    const start = performance.now();
+   509→   509→    this.applyShake();
+   510→   510→    try {
+   511→   511→      this.camera.update();
+   512→   512→      setWorldFlip(true);
+   513→   513→      try {
+   514→   514→        this.blocks.draw();            // floors + shadows + walls + blocks + darkness
+   515→   515→        flushStaticZ(Layer.groundUnit); // queued prop draws (z<60: boulder shadows 29,
+   516→   516→                                       // props 32) — Java sorted order: under ground units
+   517→   517→        this.units.drawUnder();        // unit shadows
+   518→   518→        this.units.drawGround();       // ground units (Layer.groundUnit)
+   519→   519→        flushStaticZ(Layer.darkness);  // queued tall-block draws (z<80: crystal/tree
+   520→   520→                                       // shadows 69 + sprites 71) — over ground units
+   521→   521→        this.drawOutOfBoundsDarkness(); // world-edge dark space (Layer.darkness)
+   522→   522→        this.units.drawBullets();      // bullets (Layer.bullet)
+   523→   523→        Effect.render();               // effects (Layer.effect)
+   524→   524→        flushZ();                      // queued z-sorted draws (layer.ts)
+   525→   525→        this.units.drawFlying();       // flying units (Layer.flyingUnit)
+   526→   526→
+   527→   527→        Draw.z(Layer.overlayUI);
+   528→   528→        for (let i = 0; i < this.drawOverlays.length; i++) {
+   529→   529→          this.drawOverlays[i]();
+   530→   530→        }
+   531→   531→        Draw.reset();
+   532→   532→      } finally {
+   533→   533→        setWorldFlip(false);
+   534→   534→      }
+   535→   535→
+   536→   536→      Draw.flush();
+   537→   537→    } finally {
+   538→   538→      this.removeShake();
+   539→   539→      this.camera.update();
+   540→   540→      this.recordStats(performance.now() - start);
+   541→   541→    }
+   542→   542→  }
+   543→   543→
+   544→   544→  // ── world edge (out-of-bounds dark space) ───────────────────────────────
+   545→   545→
+   546→   546→  /**
+   547→   547→   * Out-of-map dark space (W7-6).
+   548→   548→   *
+   549→   549→   * Java v159.7 never draws tiles beyond the map — `world.tile()` returns null
+   550→   550→   * out of bounds (World.java:121-124 → Tiles.get, Tiles.java:93-97) and
+   551→   551→   * FloorRenderer.cacheChunkLayer skips null tiles (FloorRenderer.java:311-315).
+   552→   552→   * The black "space" the map blends into comes from the darkness overlay:
+   553→   553→   *
+   554→   554→   *  1. World.getDarkness (World.java:479-498) darkens the outer map ring when
+   555→   555→   *     rules.borderDarkness (default true, Rules.java:223): edgeDst 0 →
+   556→   556→   *     darkness 4 (opaque black), 1 → 2 (62.5%), 2+ → 0 — a 2-tile fade into
+   557→   557→   *     black at the border, baked per-tile into the darkness texture
+   558→   558→   *     (BlockRenderer.updateDarkness, BlockRenderer.java:309-342).
+   559→   559→   *  2. BlockRenderer.drawDarkness (BlockRenderer.java:449-451) draws that
+   560→   560→   *     texture through Draw.fbo (Draw.java:297-309): a quad covering the
+   561→   561→   *     WHOLE camera viewport, UVs from world coordinates, CLAMP_TO_EDGE —
+   562→   562→   *     every pixel beyond the map edge samples the opaque-black outer ring,
+   563→   563→   *     so out-of-bounds renders as flat black space with no hard cut.
+   564→   564→   *
+   565→   565→   * Our BlockRenderer draws the darkness quad only over the map rect, so the
+   566→   566→   * clamped out-of-bounds portion is reproduced here as four black strips
+   567→   567→   * covering the viewport complement of the map rect. Net-equivalent to Java:
+   568→   568→   *  - submitted at Layer.darkness (80) after ground units (60) and before
+   569→   569→   *    bullets (100) — same relative order as Java's z=80 overlay;
+   570→   570→   *  - skipped when borderDarkness is off (Java: border texels are white →
+   571→   571→   *    the clamped overlay is transparent → the background shows);
+   572→   572→   *  - degenerate (zero quads) while the view is inside the map.
+   573→   573→   */
+   574→   574→  private drawOutOfBoundsDarkness(): void {
+   575→   575→    if (Draw.batch === null) return;
+   576→   576→    const w = world.unitWidth();
+   577→   577→    const h = world.unitHeight();
+   578→   578→    if (!state.rules.borderDarkness || w <= 0 || h <= 0) return;
+   579→   579→
+   580→   580→    const cam = this.camera;
+   581→   581→    const left = cam.position.x - cam.width / 2;
+   582→   582→    const right = cam.position.x + cam.width / 2;
+   583→   583→    const bottom = cam.position.y - cam.height / 2;
+   584→   584→    const top = cam.position.y + cam.height / 2;
+   585→   585→
+   586→   586→    // vertical strips full-height (also cover the corners)
+   587→   587→    const stripL = left < 0 ? -left : 0;
+   588→   588→    const stripR = right > w ? right - w : 0;
+   589→   589→    // horizontal strips span the map-intersected x range only
+   590→   590→    const hx = Math.max(left, 0);
+   591→   591→    const hw = Math.min(right, w) - hx;
+   592→   592→    const stripB = bottom < 0 ? -bottom : 0;
+   593→   593→    const stripT = top > h ? top - h : 0;
+   594→   594→    if (stripL <= 0 && stripR <= 0 && stripB <= 0 && stripT <= 0) return;
+   595→   595→
+   596→   596→    Draw.z(Layer.darkness);
+   597→   597→    Draw.color(0, 0, 0, 1);
+   598→   598→    if (stripL > 0) Fill.crect(left, bottom, stripL, cam.height);
+   599→   599→    if (stripR > 0) Fill.crect(w, bottom, stripR, cam.height);
+   600→   600→    if (stripB > 0 && hw > 0) Fill.crect(hx, bottom, hw, stripB);
+   601→   601→    if (stripT > 0 && hw > 0) Fill.crect(hx, h, hw, stripT);
+   602→   602→    Draw.color();
+   603→   603→  }
+   604→   604→
+   605→   605→  /** Per-frame stat bookkeeping (called at the end of draw()). */
+   606→   606→  private recordStats(drawMs: number): void {
+   607→   607→    this.stats.frames++;
+   608→   608→    this.stats.drawMs = drawMs;
+   609→   609→    this.drawMsAvgAcc += drawMs;
+   610→   610→    this.drawMsAvgN++;
+   611→   611→    this.stats.drawMsAvg = this.drawMsAvgAcc / this.drawMsAvgN;
+   612→   612→    const calls = SpriteBatch.totalDrawCalls;
+   613→   613→    this.stats.batchDrawCalls = calls - this.lastDrawCalls;
+   614→   614→    this.lastDrawCalls = calls;
+   615→   615→    this.stats.meshDraws = this.blocks.stats.meshDraws;
+   616→   616→    this.stats.meshQuads = this.blocks.stats.meshQuads;
+   617→   617→    this.stats.cacheQuads = this.blocks.stats.cacheQuads;
+   618→   618→    this.stats.dynamicTiles = this.blocks.stats.dynamicTiles;
+   619→   619→  }
+   620→   620→
+   621→   621→  // ── screenshot ───────────────────────────────────────────────────────────
+   622→   622→
+   623→   623→  /**
+   624→   624→   * Captures the framebuffer as PNG bytes. MUST be called in the same frame
+   625→   625→   * (right after renderer.draw()/update()) — the WebGL context is created
+   626→   626→   * without preserveDrawingBuffer. Rows are flipped (readPixels origin is
+   627→   627→   * bottom-left) and alpha forced to opaque.
+   628→   628→   */
+   629→   629→  async screenshot(): Promise<Uint8Array> {
+   630→   630→    const gl = this.gl;
+   631→   631→    if (gl === null) throw new Error('renderer.screenshot: no GL context');
+   632→   632→    const raw = gl.raw;
+   633→   633→    const w = raw.drawingBufferWidth;
+   634→   634→    const h = raw.drawingBufferHeight;
+   635→   635→    const pixels = new Uint8Array(w * h * 4);
+   636→   636→    raw.readPixels(0, 0, w, h, raw.RGBA, raw.UNSIGNED_BYTE, pixels);
+   637→   637→
+   638→   638→    // vertical flip + opaque alpha
+   639→   639→    const rowBytes = w * 4;
+   640→   640→    const row = new Uint8Array(rowBytes);
+   641→   641→    for (let y = 0; y < Math.floor(h / 2); y++) {
+   642→   642→      const top = y * rowBytes;
+   643→   643→      const bot = (h - 1 - y) * rowBytes;
+   644→   644→      row.set(pixels.subarray(top, top + rowBytes));
+   645→   645→      pixels.copyWithin(top, bot, bot + rowBytes);
+   646→   646→      pixels.set(row, bot);
+   647→   647→    }
+   648→   648→    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+   649→   649→
+   650→   650→    const canvas = new OffscreenCanvas(w, h);
+   651→   651→    const ctx = canvas.getContext('2d');
+   652→   652→    if (ctx === null) throw new Error('renderer.screenshot: no 2d context');
+   653→   653→    const img = ctx.createImageData(w, h);
+   654→   654→    img.data.set(pixels);
+   655→   655→    ctx.putImageData(img, 0, 0);
+   656→   656→    const blob = await canvas.convertToBlob({ type: 'image/png' });
+   657→   657→    return new Uint8Array(await blob.arrayBuffer());
+   658→   658→  }
+   659→   659→
+   660→   660→  /** whether a landing/launch cutscene is playing (always false so far). */
+   661→   661→  isCutscene(): boolean {
+   662→   662→    return this.landTime > 0;
+   663→   663→  }
+   664→   664→
+   665→   665→  /** Java getDisplayScale. */
+   666→   666→  getDisplayScale(): number {
+   667→   667→    return this.camerascale;
+   668→   668→  }
+   669→   669→}
+   670→   670→
+   671→   671→function graphicsWidth(): number {
+   672→   672→  return Core.graphics !== null ? Core.graphics.width : 800;
+   673→   673→}
+   674→   674→
+   675→   675→function graphicsHeight(): number {
+   676→   676→  return Core.graphics !== null ? Core.graphics.height : 600;
+   677→   677→}
+   678→   678→
+   679→   679→/** The Renderer singleton (Java `mindustry.core.Vars.renderer`). */
+   680→   680→export const renderer = new RendererImpl();
+   681→   681→
+   682→   682→export default renderer;
+   683→   683→

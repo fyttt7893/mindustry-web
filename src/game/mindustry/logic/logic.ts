@@ -215,7 +215,7 @@ export function capitalize(s: string): string {
 export class ArcRand {
   private s0 = 0n;
   private s1 = 0n;
-  private static readonly NORM_DOUBLE = 1.0 / (1 << 53);
+  private static readonly NORM_DOUBLE = 2 ** -53; // JS << is 32-bit: 1<<53 = 2^21 (F5 fix)
   private static readonly NORM_FLOAT = 1.0 / (1 << 24);
 
   constructor(seed?: bigint) {
@@ -1345,10 +1345,19 @@ export interface RadarSortE {
 export const RadarSort = {
   distance: { name: 'distance', func: (pos, other) => -other.dst2(pos.x, pos.y) } as RadarSortE,
   health: { name: 'health', func: (_p, other) => other.health } as RadarSortE,
-  shield: { name: 'shield', func: (_p, other) => other.shield() } as RadarSortE,
-  armor: { name: 'armor', func: (_p, other) => other.armor() } as RadarSortE,
-  maxHealth: { name: 'maxHealth', func: (_p, other) => other.maxHealth() } as RadarSortE,
+  // Units expose shield/armor/maxHealth as FIELDS (unit.ts) while some radar
+  // call paths hand method-style accessors — resolve either (W10-F4-R2 note).
+  shield: { name: 'shield', func: (_p, other) => numFieldOrCall(other, 'shield') } as RadarSortE,
+  armor: { name: 'armor', func: (_p, other) => numFieldOrCall(other, 'armor') } as RadarSortE,
+  maxHealth: { name: 'maxHealth', func: (_p, other) => numFieldOrCall(other, 'maxHealth') } as RadarSortE,
 };
+/** Reads `other[name]` as number when it is a field, else calls it. */
+function numFieldOrCall(other: unknown, name: string): number {
+  const v = (other as Record<string, unknown>)[name];
+  if (typeof v === 'number') return v;
+  if (typeof v === 'function') return (v as () => number).call(other);
+  return 0;
+}
 export const RadarSortAll: RadarSortE[] = Object.values(RadarSort);
 const radarSortByName = new Map(RadarSortAll.map((t) => [t.name, t]));
 export function radarSortValueOf(name: string): RadarSortE | null {

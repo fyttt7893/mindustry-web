@@ -2605,12 +2605,16 @@ export class ScrollPane extends Table {
       }
     }
 
-    this.widget.setPosition(x, y);
+    // (draw() already early-returns when widget is null — re-narrow for TS)
+    const widget = this.widget;
+    if (widget != null) {
+      widget.setPosition(x, y);
 
-    if (this.widget instanceof Group) {
-      const bounds = this.widgetAreaBounds;
-      (this.widget as Group).setCullingArea(new Rect(
-        -this.widget.x + bounds.x, -this.widget.y + bounds.y, bounds.width, bounds.height));
+      if (widget instanceof Group) {
+        const bounds = this.widgetAreaBounds;
+        (widget as Group).setCullingArea(new Rect(
+          -widget.x + bounds.x, -widget.y + bounds.y, bounds.width, bounds.height));
+      }
     }
 
     const prev = Draw.getColor();

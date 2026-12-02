@@ -468,10 +468,23 @@ class RendererImpl {
    *   7. unitrenderer.drawGround()— ground units (60), y-sorted
    *   8. unitrenderer.drawBullets() — bullets (100)
    *   9. Effect.render()          — effects (110, per-effect layers approximated)
-   *  10. flushZ()                 — queued z-sorted draws (Layer module)
-   *  11. unitrenderer.drawFlying()— flying units (115)
-   *  12. drawOverlays callbacks   — input handler world overlays (120)
+   *  10. unitrenderer.drawFlying()— flying units (115)
+   *  11. drawOverlays callbacks   — input handler world overlays (120)
+   *  12. flushZ()                 — queued z-sorted draws (Layer module):
+   *                                  buildBeam (122) + shields (125) — Java
+   *                                  Layer order puts both ABOVE flying units
+   *                                  (115) and overlayUI (120), so the flush
+   *                                  must run AFTER those passes (W10-F8c;
+   *                                  Java Renderer has one globally z-sorted
+   *                                  batch — Layer.java values define this).
    *  13. [world-pass atlas flip OFF] + flush + stats bookkeeping
+   *
+   * NOTE (W10-F8c): a single late flush also lifts LOW-z queue entries above
+   * their Java layer (blockAdditive 31 heat glows / drawer overlays now draw
+   * after flying units instead of between blocks and props). The exact-1:1
+   * form is boundary flushes (flushZUpTo(layer) called at each Java pass
+   * boundary, like blockrenderer's flushStaticZ) — needs a layer.ts API
+   * addition, reported to the orchestrator.
    */
   draw(): void {
     const gl = this.gl;
@@ -521,7 +534,6 @@ class RendererImpl {
         this.drawOutOfBoundsDarkness(); // world-edge dark space (Layer.darkness)
         this.units.drawBullets();      // bullets (Layer.bullet)
         Effect.render();               // effects (Layer.effect)
-        flushZ();                      // queued z-sorted draws (layer.ts)
         this.units.drawFlying();       // flying units (Layer.flyingUnit)
 
         Draw.z(Layer.overlayUI);
@@ -529,6 +541,13 @@ class RendererImpl {
           this.drawOverlays[i]();
         }
         Draw.reset();
+
+        // queued z-sorted draws (layer.ts). Java Layer order is
+        // flyingUnit 115 < overlayUI 120 < buildBeam 122 < shields 125, so the
+        // shield domes (ForceProjector/BaseShield) and build beams must draw
+        // OVER flying units AND the input overlays — the flush runs after both
+        // passes (was: before drawFlying — W10-F8c).
+        flushZ();
       } finally {
         setWorldFlip(false);
       }

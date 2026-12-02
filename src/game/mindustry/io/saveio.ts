@@ -282,6 +282,18 @@ export function registerWorldEntityIO(io: WorldEntityIO): void {
   worldEntityIO = io;
 }
 
+/**
+ * Java SaveVersion.readWorldEntities L517-519: Groups.build.each(afterReadAll)
+ * — buildings (processors) defer their code re-assembly until every other
+ * building exists; afterReadAll triggers it (LogicBuild.afterReadAll →
+ * checkReadCode). Duck-typed: the Building base class has no override.
+ */
+function afterReadAllBuildings(): void {
+  for (const build of world.builds()) {
+    (build as { afterReadAll?: () => void }).afterReadAll?.();
+  }
+}
+
 // The port's entity IO (units + bullets, io/entityio.ts) is active as soon as
 // this module loads — the same self-registration pattern maps.ts uses for
 // saveRegistry.byName.
@@ -805,6 +817,7 @@ export abstract class SaveVersion {
       });
     }
 
+    afterReadAllBuildings();
     worldEntityIO?.afterReadAll();
   }
 
@@ -980,6 +993,7 @@ export class ShortChunkSaveVersion extends SaveVersion {
         used.add(id);
       });
     }
+    afterReadAllBuildings();
     worldEntityIO?.afterReadAll();
   }
 }
@@ -1025,6 +1039,7 @@ export class LegacySaveVersion2 extends LegacyRegionSaveVersion {
         reader(-1, input); // no entity id in this format
       });
     }
+    afterReadAllBuildings();
     worldEntityIO?.afterReadAll();
   }
 }

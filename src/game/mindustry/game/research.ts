@@ -27,7 +27,7 @@
  */
 import { ContentType, content, UnlockableContent } from '@/game/mindustry/core/content';
 import {
-  ItemStack, Item, Liquid, Planet, SectorPreset, ItemModule,
+  ItemStack, Item, Liquid, Planet, SectorPreset, StatusEffect, ItemModule,
 } from '@/game/mindustry/type/types';
 import { UnitType } from '@/game/mindustry/content/units';
 import { Block, ConsumeItems } from '@/game/mindustry/world/block';
@@ -278,6 +278,26 @@ export function contentUnlockedNow(c: UnlockableContent): boolean {
 }
 
 /**
+ * Java PlacementFragment.unlocked(block) (PlacementFragment.java L779-781):
+ * `block.unlockedNowHost() && block.placeablePlayer && block.environmentBuildable()
+ * && block.supportsEnv(state.rules.env)` — the gate for showing/selecting a
+ * block in the build menu. Locked blocks never enter the menu, so (as in
+ * Java) they can never be selected and thus never placed.
+ */
+export function placementUnlocked(block: Block): boolean {
+  return contentUnlockedNow(block) && block.placeablePlayer && block.environmentBuildable() && block.supportsEnv(state.rules.env);
+}
+
+/**
+ * Java UnlockableContent.showUnlock() (L237-240): whether an UnlockEvent
+ * shows the "New content unlocked!" toast. Base returns true; the only
+ * vanilla override is StatusEffect → false (type/StatusEffect.java L139-142).
+ */
+export function contentShowUnlock(c: UnlockableContent): boolean {
+  return !(c instanceof StatusEffect);
+}
+
+/**
  * Java UnlockableContent.unlock() / quietUnlock(): makes this content unlocked
  * and persists "<name>-unlocked". Fires UnlockEvent unless quiet. Returns
  * whether the state changed.
@@ -285,8 +305,11 @@ export function contentUnlockedNow(c: UnlockableContent): boolean {
 export function unlockContent(c: UnlockableContent, opts: { quiet?: boolean } = {}): boolean {
   const always = (c as unknown as { alwaysUnlocked?: boolean }).alwaysUnlocked === true;
   if (opts.quiet) {
-    // Java quietUnlock: skips alwaysUnlocked check but not the unlocked one.
-    if (c.unlocked) return false;
+    // Java quietUnlock (L258-263): `if(!unlocked())` — unlocked() is
+    // `unlocked || alwaysUnlocked` in singleplayer (L281-285), the same gate
+    // as unlock(). Skips the redundant settings write for always-unlocked
+    // content.
+    if (c.unlocked || always) return false;
     c.unlocked = true;
     appSettings().putBool(`${c.name}-unlocked`, true);
     return true;
@@ -648,6 +671,16 @@ function buildTree(roots: TechNodeData[], planetName: string): void {
     planetRoots.set(planetName, root);
     // Java: Planets.<planet>.techTree = root (types.ts keeps the data-typed
     // field; the runtime registry lives in TechTree.rootForPlanet).
+
+    // Java Planet.init (type/Planet.java L456-459): when autoAssignPlanet, the
+    // planet is added to the shownPlanets of ALL content in its tree — this is
+    // what Block.environmentBuildable() (= isOnPlanet(state.getPlanet()))
+    // checks, hiding e.g. erekir blocks in a serpulo campaign (W10-A3).
+    if (planet.autoAssignPlanet) {
+      root.each((node) => {
+        if (node.content instanceof Block) node.content.shownPlanets.add(planet.name);
+      });
+    }
   }
 }
 
@@ -682,17 +715,16 @@ export function markSectorBase(planetName: string, sectorId: number): void {
 }
 
 /**
- * Java Logic sector capture (L395-410): marks wasCaptured, fires
- * SectorCaptureEvent (initialCapture on first capture). Returns whether this
- * was the initial capture.
+ * Java Logic.sectorCapture (L393-410): marks wasCaptured and fires
+ * SectorCaptureEvent on EVERY capture (initialCapture flag = whether this was
+ * the first capture — Control L177-183 re-runs checkAutoUnlocks each time).
+ * Returns whether this was the initial capture.
  */
 export function captureSector(planetName: string, sectorId: number): boolean {
   const initial = !isSectorCaptured(planetName, sectorId);
   markSectorBase(planetName, sectorId);
   appSettings().putBool(`sector-captured-${planetName}-${sectorId}`, true);
-  if (initial) {
-    Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId } as never, true));
-  }
+  Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId } as never, initial));
   return initial;
 }
 
@@ -915,6 +947,31 @@ export function nodesNewlyAvailable(presetName: string): TechNode[] {
 }
 
 // ---------------------------------------------------------------------------
+// Unlock feedback (UI hook) — Java Control.java L161-175
+// ---------------------------------------------------------------------------
+
+/**
+ * The UI half of Java Control's UnlockEvent handler (L161-175):
+ *   - showUnlock: "New content unlocked!" toast (HudFragment.showUnlock,
+ *     bundle "unlocked")
+ *   - showAvailable: "New research available!" toast per newly-reachable
+ *     node (HudFragment.showToast with bundle "available")
+ * Injected by ui/dialogs-techtree.ts at module load. This module must not
+ * import UI files itself: hud.ts imports this module (import cycle).
+ */
+export interface UnlockFeedback {
+  showUnlock(content: UnlockableContent): void;
+  showAvailable(content: UnlockableContent): void;
+}
+
+let unlockFeedback: UnlockFeedback | null = null;
+
+/** Registers (or clears) the unlock-toast UI hook. */
+export function setUnlockFeedback(fb: UnlockFeedback | null): void {
+  unlockFeedback = fb;
+}
+
+// ---------------------------------------------------------------------------
 // Campaign integration (auto-wired event listeners)
 // ---------------------------------------------------------------------------
 
@@ -924,9 +981,23 @@ function registerCampaignListeners(): void {
   if (listenersRegistered) return;
   listenersRegistered = true;
 
-  // Java Control UnlockEvent handler (L166-176): cascade auto-unlocks.
-  Events.on(UnlockEvent, () => {
+  // Java Control UnlockEvent handler (L161-175): unlock toast → auto-unlock
+  // cascade → for a SectorPreset unlock, an "available" toast for every node
+  // whose objectives it just completed (still unresearched = researchable
+  // now). Order matters: the cascade may unlock more content, whose own
+  // UnlockEvents fire the same handler recursively.
+  Events.on(UnlockEvent, (e) => {
+    if (unlockFeedback !== null && contentShowUnlock(e.content)) {
+      unlockFeedback.showUnlock(e.content);
+    }
+
     checkAutoUnlocks();
+
+    if (unlockFeedback !== null && e.content instanceof SectorPreset) {
+      for (const node of nodesNewlyAvailable(e.content.name)) {
+        unlockFeedback.showAvailable(node.content);
+      }
+    }
   });
 
   // Java Control SectorCaptureEvent handler (L178-183).
@@ -938,8 +1009,10 @@ function registerCampaignListeners(): void {
   // (saveSector). Hooked on PlayEvent (logic.play): unlike WorldLoadEvent it
   // fires after state.rules is assigned (beginRun), so isCampaign/sector are
   // correct. unlockedOnLand content unlocks quietly here too (Java processes
-  // it in the Accelerator launch path — Accelerator.java L278; the port's
-  // campaign launches via the planet dialog instead).
+  // it in the Accelerator launch path — Accelerator.java L278, with a
+  // non-quiet unlock(); the port's campaign launches via the planet dialog
+  // instead. No behavioral difference: erekir's only unlockedOnLand entry,
+  // core-bastion, is alwaysUnlocked, so both paths no-op).
   Events.on(PlayEvent, () => {
     if (!state.isCampaign) return;
     const current = parseSectorKey(state.rules.sector);
@@ -1037,8 +1110,11 @@ export const researchApi = {
   resolveContent,
   contentUnlocked,
   contentUnlockedNow,
+  contentShowUnlock,
+  placementUnlocked,
   unlockContent,
   clearUnlockContent,
+  setUnlockFeedback,
   researchedContentNames,
   resetAllResearch,
   researchRequirementsFor,

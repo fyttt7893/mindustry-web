@@ -1,0 +1,2002 @@
+     1→/**
+     2→ * Procedural world generation — faithful port of the mindustry planet
+     3→ * generators:
+     4→ *
+     5→ *   mindustry/maps/generators/BasicGenerator.java    (pass/erase/brush/median/
+     6→ *     cells/distort/tech/blend/decoration/inverseFloodFill/trimDark helpers)
+     7→ *   mindustry/maps/generators/PlanetGenerator.java   (genTile initial fill +
+     8→ *     noise() through the sector rect projection)
+     9→ *   mindustry/maps/planet/SerpuloPlanetGenerator.java (13x13 floor palette,
+    10→ *     rooms, rivers, shoreline, ore selection, spawn/core placement, rules)
+    11→ *   mindustry/maps/planet/ErekirPlanetGenerator.java  (erekir palette,
+    12→ *     arkycite/slag passes, steam vents, crystal props)
+    13→ *
+    14→ * The Java generators project the planet sector being played onto 2D via
+    15→ * SectorRect.project (a tangent-plane rect on the planet sphere). This port
+    16→ * synthesizes a deterministic "sector patch" — a random point on the unit
+    17→ * sphere from the seed with tangent `top`/`right` basis vectors of the same
+    18→ * radius Java derives from the sector size — so every 3D noise call
+    19→ * (rawHeight / rawTemp / ridges) carries over verbatim. Generation is fully
+    20→ * deterministic for a given seed (seeded arc Rand + stateless arc Simplex).
+    21→ *
+    22→ * DEVIATIONS (documented; carried over from the previous revision):
+    23→ * - No A* pathfinding between rooms (BasicGenerator.pathfind → mindustry.ai.
+    24→ *   Astar): rooms are connected with brushed straight segments through a
+    25→ *   randomized midpoint (Java's randomized-midpoint logic IS ported); the
+    26→ *   Erekir core→enemy corridor is routed around the rim (Java's A* heuristic
+    27→ *   prefers the rim: cost = maxd - dst/10).
+    28→ * - Liquids along carved paths are dried to a passable floor (reverse of Java
+    29→ *   joinLiquid) because the port's ground units cannot cross liquids.
+    30→ * - No BaseGenerator ruins / enemy bases: generated worlds are survival-style;
+    31→ *   Erekir keeps its `spawn` overlay + generated waves instead of Java's
+    32→ *   attack-mode rules (state.rules.waves = false there).
+    33→ * - The Serpulo `dec` map drops the two Floor-as-Block entries
+    34→ *   (taintedWater→water, darksandTaintedWater→darksandWater): the port's
+    35→ *   renderer cannot draw floor blocks as prop blocks.
+    36→ * - Schematics.placeLaunchLoadout is simplified to placing the core block
+    37→ *   (the launch loadout schematics are single-core).
+    38→ */
+    39→import { Rand, Mathf } from '@/game/arc/util/math';
+    40→import { Simplex, Ridged } from '@/game/arc/util/noise';
+    41→import { Log } from '@/game/arc/util/struct';
+    42→import { content, ContentType } from '@/game/mindustry/core/content';
+    43→import { state, SpawnGroup, Env, defaultEnv, GameRules } from '@/game/mindustry/core/state';
+    44→import { Events, SaveLoadEvent } from '@/game/mindustry/core/events';
+    45→import { world } from '@/game/mindustry/world/world';
+    46→import { Tiles, Tile, Geometry, Point2, airBlock } from '@/game/mindustry/world/tile';
+    47→import { Blocks } from '@/game/mindustry/content/blocks';
+    48→import { FloorBlock, OverlayFloorBlock, OreBlock, SteamVentBlock, TallBlockDef } from '@/game/mindustry/content/blocks-def';
+    49→import { BlockFlag } from '@/game/mindustry/world/block';
+    50→import { mapFallback, modContentNameMap } from '@/game/mindustry/io/saveio';
+    51→import { randomSeedFloat } from '@/game/mindustry/graphics/layer';
+    52→import type { Block } from '@/game/mindustry/world/block';
+    53→import { generateSpawns, setGeneratedSpawns } from '@/game/mindustry/game/waves';
+    54→import { Liquids } from '@/game/mindustry/content/liquids';
+    55→
+    56→export interface GenOptions {
+    57→  width?: number;
+    58→  height?: number;
+    59→  seed?: number;
+    60→  sector?: string;
+    61→  planet?: 'serpulo' | 'erekir';
+    62→}
+    63→
+    64→/** Generated-world info (for reports/tests). */
+    65→export interface GenResult {
+    66→  width: number;
+    67→  height: number;
+    68→  seed: number;
+    69→  planet: 'serpulo' | 'erekir';
+    70→  /** core center tile. */
+    71→  spawnX: number;
+    72→  spawnY: number;
+    73→  /** enemy spawn overlay positions (tile coords). */
+    74→  enemySpawns: { x: number; y: number }[];
+    75→  /** SerpuloPlanetGenerator L417: waters/total >= 0.19. */
+    76→  naval: boolean;
+    77→}
+    78→
+    79→let lastResult: GenResult | null = null;
+    80→
+    81→/** Result of the last generateWorld call (null before the first run). */
+    82→export function lastGenResult(): GenResult | null {
+    83→  return lastResult;
+    84→}
+    85→
+    86→// ---------------------------------------------------------------------------
+    87→// helpers
+    88→// ---------------------------------------------------------------------------
+    89→
+    90→function blockByName(name: string): Block | null {
+    91→  return content.getByName<Block>(ContentType.block, name);
+    92→}
+    93→
+    94→/** Floor.hasSurface() — !isLiquid && !solid (Floor.java L324-326). */
+    95→function hasSurface(floor: Block): boolean {
+    96→  const f = floor as Block & { isLiquid?: boolean };
+    97→  return f.isLiquid !== true && !floor.solid;
+    98→}
+    99→
+   100→/** Floor.isDeep() — drownTime > 0 (Floor.java L327-329). */
+   101→function isDeep(floor: Block): boolean {
+   102→  return (floor as FloorBlock).drownTime > 0;
+   103→}
+   104→
+   105→function isLiquid(floor: Block): boolean {
+   106→  return (floor as Block & { isLiquid?: boolean }).isLiquid === true;
+   107→}
+   108→
+   109→function isVentFloor(floor: Block): boolean {
+   110→  // Java: floor.attributes.get(Attribute.steam) != 0 — only SteamVent floors
+   111→  // carry the steam attribute.
+   112→  return floor instanceof SteamVentBlock;
+   113→}
+   114→
+   115→/**
+   116→ * Floor.wall resolution (Java Floor.init L181-187): the explicitly assigned
+   117→ * wall, else content.block(name + "-wall"), else the darksand→dune special
+   118→ * case, else AIR. (The port's blocks.ts assigns walls exactly where Java's
+   119→ * Blocks.java does; the name lookup covers Floor.init's generic fallback.)
+   120→ */
+   121→function wallOf(floor: Block): Block {
+   122→  const byField = (floor as FloorBlock).wall;
+   123→  if (byField != null && !byField.isAir()) return byField;
+   124→
+   125→  const direct = blockByName(`${floor.name}-wall`);
+   126→  if (direct !== null) return direct;
+   127→
+   128→  const duneCase = blockByName(`${floor.name.replace('darksand', 'dune')}-wall`);
+   129→  if (duneCase !== null) return duneCase;
+   130→
+   131→  return Blocks.air; // Java: if(wall == null) wall = Blocks.air
+   132→}
+   133→
+   134→/** decoration of a floor (boulders etc.), null → keep air. */
+   135→function decorationOf(floor: Block): Block | null {
+   136→  const deco = (floor as FloorBlock).decoration;
+   137→  return deco != null && !deco.isAir() ? deco : null;
+   138→}
+   139→
+   140→/** Minimal 3D vector (arc Vec3 stand-in for the sector projection). */
+   141→interface Vec3 {
+   142→  x: number;
+   143→  y: number;
+   144→  z: number;
+   145→}
+   146→
+   147→function dst3(a: Vec3, x: number, y: number, z: number): number {
+   148→  const dx = a.x - x, dy = a.y - y, dz = a.z - z;
+   149→  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+   150→}
+   151→
+   152→/**
+   153→ * Synthesized SectorRect (Java Sector.java L255-302): a center on the unit
+   154→ * sphere plus tangent `right`/`top` basis vectors of the given radius.
+   155→ * project(x, y) uses normalized [0,1] map coordinates (SectorRect L297-302).
+   156→ */
+   157→class SectorPatch {
+   158→  constructor(
+   159→    readonly center: Vec3,
+   160→    private readonly top: Vec3,
+   161→    private readonly right: Vec3,
+   162→  ) {}
+   163→
+   164→  /** Deterministic patch from a seed (planet radius = 1, Planets.java L123). */
+   165→  static fromSeed(seed: number, radius: number): SectorPatch {
+   166→    const prand = new Rand(BigInt(seed) + 0x5f3759dfn);
+   167→    // random point on the unit sphere (rejection on degenerate length)
+   168→    let cx = 0, cy = 0, cz = 0, len = 0;
+   169→    for (let i = 0; i < 8 && len < 1e-4; i++) {
+   170→      cx = prand.nextFloat() * 2 - 1;
+   171→      cy = prand.nextFloat() * 2 - 1;
+   172→      cz = prand.nextFloat() * 2 - 1;
+   173→      len = Math.sqrt(cx * cx + cy * cy + cz * cz);
+   174→    }
+   175→    cx /= len; cy /= len; cz /= len;
+   176→    const center: Vec3 = { x: cx, y: cy, z: cz };
+   177→
+   178→    // tangent basis: up × center (fallback near the poles), then center × right
+   179→    const ux = 0, uy = 1, uz = 0;
+   180→    let rx = uy * cz - uz * cy, ry = uz * cx - ux * cz, rz = ux * cy - uy * cx;
+   181→    let rl = Math.sqrt(rx * rx + ry * ry + rz * rz);
+   182→    if (rl < 1e-4) { rx = 1; ry = 0; rz = 0; rl = 1; }
+   183→    rx = (rx / rl) * radius; ry = (ry / rl) * radius; rz = (rz / rl) * radius;
+   184→    const tx = (cy * rz - cz * ry), ty = (cz * rx - cx * rz), tz = (cx * ry - cy * rx);
+   185→    const tl = Math.sqrt(tx * tx + ty * ty + tz * tz) || 1;
+   186→
+   187→    return new SectorPatch(center, { x: (tx / tl) * radius, y: (ty / tl) * radius, z: (tz / tl) * radius }, { x: rx, y: ry, z: rz });
+   188→  }
+   189→
+   190→  /** SectorRect.project — both coordinates in [0, 1] (L297-302). */
+   191→  project(x: number, y: number): Vec3 {
+   192→    const nx = (x - 0.5) * 2, ny = (y - 0.5) * 2;
+   193→    return {
+   194→      x: this.center.x + this.right.x * nx + this.top.x * ny,
+   195→      y: this.center.y + this.right.y * nx + this.top.y * ny,
+   196→      z: this.center.z + this.right.z * nx + this.top.z * ny,
+   197→    };
+   198→  }
+   199→}
+   200→
+   201→// ---------------------------------------------------------------------------
+   202→// the generator (BasicGenerator + PlanetGenerator + per-planet generate())
+   203→// ---------------------------------------------------------------------------
+   204→
+   205→interface Room {
+   206→  x: number;
+   207→  y: number;
+   208→  radius: number;
+   209→  /** Java Room.connected ObjectSet (one-directional, generate() L245-326). */
+   210→  connected: Set<Room>;
+   211→}
+   212→
+   213→/**
+   214→ * BasicGenerator.pass floor/block/ore mutation state (Java protected fields
+   215→ * `floor`, `block`, `ore` written back after the callback, L331-341).
+   216→ */
+   217→interface PassState {
+   218→  floor: Block;
+   219→  block: Block;
+   220→  ore: Block;
+   221→}
+   222→
+   223→type PassFunc = (x: number, y: number, s: PassState) => void;
+   224→
+   225→class Generator {
+   226→  readonly width: number;
+   227→  readonly height: number;
+   228→  readonly tiles: Tiles;
+   229→  readonly rand: Rand;
+   230→  readonly planet: 'serpulo' | 'erekir';
+   231→  /** PlanetGenerator.seed = params.seedOffset + baseSeed (L184). */
+   232→  readonly seed: number;
+   233→  private readonly patch: SectorPatch;
+   234→  private readonly ps: PassState;
+   235→
+   236→  constructor(tiles: Tiles, planet: 'serpulo' | 'erekir', seed: number, rand: Rand) {
+   237→    this.tiles = tiles;
+   238→    this.width = tiles.width;
+   239→    this.height = tiles.height;
+   240→    this.planet = planet;
+   241→    this.rand = rand;
+   242→    this.seed = seed + (planet === 'erekir' ? 2 : 0); // baseSeed: ErekirPlanetGenerator L32
+   243→    // rect radius = sectorSize / getSizeScl (PlanetGenerator.getSectorSize
+   244→    // L177-180; serpulo scl 3200, erekir 2000*1.07*6/5 L52-54)
+   245→    const sizeScl = planet === 'erekir' ? (2000 * 1.07 * 6) / 5 : 3200;
+   246→    this.patch = SectorPatch.fromSeed(seed, Mathf.clamp(Math.max(tiles.width, tiles.height) / sizeScl, 0.04, 0.3));
+   247→    this.ps = { floor: Blocks.air, block: Blocks.air, ore: Blocks.air };
+   248→  }
+   249→
+   250→  // -- rand helpers (arc Rand semantics) --------------------------------------
+   251→
+   252→  /** arc Rand.chance (Rand.java L186-188): nextDouble() < chance. */
+   253→  chance(p: number): boolean {
+   254→    return this.rand.nextDouble() < p;
+   255→  }
+   256→
+   257→  /** arc Rand.random(int min, int max) (Rand.java L211-214). */
+   258→  randInt(min: number, max: number): number {
+   259→    if (min >= max) return min;
+   260→    return min + this.rand.nextIntBound(max - min + 1);
+   261→  }
+   262→
+   263→  /** arc Seq.random(Rand) (Seq.java L1003-1006). */
+   264→  randomRoom(rooms: Room[]): Room {
+   265→    return rooms[this.randInt(0, rooms.length - 1)]!;
+   266→  }
+   267→
+   268→  // -- PlanetGenerator.noise (L167-170) ---------------------------------------
+   269→
+   270→  /**
+   271→   * PlanetGenerator.noise: project (x, y) into 3D and sample seeded simplex.
+   272→   * SerpuloPlanetGenerator scales the projection by 5 (its override L236-240);
+   273→   * ErekirPlanetGenerator uses the raw projection.
+   274→   */
+   275→  noise(x: number, y: number, octaves: number, falloff: number, scl: number, mag = 1): number {
+   276→    const s = this.planet === 'serpulo' ? 5 : 1;
+   277→    const v = this.patch.project(x, y);
+   278→    return Simplex.noise3d(this.seed, octaves, falloff, 1 / scl, v.x * s, v.y * s, v.z * s) * mag;
+   279→  }
+   280→
+   281→  /** arc Vec2 rotation (CCW, degrees). */
+   282→  private static rotate(x: number, y: number, degrees: number): { x: number; y: number } {
+   283→    const cos = Mathf.cosDeg(degrees), sin = Mathf.sinDeg(degrees);
+   284→    return { x: cos * x - sin * y, y: sin * x + cos * y };
+   285→  }
+   286→
+   287→  // -- BasicGenerator passes (L44-490) ----------------------------------------
+   288→
+   289→  /** BasicGenerator.pass (L331-341): per-tile floor/block/ore with writeback. */
+   290→  pass(r: PassFunc): void {
+   291→    for (const tile of this.tiles) {
+   292→      this.ps.floor = tile.floor;
+   293→      this.ps.block = tile.block;
+   294→      this.ps.ore = tile.overlay;
+   295→      r(tile.x, tile.y, this.ps);
+   296→      if (this.ps.floor !== tile.floor) tile.setFloor(this.ps.floor);
+   297→      if (this.ps.block !== tile.block) tile.setBlock(this.ps.block);
+   298→      if (this.ps.ore !== tile.overlay) tile.setOverlay(this.ps.ore);
+   299→    }
+   300→  }
+   301→
+   302→  /** BasicGenerator.median (L44-78). */
+   303→  median(radius: number, percentile = 0.5, targetFloor: Block | null = null): void {
+   304→    const w = this.width;
+   305→    const blocks = new Int16Array(w * this.height);
+   306→    const floors = new Int16Array(w * this.height);
+   307→    const ints1: number[] = [];
+   308→    const ints2: number[] = [];
+   309→
+   310→    this.tiles.each((x, y) => {
+   311→      if (targetFloor !== null && this.tiles.getn(x, y).floor !== targetFloor) return;
+   312→
+   313→      ints1.length = 0;
+   314→      ints2.length = 0;
+   315→      Geometry.circle(x, y, w, this.height, radius, (cx, cy) => {
+   316→        ints1.push(this.tiles.getn(cx, cy).floorID);
+   317→        ints2.push(this.tiles.getn(cx, cy).blockID);
+   318→      });
+   319→      ints1.sort((a, b) => a - b);
+   320→      ints2.sort((a, b) => a - b);
+   321→
+   322→      floors[x + y * w] = ints1[Mathf.clamp(Math.trunc(ints1.length * percentile), 0, ints1.length - 1)]!;
+   323→      blocks[x + y * w] = ints2[Mathf.clamp(Math.trunc(ints2.length * percentile), 0, ints2.length - 1)]!;
+   324→    });
+   325→
+   326→    this.pass((x, y, s) => {
+   327→      if (targetFloor !== null && s.floor !== targetFloor) return;
+   328→      s.block = content.get<Block>(ContentType.block, blocks[x + y * w]!);
+   329→      s.floor = content.get<Block>(ContentType.block, floors[x + y * w]!);
+   330→    });
+   331→  }
+   332→
+   333→  /** BasicGenerator.distort (L244-261). */
+   334→  distort(scl: number, mag: number): void {
+   335→    const w = this.width;
+   336→    const blocks = new Int16Array(w * this.height);
+   337→    const floors = new Int16Array(w * this.height);
+   338→
+   339→    this.tiles.each((x, y) => {
+   340→      const idx = y * w + x;
+   341→      const cx = x + this.noise(x - 155, y - 200, 1, 1, scl, mag) - mag / 2;
+   342→      const cy = y + this.noise(x + 155, y + 155, 1, 1, scl, mag) - mag / 2;
+   343→      const other = this.tiles.getn(Mathf.clamp(Math.trunc(cx), 0, w - 1), Mathf.clamp(Math.trunc(cy), 0, this.height - 1));
+   344→      blocks[idx] = other.blockID;
+   345→      floors[idx] = other.floorID;
+   346→    });
+   347→
+   348→    for (let i = 0; i < blocks.length; i++) {
+   349→      const tile = this.tiles.geti(i);
+   350→      tile.setFloor(content.get<Block>(ContentType.block, floors[i]!));
+   351→      tile.setBlock(content.get<Block>(ContentType.block, blocks[i]!));
+   352→    }
+   353→  }
+   354→
+   355→  /** BasicGenerator.cells (L282-319): cellular automata wall smoothing. */
+   356→  cells(iterations: number, birthLimit = 16, deathLimit = 16, cradius = 3): void {
+   357→    const w = this.width, h = this.height;
+   358→    const write = new Uint8Array(w * h);
+   359→    const read = new Uint8Array(w * h);
+   360→
+   361→    this.tiles.each((x, y) => {
+   362→      read[y * w + x] = this.tiles.getn(x, y).block.isAir() ? 0 : 1;
+   363→    });
+   364→
+   365→    for (let i = 0; i < iterations; i++) {
+   366→      this.tiles.each((x, y) => {
+   367→        let alive = 0;
+   368→        for (let cx = -cradius; cx <= cradius; cx++) {
+   369→          for (let cy = -cradius; cy <= cradius; cy++) {
+   370→            // Java: skip center and outside the circle (Mathf.within is strict <)
+   371→            if ((cx === 0 && cy === 0) || !(cx * cx + cy * cy < cradius * cradius)) continue;
+   372→            const wx = x + cx, wy = y + cy;
+   373→            if (wx < 0 || wy < 0 || wx >= w || wy >= h || read[wy * w + wx] !== 0) alive++;
+   374→          }
+   375→        }
+   376→        const idx = y * w + x;
+   377→        if (read[idx] !== 0) write[idx] = alive >= deathLimit ? 1 : 0;
+   378→        else write[idx] = alive > birthLimit ? 1 : 0;
+   379→      });
+   380→      read.set(write);
+   381→    }
+   382→
+   383→    for (const t of this.tiles) {
+   384→      t.setBlock(read[t.y * w + t.x] === 0 ? Blocks.air : wallOf(t.floor));
+   385→    }
+   386→  }
+   387→
+   388→  /** BasicGenerator.erase (L435-445) — within(x, y, rad) is strict <. */
+   389→  erase(cx: number, cy: number, rad: number): void {
+   390→    for (let x = -rad; x <= rad; x++) {
+   391→      for (let y = -rad; y <= rad; y++) {
+   392→        const wx = cx + x, wy = cy + y;
+   393→        if (this.tiles.in(wx, wy) && x * x + y * y < rad * rad) {
+   394→          this.tiles.getn(wx, wy).setBlock(Blocks.air);
+   395→        }
+   396→      }
+   397→    }
+   398→  }
+   399→
+   400→  /**
+   401→   * DEVIATION helper: dries liquid floors in a radius so rooms/paths stay
+   402→   * ground-passable (reverse of Java joinLiquid's shallow-liquid painting).
+   403→   */
+   404→  dry(cx: number, cy: number, rad: number, replacement: Block): void {
+   405→    for (let x = -rad; x <= rad; x++) {
+   406→      for (let y = -rad; y <= rad; y++) {
+   407→        const wx = cx + x, wy = cy + y;
+   408→        if (this.tiles.in(wx, wy) && x * x + y * y < rad * rad) {
+   409→          const tile = this.tiles.getn(wx, wy);
+   410→          if (isLiquid(tile.floor)) tile.setFloor(replacement);
+   411→        }
+   412→      }
+   413→    }
+   414→  }
+   415→
+   416→  beachFloor(): Block {
+   417→    return this.planet === 'serpulo' ? Blocks.sand : Blocks.regolith;
+   418→  }
+   419→
+   420→  /** BasicGenerator.brush (L431-433). */
+   421→  brushPath(points: { x: number; y: number }[], rad: number): void {
+   422→    for (const p of points) {
+   423→      this.erase(p.x, p.y, rad);
+   424→      // DEVIATION: dry along carved paths (see class docs)
+   425→      this.dry(p.x, p.y, Math.max(1, rad - 1), this.beachFloor());
+   426→    }
+   427→  }
+   428→
+   429→  /**
+   430→   * DEVIATION for BasicGenerator.pathfind (L447-449): a stepped straight line
+   431→   * (the port has no Astar port).
+   432→   */
+   433→  private straightPath(x1: number, y1: number, x2: number, y2: number): { x: number; y: number }[] {
+   434→    const pts: { x: number; y: number }[] = [];
+   435→    const steps = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1), 1);
+   436→    for (let i = 0; i <= steps; i++) {
+   437→      pts.push({ x: Math.round(x1 + ((x2 - x1) * i) / steps), y: Math.round(y1 + ((y2 - y1) * i) / steps) });
+   438→    }
+   439→    return pts;
+   440→  }
+   441→
+   442→  /** BasicGenerator.tech (L218-242). */
+   443→  tech(): void {
+   444→    this.techBlocks(Blocks.darkPanel3, Blocks.darkPanel4, Blocks.darkMetal);
+   445→  }
+   446→
+   447→  techBlocks(floor1: Block, floor2: Block, wall: Block): void {
+   448→    const secSize = 20;
+   449→    this.pass((x, y, s) => {
+   450→      if (!hasSurface(s.floor)) return;
+   451→
+   452→      const mx = x % secSize, my = y % secSize;
+   453→      const sclx = Math.trunc(x / secSize), scly = Math.trunc(y / secSize);
+   454→      // Java: noise(sclx, scly, 0.2f, 1f) — 4-arg (scl, mag) overload = 1 octave
+   455→      if (this.noise(sclx, scly, 1, 1, 0.2, 1) > 0.63 && this.noise(sclx, scly + 999, 1, 1, 200, 1) > 0.6
+   456→        && (mx === 0 || my === 0 || mx === secSize - 1 || my === secSize - 1)) {
+   457→        if (this.chance(this.noise(x + 0x231523, y, 1, 1, 40, 1))) {
+   458→          s.floor = floor1;
+   459→          if (Mathf.dst2(mx, my, secSize / 2, secSize / 2) > (secSize / 2 + 2) * (secSize / 2 + 2)) {
+   460→            s.floor = floor2;
+   461→          }
+   462→        }
+   463→        if (s.block.solid && this.chance(0.7)) {
+   464→          s.block = wall;
+   465→        }
+   466→      }
+   467→    });
+   468→  }
+   469→
+   470→  /** BasicGenerator.blend (L407-429). */
+   471→  blend(floor: Block, around: Block, radius: number): void {
+   472→    const r2 = radius * radius;
+   473→    const cap = Math.ceil(radius);
+   474→    const max = this.width * this.height;
+   475→
+   476→    for (let i = 0; i < max; i++) {
+   477→      const tile = this.tiles.geti(i);
+   478→      if (tile.floor === floor || tile.block === floor) {
+   479→        for (let cx = -cap; cx <= cap; cx++) {
+   480→          for (let cy = -cap; cy <= cap; cy++) {
+   481→            if (cx * cx + cy * cy <= r2) {
+   482→              const other = this.tiles.get(tile.x + cx, tile.y + cy);
+   483→              if (other !== null && other.floor !== floor) {
+   484→                other.setFloor(around);
+   485→              }
+   486→            }
+   487→          }
+   488→        }
+   489→      }
+   490→    }
+   491→  }
+   492→
+   493→  /** BasicGenerator.decoration (L392-405). */
+   494→  decoration(chance: number): void {
+   495→    this.pass((x, y, s) => {
+   496→      for (let i = 0; i < 4; i++) {
+   497→        const near = this.tiles.get(x + Geometry.d4x[i]!, y + Geometry.d4y[i]!);
+   498→        if (near !== null && !near.block.isAir()) return;
+   499→      }
+   500→      if (this.chance(chance) && hasSurface(s.floor) && s.block.isAir()) {
+   501→        const deco = decorationOf(s.floor);
+   502→        if (deco !== null) s.block = deco;
+   503→      }
+   504→    });
+   505→  }
+   506→
+   507→  /** BasicGenerator.inverseFloodFill (L464-490). */
+   508→  inverseFloodFill(start: Tile): void {
+   509→    const w = this.width, h = this.height;
+   510→    const used = new Uint8Array(w * h);
+   511→    const arr: number[] = [start.y * w + start.x];
+   512→
+   513→    while (arr.length > 0) {
+   514→      const i = arr.pop()!;
+   515→      const x = i % w, y = Math.trunc(i / w);
+   516→      used[i] = 1;
+   517→      for (let d = 0; d < 4; d++) {
+   518→        const nx = x + Geometry.d4x[d]!, ny = y + Geometry.d4y[d]!;
+   519→        if (nx >= 0 && ny >= 0 && nx < w && ny < h) {
+   520→          const ni = ny * w + nx;
+   521→          const child = this.tiles.getn(nx, ny);
+   522→          if (child.block.isAir() && used[ni] === 0) {
+   523→            used[ni] = 1;
+   524→            arr.push(ni);
+   525→          }
+   526→        }
+   527→      }
+   528→    }
+   529→
+   530→    for (const t of this.tiles) {
+   531→      if (used[t.y * w + t.x] === 0 && t.block.isAir()) {
+   532→        t.setBlock(wallOf(t.floor));
+   533→      }
+   534→    }
+   535→  }
+   536→
+   537→  /** BasicGenerator.trimDark (L451-462). */
+   538→  trimDark(): void {
+   539→    for (const tile of this.tiles) {
+   540→      let any = world.getDarkness(tile.x, tile.y) > 0;
+   541→      for (let i = 0; i < 4 && !any; i++) {
+   542→        any = world.getDarkness(tile.x + Geometry.d4x[i]!, tile.y + Geometry.d4y[i]!) > 0;
+   543→      }
+   544→      if (any) {
+   545→        tile.setBlock(wallOf(tile.floor));
+   546→      }
+   547→    }
+   548→  }
+   549→
+   550→  /** BasicGenerator.nearWall (L343-351). */
+   551→  nearWall(x: number, y: number): boolean {
+   552→    for (const p of Geometry.d8) {
+   553→      const other = this.tiles.get(x + p.x, y + p.y);
+   554→      if (other !== null && !other.block.isAir()) return true;
+   555→    }
+   556→    return false;
+   557→  }
+   558→
+   559→  /** BasicGenerator.nearAir (L353-361) — d4 only. */
+   560→  nearAir(x: number, y: number): boolean {
+   561→    for (let i = 0; i < 4; i++) {
+   562→      const other = this.tiles.get(x + Geometry.d4x[i]!, y + Geometry.d4y[i]!);
+   563→      if (other !== null && other.block.isAir()) return true;
+   564→    }
+   565→    return false;
+   566→  }
+   567→
+   568→  /** BasicGenerator.near (L377-390). */
+   569→  near(cx: number, cy: number, rad: number, block: Block): boolean {
+   570→    for (let x = -rad; x <= rad; x++) {
+   571→      for (let y = -rad; y <= rad; y++) {
+   572→        const wx = cx + x, wy = cy + y;
+   573→        if (this.tiles.in(wx, wy) && x * x + y * y <= rad * rad) {
+   574→          if (this.tiles.getn(wx, wy).block === block) return true;
+   575→        }
+   576→      }
+   577→    }
+   578→    return false;
+   579→  }
+   580→
+   581→  /** BasicGenerator.removeWall (L363-375). */
+   582→  removeWall(cx: number, cy: number, rad: number, pred: (b: Block) => boolean): void {
+   583→    for (let x = -rad; x <= rad; x++) {
+   584→      for (let y = -rad; y <= rad; y++) {
+   585→        const wx = cx + x, wy = cy + y;
+   586→        if (this.tiles.in(wx, wy) && x * x + y * y <= rad * rad) {
+   587→          const other = this.tiles.getn(wx, wy);
+   588→          if (pred(other.block)) other.setBlock(Blocks.air);
+   589→        }
+   590→      }
+   591→    }
+   592→  }
+   593→
+   594→  // -- room connection (SerpuloPlanetGenerator.generate Room class L245-326) --
+   595→
+   596→  /** Room.join (L256-260) — pathfind replaced by a straight line (deviation). */
+   597→  private join(x1: number, y1: number, x2: number, y2: number): void {
+   598→    const stroke = this.randInt(3, 9);
+   599→    this.brushPath(this.straightPath(x1, y1, x2, y2), stroke);
+   600→  }
+   601→
+   602→  /** Room.connect (L262-281). */
+   603→  private connect(room: Room, to: Room): void {
+   604→    if (room === to || room.connected.has(to)) return;
+   605→    room.connected.add(to);
+   606→
+   607→    let mx = (to.x + room.x) * 0.5;
+   608→    let my = (to.y + room.y) * 0.5;
+   609→    this.rand.nextFloat(); // Java: rand.nextFloat() draw (L266)
+   610→
+   611→    // midpoint += setToRandomDirection(rand).scl(midpoint.dst(room)) (L272)
+   612→    const theta = this.rand.nextFloat() * Math.PI * 2;
+   613→    const dst = Math.hypot(mx - room.x, my - room.y);
+   614→    mx += Math.cos(theta) * dst;
+   615→    my += Math.sin(theta) * dst;
+   616→
+   617→    // sub center, limit(width/2/sqrt3), add center (L275)
+   618→    const cx = mx - this.width / 2, cy = my - this.height / 2;
+   619→    const len = Math.hypot(cx, cy);
+   620→    const maxLen = this.width / 2 / Math.sqrt(3);
+   621→    if (len > maxLen) {
+   622→      mx = this.width / 2 + (cx / len) * maxLen;
+   623→      my = this.height / 2 + (cy / len) * maxLen;
+   624→    }
+   625→
+   626→    const ix = Math.trunc(mx), iy = Math.trunc(my);
+   627→    this.join(room.x, room.y, ix, iy);
+   628→    this.join(ix, iy, to.x, to.y);
+   629→  }
+   630→
+   631→  /**
+   632→   * Room.connectLiquid (L311-325) — DEVIATION: Java carves a shallow-liquid
+   633→   * river (joinLiquid); the port dries the corridor to a beach floor instead
+   634→   * so ground units can path (no naval AI).
+   635→   */
+   636→  private connectLiquid(room: Room, to: Room): void {
+   637→    if (room === to) return;
+   638→
+   639→    let mx = (to.x + room.x) * 0.5;
+   640→    let my = (to.y + room.y) * 0.5;
+   641→    this.rand.nextFloat(); // Java: rand.nextFloat() draw (L315)
+   642→    const theta = this.rand.nextFloat() * Math.PI * 2;
+   643→    const dst = Math.hypot(mx - room.x, my - room.y);
+   644→    mx += Math.cos(theta) * dst;
+   645→    my += Math.sin(theta) * dst;
+   646→
+   647→    const cx = mx - this.width / 2, cy = my - this.height / 2;
+   648→    const len = Math.hypot(cx, cy);
+   649→    const maxLen = this.width / 2 / Math.sqrt(3);
+   650→    if (len > maxLen) {
+   651→      mx = this.width / 2 + (cx / len) * maxLen;
+   652→      my = this.height / 2 + (cy / len) * maxLen;
+   653→    }
+   654→
+   655→    const rad = this.randInt(7, 11); // Java joinLiquid: rand.random(7, 11)
+   656→    const avoid = 2 + rad;
+   657→    const path = [
+   658→      ...this.straightPath(room.x, room.y, Math.trunc(mx), Math.trunc(my)),
+   659→      ...this.straightPath(Math.trunc(mx), Math.trunc(my), to.x, to.y),
+   660→    ];
+   661→    for (const p of path) {
+   662→      // don't place the dry corridor near the target room (Java L290-292)
+   663→      if (Mathf.dst2(p.x, p.y, to.x, to.y) <= avoid * avoid) continue;
+   664→      for (let x = -rad; x <= rad; x++) {
+   665→        for (let y = -rad; y <= rad; y++) {
+   666→          const wx = p.x + x, wy = p.y + y;
+   667→          if (this.tiles.in(wx, wy) && x * x + y * y <= rad * rad) {
+   668→            const other = this.tiles.getn(wx, wy);
+   669→            other.setBlock(Blocks.air);
+   670→            if (x * x + y * y <= (rad - 1) * (rad - 1) && isLiquid(other.floor)) {
+   671→              other.setFloor(this.beachFloor());
+   672→            }
+   673→          }
+   674→        }
+   675→      }
+   676→    }
+   677→  }
+   678→
+   679→  // -- SerpuloPlanetGenerator fields (L29-65) ---------------------------------
+   680→
+   681→  /**
+   682→   * SerpuloPlanetGenerator.arr — 13 temp rows x 13 height cols (L34-49).
+   683→   * LAZY: Blocks.load() runs during boot (launcher contentcreate), AFTER this
+   684→   * module's static initializers — a static field would capture the pre-load
+   685→   * nulls. Built on first generation instead.
+   686→   */
+   687→  private static _serpArr: readonly (readonly Block[])[] | null = null;
+   688→  private static get SERP_ARR(): readonly (readonly Block[])[] {
+   689→    return (Generator._serpArr ??= [
+   690→    [Blocks.water, Blocks.darksandWater, Blocks.darksand, Blocks.darksand, Blocks.darksand, Blocks.darksand, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.darksandTaintedWater, Blocks.stone, Blocks.stone],
+   691→    [Blocks.water, Blocks.darksandWater, Blocks.darksand, Blocks.darksand, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.darksandTaintedWater, Blocks.stone, Blocks.stone, Blocks.stone],
+   692→    [Blocks.water, Blocks.darksandWater, Blocks.darksand, Blocks.sand, Blocks.salt, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.darksandTaintedWater, Blocks.stone, Blocks.stone, Blocks.stone],
+   693→    [Blocks.water, Blocks.sandWater, Blocks.sand, Blocks.salt, Blocks.salt, Blocks.salt, Blocks.sand, Blocks.stone, Blocks.stone, Blocks.stone, Blocks.snow, Blocks.iceSnow, Blocks.ice],
+   694→    [Blocks.deepwater, Blocks.water, Blocks.sandWater, Blocks.sand, Blocks.salt, Blocks.sand, Blocks.sand, Blocks.basalt, Blocks.snow, Blocks.snow, Blocks.snow, Blocks.snow, Blocks.ice],
+   695→    [Blocks.deepwater, Blocks.water, Blocks.sandWater, Blocks.sand, Blocks.sand, Blocks.sand, Blocks.moss, Blocks.iceSnow, Blocks.snow, Blocks.snow, Blocks.ice, Blocks.snow, Blocks.ice],
+   696→    [Blocks.deepwater, Blocks.sandWater, Blocks.sand, Blocks.sand, Blocks.moss, Blocks.moss, Blocks.snow, Blocks.basalt, Blocks.basalt, Blocks.basalt, Blocks.ice, Blocks.snow, Blocks.ice],
+   697→    [Blocks.deepTaintedWater, Blocks.darksandTaintedWater, Blocks.darksand, Blocks.darksand, Blocks.basalt, Blocks.moss, Blocks.basalt, Blocks.hotrock, Blocks.basalt, Blocks.ice, Blocks.snow, Blocks.ice, Blocks.ice],
+   698→    [Blocks.darksandWater, Blocks.darksand, Blocks.darksand, Blocks.darksand, Blocks.moss, Blocks.sporeMoss, Blocks.snow, Blocks.basalt, Blocks.basalt, Blocks.ice, Blocks.snow, Blocks.ice, Blocks.ice],
+   699→    [Blocks.darksandWater, Blocks.darksand, Blocks.darksand, Blocks.sporeMoss, Blocks.ice, Blocks.ice, Blocks.snow, Blocks.snow, Blocks.snow, Blocks.snow, Blocks.ice, Blocks.ice, Blocks.ice],
+   700→    [Blocks.deepTaintedWater, Blocks.darksandTaintedWater, Blocks.darksand, Blocks.sporeMoss, Blocks.sporeMoss, Blocks.ice, Blocks.ice, Blocks.snow, Blocks.snow, Blocks.ice, Blocks.ice, Blocks.ice, Blocks.ice],
+   701→    [Blocks.taintedWater, Blocks.darksandTaintedWater, Blocks.darksand, Blocks.sporeMoss, Blocks.moss, Blocks.sporeMoss, Blocks.iceSnow, Blocks.snow, Blocks.ice, Blocks.ice, Blocks.ice, Blocks.ice, Blocks.ice],
+   702→    [Blocks.darksandWater, Blocks.darksand, Blocks.snow, Blocks.ice, Blocks.iceSnow, Blocks.snow, Blocks.snow, Blocks.snow, Blocks.ice, Blocks.ice, Blocks.ice, Blocks.ice, Blocks.ice],
+   703→    ]);
+   704→  }
+   705→
+   706→  /**
+   707→   * SerpuloPlanetGenerator.dec (L51-56) — DEVIATION: the two Floor-as-Block
+   708→   * entries (taintedWater→water, darksandTaintedWater→darksandWater) are
+   709→   * dropped (renderer cannot draw floors as props). Lazy (see SERP_ARR).
+   710→   */
+   711→  private static _serpDec: ReadonlyMap<Block, Block> | null = null;
+   712→  private static get SERP_DEC(): ReadonlyMap<Block, Block> {
+   713→    return (Generator._serpDec ??= new Map([
+   714→      [Blocks.sporeMoss, Blocks.sporeCluster],
+   715→      [Blocks.moss, Blocks.sporeCluster],
+   716→    ]));
+   717→  }
+   718→
+   719→  /** SerpuloPlanetGenerator.tars (L58-61). Lazy (see SERP_ARR). */
+   720→  private static _serpTars: ReadonlyMap<Block, Block> | null = null;
+   721→  private static get SERP_TARS(): ReadonlyMap<Block, Block> {
+   722→    return (Generator._serpTars ??= new Map([
+   723→      [Blocks.sporeMoss, Blocks.shale],
+   724→      [Blocks.moss, Blocks.shale],
+   725→    ]));
+   726→  }
+   727→
+   728→  // SerpuloPlanetGenerator constants (L29-32)
+   729→  private static readonly SERP_HEIGHT_Y_OFFSET = 42.7;
+   730→  private static readonly SERP_SCL = 5;
+   731→  private static readonly SERP_WATER_OFFSET = 0.04;
+   732→  private static readonly SERP_HEIGHT_SCL = 1.01;
+   733→
+   734→  /** SerpuloPlanetGenerator.rawHeight (L67-69). */
+   735→  private serpRawHeight(position: Vec3): number {
+   736→    const s = Generator.SERP_SCL;
+   737→    return (Math.pow(Simplex.noise3d(this.seed, 7, 0.5, 1 / 3, position.x * s, position.y * s + Generator.SERP_HEIGHT_Y_OFFSET, position.z * s) * Generator.SERP_HEIGHT_SCL, 2.3)
+   738→      + Generator.SERP_WATER_OFFSET) / (1 + Generator.SERP_WATER_OFFSET);
+   739→  }
+   740→
+   741→  /** SerpuloPlanetGenerator.getBlock (L194-234; visualOnly branch omitted — no sector mesh). */
+   742→  private serpGetBlock(position: Vec3): Block {
+   743→    const scl = Generator.SERP_SCL;
+   744→    const px = position.x * scl, py = position.y * scl, pz = position.z * scl;
+   745→
+   746→    const rad = scl;
+   747→    let temp = Mathf.clamp(Math.abs(py * 2) / rad, 0, 1);
+   748→    const tnoise = Simplex.noise3d(this.seed, 7, 0.56, 1 / 3, px, py + 999 - 0.1, pz);
+   749→    temp = Mathf.lerp(temp, tnoise, 0.5);
+   750→
+   751→    let height = this.serpRawHeight(position);
+   752→    height *= 1.2;
+   753→    height = Mathf.clamp(height, 0, 1);
+   754→
+   755→    const tar = Simplex.noise3d(this.seed, 4, 0.55, 1 / 2, px, py + 999, pz) * 0.3 + dst3(position, 0, 0, 1) * 0.2;
+   756→
+   757→    const arr = Generator.SERP_ARR;
+   758→    const res = arr[Mathf.clamp(Math.trunc(temp * arr.length), 0, arr[0]!.length - 1)]!
+   759→      [Mathf.clamp(Math.trunc(height * arr[0]!.length), 0, arr[0]!.length - 1)]!;
+   760→    if (tar > 0.5) {
+   761→      return Generator.SERP_TARS.get(res) ?? res;
+   762→    }
+   763→    return res;
+   764→  }
+   765→
+   766→  /** SerpuloPlanetGenerator.genTile (L181-190) — initial fill per tile. */
+   767→  private serpGenTile(position: Vec3): { floor: Block; block: Block } {
+   768→    const floor = this.serpGetBlock(position);
+   769→    let block = wallOf(floor);
+   770→    if (Ridged.noise3d(this.seed + 1, position.x, position.y, position.z, 2, 22) > 0.31) {
+   771→      block = Blocks.air;
+   772→    }
+   773→    return { floor, block };
+   774→  }
+   775→
+   776→  // -- ErekirPlanetGenerator fields (L19-29) ----------------------------------
+   777→
+   778→  /** ErekirPlanetGenerator.terrain (L29). Lazy (see SERP_ARR). */
+   779→  private static _erekTerrain: readonly Block[] | null = null;
+   780→  private static get EREK_TERRAIN(): readonly Block[] {
+   781→    return (Generator._erekTerrain ??= [
+   782→      Blocks.regolith, Blocks.regolith, Blocks.regolith, Blocks.regolith,
+   783→      Blocks.yellowStone, Blocks.rhyolite, Blocks.rhyolite, Blocks.carbonStone,
+   784→    ]);
+   785→  }
+   786→
+   787→  // ErekirPlanetGenerator constants (L19-27)
+   788→  private static readonly EREK_HEIGHT_SCL = 0.9;
+   789→  private static readonly EREK_OCTAVES = 8;
+   790→  private static readonly EREK_PERSISTENCE = 0.7;
+   791→  private static readonly EREK_ARK_THRESH = 0.28;
+   792→  private static readonly EREK_ARK_SCL = 0.83;
+   793→  private static readonly EREK_ARK_SEED = 7;
+   794→  private static readonly EREK_ARK_OCT = 2;
+   795→  private static readonly EREK_LIQ_THRESH = 0.64;
+   796→  private static readonly EREK_LIQ_SCL = 87;
+   797→  private static readonly EREK_RED_THRESH = 3.1;
+   798→  private static readonly EREK_NO_ARK_THRESH = 0.3;
+   799→  private static readonly EREK_CRYSTAL_SEED = 8;
+   800→  private static readonly EREK_CRYSTAL_OCT = 2;
+   801→  private static readonly EREK_CRYSTAL_SCL = 0.9;
+   802→  private static readonly EREK_CRYSTAL_MAG = 0.3;
+   803→  private static readonly EREK_AIR_THRESH = 0.13;
+   804→  private static readonly EREK_AIR_SCL = 14;
+   805→
+   806→  /** ErekirPlanetGenerator.rawHeight (L56-58). */
+   807→  private erekRawHeight(position: Vec3): number {
+   808→    return Simplex.noise3d(this.seed, Generator.EREK_OCTAVES, Generator.EREK_PERSISTENCE, 1 / Generator.EREK_HEIGHT_SCL,
+   809→      10 + position.x, 10 + position.y, 10 + position.z);
+   810→  }
+   811→
+   812→  /** ErekirPlanetGenerator.rawTemp (L60-62). */
+   813→  private erekRawTemp(position: Vec3): number {
+   814→    return dst3(position, 0, 0, 1) * 2.2
+   815→      - Simplex.noise3d(this.seed, 8, 0.54, 1.4, 10 + position.x, 10 + position.y, 10 + position.z) * 2.9;
+   816→  }
+   817→
+   818→  /** ErekirPlanetGenerator.getBlock (L64-101). */
+   819→  private erekGetBlock(position: Vec3): Block {
+   820→    const px = position.x, py = position.y, pz = position.z;
+   821→
+   822→    const ice = this.erekRawTemp(position);
+   823→    let height = this.erekRawHeight(position);
+   824→    height *= 1.2;
+   825→    height = Mathf.clamp(height, 0, 1);
+   826→
+   827→    const terrain = Generator.EREK_TERRAIN;
+   828→    let result = terrain[Mathf.clamp(Math.trunc(height * terrain.length), 0, terrain.length - 1)]!;
+   829→
+   830→    if (ice < 0.3 + Math.abs(Ridged.noise3d(this.seed + Generator.EREK_CRYSTAL_SEED, px + 4, py + 8, pz + 1, Generator.EREK_CRYSTAL_OCT, Generator.EREK_CRYSTAL_SCL)) * Generator.EREK_CRYSTAL_MAG) {
+   831→      return Blocks.crystallineStone;
+   832→    }
+   833→
+   834→    if (ice < 0.6) {
+   835→      if (result === Blocks.rhyolite || result === Blocks.yellowStone || result === Blocks.regolith) {
+   836→        return Blocks.carbonStone;
+   837→      }
+   838→    }
+   839→
+   840→    if (ice < Generator.EREK_RED_THRESH - Generator.EREK_NO_ARK_THRESH
+   841→      && Ridged.noise3d(this.seed + Generator.EREK_ARK_SEED, px + 2, py + 8, pz + 1, Generator.EREK_ARK_OCT, Generator.EREK_ARK_SCL) > Generator.EREK_ARK_THRESH) {
+   842→      result = Blocks.beryllicStone;
+   843→    }
+   844→
+   845→    if (ice > Generator.EREK_RED_THRESH) {
+   846→      result = Blocks.redStone;
+   847→    } else if (ice > Generator.EREK_RED_THRESH - 0.4) {
+   848→      result = Blocks.regolith;
+   849→    }
+   850→
+   851→    return result;
+   852→  }
+   853→
+   854→  /** ErekirPlanetGenerator.genTile (L103-121). */
+   855→  private erekGenTile(position: Vec3): { floor: Block; block: Block } {
+   856→    let floor = this.erekGetBlock(position);
+   857→
+   858→    if (floor === Blocks.rhyolite && this.chance(0.01)) {
+   859→      floor = Blocks.rhyoliteCrater;
+   860→    }
+   861→
+   862→    let block = wallOf(floor);
+   863→    if (Ridged.noise3d(this.seed + 1, position.x, position.y, position.z, 2, Generator.EREK_AIR_SCL) > Generator.EREK_AIR_THRESH) {
+   864→      block = Blocks.air;
+   865→    }
+   866→
+   867→    if (Ridged.noise3d(this.seed + 2, position.x, position.y + 4, position.z, 3, 6) > 0.6) {
+   868→      floor = Blocks.carbonStone;
+   869→    }
+   870→
+   871→    return { floor, block };
+   872→  }
+   873→
+   874→  // -- main entry (PlanetGenerator.generate L182-202 + per-planet generate) ---
+   875→
+   876→  generate(difficulty: number): { spawn: Room; enemies: Room[]; naval: boolean } {
+   877→    // PlanetGenerator.generate L190-199: initial tile fill from genTile over
+   878→    // the projected sector patch
+   879→    const w = this.width, h = this.height;
+   880→    this.tiles.each((x, y) => {
+   881→      const position = this.patch.project(x / w, y / h);
+   882→      const gen = this.planet === 'serpulo' ? this.serpGenTile(position) : this.erekGenTile(position);
+   883→      this.tiles.set(x, y, new Tile(x, y, gen.floor, Blocks.air, gen.block));
+   884→    });
+   885→
+   886→    return this.planet === 'serpulo' ? this.generateSerpulo(difficulty) : this.generateErekir();
+   887→  }
+   888→
+   889→  /** SerpuloPlanetGenerator.generate() (L243-742). */
+   890→  private generateSerpulo(difficulty: number): { spawn: Room; enemies: Room[]; naval: boolean } {
+   891→    const w = this.width, h = this.height;
+   892→
+   893→    // L328-329
+   894→    this.cells(4);
+   895→    this.distort(10, 12);
+   896→
+   897→    // L331-343: random rooms
+   898→    const constraint = 1.3;
+   899→    const radius = w / 2 / Math.sqrt(3);
+   900→    const roomCount = this.randInt(2, 5);
+   901→    const roomseq: Room[] = [];
+   902→
+   903→    for (let i = 0; i < roomCount; i++) {
+   904→      const ang = this.rand.random(360);
+   905→      const len = this.rand.random(radius / constraint);
+   906→      const rx = w / 2 + Mathf.cosDeg(ang) * len;
+   907→      const ry = h / 2 + Mathf.sinDeg(ang) * len;
+   908→      const maxrad = radius - len;
+   909→      const rrad = Math.min(this.rand.random(9, maxrad / 2), 30);
+   910→      roomseq.push({ x: Math.trunc(rx), y: Math.trunc(ry), radius: Math.trunc(rrad), connected: new Set() });
+   911→    }
+   912→
+   913→    // L345-383: player spawn in a corner-ish position + enemy spawns
+   914→    let spawn: Room | null = null;
+   915→    const enemies: Room[] = [];
+   916→    const enemySpawns = this.randInt(1, Math.max(Math.trunc(difficulty * 4), 1));
+   917→    const offset = this.rand.nextIntBound(360);
+   918→    const angleStep = 5;
+   919→    const waterCheckRad = 5;
+   920→    const length = w / 2.55 - this.randInt(13, 23);
+   921→
+   922→    for (let i = 0; i < 360; i += angleStep) {
+   923→      const angle = offset + i;
+   924→      const cx = Math.trunc(w / 2 + Mathf.cosDeg(angle) * length);
+   925→      const cy = Math.trunc(h / 2 + Mathf.sinDeg(angle) * length);
+   926→
+   927→      let waterTiles = 0;
+   928→      for (let rx = -waterCheckRad; rx <= waterCheckRad; rx++) {
+   929→        for (let ry = -waterCheckRad; ry <= waterCheckRad; ry++) {
+   930→          const tile = this.tiles.get(cx + rx, cy + ry);
+   931→          if (tile === null || tile.floor.liquidDrop === Liquids.water) {
+   932→            waterTiles++;
+   933→          }
+   934→        }
+   935→      }
+   936→
+   937→      if (waterTiles <= 4 || i + angleStep >= 360) {
+   938→        const room: Room = { x: cx, y: cy, radius: this.randInt(8, 15), connected: new Set() };
+   939→        roomseq.push(room);
+   940→        spawn = room;
+   941→
+   942→        for (let j = 0; j < enemySpawns; j++) {
+   943→          const enemyOffset = this.rand.nextFloat() * 120 - 60; // rand.range(60f)
+   944→          const rot = Generator.rotate(cx - w / 2, cy - h / 2, 180 + enemyOffset);
+   945→          const ex = Mathf.clamp(Math.trunc(rot.x + w / 2), 3, w - 4);
+   946→          const ey = Mathf.clamp(Math.trunc(rot.y + h / 2), 3, h - 4);
+   947→          const espawn: Room = { x: ex, y: ey, radius: this.randInt(8, 16), connected: new Set() };
+   948→          roomseq.push(espawn);
+   949→          enemies.push(espawn);
+   950→        }
+   951→
+   952→        break;
+   953→      }
+   954→    }
+   955→
+   956→    if (spawn === null) {
+   957→      // defensive fallback (Java loop always terminates via the last-angle check)
+   958→      spawn = { x: Math.trunc(w / 2), y: Math.trunc(h / 2), radius: 10, connected: new Set() };
+   959→      roomseq.push(spawn);
+   960→    }
+   961→    const fspawn = spawn;
+   962→
+   963→    // L385-388: clear radius around each room
+   964→    for (const room of roomseq) {
+   965→      this.erase(room.x, room.y, room.radius);
+   966→      // DEVIATION: dry rooms so ground units can enter them
+   967→      this.dry(room.x, room.y, room.radius, this.beachFloor());
+   968→    }
+   969→
+   970→    // L390-394: randomly connect rooms together
+   971→    const connections = this.randInt(Math.max(roomCount - 1, 1), roomCount + 3);
+   972→    for (let i = 0; i < connections; i++) {
+   973→      this.connect(this.randomRoom(roomseq), this.randomRoom(roomseq));
+   974→    }
+   975→
+   976→    // L396-398: spawn connects to every room
+   977→    for (const room of roomseq) {
+   978→      this.connect(fspawn, room);
+   979→    }
+   980→
+   981→    // L402
+   982→    this.cells(1);
+   983→
+   984→    // L404-417: naval check — fraction of open tiles covered by water
+   985→    const tlen = w * h;
+   986→    let total = 0, waters = 0;
+   987→    for (let i = 0; i < tlen; i++) {
+   988→      const tile = this.tiles.geti(i);
+   989→      if (tile.block.isAir()) {
+   990→        total++;
+   991→        if (tile.floor.liquidDrop === Liquids.water) {
+   992→          waters++;
+   993→        }
+   994→      }
+   995→    }
+   996→    const naval = total > 0 && waters / total >= 0.19;
+   997→
+   998→    // L419-424: water pathway if the map is flooded (DEVIATION: dried corridor)
+   999→    if (naval) {
+  1000→      for (const room of enemies) {
+  1001→        this.connectLiquid(room, fspawn);
+  1002→      }
+  1003→    }
+  1004→
+  1005→    // L426
+  1006→    this.distort(10, 6);
+  1007→
+  1008→    // L428-450: rivers
+  1009→    this.pass((x, y, s) => {
+  1010→      if (s.block.solid) return;
+  1011→
+  1012→      const v = this.patch.project(x, y);
+  1013→      const rr = Simplex.noise2d(this.seed, 2, 0.6, 1 / 7, x, y) * 0.1;
+  1014→      const value = Ridged.noise3d(2, v.x, v.y, v.z, 1, 1 / 55) + rr;
+  1015→      const rrscl = rr * 44 - 2;
+  1016→
+  1017→      if (value > 0.17 && !(Mathf.dst2(x, y, fspawn.x, fspawn.y) < (12 + rrscl) * (12 + rrscl))) {
+  1018→        const deep = value > 0.17 + 0.1 && !(Mathf.dst2(x, y, fspawn.x, fspawn.y) < (15 + rrscl) * (15 + rrscl));
+  1019→        const spore = s.floor !== Blocks.sand && s.floor !== Blocks.salt;
+  1020→        // do not place rivers on ice, they're frozen; ignore pre-existing liquids
+  1021→        if (!(s.floor === Blocks.ice || s.floor === Blocks.iceSnow || s.floor === Blocks.snow || isLiquid(s.floor))) {
+  1022→          s.floor = spore
+  1023→            ? (deep ? Blocks.taintedWater : Blocks.darksandTaintedWater)
+  1024→            : (deep ? Blocks.water
+  1025→              : (s.floor === Blocks.sand || s.floor === Blocks.salt ? Blocks.sandWater : Blocks.darksandWater));
+  1026→        }
+  1027→      }
+  1028→    });
+  1029→
+  1030→    // L452-474: shoreline setup
+  1031→    this.pass((x, y, s) => {
+  1032→      const deepRadius = 3;
+  1033→
+  1034→      if (isLiquid(s.floor) && (s.floor as FloorBlock).shallow) {
+  1035→        let clear = true;
+  1036→        for (let cx = -deepRadius; cx <= deepRadius && clear; cx++) {
+  1037→          for (let cy = -deepRadius; cy <= deepRadius && clear; cy++) {
+  1038→            if (cx * cx + cy * cy <= deepRadius * deepRadius) {
+  1039→              const tile = this.tiles.get(x + cx, y + cy);
+  1040→              if (tile !== null && (!isLiquid(tile.floor) || !tile.block.isAir())) {
+  1041→                clear = false;
+  1042→              }
+  1043→            }
+  1044→          }
+  1045→        }
+  1046→
+  1047→        if (clear) {
+  1048→          s.floor = s.floor === Blocks.darksandTaintedWater ? Blocks.taintedWater : Blocks.water;
+  1049→        }
+  1050→      }
+  1051→    });
+  1052→
+  1053→    // L476-500: deepen water on naval maps
+  1054→    if (naval) {
+  1055→      const deepRadius = 2;
+  1056→      this.pass((x, y, s) => {
+  1057→        if (isLiquid(s.floor) && !isDeep(s.floor) && !(s.floor as FloorBlock).shallow) {
+  1058→          let clear = true;
+  1059→          for (let cx = -deepRadius; cx <= deepRadius && clear; cx++) {
+  1060→            for (let cy = -deepRadius; cy <= deepRadius && clear; cy++) {
+  1061→              if (cx * cx + cy * cy <= deepRadius * deepRadius) {
+  1062→                const tile = this.tiles.get(x + cx, y + cy);
+  1063→                if (tile !== null && ((tile.floor as FloorBlock).shallow || !isLiquid(tile.floor))) {
+  1064→                  clear = false;
+  1065→                }
+  1066→              }
+  1067→            }
+  1068→          }
+  1069→
+  1070→          if (clear) {
+  1071→            s.floor = s.floor === Blocks.water ? Blocks.deepwater : Blocks.taintedWater;
+  1072→          }
+  1073→        }
+  1074→      });
+  1075→    }
+  1076→
+  1077→    // L502-528: ore selection
+  1078→    const ores: Block[] = [Blocks.oreCopper, Blocks.oreLead];
+  1079→    const poles = Math.abs(this.patch.center.y);
+  1080→    const nmag = 0.5;
+  1081→    const scl = 1;
+  1082→    const addscl = 1.3;
+  1083→    const c = this.patch.center;
+  1084→
+  1085→    if (Simplex.noise3d(this.seed, 2, 0.5, scl, c.x, c.y, c.z) * nmag + poles > 0.25 * addscl) {
+  1086→      ores.push(Blocks.oreCoal);
+  1087→    }
+  1088→    if (Simplex.noise3d(this.seed, 2, 0.5, scl, c.x + 1, c.y, c.z) * nmag + poles > 0.5 * addscl) {
+  1089→      ores.push(Blocks.oreTitanium);
+  1090→    }
+  1091→    // Java: sector.id != 218 special case (L517) — no sector ids in the port
+  1092→    if (Simplex.noise3d(this.seed, 2, 0.5, scl, c.x + 2, c.y, c.z) * nmag + poles > 0.7 * addscl) {
+  1093→      ores.push(Blocks.oreThorium);
+  1094→    }
+  1095→    if (this.chance(0.25)) {
+  1096→      ores.push(Blocks.oreScrap);
+  1097→    }
+  1098→
+  1099→    const frequencies: number[] = [];
+  1100→    for (let i = 0; i < ores.length; i++) {
+  1101→      frequencies.push(this.rand.random(-0.1, 0.01) - i * 0.01 + poles * 0.04);
+  1102→    }
+  1103→
+  1104→    // L530-547: ore pass
+  1105→    this.pass((x, y, s) => {
+  1106→      if (!hasSurface(s.floor)) return;
+  1107→
+  1108→      const offsetX = x - 4, offsetY = y + 23;
+  1109→      for (let i = ores.length - 1; i >= 0; i--) {
+  1110→        const entry = ores[i]!;
+  1111→        const freq = frequencies[i]!;
+  1112→        if (Math.abs(0.5 - this.noise(offsetX, offsetY + i * 999, 2, 0.7, 40 + i * 2)) > 0.22 + i * 0.01 &&
+  1113→          Math.abs(0.5 - this.noise(offsetX, offsetY - i * 999, 1, 1, 30 + i * 4)) > 0.37 + freq) {
+  1114→          s.ore = entry;
+  1115→          break;
+  1116→        }
+  1117→      }
+  1118→
+  1119→      if (s.ore === Blocks.oreScrap && this.chance(0.33)) {
+  1120→        s.floor = Blocks.metalFloorDamaged;
+  1121→      }
+  1122→    });
+  1123→
+  1124→    // L549-555
+  1125→    this.trimDark();
+  1126→    this.median(2);
+  1127→    this.inverseFloodFill(this.tiles.getn(fspawn.x, fspawn.y));
+  1128→    this.tech();
+  1129→
+  1130→    // L557-631: floor tweaks (moss / tar / hotrock / trees / decoration)
+  1131→    this.pass((x, y, s) => {
+  1132→      // random moss
+  1133→      if (s.floor === Blocks.sporeMoss) {
+  1134→        if (Math.abs(0.5 - this.noise(x - 90, y, 4, 0.8, 65)) > 0.02) {
+  1135→          s.floor = Blocks.moss;
+  1136→        }
+  1137→      }
+  1138→
+  1139→      // tar
+  1140→      if (s.floor === Blocks.darksand) {
+  1141→        if (Math.abs(0.5 - this.noise(x - 40, y, 2, 0.7, 80)) > 0.25 &&
+  1142→          Math.abs(0.5 - this.noise(x, y + this.seed * 10, 1, 1, 60)) > 0.41 &&
+  1143→          !roomseq.some((r) => Mathf.dst2(x, y, r.x, r.y) < 30 * 30)) {
+  1144→          s.floor = Blocks.tar;
+  1145→        }
+  1146→      }
+  1147→
+  1148→      // hotrock tweaks
+  1149→      if (s.floor === Blocks.hotrock) {
+  1150→        if (Math.abs(0.5 - this.noise(x - 90, y, 4, 0.8, 80)) > 0.035) {
+  1151→          s.floor = Blocks.basalt;
+  1152→        } else {
+  1153→          s.ore = Blocks.air;
+  1154→          let all = true;
+  1155→          for (let i = 0; i < 4; i++) {
+  1156→            const other = this.tiles.get(x + Geometry.d4x[i]!, y + Geometry.d4y[i]!);
+  1157→            if (other === null || (other.floor !== Blocks.hotrock && other.floor !== Blocks.magmarock)) {
+  1158→              all = false;
+  1159→            }
+  1160→          }
+  1161→          if (all) {
+  1162→            s.floor = Blocks.magmarock;
+  1163→          }
+  1164→        }
+  1165→      }
+  1166→
+  1167→      if (this.chance(0.0075)) {
+  1168→        // random spore trees
+  1169→        let any = false;
+  1170→        let all = true;
+  1171→        for (let i = 0; i < 4; i++) {
+  1172→          const other = this.tiles.get(x + Geometry.d4x[i]!, y + Geometry.d4y[i]!);
+  1173→          if (other !== null && other.block.isAir()) {
+  1174→            any = true;
+  1175→          } else {
+  1176→            all = false;
+  1177→          }
+  1178→        }
+  1179→        if (any && ((s.block === Blocks.snowWall || s.block === Blocks.iceWall)
+  1180→          || (all && s.block.isAir() && s.floor === Blocks.snow && this.chance(0.03)))) {
+  1181→          s.block = this.chance(0.5) ? Blocks.whiteTree : Blocks.whiteTreeDead;
+  1182→        }
+  1183→      }
+  1184→
+  1185→      // random stuff (dec block, L619-630)
+  1186→      let decOk = true;
+  1187→      for (let i = 0; i < 4; i++) {
+  1188→        const near = this.tiles.get(x + Geometry.d4x[i]!, y + Geometry.d4y[i]!);
+  1189→        if (near !== null && !near.block.isAir()) {
+  1190→          decOk = false;
+  1191→          break;
+  1192→        }
+  1193→      }
+  1194→      if (decOk && this.chance(0.01) && hasSurface(s.floor) && s.block.isAir()) {
+  1195→        s.block = Generator.SERP_DEC.get(s.floor) ?? decorationOf(s.floor) ?? Blocks.air;
+  1196→      }
+  1197→    });
+  1198→
+  1199→    // L633-710: ruins (BaseGenerator) — SKIPPED (documented deviation)
+  1200→
+  1201→    // L712-717: remove invalid ores
+  1202→    for (const tile of this.tiles) {
+  1203→      if ((tile.overlay as OverlayFloorBlock).needsSurface && !hasSurface(tile.floor)) {
+  1204→        tile.setOverlay(Blocks.air);
+  1205→      }
+  1206→    }
+  1207→
+  1208→    // L719: Schematics.placeLaunchLoadout(spawn.x, spawn.y) — simplified to
+  1209→    // the core block (Loadouts.basicShard is a single-core schematic)
+  1210→    // DEVIATION: dry the landing zone for the player's ground unit
+  1211→    this.dry(fspawn.x, fspawn.y, 4, this.beachFloor());
+  1212→    this.tiles.getn(fspawn.x, fspawn.y).setBlock(Blocks.coreShard, state.rules.defaultTeam, 0);
+  1213→
+  1214→    // L721-723: enemy spawn overlays
+  1215→    for (const espawn of enemies) {
+  1216→      this.tiles.getn(espawn.x, espawn.y).setOverlay(Blocks.spawn);
+  1217→    }
+  1218→
+  1219→    // L725-731: attack-mode branch skipped (no BaseGenerator enemy bases)
+  1220→    // L733-741 rules tail is applied by applyGeneratedRules (see below)
+  1221→
+  1222→    return { spawn: fspawn, enemies, naval };
+  1223→  }
+  1224→
+  1225→  /** ErekirPlanetGenerator.generate() (L124-433). */
+  1226→  private generateErekir(): { spawn: Room; enemies: Room[]; naval: boolean } {
+  1227→    const w = this.width, h = this.height;
+  1228→
+  1229→    // L125-147: hot sectors get slag pools (sector center temperature)
+  1230→    const temp = this.erekRawTemp(this.patch.center);
+  1231→    if (temp > 0.7) {
+  1232→      this.pass((x, y, s) => {
+  1233→        if (s.floor !== Blocks.redIce) {
+  1234→          const noise = this.noise(x + 782, y, 7, 0.8, 280, 1);
+  1235→          if (noise > 0.62) {
+  1236→            if (noise > 0.635) {
+  1237→              s.floor = Blocks.slag;
+  1238→            } else {
+  1239→              s.floor = Blocks.yellowStone;
+  1240→            }
+  1241→            s.ore = Blocks.air;
+  1242→          }
+  1243→
+  1244→          if (noise > 0.55 && s.floor === Blocks.beryllicStone) {
+  1245→            s.floor = Blocks.yellowStone;
+  1246→          }
+  1247→        }
+  1248→      });
+  1249→    }
+  1250→
+  1251→    // L149
+  1252→    this.cells(4);
+  1253→
+  1254→    // L151-156: regolith walls for more dense terrain
+  1255→    this.pass((x, y, s) => {
+  1256→      if (s.floor === Blocks.regolith && this.noise(x, y, 3, 0.4, 13, 1) > 0.59) {
+  1257→        s.block = Blocks.regolithWall;
+  1258→      }
+  1259→    });
+  1260→
+  1261→    // L161-170: spawn + end (antipodal), carved corridor
+  1262→    const angle = this.rand.random(360);
+  1263→    const length = w / 2.6;
+  1264→    const spawnX = Math.trunc(Mathf.cosDeg(angle) * length + w / 2);
+  1265→    const spawnY = Math.trunc(Mathf.sinDeg(angle) * length + h / 2);
+  1266→    const endX = Math.trunc(-Mathf.cosDeg(angle) * length + w / 2);
+  1267→    const endY = Math.trunc(-Mathf.sinDeg(angle) * length + h / 2);
+  1268→
+  1269→    this.erase(spawnX, spawnY, 15);
+  1270→    // DEVIATION: Java A* (cost = solid?300 + maxd - dst/10) routes the corridor
+  1271→    // around the rim; approximated with a two-segment path via a perpendicular
+  1272→    // rim point.
+  1273→    {
+  1274→      const side = this.rand.nextBoolean() ? 1 : -1;
+  1275→      const rimAngle = angle + 90 * side;
+  1276→      const rimX = Mathf.clamp(Math.trunc(w / 2 + Mathf.cosDeg(rimAngle) * length), 3, w - 4);
+  1277→      const rimY = Mathf.clamp(Math.trunc(h / 2 + Mathf.sinDeg(rimAngle) * length), 3, h - 4);
+  1278→      this.brushPath(this.straightPath(spawnX, spawnY, rimX, rimY), 9);
+  1279→      this.brushPath(this.straightPath(rimX, rimY, endX, endY), 9);
+  1280→    }
+  1281→    this.erase(endX, endY, 15);
+  1282→
+  1283→    // L172-188: arkycite
+  1284→    this.pass((x, y, s) => {
+  1285→      if (s.floor !== Blocks.beryllicStone) return;
+  1286→
+  1287→      if (Math.abs(this.noise(x, y + 500, 5, 0.6, 40, 1) - 0.5) < 0.09) {
+  1288→        s.floor = Blocks.arkyicStone;
+  1289→      }
+  1290→
+  1291→      if (this.nearWall(x, y)) return;
+  1292→
+  1293→      const noise = this.noise(x + 300, y - x * 1.6 + 100, 4, 0.8, Generator.EREK_LIQ_SCL, 1);
+  1294→      if (noise > Generator.EREK_LIQ_THRESH) {
+  1295→        s.floor = Blocks.arkyciteFloor;
+  1296→      }
+  1297→    });
+  1298→
+  1299→    // L190-204
+  1300→    this.median(2, 0.6, Blocks.arkyciteFloor);
+  1301→    this.blend(Blocks.arkyciteFloor, Blocks.arkyicStone, 4);
+  1302→    this.blend(Blocks.slag, Blocks.yellowStonePlates, 4);
+  1303→
+  1304→    this.distort(10, 12);
+  1305→    this.distort(5, 7);
+  1306→
+  1307→    // does arkycite need smoothing?
+  1308→    this.median(2, 0.6, Blocks.arkyciteFloor);
+  1309→    // smooth out slag to prevent random 1-tile patches
+  1310→    this.median(3, 0.6, Blocks.slag);
+  1311→
+  1312→    // L206-237: rough rhyolite / spawn plates / walls / dense red stone
+  1313→    this.pass((x, y, s) => {
+  1314→      // rough rhyolite
+  1315→      if (this.noise(x, y + 600 + x, 5, 0.86, 60, 1) < 0.41 && s.floor === Blocks.rhyolite) {
+  1316→        s.floor = Blocks.roughRhyolite;
+  1317→      }
+  1318→
+  1319→      if (s.floor === Blocks.slag
+  1320→        && Mathf.dst2(x, y, spawnX, spawnY) < Math.pow(30 + this.noise(x, y, 2, 0.8, 9, 15), 2)) {
+  1321→        s.floor = Blocks.yellowStonePlates;
+  1322→      }
+  1323→
+  1324→      if ((s.floor === Blocks.arkyciteFloor || s.floor === Blocks.arkyicStone) && s.block.isStatic()) {
+  1325→        s.block = Blocks.arkyicWall;
+  1326→      }
+  1327→
+  1328→      let max = 0;
+  1329→      for (const p of Geometry.d8) {
+  1330→        max = Math.max(max, world.getDarkness(x + p.x, y + p.y));
+  1331→      }
+  1332→      if (max > 0) {
+  1333→        s.block = wallOf(s.floor);
+  1334→        if (s.block.isAir()) s.block = Blocks.yellowStoneWall;
+  1335→      }
+  1336→
+  1337→      if (s.floor === Blocks.yellowStonePlates && this.noise(x + 78 + y, y, 3, 0.8, 6, 1) > 0.44) {
+  1338→        s.floor = Blocks.yellowStone;
+  1339→      }
+  1340→
+  1341→      if (s.floor === Blocks.redStone && this.noise(x + 78 - y, y, 4, 0.73, 19, 1) > 0.63) {
+  1342→        s.floor = Blocks.denseRedStone;
+  1343→      }
+  1344→    });
+  1345→
+  1346→    // L239
+  1347→    this.inverseFloodFill(this.tiles.getn(spawnX, spawnY));
+  1348→
+  1349→    // L242
+  1350→    this.blend(Blocks.redStoneWall, Blocks.denseRedStone, 4);
+  1351→
+  1352→    // L244-249: make sure enemies have room + spawn overlay
+  1353→    this.erase(endX, endY, 6);
+  1354→    this.tiles.getn(endX, endY).setOverlay(Blocks.spawn);
+  1355→
+  1356→    // L251-297: ores + crystal props
+  1357→    this.pass((x, y, s) => {
+  1358→      if (!s.block.isAir()) {
+  1359→        if (this.nearAir(x, y)) {
+  1360→          if (s.block === Blocks.carbonWall && this.noise(x + 78, y, 4, 0.7, 33, 1) > 0.52) {
+  1361→            s.block = Blocks.graphiticWall;
+  1362→          } else if (s.block !== Blocks.carbonWall && this.noise(x + 782, y, 4, 0.8, 38, 1) > 0.665) {
+  1363→            s.ore = Blocks.wallOreBeryllium;
+  1364→          }
+  1365→        }
+  1366→      } else if (!this.nearWall(x, y)) {
+  1367→        if (this.noise(x + 150, y + x * 2 + 100, 4, 0.8, 55, 1) > 0.76) {
+  1368→          s.ore = Blocks.oreTungsten;
+  1369→        }
+  1370→
+  1371→        if (this.noise(x + 999, y + 600 - x, 4, 0.63, 45, 1) < 0.27 && s.floor === Blocks.crystallineStone) {
+  1372→          s.ore = Blocks.oreCrystalThorium;
+  1373→        }
+  1374→      }
+  1375→
+  1376→      if (this.noise(x + 999, y + 600 - x, 5, 0.8, 45, 1) < 0.44 && s.floor === Blocks.crystallineStone) {
+  1377→        s.floor = Blocks.crystalFloor;
+  1378→      }
+  1379→
+  1380→      if (s.block.isAir() && (s.floor === Blocks.crystallineStone || s.floor === Blocks.crystalFloor)
+  1381→        && this.chance(0.09) && this.nearWall(x, y)
+  1382→        && !this.near(x, y, 4, Blocks.crystalCluster) && !this.near(x, y, 4, Blocks.vibrantCrystalCluster)) {
+  1383→        s.block = s.floor === Blocks.crystalFloor ? Blocks.vibrantCrystalCluster : Blocks.crystalCluster;
+  1384→        s.ore = Blocks.air;
+  1385→      }
+  1386→
+  1387→      if (s.block === Blocks.arkyicWall && this.chance(0.23) && this.nearAir(x, y) && !this.near(x, y, 3, Blocks.crystalOrbs)) {
+  1388→        s.block = Blocks.crystalOrbs;
+  1389→        s.ore = Blocks.air;
+  1390→      }
+  1391→
+  1392→      if (s.block === Blocks.regolithWall && this.chance(0.3) && this.nearAir(x, y) && !this.near(x, y, 3, Blocks.crystalBlocks)) {
+  1393→        s.block = Blocks.crystalBlocks;
+  1394→        s.ore = Blocks.air;
+  1395→      }
+  1396→    });
+  1397→
+  1398→    // L299-304: remove props near ores, they're too annoying
+  1399→    this.pass((x, y, s) => {
+  1400→      if ((s.ore as OreBlock).wallOre || s.block.itemDrop !== null || (s.block.isAir() && !s.ore.isAir())) {
+  1401→        this.removeWall(x, y, 3, (b) => b instanceof TallBlockDef);
+  1402→      }
+  1403→    });
+  1404→
+  1405→    // L306
+  1406→    this.trimDark();
+  1407→
+  1408→    // L308-332: vents pass 1 — rhyolite fields
+  1409→    let ventCount = 0;
+  1410→    ventLoop1:
+  1411→    for (const tile of this.tiles) {
+  1412→      const floor = tile.floor;
+  1413→      if ((floor === Blocks.rhyolite || floor === Blocks.roughRhyolite) && this.chance(0.002)) {
+  1414→        const radius = 2;
+  1415→        for (let x = -radius; x <= radius; x++) {
+  1416→          for (let y = -radius; y <= radius; y++) {
+  1417→            const other = this.tiles.get(x + tile.x, y + tile.y);
+  1418→            if (other === null || (other.floor !== Blocks.rhyolite && other.floor !== Blocks.roughRhyolite) || other.block.solid) {
+  1419→              continue ventLoop1;
+  1420→            }
+  1421→          }
+  1422→        }
+  1423→
+  1424→        ventCount++;
+  1425→        this.placeVent(tile.x, tile.y, Blocks.rhyoliteVent);
+  1426→      }
+  1427→    }
+  1428→
+  1429→    // L334-413: vents pass 2 — bring the count up to rand(6, 9)
+  1430→    const minVents = this.randInt(6, 9);
+  1431→    let iterations = 0;
+  1432→    const maxIterations = 5;
+  1433→
+  1434→    while (ventCount < minVents && iterations++ < maxIterations) {
+  1435→      ventLoop2:
+  1436→      for (const tile of this.tiles) {
+  1437→        if (this.chance(0.00018 * (1 + iterations)) && !(Mathf.dst2(tile.x, tile.y, spawnX, spawnY) < 25)) {
+  1438→          // skip crystals, but only when directly on them
+  1439→          if (tile.floor === Blocks.crystallineStone || tile.floor === Blocks.crystalFloor) {
+  1440→            continue;
+  1441→          }
+  1442→
+  1443→          const radius = 1;
+  1444→          for (let x = -radius; x <= radius; x++) {
+  1445→            for (let y = -radius; y <= radius; y++) {
+  1446→              const other = this.tiles.get(x + tile.x, y + tile.y);
+  1447→              // skip solids / other vents / arkycite / slag
+  1448→              if (other === null || other.block.solid || isVentFloor(other.floor) || other.floor === Blocks.slag || other.floor === Blocks.arkyciteFloor) {
+  1449→                continue ventLoop2;
+  1450→              }
+  1451→            }
+  1452→          }
+  1453→
+  1454→          // set target material depending on what's encountered (L358-380)
+  1455→          let floor = Blocks.rhyolite;
+  1456→          let secondFloor = Blocks.rhyoliteCrater;
+  1457→          let vent = Blocks.rhyoliteVent;
+  1458→
+  1459→          let xDir = 1;
+  1460→          if (tile.floor === Blocks.beryllicStone || tile.floor === Blocks.arkyicStone) {
+  1461→            floor = secondFloor = Blocks.arkyicStone;
+  1462→            vent = Blocks.arkyicVent;
+  1463→          } else if (tile.floor === Blocks.yellowStone || tile.floor === Blocks.yellowStonePlates || tile.floor === Blocks.regolith) {
+  1464→            floor = Blocks.yellowStone;
+  1465→            secondFloor = Blocks.yellowStonePlates;
+  1466→            vent = Blocks.yellowStoneVent;
+  1467→          } else if (tile.floor === Blocks.redStone || tile.floor === Blocks.denseRedStone) {
+  1468→            floor = Blocks.denseRedStone;
+  1469→            secondFloor = Blocks.redStone;
+  1470→            vent = Blocks.redStoneVent;
+  1471→            xDir = -1;
+  1472→          } else if (tile.floor === Blocks.carbonStone) {
+  1473→            floor = secondFloor = Blocks.carbonStone;
+  1474→            vent = Blocks.carbonVent;
+  1475→          }
+  1476→
+  1477→          ventCount++;
+  1478→          this.placeVent(tile.x, tile.y, vent);
+  1479→
+  1480→          // "circle" for blending (L391-409)
+  1481→          const crad = this.randInt(6, 14);
+  1482→          const crad2 = crad * crad;
+  1483→          for (let cx = -crad; cx <= crad; cx++) {
+  1484→            for (let cy = -crad; cy <= crad; cy++) {
+  1485→              const rx = cx + tile.x, ry = cy + tile.y;
+  1486→              // skew circle Y
+  1487→              const rcy = cy + cx * 0.9;
+  1488→              if (cx * cx + rcy * rcy <= crad2 - this.noise(rx, ry + rx * 2 * xDir, 2, 0.7, 8, crad2 * 1.1)) {
+  1489→                const dest = this.tiles.get(rx, ry);
+  1490→                if (dest !== null && !isVentFloor(dest.floor) && dest.floor !== Blocks.roughRhyolite && dest.floor !== Blocks.arkyciteFloor && dest.floor !== Blocks.slag) {
+  1491→                  dest.setFloor(this.chance(0.08) ? secondFloor : floor);
+  1492→                  if (dest.block.isStatic()) {
+  1493→                    dest.setBlock(wallOf(floor));
+  1494→                  }
+  1495→                }
+  1496→              }
+  1497→            }
+  1498→          }
+  1499→        }
+  1500→      }
+  1501→    }
+  1502→
+  1503→    // L415-419: remove invalid ores
+  1504→    for (const tile of this.tiles) {
+  1505→      if ((tile.overlay as OverlayFloorBlock).needsSurface && !hasSurface(tile.floor)) {
+  1506→        tile.setOverlay(Blocks.air);
+  1507→      }
+  1508→    }
+  1509→
+  1510→    // L421
+  1511→    this.decoration(0.017);
+  1512→
+  1513→    // L424-432 rules tail (attack mode deviation: see applyGeneratedRules) —
+  1514→    // L427-428: remove slag and arkycite around the core, then place loadout
+  1515→    for (let dx = -3; dx <= 3; dx++) {
+  1516→      for (let dy = -3; dy <= 3; dy++) {
+  1517→        const t = this.tiles.get(spawnX + dx, spawnY + dy);
+  1518→        if (t !== null && (t.floor === Blocks.slag || t.floor === Blocks.arkyciteFloor)) {
+  1519→          t.setFloor(Blocks.regolith);
+  1520→        }
+  1521→      }
+  1522→    }
+  1523→    this.tiles.getn(spawnX, spawnY).setBlock(Blocks.coreBastion, state.rules.defaultTeam, 0);
+  1524→
+  1525→    const enemies: Room[] = [{ x: endX, y: endY, radius: 6, connected: new Set() }];
+  1526→    return { spawn: { x: spawnX, y: spawnY, radius: 15, connected: new Set() }, enemies, naval: false };
+  1527→  }
+  1528→
+  1529→  /**
+  1530→   * Places a vent floor as the 3x3 neighborhood of (x, y) — Java generator
+  1531→   * loop `for(var pos : SteamVent.offsets) tiles.get(pos.x + x + 1, pos.y + y
+  1532→   * + 1).setFloor(vent)` (ErekirPlanetGenerator L327-330; SteamVent.java
+  1533→   * L28-44 — the offsets are the 3x3 ring shifted by (-1, -1)).
+  1534→   */
+  1535→  private placeVent(x: number, y: number, vent: Block): void {
+  1536→    for (let dx = -1; dx <= 1; dx++) {
+  1537→      for (let dy = -1; dy <= 1; dy++) {
+  1538→        const other = this.tiles.get(x + dx, y + dy);
+  1539→        if (other !== null) other.setFloor(vent);
+  1540→      }
+  1541→    }
+  1542→  }
+  1543→}
+  1544→
+  1545→// ---------------------------------------------------------------------------
+  1546→// rules application (SerpuloPlanetGenerator.generate tail, L733-741;
+  1547→// ErekirPlanetGenerator L424-432)
+  1548→// ---------------------------------------------------------------------------
+  1549→
+  1550→/**
+  1551→ * Generates a procedural world and wires serpulo/erekir-flavored rules +
+  1552→ * wave layout. Async for parity with the sibling `GenerateWorldFn` contract
+  1553→ * (no awaits are actually needed).
+  1554→ */
+  1555→export async function generateWorld(opts: GenOptions = {}): Promise<void> {
+  1556→  const width = Math.max(16, opts.width ?? 250);
+  1557→  const height = Math.max(16, opts.height ?? 250);
+  1558→  const seed = opts.seed ?? Math.floor(Math.random() * 100000);
+  1559→  const planet = opts.planet ?? 'serpulo';
+  1560→
+  1561→  const rand = new Rand(BigInt(seed));
+  1562→  // Java difficulty = sector.threat (0..1 by campaign distance); the port has
+  1563→  // no sector graph — draw a stable early/mid-game threat from the seed.
+  1564→  const difficulty = 0.25 + rand.nextFloat() * 0.35;
+  1565→
+  1566→  // the tile array is (re)created inside; endMapLoad fires WorldLoadEvent,
+  1567→  // which resets the WaveSpawner spawn list
+  1568→  let naval = false;
+  1569→  world.loadGenerator(width, height, (tiles) => {
+  1570→    const gen = new Generator(tiles, planet, seed, rand);
+  1571→    const result = gen.generate(difficulty);
+  1572→    naval = result.naval;
+  1573→    lastResult = {
+  1574→      width,
+  1575→      height,
+  1576→      seed,
+  1577→      planet,
+  1578→      spawnX: result.spawn.x,
+  1579→      spawnY: result.spawn.y,
+  1580→      enemySpawns: result.enemies.map((e) => ({ x: e.x, y: e.y })),
+  1581→      naval,
+  1582→    };
+  1583→  });
+  1584→
+  1585→  applyGeneratedRules(planet, difficulty, rand, naval);
+  1586→  // survive startGame's rules replacement (see stashRulesTail)
+  1587→  stashRulesTail(planet, difficulty);
+  1588→
+  1589→  return Promise.resolve();
+  1590→}
+  1591→
+  1592→/**
+  1593→ * The generator rules tail (SerpuloPlanetGenerator L730-741 / ErekirPlanet
+  1594→ * L424-432) — pure field assignments so it can be re-applied to whichever
+  1595→ * rules object is current when the run actually starts.
+  1596→ */
+  1597→function applyRulesTail(rules: GameRules, planet: 'serpulo' | 'erekir', difficulty: number): void {
+  1598→  rules.planet = planet;
+  1599→  // DEVIATION for erekir: Java sets waves=false (attack maps with enemy
+  1600→  // bases from BaseGenerator); the port has no base generation, so generated
+  1601→  // erekir worlds keep wave spawns at the `spawn` overlay.
+  1602→  rules.waves = true;
+  1603→  rules.waveTimer = true;
+  1604→  // Java: state.rules.env = sector.planet.defaultEnv (SerpuloPlanetGenerator
+  1605→  // L737 / ErekirPlanetGenerator L424). Serpulo keeps the Planet default
+  1606→  // (terrestrial|spores|groundOil|groundWater|oxygen); erekir overrides it to
+  1607→  // scorching|terrestrial (Planets.java L56).
+  1608→  rules.env = planet === 'serpulo' ? defaultEnv : (Env.scorching | Env.terrestrial);
+  1609→  rules.enemyCoreBuildRadius = 600; // SerpuloPlanetGenerator L738
+  1610→  // Java: waveSpacing = lerp(60*65*2, 60*60*1, max(difficulty - 0.4, 0))
+  1611→  // (SerpuloPlanetGenerator L733-735) — NOT a fixed 2*toMinutes.
+  1612→  rules.waveSpacing = Mathf.lerp(60 * 65 * 2, 60 * 60, Math.max(difficulty - 0.4, 0));
+  1613→  rules.dropZoneRadius = 300;
+  1614→  if (planet === 'serpulo') {
+  1615→    // Java (no enemy base): winWave = 10 + 5 * max(difficulty*10, 1) (L730)
+  1616→    rules.winWave = 10 + 5 * Math.max(Math.trunc(difficulty * 10), 1);
+  1617→  } else {
+  1618→    rules.placeRangeCheck = true; // ErekirPlanetGenerator L425
+  1619→    rules.hideSpawns = false; // L432
+  1620→  }
+  1621→}
+  1622→
+  1623→/**
+  1624→ * Sets serpulo/erekir rules + spawn layout on `state.rules` and stashes the
+  1625→ * layout for the WaveSpawner (rules objects are replaced by startGame()).
+  1626→ */
+  1627→export function applyGeneratedRules(planet: 'serpulo' | 'erekir', difficulty: number, rand: Rand, naval = false): SpawnGroup[] {
+  1628→  applyRulesTail(state.rules, planet, difficulty);
+  1629→
+  1630→  // Java: state.rules.spawns = Waves.generate(difficulty, new Rand(sector.id),
+  1631→  // attackMode, attackMode && countGroundSpawns() == 0, naval) (L741)
+  1632→  const layout = generateSpawns(difficulty, rand, false, false, naval);
+  1633→  state.rules.spawns = layout.slice();
+  1634→  setGeneratedSpawns(layout);
+  1635→
+  1636→  return layout;
+  1637→}
+  1638→
+  1639→/**
+  1640→ * startGame() replaces `state.rules` AFTER generation (its contentcreate step
+  1641→ * builds fresh gamemode rules, then logic.beginRun assigns them). Re-apply the
+  1642→ * generator tail onto the run's final rules object at beginRun's
+  1643→ * SaveLoadEvent — the same stash pattern waves.ts uses for spawn layouts
+  1644→ * (setGeneratedSpawns). The listener is one-shot and only touches generated
+  1645→ * worlds (state.map.name 'Generated Map', set by startGame for procedural
+  1646→ * runs; map/save loads keep their own rules).
+  1647→ */
+  1648→let tailListener: ((e: SaveLoadEvent) => void) | null = null;
+  1649→
+  1650→function stashRulesTail(planet: 'serpulo' | 'erekir', difficulty: number): void {
+  1651→  if (tailListener !== null) Events.remove(SaveLoadEvent, tailListener);
+  1652→  const listener = (e: SaveLoadEvent): void => {
+  1653→    if (e.isMap) return; // .msav map loads carry their own rules
+  1654→    Events.remove(SaveLoadEvent, listener);
+  1655→    if (tailListener === listener) tailListener = null;
+  1656→    if (state.map == null || state.map.name !== 'Generated Map') return;
+  1657→    applyRulesTail(state.rules, planet, difficulty);
+  1658→  };
+  1659→  tailListener = listener;
+  1660→  Events.on(SaveLoadEvent, listener);
+  1661→}
+  1662→
+  1663→/** Test/introspection helper: hash every tile id (determinism checks). */
+  1664→export function tileHash(tiles: Tiles = world.tiles): number {
+  1665→  let hash = 0;
+  1666→  for (const tile of tiles) {
+  1667→    hash = (Math.imul(hash, 31) + tile.floorID) | 0;
+  1668→    hash = (Math.imul(hash, 31) + tile.overlayID) | 0;
+  1669→    hash = (Math.imul(hash, 31) + tile.blockID) | 0;
+  1670→    hash = (Math.imul(hash, 31) + (tile.build === null ? 0 : tile.build.id)) | 0;
+  1671→  }
+  1672→  return hash | 0;
+  1673→}
+  1674→
+  1675→// ===========================================================================
+  1676→// map generation filters — port of mindustry.maps.filters.*
+  1677→// (applied by World.FilterContext after a map file is read; see mapio.ts
+  1678→//  MapIO.loadMap. Java sources: GenerateFilter.java + the filter classes.)
+  1679→// ===========================================================================
+  1680→
+  1681→/** Tile provider for filter queries (GenerateFilter.GenerateInput.TileProvider). */
+  1682→type TileProvider = (x: number, y: number) => Tile;
+  1683→
+  1684→/** GenerateFilter.GenerateInput (one instance per application). */
+  1685→export class GenerateInput {
+  1686→  x = 0;
+  1687→  y = 0;
+  1688→  width = 0;
+  1689→  height = 0;
+  1690→  floor: Block = airBlock();
+  1691→  block: Block = airBlock();
+  1692→  overlay: Block = airBlock();
+  1693→  packedData = 0n;
+  1694→  private buffer: TileProvider | null = null;
+  1695→
+  1696→  begin(width: number, height: number, buffer: TileProvider): void {
+  1697→    this.buffer = buffer;
+  1698→    this.width = width;
+  1699→    this.height = height;
+  1700→  }
+  1701→
+  1702→  set(tile: Tile): void {
+  1703→    this.setRaw(tile.x, tile.y, tile.block, tile.floor, tile.overlay, tile.getPackedData());
+  1704→  }
+  1705→
+  1706→  setRaw(x: number, y: number, block: Block, floor: Block, overlay: Block, packedData: bigint): void {
+  1707→    this.floor = floor;
+  1708→    this.block = block;
+  1709→    this.overlay = overlay;
+  1710→    this.x = x;
+  1711→    this.y = y;
+  1712→    this.packedData = packedData;
+  1713→  }
+  1714→
+  1715→  tile(x: number, y: number): Tile {
+  1716→    return this.buffer!(Mathf.clamp(Math.trunc(x), 0, this.width - 1), Mathf.clamp(Math.trunc(y), 0, this.height - 1));
+  1717→  }
+  1718→}
+  1719→
+  1720→/**
+  1721→ * GenerateFilter — base class (GenerateFilter.java).
+  1722→ * The apply(Tiles, GenerateInput) wrapper writes each tile's mutated
+  1723→ * floor/block/overlay + packed data back; subclasses override applyTile (the
+  1724→ * Java `apply(GenerateInput)` per-tile hook) or the whole apply (CoreSpawn /
+  1725→ * EnemySpawn operate on the full tile set).
+  1726→ */
+  1727→export abstract class GenerateFilter {
+  1728→  seed = 0;
+  1729→
+  1730→  /** GenerateFilter.apply(Tiles, GenerateInput) — unbuffered branch (Java L49-63). */
+  1731→  apply(tiles: Tiles, input: GenerateInput): void {
+  1732→    for (const tile of tiles) {
+  1733→      input.set(tile);
+  1734→      this.applyTile(input);
+  1735→
+  1736→      // Java: if(input.floor instanceof Floor floor) — filters only ever assign
+  1737→      // floor blocks here, so the instanceof is always true in practice.
+  1738→      tile.setFloor(input.floor);
+  1739→      tile.setOverlay(
+  1740→        !hasSurface(input.floor) && input.overlay instanceof OreBlock && (input.overlay as FloorBlock).needsSurface
+  1741→          ? airBlock()
+  1742→          : input.overlay,
+  1743→      );
+  1744→
+  1745→      if (!tile.synthetic() && !input.block.synthetic()) {
+  1746→        tile.setBlock(input.block);
+  1747→      }
+  1748→      tile.setPackedData(input.packedData);
+  1749→    }
+  1750→  }
+  1751→
+  1752→  /** Java apply(GenerateInput) — the per-tile hook. */
+  1753→  applyTile(_input: GenerateInput): void {}
+  1754→
+  1755→  /** set the seed to a random number (Java randomize). */
+  1756→  randomize(): void {
+  1757→    this.seed = Math.floor(Math.random() * 999999999);
+  1758→  }
+  1759→
+  1760→  // -- utility generation functions (Java L106-134; +10 offsets because noise
+  1761→  //    has similar values at 0,0) ------------------------------------------
+  1762→
+  1763→  protected noiseTile(input: GenerateInput, scl: number, mag: number): number {
+  1764→    return Simplex.noise2d(this.seed, 1, 0, 1 / scl, input.x + 10, input.y + 10) * mag;
+  1765→  }
+  1766→
+  1767→  protected noiseTileOct(input: GenerateInput, scl: number, mag: number, octaves: number, persistence: number): number {
+  1768→    return Simplex.noise2d(this.seed, octaves, persistence, 1 / scl, input.x + 10, input.y + 10) * mag;
+  1769→  }
+  1770→
+  1771→  protected noise(x: number, y: number, scl: number, mag: number, octaves: number, persistence: number): number {
+  1772→    return Simplex.noise2d(this.seed, octaves, persistence, 1 / scl, x + 10, y + 10) * mag;
+  1773→  }
+  1774→
+  1775→  protected rnoise(x: number, y: number, scl: number, mag: number): number {
+  1776→    return Ridged.noise2d(this.seed + 1, Math.trunc(x), Math.trunc(y), 1 / scl) * mag;
+  1777→  }
+  1778→
+  1779→  protected rnoiseOct(x: number, y: number, octaves: number, scl: number, falloff: number, mag: number): number {
+  1780→    return Ridged.noise2d(this.seed + 1, Math.trunc(x), Math.trunc(y), octaves, falloff, 1 / scl) * mag;
+  1781→  }
+  1782→
+  1783→  /**
+  1784→   * Java chance(x, y) = Mathf.randomSeed(Pack.longInt(x, y + seed)). Renamed
+  1785→   * from `chance` to `chanceAt`: ScatterFilter has a `chance` FIELD (the JSON
+  1786→   * option "chance", ScatterFilter.java L10) and a TS class field would shadow
+  1787→   * this method ("this.chance is not a function"); Java allows the field/method
+  1788→   * name collision, JavaScript does not.
+  1789→   */
+  1790→  protected chanceAt(x: number, y: number): number {
+  1791→    return randomSeedFloat(Point2.pack(x, y + this.seed));
+  1792→  }
+  1793→
+  1794→  // -- JSON field IO (arc Json readFields against this class) ---------------
+  1795→
+  1796→  /** field name → value type for genfilters JSON reading. */
+  1797→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1798→    return { seed: 'int' };
+  1799→  }
+  1800→
+  1801→  /** JSON key aliases (arc Json field names vs option names). */
+  1802→  fieldAlias(key: string): string {
+  1803→    return key;
+  1804→  }
+  1805→}
+  1806→
+  1807→/** OreFilter.java. */
+  1808→export class OreFilter extends GenerateFilter {
+  1809→  scl = 23;
+  1810→  threshold = 0.81;
+  1811→  octaves = 2;
+  1812→  falloff = 0.3;
+  1813→  tilt = 0;
+  1814→  ore: Block = Blocks.oreCopper;
+  1815→  target: Block = airBlock();
+  1816→
+  1817→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1818→    return { seed: 'int', scl: 'number', threshold: 'number', octaves: 'number', falloff: 'number', tilt: 'number', ore: 'block', target: 'block' };
+  1819→  }
+  1820→
+  1821→  applyTile(input: GenerateInput): void {
+  1822→    const noise = this.noise(input.x, input.y + input.x * this.tilt, this.scl, 1, this.octaves, this.falloff);
+  1823→
+  1824→    if (noise > this.threshold && input.overlay !== Blocks.spawn
+  1825→      && (this.target.isAir() || input.floor === this.target || input.overlay === this.target)
+  1826→      && hasSurface(input.floor)) {
+  1827→      input.overlay = this.ore;
+  1828→    }
+  1829→  }
+  1830→}
+  1831→
+  1832→/** ScatterFilter.java. */
+  1833→export class ScatterFilter extends GenerateFilter {
+  1834→  chance = 0.013;
+  1835→  flooronto: Block = airBlock();
+  1836→  floor: Block = airBlock();
+  1837→  block: Block = airBlock();
+  1838→
+  1839→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1840→    return { seed: 'int', chance: 'number', flooronto: 'block', floor: 'block', block: 'block' };
+  1841→  }
+  1842→
+  1843→  applyTile(input: GenerateInput): void {
+  1844→    if (!this.block.isAir() && (input.floor === this.flooronto || this.flooronto.isAir())
+  1845→      && input.block.isAir() && this.chanceAt(input.x, input.y) <= this.chance) {
+  1846→      if (!(this.block instanceof OverlayFloorBlock)) {
+  1847→        input.block = this.block;
+  1848→      } else {
+  1849→        input.overlay = this.block;
+  1850→      }
+  1851→    }
+  1852→
+  1853→    if (!this.floor.isAir() && (input.floor === this.flooronto || this.flooronto.isAir())
+  1854→      && this.chanceAt(input.x, input.y) <= this.chance) {
+  1855→      input.floor = this.floor;
+  1856→    }
+  1857→  }
+  1858→}
+  1859→
+  1860→/** NoiseFilter.java. */
+  1861→export class NoiseFilter extends GenerateFilter {
+  1862→  scl = 40;
+  1863→  threshold = 0.5;
+  1864→  octaves = 3;
+  1865→  falloff = 0.5;
+  1866→  tilt = 0;
+  1867→  floor: Block = Blocks.stone;
+  1868→  block: Block = Blocks.stoneWall;
+  1869→  target: Block = airBlock();
+  1870→
+  1871→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1872→    return { seed: 'int', scl: 'number', threshold: 'number', octaves: 'number', falloff: 'number', tilt: 'number', floor: 'block', block: 'block', target: 'block' };
+  1873→  }
+  1874→
+  1875→  /** the "wall" filter option maps to the `block` field (FilterOption L23). */
+  1876→  fieldAlias(key: string): string {
+  1877→    return key === 'wall' ? 'block' : key;
+  1878→  }
+  1879→
+  1880→  applyTile(input: GenerateInput): void {
+  1881→    const noise = this.noise(input.x, input.y + input.x * this.tilt, this.scl, 1, this.octaves, this.falloff);
+  1882→
+  1883→    if (noise > this.threshold && (this.target.isAir() || input.floor === this.target || input.block === this.target)) {
+  1884→      if (!this.floor.isAir()) input.floor = this.floor;
+  1885→      if (!this.block.isAir() && !input.block.isAir() && !input.block.synthetic()) input.block = this.block;
+  1886→    }
+  1887→  }
+  1888→}
+  1889→
+  1890→/** RiverNoiseFilter.java. */
+  1891→export class RiverNoiseFilter extends GenerateFilter {
+  1892→  scl = 40;
+  1893→  threshold = 0;
+  1894→  threshold2 = 0.1;
+  1895→  octaves = 1;
+  1896→  falloff = 0.5;
+  1897→  floor: Block = Blocks.water;
+  1898→  floor2: Block = Blocks.deepwater;
+  1899→  block: Block = Blocks.sandWall;
+  1900→  target: Block = airBlock();
+  1901→
+  1902→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1903→    return { seed: 'int', scl: 'number', threshold: 'number', threshold2: 'number', octaves: 'number', falloff: 'number', floor: 'block', floor2: 'block', block: 'block', target: 'block' };
+  1904→  }
+  1905→
+  1906→  fieldAlias(key: string): string {
+  1907→    return key === 'wall' ? 'block' : key;
+  1908→  }
+  1909→
+  1910→  applyTile(input: GenerateInput): void {
+  1911→    const noise = this.rnoiseOct(input.x, input.y, Math.trunc(this.octaves), this.scl, this.falloff, 1);
+  1912→
+  1913→    if (noise >= this.threshold && (this.target.isAir() || input.floor === this.target || input.block === this.target)) {
+  1914→      if (!this.floor.isAir()) input.floor = this.floor;
+  1915→
+  1916→      if (input.block.solid && !this.block.isAir() && !input.block.isAir()) {
+  1917→        input.block = this.block;
+  1918→      }
+  1919→
+  1920→      if (noise >= this.threshold2 && !this.floor2.isAir()) {
+  1921→        input.floor = this.floor2;
+  1922→      }
+  1923→    }
+  1924→  }
+  1925→}
+  1926→
+  1927→/** ClearFilter.java. */
+  1928→export class ClearFilter extends GenerateFilter {
+  1929→  target: Block = Blocks.stone;
+  1930→  replace: Block = airBlock();
+  1931→  ignore: Block = airBlock();
+  1932→
+  1933→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1934→    return { seed: 'int', target: 'block', replace: 'block', ignore: 'block' };
+  1935→  }
+  1936→
+  1937→  /** the "replacement" filter option is the `replace` field. */
+  1938→  fieldAlias(key: string): string {
+  1939→    return key === 'replacement' ? 'replace' : key;
+  1940→  }
+  1941→
+  1942→  applyTile(input: GenerateInput): void {
+  1943→    if (!this.ignore.isAir() && (input.block === this.ignore || input.floor === this.ignore || input.overlay === this.ignore)) return;
+  1944→
+  1945→    if (input.block === this.target || input.floor === this.target || (this.target instanceof OverlayFloorBlock && input.overlay === this.target)) {
+  1946→      if (this.replace.isAir()) {
+  1947→        // special case: when air is the result, replace only the overlay or wall
+  1948→        if (input.overlay === this.target) {
+  1949→          input.overlay = airBlock();
+  1950→        } else {
+  1951→          input.block = airBlock();
+  1952→        }
+  1953→      } else if (this.replace instanceof OverlayFloorBlock) {
+  1954→        input.overlay = this.replace;
+  1955→      } else if (this.replace instanceof FloorBlock) {
+  1956→        input.floor = this.replace;
+  1957→      } else {
+  1958→        input.block = this.replace;
+  1959→      }
+  1960→    }
+  1961→  }
+  1962→}
+  1963→
+  1964→/** CoreSpawnFilter.java — selects X spawns from the core spawn pool. */
+  1965→export class CoreSpawnFilter extends GenerateFilter {
+  1966→  amount = 1;
+  1967→
+  1968→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1969→    return { seed: 'int', amount: 'int' };
+  1970→  }
+  1971→
+  1972→  override apply(tiles: Tiles, _input: GenerateInput): void {
+  1973→    const spawns: number[] = [];
+  1974→    for (const tile of tiles) {
+  1975→      // Java: tile.team() == state.rules.defaultTeam && block() instanceof
+  1976→      // CoreBlock && isCenter() — core blocks are identified by flag here.
+  1977→      if (tile.team() === state.rules.defaultTeam && tile.block.flags.has(BlockFlag.core) && tile.isCenter()) {
+  1978→        spawns.push(tile.pos());
+  1979→      }
+  1980→    }
+  1981→
+  1982→    shuffleArray(spawns);
+  1983→
+  1984→    const used = Math.min(spawns.length, this.amount);
+  1985→    for (let i = used; i < spawns.length; i++) {
+  1986→      const t = tiles.getp(spawns[i]!);
+  1987→      if (t !== null) t.remove();
+  1988→    }
+  1989→  }
+  1990→}
+  1991→
+  1992→/** EnemySpawnFilter.java — selects X spawns from the spawn pool. */
+  1993→export class EnemySpawnFilter extends GenerateFilter {
+  1994→  amount = 1;
+  1995→
+  1996→  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  1997→    return { seed: 'int', amount: 'int' };
+  1998→  }
+  1999→
+  2000→  override apply(tiles: Tiles, _input: GenerateInput): void {
+
+[showing lines 1-2000 of 2353; use offset=2001 with limit to continue reading]

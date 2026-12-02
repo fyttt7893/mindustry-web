@@ -1,0 +1,1511 @@
+     1→/**
+     2→ * turrets.ts — behavior classes for turret blocks (W3-N).
+     3→ * Java sources:
+     4→ *   world/blocks/defense/turrets/{BaseTurret,ReloadTurret,Turret,ItemTurret,
+     5→ *   PowerTurret,LaserTurret,LiquidTurret}.java (+ approximations for the
+     6→ *   specialized erekir turrets, see file bottom).
+     7→ *
+     8→ * Port notes:
+     9→ * - Java TurretBuild shadows `Building.rotation` (0-3) with a float rotation
+    10→ *   in degrees. Here the float lives in `turRotation`; the integer tile
+    11→ *   rotation is synced each update when `block.rotate`.
+    12→ * - Target finding uses the behavior-bridge unit query (registered by the
+    13→ *   entities wave) + a world.builds() scan for enemy buildings. Default sort
+    14→ *   is closest-first (Java UnitSorts.closest).
+    15→ * - `Predict.intercept` is approximated by aiming at the current target
+    16→ *   position (unit velocity is not part of the bridge contract yet).
+    17→ * - Ammo resolution: the FINAL content wave stores turret ammo as AmmoData
+    18→ *   records (content/blocks-def.ts) — `Map<Item, AmmoData>` for ItemTurrets,
+    19→ *   `Map<Liquid, AmmoData>` for LiquidTurrets, `shootType: AmmoData` for
+    20→ *   PowerTurrets. `bulletFromAmmoData()` materializes a live BulletType from
+    21→ *   such a record on first use (mirroring Java's inline anonymous bullets,
+    22→ *   which are real content entries).
+    23→ * - Shoot patterns are simplified: `shots` bullets per volley, evenly spread
+    24→ *   by `spread` degrees; barrel delays (firstShotDelay etc.) are not delayed
+    25→ *   in time (documented deviation).
+    26→ */
+    27→import { Mathf } from '@/game/arc/util/math';
+    28→import { Time } from '@/game/arc/util/time';
+    29→import { Reads, Writes } from '@/game/arc/util/io';
+    30→import { content, ContentType } from '@/game/mindustry/core/content';
+    31→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    32→import { Vars } from '@/game/mindustry/core/vars';
+    33→import { Team } from '@/game/mindustry/core/teams';
+    34→import { state } from '@/game/mindustry/core/state';
+    35→import { Building } from '../building';
+    36→import type { Block } from '../block';
+    37→import { BlockStatus } from '../block';
+    38→import { world } from '../world';
+    39→import type { Item, Liquid } from '../../type/types';
+    40→import type { AmmoData } from '../../content/blocks-def';
+    41→import {
+    42→  ArtilleryBulletType,
+    43→  BasicBulletType,
+    44→  BombBulletType,
+    45→  Bullet,
+    46→  BulletType,
+    47→  ContinuousBulletType,
+    48→  ContinuousLaserBulletType,
+    49→  FlakBulletType,
+    50→  LaserBoltBulletType,
+    51→  LaserBulletType,
+    52→  LightningBulletType,
+    53→  LiquidBulletType,
+    54→  MissileBulletType,
+    55→  RailBulletType,
+    56→  SapBulletType,
+    57→  ShrapnelBulletType,
+    58→  SpaceLiquidBulletType,
+    59→} from '../../entities/bullets';
+    60→import type { BulletOwner } from '../../entities/bullets';
+    61→import {
+    62→  BehaviorBuild,
+    63→  Timers,
+    64→  UnitRef,
+    65→  angleTo,
+    66→  approachDelta,
+    67→  canDraw,
+    68→  chanceDelta,
+    69→  findRegion,
+    70→  moveTowardAngle,
+    71→  playSound,
+    72→  queryUnits,
+    73→  st,
+    74→  trnsx,
+    75→  trnsy,
+    76→} from './behavior-bridge';
+    77→
+    78→const tilesize = Vars.tilesize;
+    79→
+    80→/** Java Units.bestEnemy skips units on the derelict team. */
+    81→const TeamDerelictId = Team.derelict.id;
+    82→
+    83→// ===========================================================================
+    84→// stat interfaces (populated by content/blocks-def.ts — FINAL shapes)
+    85→// ===========================================================================
+    86→
+    87→/** BaseTurret + Turret fields (TurretBlock in blocks-def.ts). */
+    88→export interface TurretStats {
+    89→  range?: number;
+    90→  reload?: number;
+    91→  rotateSpeed?: number;
+    92→  /** inaccuracy in degrees */
+    93→  inaccuracy?: number;
+    94→  /** degrees within which the turret can shoot */
+    95→  shootCone?: number;
+    96→  targetAir?: boolean;
+    97→  targetGround?: boolean;
+    98→  /** whether buildings can be targeted (Turret.targetBlocks, default true) */
+    99→  targetBlocks?: boolean;
+   100→  /** Turret.targetUnderBlocks — also target blocks with underBullets (conveyors). Default false. */
+   101→  targetUnderBlocks?: boolean;
+   102→  /** turret can heal ally buildings (targetHealing) */
+   103→  targetHealing?: boolean;
+   104→  /** barrel sprite offset (Turret.shootX/shootY; shootY -inf = auto) */
+   105→  shootX?: number;
+   106→  shootY?: number;
+   107→  recoil?: number;
+   108→  recoilTime?: number;
+   109→  cooldownTime?: number;
+   110→  /** shoot warmup */
+   111→  shootWarmupSpeed?: number;
+   112→  minWarmup?: number;
+   113→  moveWhileCharging?: boolean;
+   114→  targetInterval?: number;
+   115→  newTargetInterval?: number;
+   116→  /** name of the shoot sound (audio wave) */
+   117→  shootSound?: string;
+   118→  loopSound?: string;
+   119→  soundPitchMin?: number;
+   120→  soundPitchMax?: number;
+   121→  /** velocity randomization fraction (Turret.velocityRnd) */
+   122→  velocityRnd?: number;
+   123→  /** coolant consumer attached by the content wave (ConsumeCoolantDef). */
+   124→  coolant?: { amount: number } | null;
+   125→  coolantMultiplier?: number;
+   126→  /** shoot pattern data (blocks-def ShootPatternData). */
+   127→  shootPattern?: { shots?: number; spread?: number } | null;
+   128→  /** whether the turret rotates to the target (default true) */
+   129→  rotate?: boolean;
+   130→  /** If true, ammo is only consumed once per shot regardless of bullet count (Turret.consumeAmmoOnce, default true). */
+   131→  consumeAmmoOnce?: boolean;
+   132→}
+   133→
+   134→/** ItemTurret ammo map (blocks-def ItemTurretBlock.ammoTypes: Map<Item, AmmoData>). */
+   135→export type AmmoTypesStat =
+   136→  | Map<Item, AmmoData>
+   137→  | [Item, AmmoData][]
+   138→  | { item: Item; ammo?: AmmoData; type?: AmmoData }[]
+   139→  | Record<string, AmmoData>;
+   140→
+   141→export interface ItemTurretStats extends TurretStats {
+   142→  ammoTypes?: AmmoTypesStat;
+   143→  ammoPerShot?: number;
+   144→  maxAmmo?: number;
+   145→}
+   146→
+   147→export interface LiquidTurretStats extends TurretStats {
+   148→  ammoTypes?: Map<Liquid, AmmoData> | [Liquid, AmmoData][] | Record<string, AmmoData>;
+   149→  extinguish?: boolean;
+   150→}
+   151→
+   152→export interface PowerTurretStats extends TurretStats {
+   153→  shootType?: AmmoData | null;
+   154→}
+   155→
+   156→export interface LaserTurretStats extends PowerTurretStats {
+   157→  shootDuration?: number;
+   158→  firingMoveFract?: number;
+   159→}
+   160→
+   161→// ===========================================================================
+   162→// AmmoData -> live BulletType materialization
+   163→// ===========================================================================
+   164→
+   165→/** Structural view of content/blocks-def AmmoData used by the converter. */
+   166→export type AmmoDataRef = AmmoData;
+   167→
+   168→/** Concrete BulletType for the abstract base (Java `new BulletType(...){}`). */
+   169→class PlainBulletType extends BulletType {}
+   170→
+   171→/** Extra data-driven fields on AmmoData not present on every bullet class. */
+   172→interface AmmoDataExtra {
+   173→  type?: string;
+   174→  speed?: number;
+   175→  damage?: number;
+   176→  lifetime?: number;
+   177→  ammoMultiplier?: number;
+   178→  reloadMultiplier?: number;
+   179→  rangeChange?: number;
+   180→  splashDamage?: number;
+   181→  splashDamageRadius?: number;
+   182→  status?: unknown;
+   183→  statusDuration?: number;
+   184→  pierce?: boolean;
+   185→  pierceCap?: number;
+   186→  collidesAir?: boolean;
+   187→  collidesGround?: boolean;
+   188→  collidesTiles?: boolean;
+   189→  homingPower?: number;
+   190→  homingRange?: number;
+   191→  knockback?: number;
+   192→  width?: number;
+   193→  height?: number;
+   194→  lightning?: number;
+   195→  lightningDamage?: number;
+   196→  lightningLength?: number;
+   197→  fragBullets?: number;
+   198→  fragDamage?: number;
+   199→  hitEffect?: string;
+   200→  despawnEffect?: string;
+   201→  shootEffect?: string;
+   202→  smokeEffect?: string;
+   203→  spawnUnit?: string;
+   204→  length?: number;
+   205→  buildingDamageMultiplier?: number;
+   206→  armorMultiplier?: number;
+   207→  pierceBuilding?: boolean;
+   208→  inaccuracy?: number;
+   209→  puddleLiquid?: Liquid | null;
+   210→}
+   211→
+   212→const ammoBulletCache = new WeakMap<object, BulletType>();
+   213→
+   214→/**
+   215→ * Materialize a live BulletType from an AmmoData record (the content wave's
+   216→ * representation of Java's inline anonymous bullets). Cached per record.
+   217→ * NOTE: depends on Bullets.load() having run (init() references the internal
+   218→ * lightning types).
+   219→ */
+   220→export function bulletFromAmmoData(data: AmmoDataRef): BulletType | null {
+   221→  if (data == null) return null;
+   222→  const cached = ammoBulletCache.get(data as unknown as object);
+   223→  if (cached !== undefined) return cached;
+   224→
+   225→  const d = data as AmmoDataExtra;
+   226→  let type: BulletType;
+   227→
+   228→  switch (d.type) {
+   229→    case 'BasicBulletType':
+   230→      type = new BasicBulletType(d.speed ?? 1, d.damage ?? 1);
+   231→      if (d.width !== undefined) (type as BasicBulletType).width = d.width;
+   232→      if (d.height !== undefined) (type as BasicBulletType).height = d.height;
+   233→      break;
+   234→    case 'ArtilleryBulletType':
+   235→      type = new ArtilleryBulletType(d.speed ?? 1, d.damage ?? 1);
+   236→      if (d.width !== undefined) (type as BasicBulletType).width = d.width;
+   237→      if (d.height !== undefined) (type as BasicBulletType).height = d.height;
+   238→      break;
+   239→    case 'FlakBulletType':
+   240→      type = new FlakBulletType(d.speed ?? 1, d.damage ?? 1);
+   241→      break;
+   242→    case 'MissileBulletType':
+   243→      type = new MissileBulletType(d.speed ?? 1, d.damage ?? 1);
+   244→      break;
+   245→    case 'LaserBoltBulletType':
+   246→      type = new LaserBoltBulletType(d.speed ?? 1, d.damage ?? 1);
+   247→      break;
+   248→    case 'BombBulletType':
+   249→      type = new BombBulletType(d.damage ?? 1, d.splashDamageRadius ?? 30);
+   250→      break;
+   251→    case 'LiquidBulletType':
+   252→      type = new LiquidBulletType();
+   253→      if (d.puddleLiquid != null) type.puddleLiquid = d.puddleLiquid as never;
+   254→      break;
+   255→    case 'SpaceLiquidBulletType':
+   256→      type = new SpaceLiquidBulletType();
+   257→      break;
+   258→    case 'SapBulletType':
+   259→      type = new SapBulletType();
+   260→      break;
+   261→    case 'ShrapnelBulletType':
+   262→      type = new ShrapnelBulletType();
+   263→      if (d.length !== undefined) (type as ShrapnelBulletType).length = d.length;
+   264→      break;
+   265→    case 'RailBulletType':
+   266→      type = new RailBulletType();
+   267→      if (d.length !== undefined) (type as RailBulletType).length = d.length;
+   268→      break;
+   269→    case 'LightningBulletType':
+   270→      type = new LightningBulletType();
+   271→      if (d.damage !== undefined) type.damage = d.damage;
+   272→      break;
+   273→    case 'LaserBulletType':
+   274→      type = new LaserBulletType(d.damage ?? 1);
+   275→      if (d.length !== undefined) (type as LaserBulletType).length = d.length;
+   276→      break;
+   277→    case 'ContinuousBulletType':
+   278→    case 'ContinuousFlameBulletType':
+   279→    case 'ContinuousLaserBulletType':
+   280→      type = d.type === 'ContinuousLaserBulletType'
+   281→        ? new ContinuousLaserBulletType(d.damage ?? 1)
+   282→        : new ContinuousBulletType(d.damage ?? 1);
+   283→      if (d.length !== undefined) (type as ContinuousBulletType).length = d.length;
+   284→      break;
+   285→    case 'PointLaserBulletType':
+   286→      // approximation: instant laser bolt (real class is renderer-oriented)
+   287→      type = new LaserBulletType(d.damage ?? 1);
+   288→      if (d.length !== undefined) (type as LaserBulletType).length = d.length;
+   289→      break;
+   290→    case 'BulletType':
+   291→    default:
+   292→      type = new PlainBulletType(d.speed ?? 1, d.damage ?? 1);
+   293→      break;
+   294→  }
+   295→
+   296→  // common data-driven fields (1:1 with the Java AmmoData keys used by content)
+   297→  if (d.lifetime !== undefined) type.lifetime = d.lifetime;
+   298→  if (d.ammoMultiplier !== undefined) type.ammoMultiplier = d.ammoMultiplier;
+   299→  if (d.reloadMultiplier !== undefined) type.reloadMultiplier = d.reloadMultiplier;
+   300→  if (d.rangeChange !== undefined) type.rangeChange = d.rangeChange;
+   301→  if (d.splashDamage !== undefined) type.splashDamage = d.splashDamage;
+   302→  if (d.splashDamageRadius !== undefined) type.splashDamageRadius = d.splashDamageRadius;
+   303→  if (d.status !== undefined && d.status !== null) type.status = d.status as never;
+   304→  if (d.statusDuration !== undefined) type.statusDuration = d.statusDuration;
+   305→  if (d.pierce !== undefined) type.pierce = d.pierce;
+   306→  if (d.pierceCap !== undefined) type.pierceCap = d.pierceCap;
+   307→  if (d.pierceBuilding !== undefined) type.pierceBuilding = d.pierceBuilding;
+   308→  if (d.collidesAir !== undefined) type.collidesAir = d.collidesAir;
+   309→  if (d.collidesGround !== undefined) type.collidesGround = d.collidesGround;
+   310→  if (d.collidesTiles !== undefined) type.collidesTiles = d.collidesTiles;
+   311→  if (d.homingPower !== undefined) type.homingPower = d.homingPower;
+   312→  if (d.homingRange !== undefined) type.homingRange = d.homingRange;
+   313→  if (d.knockback !== undefined) type.knockback = d.knockback;
+   314→  if (d.lightning !== undefined) type.lightning = d.lightning;
+   315→  if (d.lightningDamage !== undefined) type.lightningDamage = d.lightningDamage;
+   316→  if (d.lightningLength !== undefined) type.lightningLength = d.lightningLength;
+   317→  if (d.fragBullets !== undefined) {
+   318→    // content wave stores frag damage only; build a small frag bullet
+   319→    type.fragBullets = d.fragBullets;
+   320→    const frag = new PlainBulletType(d.speed ?? 1, d.fragDamage ?? (d.damage ?? 1) / 2);
+   321→    frag.lifetime = type.lifetime * 0.6;
+   322→    type.fragBullet = frag;
+   323→  }
+   324→  if (d.hitEffect !== undefined) type.hitEffect = d.hitEffect;
+   325→  if (d.despawnEffect !== undefined) type.despawnEffect = d.despawnEffect;
+   326→  if (d.shootEffect !== undefined) type.shootEffect = d.shootEffect;
+   327→  if (d.smokeEffect !== undefined) type.smokeEffect = d.smokeEffect;
+   328→  if (d.buildingDamageMultiplier !== undefined) type.buildingDamageMultiplier = d.buildingDamageMultiplier;
+   329→  if (d.armorMultiplier !== undefined) type.armorMultiplier = d.armorMultiplier;
+   330→  if (d.inaccuracy !== undefined) type.inaccuracy = d.inaccuracy;
+   331→  if (d.spawnUnit !== undefined && d.spawnUnit !== null) {
+   332→    const ut = content.getByName(ContentType.unit, d.spawnUnit);
+   333→    if (ut != null) type.spawnUnit = ut as never;
+   334→  }
+   335→
+   336→  type.init();
+   337→
+   338→  ammoBulletCache.set(data as unknown as object, type);
+   339→  return type;
+   340→}
+   341→
+   342→// ===========================================================================
+   343→// ammo entries
+   344→// ===========================================================================
+   345→
+   346→export class ItemEntry {
+   347→  amount = 0;
+   348→  private resolved: BulletType | null | undefined;
+   349→
+   350→  constructor(public item: Item, public data: AmmoDataRef) {}
+   351→
+   352→  type(): BulletType | null {
+   353→    if (this.resolved === undefined) this.resolved = bulletFromAmmoData(this.data);
+   354→    return this.resolved;
+   355→  }
+   356→}
+   357→
+   358→/** Normalize AmmoTypesStat into [item, AmmoData][] pairs. */
+   359→export function normalizeAmmoTypes(stat: AmmoTypesStat | undefined): [Item, AmmoDataRef][] {
+   360→  if (stat == null) return [];
+   361→  const out: [Item, AmmoDataRef][] = [];
+   362→  if (stat instanceof Map) {
+   363→    for (const [item, data] of stat) {
+   364→      if (item != null && data != null) out.push([item as Item, data]);
+   365→    }
+   366→  } else if (Array.isArray(stat)) {
+   367→    for (const entry of stat) {
+   368→      if (Array.isArray(entry)) {
+   369→        if (entry[0] != null && entry[1] != null) out.push([entry[0] as Item, entry[1]]);
+   370→      } else if (entry != null && entry.item != null) {
+   371→        const data = entry.ammo ?? entry.type;
+   372→        if (data != null) out.push([entry.item, data]);
+   373→      }
+   374→    }
+   375→  } else {
+   376→    for (const itemName of Object.keys(stat)) {
+   377→      const item = content.getByName<Item>(ContentType.item, itemName);
+   378→      const data = (stat as Record<string, AmmoDataRef>)[itemName];
+   379→      if (item != null && data != null) out.push([item, data]);
+   380→    }
+   381→  }
+   382→  return out;
+   383→}
+   384→
+   385→/** Normalize LiquidTurret ammo stats into [liquid, AmmoData][] pairs. */
+   386→export function normalizeLiquidAmmoTypes(stat: LiquidTurretStats['ammoTypes']): [Liquid, AmmoDataRef][] {
+   387→  if (stat == null) return [];
+   388→  const out: [Liquid, AmmoDataRef][] = [];
+   389→  if (stat instanceof Map) {
+   390→    for (const [liquid, data] of stat) {
+   391→      if (liquid != null && data != null) out.push([liquid as Liquid, data]);
+   392→    }
+   393→  } else if (Array.isArray(stat)) {
+   394→    for (const [liquid, data] of stat) {
+   395→      if (liquid != null && data != null) out.push([liquid as Liquid, data]);
+   396→    }
+   397→  } else {
+   398→    for (const liquidName of Object.keys(stat)) {
+   399→      const liquid = content.getByName<Liquid>(ContentType.liquid, liquidName);
+   400→      const data = (stat as Record<string, AmmoDataRef>)[liquidName];
+   401→      if (liquid != null && data != null) out.push([liquid, data]);
+   402→    }
+   403→  }
+   404→  return out;
+   405→}
+   406→
+   407→// ===========================================================================
+   408→// TurretBuild base
+   409→// ===========================================================================
+   410→
+   411→/** A turret target: unit or building. */
+   412→export interface TargetPos {
+   413→  x: number;
+   414→  y: number;
+   415→  hitSize: number;
+   416→  team: { id: number };
+   417→  dead: boolean;
+   418→  isValid(): boolean;
+   419→}
+   420→
+   421→export class TurretBuild extends BehaviorBuild {
+   422→  /** float turret rotation in degrees (Java TurretBuild.rotation). */
+   423→  turRotation = 0;
+   424→  reloadCounter = 0;
+   425→  target: TargetPos | null = null;
+   426→  targetPosX = 0;
+   427→  targetPosY = 0;
+   428→  logicControlTime = -1;
+   429→  logicShooting = false;
+   430→  wasShooting = false;
+   431→  isShooting = false;
+   432→  shootWarmup = 0;
+   433→  warmupHold = 0;
+   434→  charge = 0;
+   435→  curRecoil = 0;
+   436→  heat = 0;
+   437→  totalShots = 0;
+   438→  barrelCounter = 0;
+   439→  queuedBullets = 0;
+   440→  activationTimer = 0;
+   441→
+   442→  // ------------------------------------------------------------------ stats
+   443→
+   444→  get range(): number {
+   445→    const base = st<TurretStats>(this.block).range ?? 80;
+   446→    const ammo = this.peekAmmo();
+   447→    return ammo != null && ammo.rangeChange > 0 ? base + ammo.rangeChange : base;
+   448→  }
+   449→
+   450→  get reload(): number {
+   451→    return st<TurretStats>(this.block).reload ?? 10;
+   452→  }
+   453→
+   454→  get rotateSpeed(): number {
+   455→    return st<TurretStats>(this.block).rotateSpeed ?? 5;
+   456→  }
+   457→
+   458→  get shootCone(): number {
+   459→    return st<TurretStats>(this.block).shootCone ?? 8;
+   460→  }
+   461→
+   462→  get ammoPerShot(): number {
+   463→    return st<ItemTurretStats>(this.block).ammoPerShot ?? 1;
+   464→  }
+   465→
+   466→  get maxAmmo(): number {
+   467→    return st<ItemTurretStats>(this.block).maxAmmo ?? 30;
+   468→  }
+   469→
+   470→  get rotatesToTarget(): boolean {
+   471→    return st<TurretStats>(this.block).rotate !== false;
+   472→  }
+   473→
+   474→  get shootsAir(): boolean {
+   475→    return st<TurretStats>(this.block).targetAir !== false;
+   476→  }
+   477→
+   478→  get shootsGround(): boolean {
+   479→    return st<TurretStats>(this.block).targetGround !== false;
+   480→  }
+   481→
+   482→  get shotsCount(): number {
+   483→    return Math.max(1, st<TurretStats>(this.block).shootPattern?.shots ?? 1);
+   484→  }
+   485→
+   486→  get spreadPerShot(): number {
+   487→    return st<TurretStats>(this.block).shootPattern?.spread ?? 0;
+   488→  }
+   489→
+   490→  /** Java Turret.consumeAmmoOnce (default true). */
+   491→  get consumeAmmoOnce(): boolean {
+   492→    return st<TurretStats>(this.block).consumeAmmoOnce !== false;
+   493→  }
+   494→
+   495→  // ------------------------------------------------------------- turret API
+   496→
+   497→  /** @return whether the turret has ammo. */
+   498→  hasAmmo(): boolean {
+   499→    if (!this.canConsume()) return false;
+   500→    return this.cheating() ? this.peekAmmo() != null : this.totalAmmoCount() > 0;
+   501→  }
+   502→
+   503→  /** ammo entries count hook (ItemTurretBuild/LiquidTurretBuild override). */
+   504→  totalAmmoCount(): number {
+   505→    return 0;
+   506→  }
+   507→
+   508→  peekAmmo(): BulletType | null {
+   509→    return null;
+   510→  }
+   511→
+   512→  useAmmo(): BulletType | null {
+   513→    return this.peekAmmo();
+   514→  }
+   515→
+   516→  shouldConsume(): boolean {
+   517→    return this.isShooting || this.reloadCounter < this.reload;
+   518→  }
+   519→
+   520→  status(): BlockStatus {
+   521→    if (this.enabled && !this.hasAmmo()) return BlockStatus.noInput;
+   522→    return super.status();
+   523→  }
+   524→
+   525→  // ------------------------------------------------------------- update
+   526→
+   527→  updateTile(): void {
+   528→    if (!this.validateTarget()) this.target = null;
+   529→    // Java: isShooting = alwaysShooting || (player ? unit.isShooting() :
+   530→    // logicControlled() ? logicShooting : target != null)
+   531→    this.isShooting = this.logicControlled ? this.logicShooting : this.target != null;
+   532→
+   533→    const warmupTarget = (this.isShooting && this.canConsume()) || this.charging() ? 1 : 0;
+   534→    if (warmupTarget > 0) this.warmupHold = 1;
+   535→    if (this.warmupHold > 0) {
+   536→      this.warmupHold -= Time.delta / warmupMaintainTime;
+   537→    }
+   538→    const effectiveWarmup = this.warmupHold > 0 ? 1 : warmupTarget;
+   539→
+   540→    this.shootWarmup = lerpD(
+   541→      this.shootWarmup,
+   542→      effectiveWarmup,
+   543→      (st<TurretStats>(this.block).shootWarmupSpeed ?? 0.08) * (warmupTarget > 0 ? this.efficiency : 1)
+   544→    );
+   545→
+   546→    this.wasShooting = false;
+   547→
+   548→    this.curRecoil = Mathf.approachDelta(this.curRecoil, 0, 1 / (st<TurretStats>(this.block).recoilTime ?? this.reload));
+   549→    this.heat = Mathf.approachDelta(this.heat, 0, 1 / (st<TurretStats>(this.block).cooldownTime ?? this.reload));
+   550→    this.charge = this.charging() ? Mathf.approachDelta(this.charge, 1, 1 / 10) : 0;
+   551→
+   552→    if (this.logicControlTime > 0) {
+   553→      this.logicControlTime -= Time.delta;
+   554→    }
+   555→
+   556→    if (this.rotatesToTarget) {
+   557→      // sync underlying 0-3 rotation from the float rotation
+   558→      this.rotation = Mathf.mod(Math.round(this.turRotation / 90), 4);
+   559→    }
+   560→
+   561→    this.handleReload();
+   562→
+   563→    if (this.activationTimer > 0) {
+   564→      this.activationTimer -= Time.delta;
+   565→      return;
+   566→    }
+   567→
+   568→    if (this.hasAmmo()) {
+   569→      if (Number.isNaN(this.reloadCounter)) this.reloadCounter = 0;
+   570→
+   571→      const stats = st<TurretStats>(this.block);
+   572→      if (this.timer(Timers.target, this.target != null ? (stats.newTargetInterval ?? stats.targetInterval ?? 20) : (stats.targetInterval ?? 20))) {
+   573→        this.findTarget();
+   574→      }
+   575→
+   576→      if (this.validateTarget()) {
+   577→        let canShoot: boolean;
+   578→
+   579→        if (this.logicControlled) {
+   580→          // Java logic branch: shoot at the logic-assigned position; the AI
+   581→          // targetPosition() is NOT consulted.
+   582→          canShoot = this.logicShooting;
+   583→        } else {
+   584→          // default AI behavior
+   585→          this.targetPosition();
+   586→          canShoot = this.target != null && this.within2(this.target.x, this.target.y, this.range + this.target.hitSize / 1.9);
+   587→        }
+   588→
+   589→        const targetRot = angleTo(this.x, this.y, this.targetPosX, this.targetPosY);
+   590→
+   591→        if (this.shouldTurn()) {
+   592→          this.turnToTarget(targetRot);
+   593→        }
+   594→
+   595→        if (Math.abs(Mathf.angleDist(this.turRotation, targetRot)) < this.shootCone && canShoot) {
+   596→          this.wasShooting = true;
+   597→          this.updateShooting();
+   598→        }
+   599→      } else {
+   600→        this.target = null;
+   601→      }
+   602→    }
+   603→  }
+   604→
+   605→  protected validateTarget(): boolean {
+   606→    // Java: !Units.invalidateTarget(target, team, x, y) || controlled() ||
+   607→    // logicControlled(). The 4-arg invalidateTarget overload passes
+   608→    // range = Float.MAX_VALUE (NO range check — an out-of-range target stays
+   609→    // valid; re-finding happens on the target timer).
+   610→    return !this.invalidateTarget(this.target, this.team, this.x, this.y, Infinity) || this.logicControlled;
+   611→  }
+   612→
+   613→  /** Units.invalidateTarget port (range = Infinity disables the range check). */
+   614→  protected invalidateTarget(target: TargetPos | null, team: { id: number }, x: number, y: number, range: number): boolean {
+   615→    return (
+   616→      target == null ||
+   617→      target.dead ||
+   618→      !target.isValid() ||
+   619→      target.team.id === team.id ||
+   620→      (range !== Infinity && !this.within2(target.x, target.y, range + target.hitSize / 2))
+   621→    );
+   622→  }
+   623→
+   624→  protected within2(x: number, y: number, r: number): boolean {
+   625→    const dx = this.x - x, dy = this.y - y;
+   626→    return dx * dx + dy * dy <= r * r;
+   627→  }
+   628→
+   629→  /** find a target (units via the bridge, buildings via world scan). */
+   630→  protected findTarget(): void {
+   631→    this.target = this.findEnemy(this.range);
+   632→  }
+   633→
+   634→  /** Java Angles.trnsx(angle, x, y) — x component of the (x,y) vector rotated by angle. */
+   635→  protected buildTarget(b: Building): TargetPos {
+   636→    return {
+   637→      x: b.x,
+   638→      y: b.y,
+   639→      hitSize: b.hitSize(),
+   640→      team: b.team,
+   641→      dead: b.dead,
+   642→      isValid: (): boolean => b.isValid(),
+   643→    };
+   644→  }
+   645→
+   646→  /**
+   647→   * Java TurretBuild.findEnemy → Units.bestTarget order:
+   648→   *  1. best enemy UNIT (Units.bestEnemy: targetPriority first — a higher
+   649→   *     priority always beats distance — then closest; derelict-team units and
+   650→   *     missiles (unless the ammo targets them) are skipped),
+   651→   *  2. if (and only if) no unit was found: the closest enemy BUILDING
+   652→   *     (Units.findEnemyTile) — this is how turrets attack cores when no
+   653→   *     units are around.
+   654→   */
+   655→  protected findEnemy(range: number): TargetPos | null {
+   656→    // air-only turrets only ever target units (Java findEnemy branch 1)
+   657→    if (this.shootsAir && !this.shootsGround) {
+   658→      const air = this.findBestUnit(range, true);
+   659→      return air != null ? this.unitTarget(air) : null;
+   660→    }
+   661→
+   662→    const ammo = this.peekAmmo();
+   663→    const buildings = this.shootsGround && st<TurretStats>(this.block).targetBlocks !== false && (ammo == null || ammo.targetBlocks);
+   664→    const missiles = ammo == null || ammo.targetMissiles;
+   665→
+   666→    // units always take priority over buildings (Java Units.bestTarget)
+   667→    const unit = this.findBestUnit(range, missiles);
+   668→    if (unit != null) return this.unitTarget(unit);
+   669→
+   670→    if (!buildings) return null;
+   671→    const building = this.findEnemyBuilding(range);
+   672→    return building != null ? this.buildTarget(building) : null;
+   673→  }
+   674→
+   675→  /** Java Units.bestEnemy (closest + targetPriority) over the bridge query. */
+   676→  protected findBestUnit(range: number, missiles: boolean): UnitRef | null {
+   677→    if (!this.shootsAir && !this.shootsGround) return null;
+   678→
+   679→    let best: UnitRef | null = null;
+   680→    let bestDst = 0;
+   681→    let bestPriority = -99999;
+   682→
+   683→    const units = queryUnits(null, this.x, this.y, range, (u) => {
+   684→      if (u.dead || !u.isValid()) return false;
+   685→      if (u.team.id === this.team.id || u.team.id === TeamDerelictId) return false; // Java skips derelict
+   686→      // Java bestEnemy: !e.targetable(team) — structural check (Unit.targetable
+   687→      // just returns type.targetable; avoids an unbound method call on fakes)
+   688→      const uType = (u as unknown as { type?: { targetable?: boolean } }).type;
+   689→      if (uType != null && uType.targetable === false) return false;
+   690→      if (u.isGrounded() && !this.shootsGround) return false;
+   691→      if (!u.isGrounded() && !this.shootsAir) return false;
+   692→      if (!missiles && (u as unknown as { type?: { isMissile?: boolean } }).type?.isMissile === true) return false;
+   693→      // Java bestEnemy margin: within(x, y, range + hitSize/2)
+   694→      const dx = u.x - this.x, dy = u.y - this.y;
+   695→      const r = range + u.hitSize / 2;
+   696→      return dx * dx + dy * dy <= r * r;
+   697→    });
+   698→
+   699→    for (const u of units) {
+   700→      const dx = u.x - this.x, dy = u.y - this.y;
+   701→      const dst = dx * dx + dy * dy;
+   702→      const priority = (u as unknown as { type?: { targetPriority?: number } }).type?.targetPriority ?? 0;
+   703→      // Java: (result == null || cost < cdist || priority > cpriority) && priority >= cpriority
+   704→      if ((best === null || dst < bestDst || priority > bestPriority) && priority >= bestPriority) {
+   705→        best = u;
+   706→        bestDst = dst;
+   707→        bestPriority = priority;
+   708→      }
+   709→    }
+   710→    return best;
+   711→  }
+   712→
+   713→  /**
+   714→   * Java Units.findEnemyTile → BlockIndexer.findEnemyTile:
+   715→   *  - skips own team; derelict buildings are skipped unless rules.coreCapture
+   716→   *  - filters through the Turret.buildingFilter
+   717→   *    (`targetUnderBlocks || !b.block.underBullets` — conveyors are NOT
+   718→   *    targeted by default) and `b.block.targetable`
+   719→   *  - distance is `dst - hitSize/2` (must be < range)
+   720→   *  - ordering: higher Block.targetPriority always wins, then closest
+   721→   *    (TargetPriority: wall -3 < under -2 < transport -1 < base 0 < turret 1
+   722→   *    < core 2 — turrets prefer cores over factories, walls last).
+   723→   */
+   724→  protected findEnemyBuilding(range: number): Building | null {
+   725→    const stats = st<TurretStats>(this.block);
+   726→    let best: Building | null = null;
+   727→    let bestDst = 0;
+   728→    let bestPriority = 0;
+   729→    for (const b of world.builds()) {
+   730→      if (b.dead || !b.isValid()) continue;
+   731→      if (b.team.id === this.team.id) continue;
+   732→      if (b.team.id === TeamDerelictId && !state.rules.coreCapture) continue;
+   733→      // Java Turret.buildingFilter
+   734→      if (!(stats.targetUnderBlocks === true || !b.block!.underBullets)) continue;
+   735→      if (!b.block!.targetable) continue;
+   736→
+   737→      const dx = b.x - this.x, dy = b.y - this.y;
+   738→      const bdst = Math.sqrt(dx * dx + dy * dy) - b.hitSize() / 2;
+   739→      if (bdst >= range) continue;
+   740→
+   741→      const priority = b.block!.priority;
+   742→      // Java findTile: closer AND at least equal priority, or higher priority
+   743→      if (best === null || (bdst < bestDst && bestPriority <= priority) || bestPriority < priority) {
+   744→        best = b;
+   745→        bestDst = bdst;
+   746→        bestPriority = priority;
+   747→      }
+   748→    }
+   749→    return best;
+   750→  }
+   751→
+   752→  protected unitTarget(u: UnitRef): TargetPos {
+   753→    return u as unknown as TargetPos;
+   754→  }
+   755→
+   756→  /** aim at target (no velocity prediction — see file docs). */
+   757→  protected targetPosition(): void {
+   758→    if (this.target == null) return;
+   759→    this.targetPosX = this.target.x;
+   760→    this.targetPosY = this.target.y;
+   761→  }
+   762→
+   763→  protected turnToTarget(targetRot: number): number {
+   764→    this.turRotation = moveTowardAngle(this.turRotation, targetRot, this.rotateSpeed * this.delta() * this.potentialEfficiency);
+   765→    return this.turRotation;
+   766→  }
+   767→
+   768→  protected shouldTurn(): boolean {
+   769→    return true;
+   770→  }
+   771→
+   772→  protected charging(): boolean {
+   773→    // barrel first-shot delays are not modeled (see file docs)
+   774→    return false;
+   775→  }
+   776→
+   777→  protected handleReload(): void {
+   778→    if (this.reloadCounter < this.reload) {
+   779→      this.updateReload();
+   780→      this.updateCooling();
+   781→    }
+   782→  }
+   783→
+   784→  protected updateReload(): void {
+   785→    // Java ReloadTurretBuild.updateReload: delta * ammoReloadMultiplier * baseReloadSpeed()
+   786→    // (baseReloadSpeed = efficiency — power turrets cannot reload without power).
+   787→    this.reloadCounter += this.delta() * this.ammoReloadMultiplier() * this.baseReloadSpeed();
+   788→  }
+   789→
+   790→  /** Java ReloadTurretBuild.baseReloadSpeed. */
+   791→  protected baseReloadSpeed(): number {
+   792→    return this.efficiency;
+   793→  }
+   794→
+   795→  protected ammoReloadMultiplier(): number {
+   796→    const ammo = this.peekAmmo();
+   797→    return ammo != null ? ammo.reloadMultiplier : 1;
+   798→  }
+   799→
+   800→  /** Java Turret.updateCooling — via the block's coolant consumer. */
+   801→  protected updateCooling(): void {
+   802→    const stats = st<TurretStats>(this.block);
+   803→    const coolant = stats.coolant;
+   804→    if (
+   805→      coolant != null && this.liquids != null &&
+   806→      this.liquids.currentAmount() > 0.01 && this.efficiency > 0
+   807→    ) {
+   808→      const liquid = this.liquids.current();
+   809→      const used = Math.min(this.liquids.get(liquid), coolant.amount) * this.delta();
+   810→      this.reloadCounter += used * liquid.heatCapacity * (stats.coolantMultiplier ?? 5) * this.ammoReloadMultiplier();
+   811→      this.liquids.remove(liquid, used);
+   812→
+   813→      if (chanceDelta(0.06 * coolant.amount)) {
+   814→        // coolEffect — entities wave
+   815→      }
+   816→    }
+   817→  }
+   818→
+   819→  protected updateShooting(): void {
+   820→    if (this.reloadCounter >= this.reload && !this.charging() && this.shootWarmup >= (st<TurretStats>(this.block).minWarmup ?? 0)) {
+   821→      const type = this.peekAmmo();
+   822→      if (type != null) {
+   823→        this.shoot(type);
+   824→        this.reloadCounter %= this.reload;
+   825→      }
+   826→    }
+   827→  }
+   828→
+   829→  protected shoot(type: BulletType): void {
+   830→    for (let i = 0; i < this.shotsCount; i++) {
+   831→      this.queuedBullets++;
+   832→      const angleOffset = (i - (this.shotsCount - 1) / 2) * this.spreadPerShot;
+   833→      this.bullet(type, 0, 0, angleOffset);
+   834→    }
+   835→
+   836→    this.barrelCounter++;
+   837→
+   838→    // Java Turret.shoot: with consumeAmmoOnce the whole volley costs one ammo
+   839→    if (this.consumeAmmoOnce) {
+   840→      this.useAmmo();
+   841→    }
+   842→  }
+   843→
+   844→  protected bullet(type: BulletType, xOffset: number, yOffset: number, angleOffset: number): void {
+   845→    this.queuedBullets--;
+   846→
+   847→    // Java: only check ammo when it is consumed per bullet
+   848→    if (this.dead || (!this.consumeAmmoOnce && !this.hasAmmo())) return;
+   849→
+   850→    const stats = st<TurretStats>(this.block);
+   851→    const shootYAuto = (this.block.size * tilesize) / 2;
+   852→    const shootY = stats.shootY != null && Number.isFinite(stats.shootY) ? stats.shootY : shootYAuto;
+   853→    const bulletX = this.x + rotVecX(this.turRotation - 90, (stats.shootX ?? 0) + xOffset, shootY + yOffset);
+   854→    const bulletY = this.y + rotVecY(this.turRotation - 90, (stats.shootX ?? 0) + xOffset, shootY + yOffset);
+   855→    const shootAngle = this.turRotation + angleOffset + rangeVal((stats.inaccuracy ?? 0) + type.inaccuracy);
+   856→
+   857→    const velocityRnd = stats.velocityRnd ?? 0;
+   858→    const typeRange = Math.max(type.range, 0.001);
+   859→    const lifeScl = type.scaleLife
+   860→      ? Mathf.clamp(Mathf.dst(bulletX, bulletY, this.targetPosX, this.targetPosY) / typeRange, 0, this.range / typeRange)
+   861→      : 1;
+   862→    // Java: velocityScl = (1 - velocityRnd) + Mathf.random(velocityRnd)
+   863→    const velocityScl = 1 - velocityRnd + rangeVal(velocityRnd);
+   864→    const bullet = type.createFull(
+   865→      this as unknown as BulletOwner, this as unknown as BulletOwner, this.team,
+   866→      bulletX, bulletY, shootAngle, -1, velocityScl, lifeScl, null,
+   867→      this.targetPosX, this.targetPosY, null
+   868→    );
+   869→    this.handleBullet(bullet, xOffset, yOffset, shootAngle - this.turRotation);
+   870→
+   871→    playSound(stats.shootSound ?? 'shoot', bulletX, bulletY, 1, Mathf.random(stats.soundPitchMin ?? 0.9, stats.soundPitchMax ?? 1.1));
+   872→
+   873→    this.curRecoil = 1;
+   874→    this.heat = 1;
+   875→    this.totalShots++;
+   876→
+   877→    // Java: per-bullet ammo consumption when consumeAmmoOnce is false
+   878→    if (!this.consumeAmmoOnce) {
+   879→      this.useAmmo();
+   880→    }
+   881→  }
+   882→
+   883→  /** LaserTurret hook. */
+   884→  protected handleBullet(_bullet: Bullet | null, _offsetX: number, _offsetY: number, _angleOffset: number): void {}
+   885→
+   886→  // ------------------------------------------------------------- logic control
+   887→
+   888→  /** logic `control shoot` */
+   889→  controlShoot(x: number, y: number, shoot: boolean): void {
+   890→    this.targetPosX = x;
+   891→    this.targetPosY = y;
+   892→    this.logicControlTime = 60 * 10;
+   893→    this.logicShooting = shoot;
+   894→  }
+   895→
+   896→  /** logic `control shootp` */
+   897→  controlShootTarget(pos: TargetPos | null, shoot: boolean): void {
+   898→    this.logicControlTime = 60 * 10;
+   899→    this.logicShooting = shoot;
+   900→    if (pos != null) {
+   901→      this.targetPosX = pos.x;
+   902→      this.targetPosY = pos.y;
+   903→    }
+   904→  }
+   905→
+   906→  get logicControlled(): boolean {
+   907→    return this.logicControlTime > 0;
+   908→  }
+   909→
+   910→  // ------------------------------------------------------------- save
+   911→
+   912→  version(): number {
+   913→    return 1;
+   914→  }
+   915→
+   916→  write(write: Writes): void {
+   917→    write.f(this.reloadCounter);
+   918→    write.f(this.turRotation);
+   919→  }
+   920→
+   921→  read(read: Reads, revision: number): void {
+   922→    if (revision >= 1) {
+   923→      this.reloadCounter = read.f();
+   924→      this.turRotation = read.f();
+   925→    }
+   926→  }
+   927→
+   928→  draw(): void {
+   929→    if (!canDraw()) return;
+   930→    const base = findRegion(this.block.name);
+   931→    if (base !== null) Draw.rect(base, this.x, this.y);
+   932→
+   933→    const turretRegion = findRegion(`${this.block.name}-preview`) ?? findRegion(this.block.name);
+   934→    if (turretRegion !== null) {
+   935→      const recoilOffset = Math.pow(this.curRecoil, 1) * (st<TurretStats>(this.block).recoil ?? 1);
+   936→      const rx = this.x + trnsx(this.turRotation, -recoilOffset);
+   937→      const ry = this.y + trnsy(this.turRotation, -recoilOffset);
+   938→      Draw.rect(turretRegion, rx, ry, this.turRotation - 90);
+   939→    }
+   940→
+   941→    if (this.heat > 0.01) {
+   942→      const heatRegion = findRegion(`${this.block.name}-heat`);
+   943→      if (heatRegion !== null) {
+   944→        Draw.color('#ff9c5a');
+   945→        Draw.rect(heatRegion, this.x, this.y, this.turRotation - 90);
+   946→        Draw.color();
+   947→      }
+   948→    }
+   949→  }
+   950→
+   951→  drawSelect(): void {
+   952→    if (!canDraw()) return;
+   953→    Lines.stroke(1);
+   954→    Draw.color('#ffd37f');
+   955→    Lines.circle(this.x, this.y, this.range);
+   956→    Draw.color();
+   957→  }
+   958→}
+   959→
+   960→/** Java Mathf.range(v) — random in [-v, v]. */
+   961→function rangeVal(v: number): number {
+   962→  return Math.random() * 2 * v - v;
+   963→}
+   964→
+   965→/** Java Angles.trnsx(angle, x, y) — x of the (x,y) vector rotated by angle. */
+   966→function rotVecX(angle: number, x: number, y: number): number {
+   967→  const rad = (angle * Math.PI) / 180;
+   968→  const cos = Math.cos(rad), sin = Math.sin(rad);
+   969→  return x * cos - y * sin;
+   970→}
+   971→
+   972→/** Java Angles.trnsy(angle, x, y) — y of the (x,y) vector rotated by angle. */
+   973→function rotVecY(angle: number, x: number, y: number): number {
+   974→  const rad = (angle * Math.PI) / 180;
+   975→  const cos = Math.cos(rad), sin = Math.sin(rad);
+   976→  return x * sin + y * cos;
+   977→}
+   978→
+   979→function lerpD(from: number, to: number, frac: number): number {
+   980→  return from + (to - from) * Math.min(1, frac * Time.delta);
+   981→}
+   982→
+   983→/** Java Turret.warmupMaintainTime. */
+   984→const warmupMaintainTime = 60;
+   985→
+   986→// ===========================================================================
+   987→// ItemTurret
+   988→// ===========================================================================
+   989→
+   990→export class ItemTurretBuild extends TurretBuild {
+   991→  ammo: ItemEntry[] = [];
+   992→  totalAmmo = 0;
+   993→
+   994→  onProximityAdded(): void {
+   995→    super.onProximityAdded();
+   996→
+   997→    // add first ammo item to cheaty blocks so they can shoot properly
+   998→    if (!this.hasAmmo() && this.cheating() && this.ammoTypes().length > 0) {
+   999→      this.handleItem(this, this.ammoTypes()[0][0]);
+  1000→    }
+  1001→  }
+  1002→
+  1003→  /** normalized [item, AmmoData][] pairs. */
+  1004→  ammoTypes(): [Item, AmmoDataRef][] {
+  1005→    return normalizeAmmoTypes(st<ItemTurretStats>(this.block).ammoTypes);
+  1006→  }
+  1007→
+  1008→  ammoTypeOf(item: Item): AmmoDataRef | null {
+  1009→    for (const [i, data] of this.ammoTypes()) {
+  1010→      if (i === item) return data;
+  1011→    }
+  1012→    return null;
+  1013→  }
+  1014→
+  1015→  totalAmmoCount(): number {
+  1016→    return this.totalAmmo;
+  1017→  }
+  1018→
+  1019→  getAmmoContent(): Item | null {
+  1020→    return this.ammo.length > 0 ? this.ammo[this.ammo.length - 1].item : null;
+  1021→  }
+  1022→
+  1023→  getAmmoFraction(): number {
+  1024→    return this.totalAmmo / this.maxAmmo;
+  1025→  }
+  1026→
+  1027→  acceptStack(item: Item, amount: number, _source: unknown): number {
+  1028→    const type = this.ammoTypeOf(item);
+  1029→    if (type == null) return 0;
+  1030→    const mult = this.ammoMultiplierOf(type);
+  1031→    return Math.min(Math.trunc((this.maxAmmo - this.totalAmmo) / mult), amount);
+  1032→  }
+  1033→
+  1034→  handleStack(item: Item, amount: number, _source: unknown): void {
+  1035→    for (let i = 0; i < amount; i++) {
+  1036→      this.handleItem(this, item);
+  1037→    }
+  1038→  }
+  1039→
+  1040→  removeStack(_item: Item, _amount: number): number {
+  1041→    // currently can't remove items from turrets
+  1042→    return 0;
+  1043→  }
+  1044→
+  1045→  handleItem(_source: Building | null, item: Item): void {
+  1046→    const type = this.ammoTypeOf(item);
+  1047→    if (type == null) return;
+  1048→    const mult = this.ammoMultiplierOf(type);
+  1049→    this.totalAmmo += mult;
+  1050→
+  1051→    // find ammo entry by type
+  1052→    for (let i = 0; i < this.ammo.length; i++) {
+  1053→      const entry = this.ammo[i];
+  1054→      if (entry.item === item) {
+  1055→        entry.amount += mult;
+  1056→        // move to the right (top of stack)
+  1057→        this.ammo.splice(i, 1);
+  1058→        this.ammo.push(entry);
+  1059→        return;
+  1060→      }
+  1061→    }
+  1062→
+  1063→    // must not be found — Java starts the entry at ammoMultiplier units
+  1064→    const entry = new ItemEntry(item, type);
+  1065→    entry.amount = mult;
+  1066→    this.ammo.push(entry);
+  1067→  }
+  1068→
+  1069→  protected ammoMultiplierOf(data: AmmoDataRef): number {
+  1070→    return data.ammoMultiplier ?? 1;
+  1071→  }
+  1072→
+  1073→  acceptItem(_source: Building, item: Item): boolean {
+  1074→    const type = this.ammoTypeOf(item);
+  1075→    return type != null && this.totalAmmo + this.ammoMultiplierOf(type) <= this.maxAmmo;
+  1076→  }
+  1077→
+  1078→  hasAmmo(): boolean {
+  1079→    // skip first entry if it has less than the required amount of ammo
+  1080→    if (this.ammo.length >= 2 && this.ammo[this.ammo.length - 1].amount < this.ammoPerShot) {
+  1081→      for (let i = 0; i < this.ammo.length; i++) {
+  1082→        if (this.ammo[i].amount >= this.ammoPerShot) {
+  1083→          const entry = this.ammo.splice(i, 1)[0];
+  1084→          this.ammo.push(entry);
+  1085→          break;
+  1086→        }
+  1087→      }
+  1088→    }
+  1089→
+  1090→    if (!this.canConsume()) return false;
+  1091→
+  1092→    return this.ammo.length > 0 && (this.ammo[this.ammo.length - 1].amount >= this.ammoPerShot || this.cheating());
+  1093→  }
+  1094→
+  1095→  peekAmmo(): BulletType | null {
+  1096→    return this.ammo.length === 0 ? null : this.ammo[this.ammo.length - 1].type();
+  1097→  }
+  1098→
+  1099→  useAmmo(): BulletType | null {
+  1100→    if (this.cheating()) return this.peekAmmo();
+  1101→
+  1102→    const entry = this.ammo[this.ammo.length - 1];
+  1103→    entry.amount -= this.ammoPerShot;
+  1104→    if (entry.amount <= 0) this.ammo.pop();
+  1105→    this.totalAmmo -= this.ammoPerShot;
+  1106→    this.totalAmmo = Math.max(this.totalAmmo, 0);
+  1107→    return entry.type();
+  1108→  }
+  1109→
+  1110→  version(): number {
+  1111→    return 2;
+  1112→  }
+  1113→
+  1114→  write(write: Writes): void {
+  1115→    super.write(write);
+  1116→    write.b(this.ammo.length);
+  1117→    for (const entry of this.ammo) {
+  1118→      write.s(entry.item.id);
+  1119→      write.s(Math.min(entry.amount, 32767));
+  1120→    }
+  1121→  }
+  1122→
+  1123→  read(read: Reads, revision: number): void {
+  1124→    super.read(read, revision);
+  1125→    this.ammo.length = 0;
+  1126→    this.totalAmmo = 0;
+  1127→    const amount = read.b();
+  1128→    for (let i = 0; i < amount; i++) {
+  1129→      const item = content.get<Item>(ContentType.item, revision < 2 ? read.b() : read.s());
+  1130→      const itemAmount = Math.min(read.s(), this.maxAmmo);
+  1131→
+  1132→      // only add ammo if this is a valid ammo type
+  1133→      if (item != null && this.ammoTypeOf(item) != null) {
+  1134→        this.totalAmmo += itemAmount;
+  1135→        this.ammo.push(new ItemEntry(item, this.ammoTypeOf(item)!));
+  1136→        this.ammo[this.ammo.length - 1].amount = itemAmount;
+  1137→      }
+  1138→    }
+  1139→  }
+  1140→}
+  1141→
+  1142→// ===========================================================================
+  1143→// LiquidTurret (wave, tsunami)
+  1144→// ===========================================================================
+  1145→
+  1146→export class LiquidTurretBuild extends TurretBuild {
+  1147→  /** normalized [liquid, AmmoData][] pairs. */
+  1148→  ammoTypes(): [Liquid, AmmoDataRef][] {
+  1149→    return normalizeLiquidAmmoTypes(st<LiquidTurretStats>(this.block).ammoTypes);
+  1150→  }
+  1151→
+  1152→  ammoTypeOf(liquid: Liquid): AmmoDataRef | null {
+  1153→    for (const [l, data] of this.ammoTypes()) {
+  1154→      if (l === liquid) return data;
+  1155→    }
+  1156→    return null;
+  1157→  }
+  1158→
+  1159→  peekAmmo(): BulletType | null {
+  1160→    if (this.liquids === null) return null;
+  1161→    const data = this.ammoTypeOf(this.liquids.current());
+  1162→    return data != null ? bulletFromAmmoData(data) : null;
+  1163→  }
+  1164→
+  1165→  useAmmo(): BulletType | null {
+  1166→    const data = this.liquids !== null ? this.ammoTypeOf(this.liquids.current()) : null;
+  1167→    if (data == null) return null;
+  1168→    const type = bulletFromAmmoData(data)!;
+  1169→    if (!this.cheating() && this.liquids !== null) {
+  1170→      this.liquids.remove(this.liquids.current(), 1 / type.ammoMultiplier);
+  1171→    }
+  1172→    return type;
+  1173→  }
+  1174→
+  1175→  hasAmmo(): boolean {
+  1176→    if (this.liquids === null) return false;
+  1177→    const data = this.ammoTypeOf(this.liquids.current());
+  1178→    if (data == null) return false;
+  1179→    const type = bulletFromAmmoData(data);
+  1180→    if (type === null) return false;
+  1181→    return this.liquids.currentAmount() >= 1 / type.ammoMultiplier;
+  1182→  }
+  1183→
+  1184→  getAmmoFraction(): number {
+  1185→    return this.liquids === null ? 0 : this.liquids.currentAmount() / this.block.liquidCapacity;
+  1186→  }
+  1187→
+  1188→  acceptItem(_source: Building, _item: Item): boolean {
+  1189→    return false;
+  1190→  }
+  1191→
+  1192→  acceptLiquid(_source: Building, liquid: Liquid): boolean {
+  1193→    if (this.liquids === null) return false;
+  1194→    const currentData = this.ammoTypeOf(this.liquids.current());
+  1195→    const current = this.liquids.current();
+  1196→    return (
+  1197→      this.ammoTypeOf(liquid) != null &&
+  1198→      (current === liquid ||
+  1199→        (currentData == null && this.liquids.get(current) <= 0.001))
+  1200→    );
+  1201→  }
+  1202→}
+  1203→
+  1204→// ===========================================================================
+  1205→// PowerTurret
+  1206→// ===========================================================================
+  1207→
+  1208→const shootTypeCache = new WeakMap<object, BulletType | null>();
+  1209→
+  1210→export class PowerTurretBuild extends TurretBuild {
+  1211→  getAmmoFraction(): number {
+  1212→    return this.power === null ? 0 : this.power.status;
+  1213→  }
+  1214→
+  1215→  useAmmo(): BulletType | null {
+  1216→    // nothing used directly
+  1217→    return this.shootType();
+  1218→  }
+  1219→
+  1220→  hasAmmo(): boolean {
+  1221→    // you can always rotate, but never shoot if there's no power
+  1222→    return true;
+  1223→  }
+  1224→
+  1225→  peekAmmo(): BulletType | null {
+  1226→    return this.shootType();
+  1227→  }
+  1228→
+  1229→  shootType(): BulletType | null {
+  1230→    const raw = st<PowerTurretStats>(this.block).shootType ?? null;
+  1231→    if (raw == null) return null;
+  1232→    const key = raw as unknown as object;
+  1233→    if (!shootTypeCache.has(key)) {
+  1234→      shootTypeCache.set(key, bulletFromAmmoData(raw));
+  1235→    }
+  1236→    return shootTypeCache.get(key) ?? null;
+  1237→  }
+  1238→}
+  1239→
+  1240→// ===========================================================================
+  1241→// LaserTurret (continuous beam: meltdown)
+  1242→// ===========================================================================
+  1243→
+  1244→export class BulletEntry {
+  1245→  constructor(
+  1246→    public bullet: Bullet,
+  1247→    public x: number,
+  1248→    public y: number,
+  1249→    public rotation: number,
+  1250→    public life: number
+  1251→  ) {}
+  1252→}
+  1253→
+  1254→export class LaserTurretBuild extends PowerTurretBuild {
+  1255→  bullets: BulletEntry[] = [];
+  1256→
+  1257→  get shootDuration(): number {
+  1258→    return st<LaserTurretStats>(this.block).shootDuration ?? 100;
+  1259→  }
+  1260→
+  1261→  shouldConsume(): boolean {
+  1262→    // still consumes power when bullet is around (Java: bullets.any() || isActive(),
+  1263→    // isActive() = (target != null || wasShooting) && enabled && activationTimer <= 0)
+  1264→    if (this.bullets.length > 0 || ((this.target != null || this.wasShooting) && this.enabled && this.activationTimer <= 0)) return true;
+  1265→    return this.isShooting;
+  1266→  }
+  1267→
+  1268→  placed(): void {
+  1269→    super.placed();
+  1270→    this.reloadCounter = this.reload;
+  1271→  }
+  1272→
+  1273→  updateTile(): void {
+  1274→    super.updateTile();
+  1275→
+  1276→    // remove dead bullets
+  1277→    this.bullets = this.bullets.filter((b) => b.bullet.added && b.bullet.type != null && b.life > 0 && b.bullet.owner === this);
+  1278→
+  1279→    if (this.bullets.length > 0) {
+  1280→      const stats = st<TurretStats>(this.block);
+  1281→      const shootX = stats.shootX ?? 0;
+  1282→      const shootY = stats.shootY != null && Number.isFinite(stats.shootY) ? stats.shootY : (this.block.size * tilesize) / 2;
+  1283→
+  1284→      for (const entry of this.bullets) {
+  1285→        const bulletX = this.x + rotVecX(this.turRotation - 90, shootX + entry.x, shootY + entry.y);
+  1286→        const bulletY = this.y + rotVecY(this.turRotation - 90, shootX + entry.x, shootY + entry.y);
+  1287→        const angle = this.turRotation + entry.rotation;
+  1288→
+  1289→        entry.bullet.rotation = angle;
+  1290→        entry.bullet.x = bulletX;
+  1291→        entry.bullet.y = bulletY;
+  1292→        // Java: bullet.time = type.lifetime * type.optimalLifeFract (keeps the
+  1293→        // continuous beam's fin()/fout() at the optimal draw fraction)
+  1294→        entry.bullet.time = entry.bullet.type.lifetime * entry.bullet.type.optimalLifeFract;
+  1295→        entry.bullet.keepAlive = true;
+  1296→        entry.life -= (Time.delta * this.timeScaleValue()) / Math.max(this.efficiency, 0.00001);
+  1297→      }
+  1298→
+  1299→      this.wasShooting = true;
+  1300→      this.heat = 1;
+  1301→      this.curRecoil = 1;
+  1302→    } else if (this.reloadCounter > 0) {
+  1303→      // Java LaserTurretBuild: cool down by coolant only — the counter counts
+  1304→      // DOWN to 0 (unlike regular turrets, whose reload counts up to `reload`).
+  1305→      const stats = st<TurretStats>(this.block);
+  1306→      const coolant = stats.coolant;
+  1307→      if (coolant != null && this.liquids != null) {
+  1308→        const liquid = this.liquids.current();
+  1309→        const maxUsed = coolant.amount;
+  1310→        const used = (this.cheating() ? maxUsed : Math.min(this.liquids.get(liquid), maxUsed)) * this.delta();
+  1311→        this.reloadCounter -= used * liquid.heatCapacity * (stats.coolantMultiplier ?? 5);
+  1312→        this.liquids.remove(liquid, used);
+  1313→
+  1314→        if (chanceDelta(0.06 * used)) {
+  1315→          // coolEffect — entities wave
+  1316→        }
+  1317→      } else {
+  1318→        this.reloadCounter -= this.edelta();
+  1319→      }
+  1320→    }
+  1321→  }
+  1322→
+  1323→  progressValue(): number {
+  1324→    return 1 - Mathf.clamp(this.reloadCounter / this.reload);
+  1325→  }
+  1326→
+  1327→  /** Java LaserTurretBuild.updateReload — updated in updateTile() depending on coolant. */
+  1328→  protected updateReload(): void { /* no-op */ }
+  1329→
+  1330→  updateShooting(): void {
+  1331→    if (this.bullets.length > 0) return;
+  1332→
+  1333→    if (this.reloadCounter <= 0 && this.efficiency > 0 && this.shootWarmup >= (st<TurretStats>(this.block).minWarmup ?? 0)) {
+  1334→      const type = this.peekAmmo();
+  1335→      if (type != null) {
+  1336→        this.shoot(type);
+  1337→        this.reloadCounter = this.reload;
+  1338→      }
+  1339→    }
+  1340→  }
+  1341→
+  1342→  turnToTarget(targetRot: number): number {
+  1343→    const fract = this.bullets.length > 0 ? (st<LaserTurretStats>(this.block).firingMoveFract ?? 0.25) : 1;
+  1344→    this.turRotation = moveTowardAngle(this.turRotation, targetRot, this.efficiency * this.rotateSpeed * this.delta() * fract);
+  1345→    return this.turRotation;
+  1346→  }
+  1347→
+  1348→  handleBullet(bullet: Bullet | null, offsetX: number, offsetY: number, angleOffset: number): void {
+  1349→    if (bullet != null) {
+  1350→      this.bullets.push(new BulletEntry(bullet, offsetX, offsetY, angleOffset, this.shootDuration));
+  1351→    }
+  1352→  }
+  1353→}
+  1354→
+  1355→// ===========================================================================
+  1356→// Specialized turret approximations (erekir)
+  1357→// - lustre (ContinuousTurret): shootType-based burst firing (no continuous
+  1358→//   beam bookkeeping — deviation, documented).
+  1359→// - sublimate (ContinuousLiquidTurret): liquid ammo + fast reload spray.
+  1360→// - parallax (TractorBeamTurret): continuous pull + damage beam.
+  1361→// ===========================================================================
+  1362→
+  1363→/** lustre — ContinuousTurret without power. */
+  1364→export class ContinuousTurretBuild extends TurretBuild {
+  1365→  /** Java ContinuousTurretBuild.lastLength (runtime only since rev 3). */
+  1366→  lastLength = 0;
+  1367→
+  1368→  version(): number {
+  1369→    return 3;
+  1370→  }
+  1371→
+  1372→  write(write: Writes): void {
+  1373→    // Java ContinuousTurretBuild: super (f reload, f rotation) + f(lastLength).
+  1374→    super.write(write);
+  1375→    write.f(this.lastLength);
+  1376→  }
+  1377→
+  1378→  read(read: Reads, revision: number): void {
+  1379→    super.read(read, revision);
+  1380→    if (revision >= 3) {
+  1381→      this.lastLength = read.f();
+  1382→    }
+  1383→  }
+  1384→
+  1385→  peekAmmo(): BulletType | null {
+  1386→    const raw = st<PowerTurretStats>(this.block).shootType ?? null;
+  1387→    if (raw == null) return null;
+  1388→    const key = raw as unknown as object;
+  1389→    if (!shootTypeCache.has(key)) {
+  1390→      shootTypeCache.set(key, bulletFromAmmoData(raw));
+  1391→    }
+  1392→    return shootTypeCache.get(key) ?? null;
+  1393→  }
+  1394→
+  1395→  useAmmo(): BulletType | null {
+  1396→    return this.peekAmmo();
+  1397→  }
+  1398→
+  1399→  hasAmmo(): boolean {
+  1400→    return this.peekAmmo() != null;
+  1401→  }
+  1402→
+  1403→  getAmmoFraction(): number {
+  1404→    return 1;
+  1405→  }
+  1406→}
+  1407→
+  1408→/**
+  1409→ * sublimate — ContinuousLiquidTurret (liquid spray).
+  1410→ * Java ContinuousLiquidTurretBuild extends ContinuousTurretBuild and adds no
+  1411→ * further persistence (inherits version 3 + f(lastLength) after the base).
+  1412→ */
+  1413→export class ContinuousLiquidTurretBuild extends ContinuousTurretBuild {
+  1414→  ammoTypes(): [Liquid, AmmoDataRef][] {
+  1415→    return normalizeLiquidAmmoTypes(st<LiquidTurretStats>(this.block).ammoTypes);
+  1416→  }
+  1417→
+  1418→  ammoTypeOf(liquid: Liquid): AmmoDataRef | null {
+  1419→    for (const [l, data] of this.ammoTypes()) {
+  1420→      if (l === liquid) return data;
+  1421→    }
+  1422→    return null;
+  1423→  }
+  1424→}
+  1425→
+  1426→/** parallax — TractorBeamTurret: pulls and damages air targets. */
+  1427→export class TractorBeamTurretBuild extends TurretBuild {
+  1428→  private targetUnit: UnitRef | null = null;
+  1429→
+  1430→  write(write: Writes): void {
+  1431→    // Java TractorBeamTurretBuild: super (f reload, f rotation) + f(rotation).
+  1432→    super.write(write);
+  1433→    write.f(this.turRotation);
+  1434→  }
+  1435→
+  1436→  read(read: Reads, revision: number): void {
+  1437→    super.read(read, revision);
+  1438→    this.turRotation = read.f();
+  1439→  }
+  1440→
+  1441→  get force(): number {
+  1442→    return st<{ force?: number; scaledForce?: number }>(this.block).force ?? 0.3;
+  1443→  }
+  1444→
+  1445→  get beamDamage(): number {
+  1446→    return st<{ damage?: number }>(this.block).damage ?? 0;
+  1447→  }
+  1448→
+  1449→  hasAmmo(): boolean {
+  1450→    return true;
+  1451→  }
+  1452→
+  1453→  peekAmmo(): BulletType | null {
+  1454→    return null;
+  1455→  }
+  1456→
+  1457→  updateShooting(): void {
+  1458→    // continuous beam: pull + damage
+  1459→    if (this.target == null) return;
+  1460→    const u = this.targetUnit;
+  1461→    if (u == null || u.dead || !u.isValid()) return;
+  1462→
+  1463→    u.impulse?.call(u,
+  1464→      trnsx(this.turRotation, this.force * this.delta()),
+  1465→      trnsy(this.turRotation, this.force * this.delta())
+  1466→    );
+  1467→    if (this.beamDamage > 0) {
+  1468→      u.damage?.call(u, this.beamDamage * this.edelta());
+  1469→    }
+  1470→  }
+  1471→
+  1472→  protected findTarget(): void {
+  1473→    const units = queryUnits(null, this.x, this.y, this.range, (u) => {
+  1474→      if (u.dead || !u.isValid()) return false;
+  1475→      if (u.team.id === this.team.id) return false;
+  1476→      if (u.isGrounded() && !this.shootsGround) return false;
+  1477→      if (!u.isGrounded() && !this.shootsAir) return false;
+  1478→      return true;
+  1479→    });
+  1480→    let best: UnitRef | null = null;
+  1481→    let bestDst = Infinity;
+  1482→    for (const u of units) {
+  1483→      const d = (u.x - this.x) ** 2 + (u.y - this.y) ** 2;
+  1484→      if (d < bestDst) {
+  1485→        bestDst = d;
+  1486→        best = u;
+  1487→      }
+  1488→    }
+  1489→    this.targetUnit = best;
+  1490→    this.target = best != null ? this.unitTarget(best) : null;
+  1491→  }
+  1492→
+  1493→  draw(): void {
+  1494→    if (!canDraw()) return;
+  1495→    const base = findRegion(this.block.name);
+  1496→    if (base !== null) Draw.rect(base, this.x, this.y);
+  1497→
+  1498→    const turretRegion = findRegion(`${this.block.name}-preview`) ?? findRegion(this.block.name);
+  1499→    if (turretRegion !== null) {
+  1500→      Draw.rect(turretRegion, this.x, this.y, this.turRotation - 90);
+  1501→    }
+  1502→
+  1503→    if (this.targetUnit != null && this.wasShooting) {
+  1504→      Draw.color('#dfd3f5');
+  1505→      Lines.stroke(1);
+  1506→      Lines.line(this.x, this.y, this.targetUnit.x, this.targetUnit.y);
+  1507→      Draw.color();
+  1508→    }
+  1509→  }
+  1510→}
+  1511→

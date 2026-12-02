@@ -12,7 +12,9 @@
  *   and `icon()` returns `block-${name}-full` (the composed full icon; see
  *   Block.createIcons), renderer wave fills in variants/team regions,
  * - setStats()/setBars()/config UI tables are omitted (UI wave),
- * - `environmentBuildable()` currently returns true (planets wave).
+ * - `environmentBuildable()` = isOnPlanet(state.getPlanet()) (W10-A3); the
+ *   Block.postInit requirement-item fallback for shownPlanets is not ported
+ *   (tree registration via research.ts covers all vanilla tree content).
  */
 import { Rect } from '@/game/arc/util/math';
 import { Color } from '@/game/arc/graphics/color';
@@ -687,6 +689,13 @@ export class Block extends UnlockableContent {
   placeablePlayer = true;
   /** whether this floor can be placed on. (floors) */
   placeableOn = true;
+  /**
+   * Planets this block is shown/buildable on (Java UnlockableContent.shownPlanets,
+   * ctype/UnlockableContent.java L57). Populated from the tech trees at init
+   * (Java Planet.init → techTree.addPlanet(this), type/Planet.java L456-459);
+   * empty = buildable on every planet (sandbox/hidden content not in any tree).
+   */
+  readonly shownPlanets = new Set<string>();
   /** whether this block has insulating properties. */
   insulated = false;
   /** whether the sprite is a full square. */
@@ -1213,9 +1222,18 @@ export class Block extends UnlockableContent {
     return (this.envEnabled & env) !== 0 && (this.envDisabled & env) === 0 && (this.envRequired === 0 || (this.envRequired & env) === this.envRequired);
   }
 
-  // TODO(planets wave): isOnPlanet(state.getPlanet())
+  /**
+   * Java Block.isOnPlanet → UnlockableContent.isOnPlanet (UnlockableContent.java
+   * L132-134): null/sun planet or empty shownPlanets = on-planet everywhere.
+   * The port identifies planets by name string ('serpulo'/'erekir'/'sun').
+   */
+  isOnPlanet(planet: string | null): boolean {
+    return planet == null || planet === 'sun' || this.shownPlanets.size === 0 || this.shownPlanets.has(planet);
+  }
+
+  /** Java Block.environmentBuildable (Block.java L1104-1106): isOnPlanet(state.getPlanet()). */
   environmentBuildable(): boolean {
-    return true;
+    return this.isOnPlanet(state.getPlanet());
   }
 
   /** Called when this block is set on the specified tile. */

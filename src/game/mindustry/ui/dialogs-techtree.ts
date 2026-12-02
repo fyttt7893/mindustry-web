@@ -9,7 +9,8 @@
  *     - cont.stack(titleTable, View, ItemsDisplay).grow()
  *     - View (arc Group): pan/zoom node graph, Styles.nodei ImageButtons
  *       (60px, 32px fit icon) tinted by research state, hover info table,
- *       connection lines (stroke 4, Pal.accent / Pal.gray)
+ *       connection lines (Scl.scl(4) stroke, Pal.accent / Pal.gray, locked
+ *       lines drawn under unlocked ones — ResearchDialog.java L786-812)
  *     - treeLayout(): BranchTreeLayout (mindustry/ui/layout/BranchTreeLayout,
  *       the abego treelayout algorithm) with the root's children split into
  *       halves — top layout for the left half, bottom layout for the right
@@ -18,6 +19,10 @@
  *       "@globalitems" panel listing the current item pool
  *     - research flow: click a locked node → canSpend && locked → spend
  *       (game/research.ts spendNode against the campaign item pool)
+ *     - unlock feedback toasts (Java Control.java L161-175 UnlockEvent
+ *       listener UI half + HudFragment.showUnlock/showToast): "New content
+ *       unlocked!" / "New research available!" slide-in toasts, wired into
+ *       game/research.ts via setUnlockFeedback (see bottom of this file)
  *
  * Port-specific notes:
  * - The port scene is y-DOWN (Java arc is y-up). The layout math is
@@ -35,6 +40,10 @@
  * - ItemsDisplay Collapser → plain visibility toggle (no duration animation).
  * - The mobile-only "@research" button (Java L758-768) is not ported
  *   (desktop click = direct spend, Java L484-487).
+ * - checkMargin() (Java L202-210) is portrait-only (Core.graphics.isPortrait()
+ *   is always false on desktop → marginTop(0), a no-op) — not ported. The
+ *   `research`-keybind dialog close (Java L145-149) waits on the input
+ *   bindings port.
  */
 import { Core } from '@/game/core';
 import { Group, InputListener, InputEvent, Align } from '@/game/arc/scene/element';
@@ -50,16 +59,19 @@ import type { Drawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
 import { Draw, Lines } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
-import { Mathf, Rect } from '@/game/arc/util/math';
+import { Mathf, Rect, Scl } from '@/game/arc/util/math';
+import { Time } from '@/game/arc/util/time';
 import { getSound } from '@/game/arc/audio/audio';
 import { content, ContentType } from '@/game/mindustry/core/content';
-import type { Item, UnlockableContent } from '@/game/mindustry/core/content';
+import type { UnlockableContent } from '@/game/mindustry/core/content';
+import type { Item } from '@/game/mindustry/type/types';
 import { state, State } from '@/game/mindustry/core/state';
 import { Events, ResetEvent } from '@/game/mindustry/core/events';
 import { bundle } from '@/game/mindustry/core/bundles';
 import {
   TechTree, TechNode, selectableNode, lockedNode, canSpend, spendNode,
   campaignItemPool, contentUnlocked, researchProgress, parseSectorKey,
+  setUnlockFeedback,
 } from '@/game/mindustry/game/research';
 import type { ItemPool } from '@/game/mindustry/game/research';
 import { contentIcon, showContentInfo, showDatabase } from './dialogs-info';
@@ -110,13 +122,25 @@ function formatAmount(number: number): string {
 const NODE_SIZE = 60;
 // Java treeLayout(): float spacing = 20f
 const TREE_SPACING = 20;
-// Java: Lines.stroke(Scl.scl(4f), ...)
+// Java: Lines.stroke(Scl.scl(4f), ...) — Scl-scaled per draw call in
+// drawChildren (ResearchDialog.java L799)
 const LINE_STROKE = 4;
 // Java: clamp(scaleX - amountY/10*scaleX, 0.25f, 1f)
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 1;
 // Java Fonts.iconMed
 const ICON_MED = 30;
+
+/**
+ * arc Mathf.dstm — Manhattan distance |x1-x2| + |y1-y2| (arc/math/Mathf.java
+ * L663-665). The port's arc/util/math.ts Mathf has dst/dst2 but no dstm, so
+ * this local helper is used by View.drawChildren (Java ResearchDialog.java
+ * L801). Do NOT confuse with Euclidean dst — the shortcut condition is
+ * manhattan-based and the two disagree for diagonal pairs.
+ */
+function dstm(x1: number, y1: number, x2: number, y2: number): number {
+  return Math.abs(x1 - x2) + Math.abs(y1 - y2);
+}
 
 // ---------------------------------------------------------------------------
 // BranchTreeLayout — mindustry/ui/layout/BranchTreeLayout.java (abego
@@ -435,7 +459,10 @@ class ItemsDisplay extends Table {
     this.margin(0);
 
     this.table(Styles.button, (c) => {
-      c.margin(10, 12, 15, 12).left();
+      // Java L36-37: margin(10) then marginLeft(12) + marginTop(15) +
+      // marginRight(12) → top=15, left=12, bottom=10, right=12 (port margin
+      // order: top, left, bottom, right).
+      c.margin(15, 12, 10, 12).left();
 
       // Java: Collapser + toggle button (flatTogglet, Icon.downOpen/upOpen);
       // the port toggles list visibility directly (no 0.3s Collapser anim).
@@ -444,7 +471,14 @@ class ItemsDisplay extends Table {
         if (this.listTable !== null) this.listTable.setVisible(!this.collapsed);
       });
       (toggleCell.get() as TextButton).setStyle(Styles.flatTogglet as TextButtonStyle);
-      toggleCell.update((b) => b.setChecked(this.collapsed));
+      toggleCell.update((b) => {
+        b.setChecked(this.collapsed);
+        // Java L63: swap the toggle image with the collapsed state —
+        // children[1] is the icon Image (added after the label by the
+        // button(text, image, clicked) factory, widgets.ts L3046-3057).
+        const img = b.getChildren()[1];
+        if (img instanceof Image) img.setDrawable(this.collapsed ? Icon.upOpen : Icon.downOpen);
+      });
       toggleCell.padBottom(4).left().fillX().margin(12).minWidth(200);
       c.row();
 
@@ -540,7 +574,7 @@ class ResearchView extends Group {
       button.setSize(NODE_SIZE);
       button.update(() => {
         // Java L505-514
-        const offset = (Core.graphics.height % 2) / 2;
+        const offset = ((Core.graphics?.height ?? 0) % 2) / 2;
         button.setPosition(
           node.x + this.panX + this.width / 2,
           node.y + this.panY + this.height / 2 + offset,
@@ -568,7 +602,7 @@ class ResearchView extends Group {
 
   // -- clamping / drawing ---------------------------------------------------------
 
-  /** Java View.clamp() — keeps the graph bounds within the screen. */
+  /** Java View.clamp() (ResearchDialog.java L537-549) — keeps the graph bounds on screen. */
   clamp(): void {
     const pad = NODE_SIZE;
     const bounds = this.dialog.bounds;
@@ -577,39 +611,80 @@ class ResearchView extends Group {
     let rx = bounds.x + this.panX + ox;
     let ry = this.panY + oy + bounds.y;
     const rw = bounds.width, rh = bounds.height;
-    rx = Mathf.clamp(rx, -rw + pad, this.width - pad);
-    ry = Mathf.clamp(ry, -rh + pad, this.height - pad);
+    // Java L545-546 clamps against the full SCREEN (Core.graphics.getWidth()
+    // / getHeight()), not this view's own size — the view is smaller than the
+    // screen (dialog button row), so Java allows panning slightly further.
+    const screenW = Core.graphics !== null ? Core.graphics.width : this.width;
+    const screenH = Core.graphics !== null ? Core.graphics.height : this.height;
+    rx = Mathf.clamp(rx, -rw + pad, screenW - pad);
+    ry = Mathf.clamp(ry, -rh + pad, screenH - pad);
     this.panX = rx - bounds.x - ox;
     this.panY = ry - bounds.y - oy;
   }
 
-  /** Java View.drawChildren() — connection lines, then the children. */
+  /**
+   * Java View.drawChildren() (ResearchDialog.java L786-812) — connection
+   * lines under everything, then the children.
+   *
+   * Endpoints are node CENTER-to-CENTER: Java TechTreeNode.x/y hold the
+   * BranchTreeLayout center positions (copyInfo, Java L397-406) and the node
+   * buttons are placed with Align.center at the same node.x+panX+width/2
+   * coordinates (Java L505-514), so lines and buttons share offsets.
+   */
   drawChildren(batch: SpriteBatch): void {
+    // Java L788: clamp() before drawing
     this.clamp();
+    // Java L789: float offsetX = panX + width/2f, offsetY = panY + height/2f
     const offsetX = this.panX + this.width / 2;
     const offsetY = this.panY + this.height / 2;
 
-    for (const node of this.dialog.treeNodes) {
-      if (!node.visible) continue;
-      for (const child of node.children) {
-        if (!child.visible) continue;
-        const lock = lockedNode(node.node) || lockedNode(child.node);
-        // Java: Draw.z(lock ? 1f : 2f) — locked lines under unlocked ones;
-        // the port batch has no z-sort, insertion order is close enough.
-        Lines.stroke(LINE_STROKE, lock ? Pal.gray : Pal.accent);
-        Draw.alpha(this.parentAlpha);
-        const x1 = node.x + offsetX, y1 = node.y + offsetY;
-        const x2 = child.x + offsetX, y2 = child.y + offsetY;
-        if (Mathf.equal(Math.abs(node.y - child.y), Math.abs(node.x - child.x), 1)
-          && Mathf.dst(node.x, node.y, child.x, child.y) <= node.width * 3) {
-          Lines.line(x1, y1, x2, y2);
-        } else {
-          Lines.line(x1, y1, x2, y2);
-          Lines.line(x2, y1, x2, y2);
+    // Java L790 Draw.sort(true) + L797 Draw.z(lock ? 1f : 2f): every line quad
+    // is buffered and flushed stable-sorted by z (arc SpriteBatch counting
+    // sort keeps submission order within one z), so ALL locked lines (z=1)
+    // render under ALL unlocked lines (z=2). The port batch has no sort mode
+    // (Draw.z is only a layer hint, batch.ts "sorting is the caller's job"),
+    // so the identical stable z-order is produced with two passes: locked
+    // (z=1) first, unlocked (z=2) second, node/child iteration order kept.
+    for (let pass = 0; pass < 2; pass++) {
+      const lockedPass = pass === 0;
+      // Java L797: Draw.z(lock ? 1f : 2f) — constant within the pass; arc's
+      // z() early-outs when unchanged.
+      Draw.z(lockedPass ? 1 : 2);
+
+      for (const node of this.dialog.treeNodes) {
+        if (!node.visible) continue;
+        for (const child of node.children) {
+          if (!child.visible) continue;
+          const lock = lockedNode(node.node) || lockedNode(child.node);
+          if (lock !== lockedPass) continue;
+
+          // Java L799: Lines.stroke(Scl.scl(4f), lock ? Pal.gray : Pal.accent)
+          Lines.stroke(Scl.sclx(LINE_STROKE), lock ? Pal.gray : Pal.accent);
+          // Java L800: Draw.alpha(parentAlpha)
+          Draw.alpha(this.parentAlpha);
+
+          const x1 = node.x + offsetX, y1 = node.y + offsetY;
+          const x2 = child.x + offsetX, y2 = child.y + offsetY;
+          // Java L801: Mathf.equal(|dy|, |dx|, 1f) && Mathf.dstm(...) <=
+          // node.width*3 — dstm is MANHATTAN distance (arc Mathf.java
+          // L663-665), NOT Euclidean dst.
+          if (Mathf.equal(Math.abs(node.y - child.y), Math.abs(node.x - child.x), 1)
+            && dstm(node.x, node.y, child.x, child.y) <= node.width * 3) {
+            // diagonal + close: single straight line (Java L802)
+            Lines.line(x1, y1, x2, y2);
+          } else {
+            // Java L804-805: diagonal parent→child center + vertical tail at
+            // the child's x, spanning the parent's y to the child's y.
+            Lines.line(x1, y1, x2, y2);
+            Lines.line(x2, y1, x2, y2);
+          }
         }
       }
     }
+
+    // Java L810-811: Draw.sort(false); Draw.reset();
     Draw.reset();
+    // Java L812: children (node buttons, info table) on top of every line
     super.drawChildren(batch);
   }
 
@@ -984,7 +1059,9 @@ class ResearchDialogImpl extends BaseDialog {
     if (!locked && (node.parent === null || node.parent.visible)) node.visible = true;
     node.selectable = selectableNode(node.node);
     for (const l of node.children) {
-      l.visible = !locked && l.parent.visible;
+      // children always have a parent (they are node's children) — Java L1056
+      // would NPE otherwise; the assertion documents that invariant
+      l.visible = !locked && l.parent!.visible;
       this.checkNodes(l);
     }
   }
@@ -1043,6 +1120,164 @@ class ResearchDialogImpl extends BaseDialog {
     select.show();
   }
 }
+
+// ---------------------------------------------------------------------------
+// Unlock feedback toasts — Java Control.java L161-175 (UnlockEvent listener,
+// UI half) + HudFragment.showUnlock / showToast (HudFragment.java L744-872)
+// ---------------------------------------------------------------------------
+
+/**
+ * These are HudFragment methods in Java (ui.hudfrag.showUnlock / showToast,
+ * called from Control's UnlockEvent handler). They are implemented here
+ * because (a) the W10 file-ownership matrix assigns hud.ts to other agents
+ * and (b) importing hud.ts from this module would create a cycle
+ * (hud.ts → ui.ts → dialogs-techtree.ts). The visuals use the exact
+ * container idiom of hud.ts's HudFragment.showToast port, plus Java's
+ * scheduleToast 3.5s spacing (HudFragment.java L728-738).
+ *
+ * Java's `!ui.hudfrag.shown` removal guard (L760) is approximated with the
+ * menu check alone — the HUD can only be hidden via the C toggle in-game.
+ */
+
+/** Java HudFragment lastUnlockLayout — the live toast's icon-grid table. */
+let lastUnlockLayout: Table | null = null;
+/** Java HudFragment lastUnlockTable — the live toast's container. */
+let lastUnlockTable: Table | null = null;
+/** Java HudFragment lastToast (millis timestamp of the last shown toast). */
+let lastToastAt = 0;
+
+/**
+ * Java HudFragment.scheduleToast (HudFragment.java L728-738): toasts are
+ * spaced ≥3.5s apart — a toast arriving too soon is postponed by the
+ * remaining time (and the next slot is reserved immediately).
+ */
+function scheduleToast(run: () => void): void {
+  const duration = 3500;
+  const since = performance.now() - lastToastAt;
+  if (since > duration) {
+    lastToastAt = performance.now();
+    run();
+  } else {
+    setTimeout(run, duration - since);
+    lastToastAt += duration;
+  }
+}
+
+/**
+ * Top slide-in toast container (the hud.ts showToastIcon idiom): Java
+ * translates the container in over 1s, holds 2.5s, translates out over 1s —
+ * the port approximates the slide with a life timer + final-second fade.
+ */
+function toastContainer(table: Table, lifeSecs: number, onRemove: () => void): Table {
+  const container = new Table();
+  container.setFillParent(true);
+  container.top();
+  container.touchable = 'disabled';
+  let life = lifeSecs;
+  container.update(() => {
+    life -= Time.delta / 60;
+    if (life <= 0 || state.isMenu) {
+      container.remove();
+      onRemove();
+    } else if (life < 1) {
+      container.color.a = life;
+    }
+  });
+  container.add(table).padTop(10);
+  Core.scene?.add(container);
+  return container;
+}
+
+/**
+ * Java HudFragment.showToast(icon, iconLarge, text) (HudFragment.java
+ * L752-777) as called by Control.java L171: the node's content icon at
+ * iconLarge (Vars.java L139: 8*5 = 40) + bundle "available" ("New research
+ * available!"), wrapped to 280 and centered.
+ */
+function showAvailableToast(c: UnlockableContent): void {
+  if (state.isMenu) return; // Java L753
+
+  // Java L755: scheduleToast(() -> { sound; build; show; })
+  scheduleToast(() => {
+    getSound('uiNotify').play(0.6); // Java L756
+
+    const table = new Table(Styles.button); // Java L758 (Tex.button)
+    table.margin(12); // Java L764
+    table.add(new Image(contentIcon(c) ?? Icon.cancel)).pad(3).size(8 * 5); // Java L765-766
+    const cell = table.add(bundleGet('available')).wrap().width(280); // Java L767
+    (cell.get() as Label).setAlignment(Align.center, Align.center);
+    table.pack();
+
+    toastContainer(table, 4, () => { /* no bookkeeping */ }); // Java L770-776
+  });
+}
+
+/**
+ * Java HudFragment.showUnlock(content) (HudFragment.java L785-872): the
+ * "New content unlocked!" toast — content icon at 8*6 = 48 (pad 2) next to
+ * the "@unlocked" text (bundle "unlocked"). Unlocks arriving while the toast
+ * is still up accumulate icons in a 3-wide grid, capped at 8 elements after
+ * which an Icon.add "and more" marker is shown instead (Java L832-871).
+ */
+function showUnlockToast(c: UnlockableContent): void {
+  if (state.isMenu) return; // Java L788
+
+  getSound('uiNotify').play(0.6); // Java L790 — played immediately, before
+  // the schedule check (Java plays it outside scheduleToast)
+
+  if (lastUnlockLayout !== null && lastUnlockTable !== null && lastUnlockTable.hasParent()) {
+    // Java L832-871: append to the live toast's icon grid (immediate, not
+    // scheduled).
+    const col = 3; // Java L834: max column size
+    const cap = col * col - 1; // Java L836: max elements minus the '+' slot
+    const elements = [...lastUnlockLayout.getChildren()];
+    const esize = elements.length;
+    if (esize > cap) return; // Java L843: grid already full
+
+    // Java L846: 48 / min(count+1, col)
+    const size = 48 / Math.min(elements.length + 1, col);
+
+    lastUnlockLayout.clearChildren();
+    for (let i = 0; i < esize; i++) {
+      lastUnlockLayout.add(elements[i]).size(size).pad(2);
+      if (i % col === col - 1) lastUnlockLayout.row(); // Java L854-856
+    }
+    if (esize < cap) {
+      lastUnlockLayout.add(new Image(contentIcon(c) ?? Icon.cancel)).size(size).pad(2);
+    } else {
+      lastUnlockLayout.image(Icon.add).size(size).pad(2); // Java L867
+    }
+    lastUnlockLayout.pack(); // Java L870
+  } else {
+    // Java L793-831: scheduleToast(create the toast).
+    scheduleToast(() => {
+      const table = new Table(Styles.button); // Java L795 (Tex.button)
+      table.margin(12); // Java L803
+
+      const inTable = new Table();
+      inTable.add(new Image(contentIcon(c) ?? Icon.cancel)).size(8 * 6).pad(2); // Java L811
+
+      table.add(inTable).padRight(8); // Java L814
+      table.add(bundleGet('unlocked')); // Java L815 ("@unlocked")
+      table.pack();
+
+      // Java L770-776/L819-827: slide in, hold 2.5s, slide out.
+      lastUnlockTable = toastContainer(table, 4.5, () => {
+        lastUnlockTable = null;
+        lastUnlockLayout = null;
+      });
+      lastUnlockLayout = inTable;
+    });
+  }
+}
+
+// Wire the unlock-toast UI half into the research event flow (Java
+// Control.java L161-175 listener; game/research.ts UnlockEvent handler).
+// Registered at module load — before initTechTree()/any UnlockEvent can fire.
+setUnlockFeedback({
+  showUnlock: showUnlockToast,
+  showAvailable: showAvailableToast,
+});
 
 // ---------------------------------------------------------------------------
 // Singleton + entry point

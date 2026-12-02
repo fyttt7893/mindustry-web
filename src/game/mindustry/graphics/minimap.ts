@@ -48,8 +48,9 @@
  *    clickWorldPosition.
  *
  * Not ported (documented): fog of war shading, net player labels/pings,
- * drawSpawns, attack indicators, objective markers, ui.editor guards (no
- * editor UI in this port).
+ * objective markers, ui.editor guards (no editor UI in this port).
+ * W10-F6: drawSpawns (spawn/wave indicator, fullView) and attack indicators
+ * (both views) ARE ported — see drawEntities + game/attack-indicators.ts.
  *
  * `drawEntities` is a UI-SPACE call (y-down top-left screen coordinates, like
  * the scene): call it from the HUD fragment, not from inside renderer.draw's
@@ -72,6 +73,12 @@ import type { Unit } from '../entities/unit';
 import { state } from '../core/state';
 import { Events, WorldLoadEvent, TileChangeEvent, TilePreChangeEvent, BuildTeamChangeEvent } from '../core/events';
 import { Vars } from '../core/vars';
+import { waves } from '../game/waves';
+import { attackIndicators } from '../game/attack-indicators';
+import { Point2 } from '../world/tile';
+import { Icon } from '../ui/icons';
+import { Interp } from '../entities/effects';
+import type { Glyph } from '@/game/arc/graphics/font';
 import type { CameraLike } from './blockrenderer';
 import { colorFor as mapIOColorFor, packedMapColor } from '../io/mapio';
 
@@ -81,6 +88,12 @@ const updateInterval = 2;
 
 /** Java Tmp.c1 (reused scratch). */
 const tmpColor = new Color();
+/** Java Tmp.c2 (drawSpawns brightened wave color). */
+const tmpSpawnColor = new Color();
+/** Attack-indicator lerp scratch (Java Draw.color(o, scarlet, s)). */
+const tmpIndColor = new Color();
+/** Icon.units glyph → region scratch (Java Icon.units.getRegion()). */
+const tmpIconRegion = new TextureRegion();
 /** 1×1 px RGBA upload scratch (Java Pixmaps.drawPixel). */
 const px = new Uint8Array(4);
 
@@ -93,6 +106,37 @@ function mulRgb(c: Color, v: number): void {
   c.r = Math.min(1, c.r * v);
   c.g = Math.min(1, c.g * v);
   c.b = Math.min(1, c.b * v);
+}
+
+/**
+ * Clamp RGB channels to [0..1] — Java passes >1 float colors to GL which
+ * clamps at the framebuffer; the port packs colors into bytes (packColor),
+ * where >1 channels would corrupt neighboring bytes. Identical output.
+ */
+function clampRgb(c: Color): void {
+  c.r = Math.min(1, Math.max(0, c.r));
+  c.g = Math.min(1, Math.max(0, c.g));
+  c.b = Math.min(1, Math.max(0, c.b));
+}
+
+/**
+ * Java Icon.units.getRegion() (MinimapRenderer.java L300) — the icon is a
+ * glyph-backed TextureRegionDrawable in both (Java Fonts.getGlyph builds it
+ * from the glyph's page UVs); the port's Icon fields are GlyphDrawables
+ * (ui/icons.ts), so the region is assembled from the glyph the same way
+ * GlyphDrawable.draw does. Null before Icon.load() / for blank glyphs.
+ */
+function iconUnitsRegion(): TextureRegion | null {
+  const glyph = (Icon.units as unknown as { glyph?: Glyph }).glyph;
+  if (glyph == null || glyph.texture == null) return null;
+  tmpIconRegion.texture = glyph.texture;
+  tmpIconRegion.u = glyph.u;
+  tmpIconRegion.v = glyph.v;
+  tmpIconRegion.u2 = glyph.u2;
+  tmpIconRegion.v2 = glyph.v2;
+  tmpIconRegion.width = glyph.width;
+  tmpIconRegion.height = glyph.height;
+  return tmpIconRegion;
 }
 
 /** arc Color.mul(r, g, b, a) on the liquid-edge values. */
@@ -469,8 +513,8 @@ class MinimapRendererImpl {
    * crop (HUD minimap).
    *
    * Not ported (documented in the module header): fog of war shading, net
-   * player labels/pings, drawSpawns, attack indicators, objective markers;
-   * units are flat squares instead of rotated team-mixed icons.
+   * player labels/pings, objective markers; units are flat squares instead
+   * of rotated team-mixed icons.
    */
   drawEntities(x: number, y: number, w: number, h: number, fullView: boolean): void {
     const worldW = world.unitWidth();
@@ -489,9 +533,17 @@ class MinimapRendererImpl {
       rectW = r.width;
       rectH = r.height;
     }
-    // world y-up → UI y-down; markers clamp into the rect (Java clipBegin)
-    const mapX = (wx: number): number => Mathf.clamp(x + ((wx - rectX) / rectW) * w, x, x + w);
-    const mapY = (wy: number): number => Mathf.clamp(y + h - ((wy - rectY) / rectH) * h, y, y + h);
+    // Java trans.translate(tilesize/2f, tilesize/2f) (MinimapRenderer.java
+    // L152) — a +ts/2 world-space pre-translate applied to EVERYTHING drawn
+    // through the transform (W10-R3 finding #4); world y-up → UI y-down;
+    // markers clamp into the rect (Java clipBegin).
+    const ts = Vars.tilesize;
+    const mapX = (wx: number): number => Mathf.clamp(x + ((wx + ts / 2 - rectX) / rectW) * w, x, x + w);
+    const mapY = (wy: number): number => Mathf.clamp(y + h - ((wy + ts / 2 - rectY) / rectH) * h, y, y + h);
+    // UI px per world px (Java trans.scl(w/rect.width, h/rect.height)); both
+    // call sites are uniform (140×140 HUD element / ratio-compensated map).
+    const sx = w / rectW;
+    const sy = h / rectH;
 
     // units — Java: scale = Scl.scl(1f) * tilesize * 3 world px, drawn through
     // the view transform (units limited to the crop in the HUD view)
@@ -503,6 +555,12 @@ class MinimapRendererImpl {
       Draw.color(unit.team.color);
       const s = Vars.tilesize * 3 * unitScale;
       Fill.crect(mapX(unit.x) - s / 2, mapY(unit.y) - s / 2, s, s);
+    }
+
+    // spawn/wave indicator (Java L240-241: fullView-only drawSpawns()) — BEFORE
+    // the camera bounds rect, exactly like Java's statement order
+    if (fullView) {
+      this.drawSpawns(mapX, mapY, sx, sy);
     }
 
     // camera view rectangle (Java: fullView only, stroke Scl.scl(3f) / scaleFactor, Pal.accent)
@@ -521,7 +579,115 @@ class MinimapRendererImpl {
       }
     }
 
+    // attack indicators (Java L253-275) — BOTH views (outside the fullView
+    // guard); pulsing orange→scarlet squares at damaged-building tiles
+    this.drawAttackIndicators(mapX, mapY, sx);
+
     Draw.color();
+  }
+
+  /**
+   * Java drawSpawns (MinimapRenderer.java L297-319) — the spawn/wave indicator:
+   * Icon.units + pulsing `dropZoneRadius` rings at every spawn tile, in the
+   * wave team color brightened to HSV value 1.2. Called from drawEntities
+   * under the fullView guard only (Java L240-241). mapX/mapY/sx/sy are the
+   * world→UI mapping built by drawEntities (Java draws in world space under
+   * the active trans matrix; the port maps each vertex instead).
+   */
+  private drawSpawns(
+    mapX: (wx: number) => number,
+    mapY: (wy: number) => number,
+    sx: number,
+    sy: number,
+  ): void {
+    // Java L298: if(state.rules.hideSpawns || !state.hasSpawns() || !state.rules.waves) return;
+    if (state.rules.hideSpawns || !state.hasSpawns() || !state.rules.waves) return;
+
+    const icon = iconUnitsRegion();
+
+    // Java L302: Lines.stroke(Scl.scl(3f)) — world units; the transform scales
+    Lines.stroke(3 * sx);
+
+    // Java L304: Draw.color(waveTeam.color, Tmp.c2.set(color).value(1.2f),
+    //                        Mathf.absin(Time.time, 16f, 1f))
+    const wave = state.rules.waveTeam.color;
+    tmpSpawnColor.setc(wave);
+    // arc Color.value(amount): re-interpolate at HSV value = amount (L701-706)
+    tmpSpawnColor.fromHSV(tmpSpawnColor.hue(), tmpSpawnColor.saturation(), 1.2);
+    clampRgb(tmpSpawnColor); // GL clamps >1 channels; the port's packed color path must not overflow
+    Draw.colorLerp(wave, tmpSpawnColor, Mathf.absin(Time.time, 16, 1));
+
+    const rad = state.rules.dropZoneRadius;
+    // Java L307: Mathf.curve(Time.time % 240f, 120f, 240f) — one 2s pulse/4s
+    const curve = Mathf.curve(Time.time % 240, 120, 240);
+
+    for (const tile of waves.getSpawns()) {
+      const tx = tile.worldx();
+      const ty = tile.worldy();
+
+      // Java L313: Draw.rect(icon, tx, ty, icon.width, icon.height) — region
+      // size in WORLD px, scaled by the view transform
+      if (icon !== null) Draw.rect(icon, mapX(tx), mapY(ty), icon.width * sx, icon.height * sy);
+      // Java L314-315: Lines.circle world-space rings → ellipse when the view
+      // transform is non-uniform (both call sites are uniform, kept for 1:1)
+      if (sx === sy) {
+        Lines.circle(mapX(tx), mapY(ty), rad * sx);
+        if (curve > 0) Lines.circle(mapX(tx), mapY(ty), rad * Interp.pow3Out(curve) * sx);
+      } else {
+        Lines.ellipseSides(Lines.circleVertices(rad), mapX(tx), mapY(ty), rad * sx, rad * sy, 0);
+        if (curve > 0) {
+          const r2 = rad * Interp.pow3Out(curve);
+          Lines.ellipseSides(Lines.circleVertices(rad), mapX(tx), mapY(ty), r2 * sx, r2 * sy, 0);
+        }
+      }
+    }
+
+    Draw.reset();
+  }
+
+  /**
+   * Java MinimapRenderer.drawEntities L253-275 — attack indicators: a fading
+   * pulse of orange→scarlet `Lines.square` outlines at tiles the player's
+   * buildings were damaged on (see game/attack-indicators.ts). Drawn in BOTH
+   * the HUD minimap and the fullscreen map (outside the fullView guard).
+   */
+  private drawAttackIndicators(
+    mapX: (wx: number) => number,
+    mapY: (wy: number) => number,
+    sx: number,
+  ): void {
+    const indicators = attackIndicators.list();
+    if (indicators.length === 0) return;
+
+    const fin = (Time.globalTime / 30) % 1;
+    const rad = fin * 5 + Vars.tilesize - 2;
+    // Java L256: Lines.stroke(Scl.scl((1f - fin) * 4f + 0.5f)) — world units
+    Lines.stroke(((1 - fin) * 4 + 0.5) * sx);
+
+    for (const ind of indicators) {
+      const ix = Point2.x(ind.pos);
+      const iy = Point2.y(ind.pos);
+      let offset = 0;
+
+      // fix multiblock offset - this is suboptimal (Java L266-270)
+      const build = world.build(ind.pos);
+      if (build != null && build.block != null) {
+        offset = build.block.offset / Vars.tilesize;
+      }
+
+      // Java L272: Draw.color(Color.orange, Color.scarlet, clamp(time / 70f))
+      tmpIndColor.setc(Color.orange).lerp(Color.scarlet, Mathf.clamp(ind.time / 70, 0, 1));
+      Draw.color(tmpIndColor);
+
+      // Java L274: Lines.square((ix + 0.5f + offset) * tilesize, ...)
+      Lines.square(
+        mapX((ix + 0.5 + offset) * Vars.tilesize),
+        mapY((iy + 0.5 + offset) * Vars.tilesize),
+        rad * sx,
+      );
+    }
+
+    Draw.reset();
   }
 
   // ── widget draw + input hooks ────────────────────────────────────────────

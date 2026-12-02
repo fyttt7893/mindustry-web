@@ -12,8 +12,10 @@
  * - Target finding uses the behavior-bridge unit query (registered by the
  *   entities wave) + a world.builds() scan for enemy buildings. Default sort
  *   is closest-first (Java UnitSorts.closest).
- * - `Predict.intercept` is approximated by aiming at the current target
- *   position (unit velocity is not part of the bridge contract yet).
+ * - `Predict.intercept` IS ported (entities/predict.ts): targetPosition()
+ *   leads moving targets by bullet speed (Turret.java L453-473). The
+ *   `accurateDelay` charge-time offset is 0 — firstShotDelay is not modeled
+ *   (see below).
  * - Ammo resolution: the FINAL content wave stores turret ammo as AmmoData
  *   records (content/blocks-def.ts) — `Map<Item, AmmoData>` for ItemTurrets,
  *   `Map<Liquid, AmmoData>` for LiquidTurrets, `shootType: AmmoData` for
@@ -32,6 +34,7 @@ import { Draw, Lines } from '@/game/arc/graphics/batch';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Team } from '@/game/mindustry/core/teams';
 import { state } from '@/game/mindustry/core/state';
+import { Predict } from '@/game/mindustry/entities/predict';
 import { Building } from '../building';
 import type { Block } from '../block';
 import { BlockStatus } from '../block';
@@ -753,11 +756,34 @@ export class TurretBuild extends BehaviorBuild {
     return u as unknown as TargetPos;
   }
 
-  /** aim at target (no velocity prediction — see file docs). */
+  /**
+   * Java TurretBuild.targetPosition (Turret.java L453-473): lead the target
+   * with Predict.intercept(this, pos, offset, bullet.speed). The shooter
+   * (a building) never moves, so only the target's velocity counts. The
+   * `accurateDelay && !moveWhileCharging` charge-time offset stays 0 —
+   * shoot.firstShotDelay is not modeled (see file docs). `predictTarget`
+   * defaults true and no vanilla turret disables it.
+   */
   protected targetPosition(): void {
-    if (this.target == null) return;
-    this.targetPosX = this.target.x;
-    this.targetPosY = this.target.y;
+    const pos = this.target;
+    if (pos == null) return; // hasAmmo() is guaranteed by updateTile
+    const bullet = this.peekAmmo();
+    if (bullet == null) return;
+
+    if (bullet.speed >= 0.01) {
+      const to = Predict.interceptOffset(this, pos, 0, 0, bullet.speed);
+      this.targetPosX = to.x;
+      this.targetPosY = to.y;
+      // Java: if(targetPos.isZero()) targetPos.set(pos) — a target exactly at
+      // the world origin (Vec2.isZero, not length-based)
+      if (this.targetPosX === 0 && this.targetPosY === 0) {
+        this.targetPosX = pos.x;
+        this.targetPosY = pos.y;
+      }
+    } else {
+      this.targetPosX = pos.x;
+      this.targetPosY = pos.y;
+    }
   }
 
   protected turnToTarget(targetRot: number): number {
@@ -1465,7 +1491,16 @@ export class TractorBeamTurretBuild extends TurretBuild {
       trnsy(this.turRotation, this.force * this.delta())
     );
     if (this.beamDamage > 0) {
-      u.damage?.call(u, this.beamDamage * this.edelta());
+      // Java TractorBeamTurret.java L125: damageContinuousPierce(damage * eff
+      // * timeScale * state.rules.blockDamage(team)) — armor PIERCED; the
+      // frame delta is applied INSIDE damageContinuousPierce.
+      const amount = this.beamDamage * this.efficiency * this.timeScaleValue() * state.rules.blockDamage(this.team);
+      const pierced = u as unknown as { damageContinuousPierce?: (amount: number) => void };
+      if (typeof pierced.damageContinuousPierce === 'function') {
+        pierced.damageContinuousPierce.call(u, amount);
+      } else {
+        u.damage?.call(u, amount * Time.delta);
+      }
     }
   }
 

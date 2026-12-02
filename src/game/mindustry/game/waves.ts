@@ -46,6 +46,7 @@ import type { Unit } from '@/game/mindustry/entities/unit';
 import type { StatusEffect } from '@/game/mindustry/type/types';
 import { Fx } from '@/game/mindustry/entities/effects';
 import { Damage } from '@/game/mindustry/entities/damage';
+import { assignSpawnAI } from '@/game/mindustry/ai';
 
 const tilesize = Vars.tilesize;
 
@@ -587,8 +588,10 @@ class WaveSpawnerImpl {
     unit.apply(StatusEffects.unmoving, 30);
     unit.apply(StatusEffects.invincible, 60);
     unit.spawnedByCore = false;
-    // wave units use the attack AI (Java: GroundAI/FlyingAI via aiController)
-    unit.controller = 'attack';
+    // Java: UnitType.create → controller prov (per-type aiController; default
+    // GroundAI/FlyingAI). Types with a dedicated AI (crawler/oct/quell/disrupt/
+    // renale/latum/manifold — see ai/index.ts) get it; others keep 'attack'.
+    unit.controller = assignSpawnAI(unit) ? 'ai' : 'attack';
 
     Events.fire(new UnitSpawnEvent(unit));
     // Call.spawnEffect (client side)

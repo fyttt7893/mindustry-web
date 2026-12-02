@@ -36,9 +36,10 @@
  * - Previews are drawn live by SchematicImage (block-*-full atlas regions +
  *   mirrored black shadow + tiled schematic-background.png), not baked into
  *   frame buffers (Java Schematics.getBuffer L200-291).
- * - The chat-key confirm binding (Binding.chat → useSchematic) is omitted
- *   (no keybind framework). Clicking a card opens its info dialog — the
- *   in-world useSchematic placement is not ported yet (inputhandler.ts note).
+ * - The chat-key confirm (Binding.chat → Enter while the search field is
+ *   focused) confirms the first search result via control.input.useSchematic
+ *   (SchematicsDialog.java L123-130, ported with G17). In-game card clicks
+ *   place the schematic in-world (useSchematic, ported in inputhandler.ts).
  */
 import { Core } from '@/game/core';
 import { Table } from '@/game/arc/scene/table';
@@ -55,24 +56,32 @@ import { Draw, Fill } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
-import { Scl } from '@/game/arc/util/math';
+import { Mathf, Scl, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { ByteBuf, base64Decode, base64Encode, readUTFBytes, writeUTFBytes } from '@/game/arc/util/io';
 import { inflateSync, deflateStoredSync } from '@/game/arc/util/inflate';
 import { deflate } from '@/game/arc/util/deflate';
 import { KeyCode } from '@/game/arc/input/input';
 import { content, ContentType, Content, MappableContent } from '@/game/mindustry/core/content';
-import { state } from '@/game/mindustry/core/state';
+import { Team } from '@/game/mindustry/core/teams';
+import { world } from '@/game/mindustry/world/world';
+import { State, state } from '@/game/mindustry/core/state';
 import { mapFallback, wrapBytes } from '@/game/mindustry/io/saveio';
 import type { Item } from '@/game/mindustry/type/types';
 import type { Block } from '@/game/mindustry/world/block';
 import { Point2 } from '@/game/mindustry/world/tile';
 import {
+  CoreBlockDef,
   ItemBridgeBlock, ItemSourceBlock, LightBlockDef, LiquidSourceBlock, MassDriverBlock,
   PowerGeneratorBlock, SorterBlock, UnloaderBlock,
 } from '@/game/mindustry/content/blocks-def';
 import { Styles, Pal } from './styles';
 import { Icon, Iconc } from './icons';
+// G17: in-game card click → control.input.useSchematic (SchematicsDialog.java
+// L189-198). Runtime-only usage (click/update callbacks) — the import cycle
+// inputhandler → ui/ui → dialogs-schematics → inputhandler is resolved
+// lazily by the bundler, same pattern as defense.ts ↔ inputhandler.ts.
+import { control } from '@/game/mindustry/input/inputhandler';
 
 // ---------------------------------------------------------------------------
 // localized text helpers (local copies — this module must not import ui.ts)
@@ -243,7 +252,7 @@ const ContentTypeAll: ContentType[] = [
  * entries keep the source ids and resolve through the schematic's
  * "contentMap" tag when present (Schematics.read L592-606).
  */
-type SchemConfig =
+export type SchemConfig =
   | { k: 0 }
   | { k: 1; v: number }
   | { k: 2; v: bigint }
@@ -467,6 +476,85 @@ function mapConfigVer0(block: Block, value: number, position: number): SchemConf
   return { k: 0 };
 }
 
+/**
+ * SchemConfig → the runtime config value a Building.configure()/configured()
+ * accepts (the placement half of G17). Mirrors io/typeio.ts readObject case
+ * for case: content refs resolve to live Content objects, Point2 tags become
+ * Point2 instances (bridge/mass-driver link configs are RELATIVE — ItemBridge
+ * .config() returns `unpack(link).sub(tile.x, tile.y)`), arrays unpack to
+ * Point2[], Building pos-tags resolve through world.build. Used by
+ * InputHandler.toPlans (Schematics.java L294-302).
+ */
+export function schemConfigValue(c: SchemConfig | null | undefined): unknown {
+  if (c == null || c.k === 0) return null;
+  switch (c.k) {
+    case 1:
+    case 3:
+    case 11: return c.v;
+    case 2: return c.v;
+    case 4: return c.v;
+    case 5:
+    case 9: return c.ref ?? null;
+    case 6: return c.v;
+    case 7: return new Point2(c.x, c.y);
+    case 8: return c.v.map((p) => Point2.unpack(p));
+    case 10: return c.v;
+    case 12: return world.build(c.pos);
+    case 13: return { laccess: c.ord };
+    case 14: return c.v;
+    case 16: return c.v;
+    case 15:
+    case 17: return null; // legacy unit command / unit refs — never schematic configs
+    case 18: {
+      const out: Vec2[] = [];
+      for (let i = 0; i < c.v.length; i += 2) out.push(new Vec2(c.v[i], c.v[i + 1]));
+      return out;
+    }
+    case 19: return new Vec2(c.x, c.y);
+    case 20: return Team.get(c.id);
+    case 21: return c.v;
+    case 22: return c.v.map((o) => schemConfigValue(o));
+    case 23: return content.get(ContentType.unitCommand, c.id & 0xffff);
+    default: return null;
+  }
+}
+
+/**
+ * Runtime config value (Building.config()) → the tagged SchemConfig stored in
+ * .msch files (the copy half of G17 — Schematics.create L433). Mirrors
+ * io/typeio.ts writeObject's instanceof chain: plain {x,y}-pair arrays pack as
+ * Point2[] (PowerNode link lists), Buildings store their pos, Content keeps
+ * its contentType + id.
+ */
+export function schemConfigFromValue(v: unknown): SchemConfig {
+  if (v === null || v === undefined) return { k: 0 };
+  if (typeof v === 'number') return Number.isInteger(v) ? { k: 1, v } : { k: 3, v };
+  if (typeof v === 'bigint') return { k: 2, v };
+  if (typeof v === 'boolean') return { k: 10, v };
+  if (typeof v === 'string') return { k: 4, v };
+  if (v instanceof Content) return { k: 5, ct: v.contentType, id: v.id, ref: v };
+  if (v instanceof Team) return { k: 20, id: v.id };
+  if (v instanceof Point2) return { k: 7, x: v.x, y: v.y };
+  if (v instanceof Vec2) return { k: 19, x: v.x, y: v.y };
+  if (v instanceof Uint8Array) return { k: 14, v };
+  if (Array.isArray(v)) {
+    const first = v.find((e) => e !== null && e !== undefined) ?? null;
+    if (first instanceof Point2 || (first !== null && typeof first === 'object' && 'x' in first && 'y' in first)) {
+      return { k: 8, v: v.map((p) => (p instanceof Point2 ? p.pack() : Point2.pack((p as { x: number }).x, (p as { y: number }).y))) };
+    }
+    if (typeof first === 'number') return { k: 21, v: v as number[] };
+    if (typeof first === 'boolean') return { k: 16, v: v as boolean[] };
+    return { k: 22, v: v.map((e) => schemConfigFromValue(e)) };
+  }
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    if ('laccess' in o) return { k: 13, ord: o.laccess as number };
+    if (typeof o.pos === 'function' && 'tile' in o) return { k: 12, pos: (o as unknown as { pos(): number }).pos() };
+    if (o.__unitRef === true && typeof o.id === 'number') return { k: 17, id: o.id };
+  }
+  return { k: 0 };
+}
+
 /** mindustry.game.Schematic (subset). */
 export class Schematic {
   tiles: { block: Block; x: number; y: number; config: SchemConfig; rotation: number }[] = [];
@@ -511,6 +599,86 @@ export class Schematic {
     }
     return sum;
   }
+}
+
+/** Java Vars.maxSchematicSize (Vars.java L189) — drag-selection cap per axis. */
+const maxSchematicSize = 64;
+
+/**
+ * Java Schematics.create (Schematics.java L389-443): build a Schematic from a
+ * world rectangle — every visible (or core) building becomes a tile carrying
+ * its runtime config (re-tagged via schemConfigFromValue, the inverse of the
+ * toPlans conversion), the bounds expand to whole multiblocks, and the tiles
+ * are offset so the bounding box's min corner is (0,0). Deviation: the fog
+ * visibility gate (`!isDiscovered(team) || !wasVisible`) is skipped — the port
+ * has no fog system (Java marks every building wasVisible when the fog rule
+ * is off); ConstructBuild configs are N/A (construction is plan-based here,
+ * never a placed world building).
+ */
+export function createSchematicFromWorld(x1: number, y1: number, x2: number, y2: number): Schematic {
+  // Java: Placement.normalizeArea(x, y, x2, y2, 0, false, maxSchematicSize) —
+  // per-axis clamp (same math as InputHandler.removeSelection's clamp).
+  if (Math.abs(x2 - x1) > maxSchematicSize) x2 = Mathf.signum(x2 - x1) * maxSchematicSize + x1;
+  if (Math.abs(y2 - y1) > maxSchematicSize) y2 = Mathf.signum(y2 - y1) * maxSchematicSize + y1;
+
+  const ox = x1, oy = y1, ox2 = x2, oy2 = y2;
+  const tiles: Schematic['tiles'] = [];
+
+  // pass 1: the true bounds of the selection (whole multiblock footprints)
+  let minx = x2, miny = y2, maxx = x1, maxy = y1;
+  let found = false;
+  for (let cx = x1; cx <= x2; cx++) {
+    for (let cy = y1; cy <= y2; cy++) {
+      const linked = world.build(cx, cy);
+      if (linked === null || linked.block === null) continue;
+      const realBlock = linked.block;
+      if (!(realBlock.isVisible() || realBlock instanceof CoreBlockDef)) continue;
+      const top = Math.trunc(realBlock.size / 2);
+      const bot = realBlock.size % 2 === 1 ? -Math.trunc(realBlock.size / 2) : -Math.trunc((realBlock.size - 1) / 2);
+      minx = Math.min(linked.tile!.x + bot, minx);
+      miny = Math.min(linked.tile!.y + bot, miny);
+      maxx = Math.max(linked.tile!.x + top, maxx);
+      maxy = Math.max(linked.tile!.y + top, maxy);
+      found = true;
+    }
+  }
+
+  const schem = new Schematic();
+  if (!found) {
+    // Java: new Schematic(new Seq<>(), new StringMap(), 1, 1)
+    schem.width = 1;
+    schem.height = 1;
+    return schem;
+  }
+
+  // pass 2: collect each building once (multiblock tiles share a build)
+  const width = maxx - minx + 1;
+  const height = maxy - miny + 1;
+  const offsetX = -minx;
+  const offsetY = -miny;
+  const counted = new Set<number>();
+  for (let cx = ox; cx <= ox2; cx++) {
+    for (let cy = oy; cy <= oy2; cy++) {
+      const build = world.build(cx, cy);
+      if (build === null || build.block === null) continue;
+      const realBlock = build.block;
+      if (!counted.has(build.pos()) && (realBlock.isVisible() || realBlock instanceof CoreBlockDef)) {
+        tiles.push({
+          block: realBlock,
+          x: build.tile!.x + offsetX,
+          y: build.tile!.y + offsetY,
+          config: schemConfigFromValue(build.config()),
+          rotation: build.rotation,
+        });
+        counted.add(build.pos());
+      }
+    }
+  }
+
+  schem.tiles = tiles;
+  schem.width = width;
+  schem.height = height;
+  return schem;
 }
 
 /** Schematics.read(byte[]) (L570-644). Throws on invalid input. */
@@ -683,6 +851,24 @@ const schematicsStore = {
     this.all.sort((a, b) => a.name().localeCompare(b.name()));
   },
 
+  /** Java `schematics.all().find(s -> s.name().equals(name))` (InputHandler L1540). */
+  findByName(name: string): Schematic | null {
+    this.ensureLoaded();
+    return this.all.find((s) => s.name() === name) ?? null;
+  },
+
+  /** Java Schematics.overwrite (L112-137) — replace the target's content with
+   * newSchem's tiles/size, keeping the target's identity (name, tags, labels,
+   * file). Java mutates the new schematic's tags for the file write; the net
+   * persisted result is identical. */
+  overwrite(target: Schematic, newSchem: Schematic): void {
+    this.ensureLoaded();
+    target.tiles = newSchem.tiles.map((t) => ({ ...t }));
+    target.width = newSchem.width;
+    target.height = newSchem.height;
+    this.persist();
+  },
+
   /** Java Schematics.add (L359) minus loadout handling. */
   add(s: Schematic): void {
     this.ensureLoaded();
@@ -742,10 +928,13 @@ function requestSchematicBackground(): void {
 }
 
 /**
- * SchematicImage — draws the tiled background, the mirrored black shadow
+ * SchematicImage — draws the tiled background, the black shadow
  * layer and each block's fullIcon scaled to fit (Java draw() +
  * Schematics.getBuffer). Web-port deviation: drawn live instead of into a
  * frame buffer; block configs are not drawn on top (drawPlanConfigTop).
+ * Net orientation matches Java (y-down render buffer + FBO display flip
+ * cancel out): the preview shows the schematic as it appears in-world —
+ * row 0 at the bottom, sprites upright, rotations CCW.
  */
 class SchematicImage extends Element {
   /** Java SchematicImage.scaling — background cell size in px. */
@@ -791,7 +980,9 @@ class SchematicImage extends Element {
     const px = this.x + (w - pw) / 2;
     const py = this.y + (h - ph) / 2;
 
-    // shadow layer (Java L220-247): black silhouette, drawn vertically flipped
+    // shadow layer (Java getBuffer L220-247, blitted flipped at L241-248):
+    // black silhouette under every block; schematic row 0 at the BOTTOM,
+    // matching the net Java preview (= the in-world view).
     Draw.color(0, 0, 0, this.parentAlpha);
     for (const t of this.schem.tiles) {
       const size = t.block.size;
@@ -801,16 +992,25 @@ class SchematicImage extends Element {
       Fill.rect(px + (bx + size / 2) * cell, py + (sy + size / 2) * cell, size * cell, size * cell);
     }
 
-    // blocks (Java L250-273: drawPlanRegion per tile)
+    // blocks (Java Schematics.getBuffer L250-273: drawPlanRegion per tile).
+    // Java renders plans into a y-down ortho buffer, then SchematicImage's
+    // Image draw flips the FBO texture (FBO v=0 = clip bottom) — the two
+    // flips cancel, so the net preview equals the IN-WORLD view: schematic
+    // row 0 at the bottom, sprites upright, rotation CCW (0=right, 1=up).
+    // Blocks must sit exactly on their shadow cells → reuse the shadow's
+    // bx/sy cell math as the quad's top-left corner.
     Draw.color(1, 1, 1, this.parentAlpha);
     for (const t of this.schem.tiles) {
       const region = Core.atlas?.opt(`block-${t.block.name}-full`);
       if (region == null) continue;
       const size = t.block.size;
-      const bx = t.x - Math.trunc((size - 1) / 2) + 1.5;
-      const by = t.y - Math.trunc((size - 1) / 2) + 1.5;
+      const bx = t.x - Math.trunc((size - 1) / 2) + pad / 2;
+      const by = t.y - Math.trunc((size - 1) / 2) + pad / 2;
+      const sy = this.schem.height + pad - by - size;
       const sw = size * cell;
-      batch.draw(region, px + bx * cell, py + by * cell, sw, sw, sw / 2, sw / 2, t.rotation * 90);
+      // this port's batch rotates CW in the y-down UI scene; in-world block
+      // rotations are CCW (d4: 0=+x, 1=+y) → negate to match the Java preview.
+      batch.draw(region, px + bx * cell, py + sy * cell, sw, sw, sw / 2, sw / 2, -t.rotation * 90);
     }
 
     // border (Java L760-764) — accent while the card is hovered
@@ -929,6 +1129,8 @@ function buildSchematicTags(
 class SchematicsDialogImpl extends BaseDialog {
   private search = '';
   private searchField: TextField;
+  /** Java SchematicsDialog.firstSchematic — first search result (chat-key confirm target, L123-130). */
+  private firstSchematic: Schematic | null = null;
   /** [icon chars ignored] — Java regex of symbols dropped from the search. */
   private ignoreSymbols = /[`~!@#$%^&*()\-_=+{}|;:'",<.>/?]/g;
   private selectedTags: string[] = [];
@@ -936,6 +1138,8 @@ class SchematicsDialogImpl extends BaseDialog {
   private rebuildPane: () => void = () => { /* set in setup() */ };
   private rebuildTags: () => void = () => { /* set in setup() */ };
   private info: SchematicInfoDialog | null = null;
+  /** Java BaseDialog.wasPaused — pause state before this dialog opened. */
+  private wasPaused = false;
 
   constructor() {
     super(bundleGet('schematics', 'Schematics'), Styles.defaultDialog ?? undefined);
@@ -955,7 +1159,25 @@ class SchematicsDialogImpl extends BaseDialog {
       }
     });
 
-    // Java: shouldPause = true (menu-only here, nothing to pause)
+    // Java: SchematicsDialog sets shouldPause = true (SchematicsDialog.java
+    // L61) and the arc BaseDialog ctor pauses the game while it is open
+    // in-game (BaseDialog.java L27-39: shown → wasPaused = isPaused /
+    // set(paused); hidden → if !wasPaused set(playing)). Reachable in-game
+    // from the HUD paste button (DesktopInput.buildPlacementUI →
+    // ui.schematics.show(); port hud.ts). No `net` in the port, so the
+    // !net.active() condition is always true. shouldPause lives here rather
+    // than in the shared BaseDialog (arc/scene/dialog.ts — not owned by this
+    // task) — hoisting it there is a follow-up for Database/Research/Planet.
+    this.shown(() => {
+      if (state.isGame) {
+        this.wasPaused = state.isPaused;
+        state.set(State.paused);
+      }
+    });
+    this.hidden(() => {
+      if (state.isGame && !this.wasPaused) state.set(State.playing);
+    });
+
     this.addCloseButton();
     this.buttons.button(bundleGet('schematic.import'), Icon.download, () => this.showImport());
     this.makeButtonOverlay();
@@ -1031,6 +1253,19 @@ class SchematicsDialogImpl extends BaseDialog {
     // schematic grid
     this.cont.pane((t) => {
       t.top();
+
+      // Java SchematicsDialog.java L123-130 — pressing Binding.chat (Enter)
+      // while the search field is focused confirms the first result: the
+      // same dispatch as a card click (useSchematic in-game, info in menu).
+      t.update(() => {
+        const input = Core.input;
+        if (input != null && input.keyTap(KeyCode.enter)
+          && Core.scene != null && Core.scene.getKeyboardFocus() === this.searchField
+          && this.firstSchematic != null) {
+          this.dispatchSelect(this.firstSchematic);
+        }
+      });
+
       this.rebuildPane = () => {
         const cols = Math.max(Math.trunc((Core.graphics?.width ?? 800) / Scl.sclx(230)), 1);
         t.clearChildren();
@@ -1038,6 +1273,7 @@ class SchematicsDialogImpl extends BaseDialog {
         let i = 0;
         const searchString = this.search.toLowerCase().replaceAll(this.ignoreSymbols, '');
         let noneFound = true;
+        this.firstSchematic = null;
 
         for (const s of schematicsStore.all) {
           // make sure *tags* fit
@@ -1046,6 +1282,8 @@ class SchematicsDialogImpl extends BaseDialog {
           if (searchString.length > 0
             && !s.name().toLowerCase().replaceAll(this.ignoreSymbols, '').includes(searchString)) continue;
           noneFound = false;
+          // Java L147: first passing schematic is the chat-key confirm target
+          if (this.firstSchematic == null) this.firstSchematic = s;
 
           // Java L201: sel.getStyle().up = Tex.pane (per-card style copy)
           const cardStyle = ImageButtonStyle.from(Styles.flati as ImageButtonStyle);
@@ -1095,12 +1333,7 @@ class SchematicsDialogImpl extends BaseDialog {
           }, cardStyle, () => {
             // Java L187-199: childrenPressed() guard + click → info/use
             if (performance.now() - cardChildClickedAt < 100) return;
-            if (!state.isMenu && !state.rules.schematicsAllowed) {
-              showInfo(bundleGet('schematic.disabled'));
-            } else {
-              // useSchematic (in-world placement) is not ported — show info
-              this.showInfo(s);
-            }
+            this.dispatchSelect(s);
           }).pad(4);
 
           if (++i % cols === 0) t.row();
@@ -1116,6 +1349,19 @@ class SchematicsDialogImpl extends BaseDialog {
       };
       this.rebuildPane();
     }).grow().scrollX(false);
+  }
+
+  /** Java SchematicsDialog card click (L189-198): in-game → useSchematic +
+   * hide (G17); menu → info dialog; schematicsAllowed rule gates in-game use. */
+  private dispatchSelect(s: Schematic): void {
+    if (state.isMenu) {
+      this.showInfo(s);
+    } else if (!state.rules.schematicsAllowed) {
+      showInfo(bundleGet('schematic.disabled'));
+    } else {
+      control.input.useSchematic(s);
+      this.hide();
+    }
   }
 
   /** SchematicsDialog.checkTags() — merges schematic labels into the tag list. */
@@ -1614,4 +1860,33 @@ let schematicsInstance: SchematicsDialogImpl | null = null;
 export function schematicsDialog(): BaseDialog {
   if (schematicsInstance == null) schematicsInstance = new SchematicsDialogImpl();
   return schematicsInstance;
+}
+
+// ---------------------------------------------------------------------------
+// G17 bridge for the input handler (InputHandler.showSchematicSave L1534-1561)
+// ---------------------------------------------------------------------------
+// inputhandler.ts needs the schematic store + info dialog for the "@schematic
+// .add" save flow. These module functions are read at RUNTIME only (click
+// callbacks), never at module init, so the inputhandler ⇄ dialogs-schematics
+// import cycle is safe (same pattern as defense.ts ↔ inputhandler.ts).
+
+/** Java schematics.add (Schematics.java L359). */
+export function schematicsAdd(s: Schematic): void {
+  schematicsStore.add(s);
+}
+
+/** Java schematics.all().find(name) — used by showSchematicSave's replace flow. */
+export function schematicsFindByName(name: string): Schematic | null {
+  return schematicsStore.findByName(name);
+}
+
+/** Java schematics.overwrite (Schematics.java L112-137). */
+export function schematicsOverwrite(target: Schematic, last: Schematic): void {
+  schematicsStore.overwrite(target, last);
+}
+
+/** Java ui.schematics.showInfo(s) (SchematicsDialog.java L216-218). */
+export function schematicsShowInfo(s: Schematic): void {
+  if (schematicsInstance == null) schematicsDialog();
+  schematicsInstance!.showInfo(s);
 }

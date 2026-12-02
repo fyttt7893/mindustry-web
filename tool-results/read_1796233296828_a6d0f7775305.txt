@@ -1,0 +1,733 @@
+     1→/**
+     2→ * aicontroller.ts — port of mindustry/entities/units/AIController.java (v159.7
+     3→ * @ c9686eb5): the base class of every unit AI controller. Provides the
+     4→ * updateUnit() template (fallback → visuals → targeting → movement), weapon
+     5→ * mount targeting, shared movement helpers (moveTo / circle / circleAttack /
+     6→ * pathfind) and target-flag queries.
+     7→ *
+     8→ * SOURCES:
+     9→ *   mindustry/core/src/mindustry/entities/units/AIController.java (all)
+    10→ *   mindustry/core/src/mindustry/entities/Units.java (invalidateTarget L151-167,
+    11→ *     closest L358-391 incl. scoring overload, closestTarget L257-281,
+    12→ *     findDamagedTile L212-214)
+    13→ *   mindustry/core/src/mindustry/ai/BlockIndexer.java (getFlagged L315-317,
+    14→ *     getEnemy L389-410 — reimplemented over state.teams building lists because
+    15→ *     the port has no per-flag building index)
+    16→ *
+    17→ * WEB-PORT NOTES / DEVIATIONS:
+    18→ *  - Java controllers are attached to units via UnitType.controller provs and
+    19→ *    unit.controller(); this port's Unit class keeps a STRING state field, so
+    20→ *    controllers here are driven by ai/index.ts (registry + WeakMap of
+    21→ *    controller state per unit). `unit(unit)` becomes the `unit` field setter.
+    22→ *  - Predict.intercept (Java entities/predict) is not ported yet (W10-F4 owns
+    23→ *    logic/predict.ts); like weapons/turrets, aim uses the target's CURRENT
+    24→ *    position (see units.ts L812, turrets.ts L15 conventions).
+    25→ *  - unit.wobble() / prefRotation() (visual) are approximated: flying units
+    26→ *    face their velocity heading — identical to the AI-visuals handling in
+    27→ *    entities/unit.ts circleAttack (L1093-1097).
+    28→ *  - Mechc (mech units) do not exist in this port; omniMovement checks only.
+    29→ *  - Payloadc (unloadPayloads) is a no-op — payloads are W10-B2.
+    30→ *  - CommandAI/stances (batch 2) are not ported: hasStance() returns false.
+    31→ *  - avoidUnit flow-field avoidance ids (PhysicsProcess) are not ported; the
+    32→ *    pathfinder Flowfield.getNextTile has no avoidance parameter.
+    33→ */
+    34→import { Vec2, Mathf } from '@/game/arc/util/math';
+    35→import { Predict } from '@/game/mindustry/entities/predict';
+    36→import { Time } from '@/game/arc/util/time';
+    37→import { Interval } from '@/game/mindustry/world/building';
+    38→import type { Building } from '@/game/mindustry/world/building';
+    39→import { state } from '@/game/mindustry/core/state';
+    40→import { Team } from '@/game/mindustry/core/teams';
+    41→import { world, World } from '@/game/mindustry/world/world';
+    42→import type { Tile } from '@/game/mindustry/world/tile';
+    43→import { BlockFlag, BlockStatus } from '@/game/mindustry/world/block';
+    44→import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
+    45→import type { Unit } from '@/game/mindustry/entities/unit';
+    46→import { waves } from '@/game/mindustry/game/waves';
+    47→import { Pathfinder, costGround, costLegs, costNaval, costNone, costHover } from '@/game/mindustry/ai/pathfinder';
+    48→import type { Flowfield } from '@/game/mindustry/ai/pathfinder';
+    49→
+    50→/**
+    51→ * Java Teamc — anything with a position and a team. In this port every
+    52→ * possible target is a Unit or a Building (both satisfy the shape).
+    53→ */
+    54→export type Teamc = Unit | Building;
+    55→
+    56→/** Java Position — anything with coordinates (moveTo/circle accept these). */
+    57→export type Position = { x: number; y: number };
+    58→
+    59→// ---------------------------------------------------------------------------
+    60→// shared helpers (Units.java / Sized)
+    61→// ---------------------------------------------------------------------------
+    62→
+    63→/** Java Sized.hitSize() — Unit.hitSize is a FIELD, Building.hitSize() a METHOD. */
+    64→export function targetHitSize(t: Teamc): number {
+    65→  const raw = t as unknown as { hitSize?: number | (() => number) };
+    66→  if (typeof raw.hitSize === 'function') return (raw.hitSize as () => number).call(t);
+    67→  return typeof raw.hitSize === 'number' ? raw.hitSize : 0;
+    68→}
+    69→
+    70→/** Whether a Teamc target is a unit (duck-typed on `mounts`, unit.ts pattern). */
+    71→export function isUnitTarget(t: Teamc): t is Unit {
+    72→  return (t as Unit).mounts !== undefined;
+    73→}
+    74→
+    75→/**
+    76→ * Java Units.invalidateTarget(Posc, Team, x, y, range) — Units.java L151-157.
+    77→ * range = Number.MAX_VALUE skips the distance check.
+    78→ */
+    79→export function invalidateTarget(target: Teamc | null, team: Team, x: number, y: number, range: number): boolean {
+    80→  return target == null ||
+    81→    (range !== Number.MAX_VALUE && !Angles2.within(x, y, target.x, target.y, range + targetHitSize(target) / 2)) ||
+    82→    target.team === team ||
+    83→    !target.isValid() ||
+    84→    (isUnitTarget(target) && !target.targetable(team));
+    85→}
+    86→
+    87→/** Java Units.invalidateTarget(Teamc, Unit, range) — Units.java L165-167. */
+    88→function invalidFor(target: Teamc | null, unit: Unit, range: number): boolean {
+    89→  return invalidateTarget(target, unit.team, unit.x, unit.y, range);
+    90→}
+    91→
+    92→/** Java Geometry.findClosest(x, y, array) — closest by dst2. */
+    93→function findClosest<T extends { x: number; y: number }>(x: number, y: number, array: T[]): T | null {
+    94→  let closest: T | null = null;
+    95→  let cdist = Infinity;
+    96→  for (const t of array) {
+    97→    const dist = Angles2.dist2(x, y, t.x, t.y);
+    98→    if (dist < cdist) {
+    99→      closest = t;
+   100→      cdist = dist;
+   101→    }
+   102→  }
+   103→  return closest;
+   104→}
+   105→
+   106→/**
+   107→ * arc Vec2.setLength(len) — magnitude becomes |len| (setLength2 squares the
+   108→ * sign away), direction preserved; a zero vector stays zero. The port Vec2
+   109→ * lacks this method (arc/util/math.ts is shared, not owned by the AI wave).
+   110→ */
+   111→export function setLength(v: Vec2, len: number): Vec2 {
+   112→  const old = v.len();
+   113→  if (old === 0) return v;
+   114→  const mag = Math.abs(len) / old;
+   115→  v.x *= mag;
+   116→  v.y *= mag;
+   117→  return v;
+   118→}
+   119→
+   120→/** arc Vec2.limit(len) — clamps the magnitude to len (len² compare). */
+   121→export function limitVec(v: Vec2, cap: number): Vec2 {
+   122→  return v.len2() > cap * cap ? setLength(v, cap) : v;
+   123→}
+   124→
+   125→/** Unit scoring function (Java Sortf: lower cost wins). */
+   126→export type UnitSort = (u: Unit, x: number, y: number) => number;
+   127→
+   128→/**
+   129→ * Java Units.closest(team, x, y, range, predicate, sort) — Units.java L376-391:
+   130→ * lowest score wins; scores of Infinity are skipped by the `result == null`
+   131→ * guard semantics only insofar as no unit produces them.
+   132→ */
+   133→export function closestScored(team: Team, x: number, y: number, range: number,
+   134→  predicate: (u: Unit) => boolean, sort: UnitSort): Unit | null {
+   135→  let result: Unit | null = null;
+   136→  let cdist = 0;
+   137→  Groups.unit.nearby(team, x, y, range * 2, (e) => {
+   138→    if (!e.isValid() || !predicate(e)) return;
+   139→    const dist = sort(e, x, y);
+   140→    if (result === null || dist < cdist) {
+   141→      result = e;
+   142→      cdist = dist;
+   143→    }
+   144→  });
+   145→  return result;
+   146→}
+   147→
+   148→/** Blocks of `team` with `flag` (Java BlockIndexer.getFlagged — flag index). */
+   149→function flaggedBuildings(team: Team, flag: BlockFlag): Building[] {
+   150→  const out: Building[] = [];
+   151→  for (const b of state.teams.get(team).buildings as Building[]) {
+   152→    if (b != null && b.block != null && b.block.flags.has(flag)) out.push(b);
+   153→  }
+   154→  return out;
+   155→}
+   156→
+   157→/**
+   158→ * Java BlockIndexer.getEnemy(team, flag) — BlockIndexer.java L389-410: all
+   159→ * buildings with `flag` belonging to teams present on the map (or every team
+   160→ * when none are registered) that are not `team` (derelict excluded unless
+   161→ * coreCapture).
+   162→ */
+   163→function enemyFlaggedBuildings(team: Team, flag: BlockFlag): Building[] {
+   164→  const out: Building[] = [];
+   165→  const push = (enemy: Team): void => {
+   166→    if (enemy === team || (enemy === Team.derelict && !state.rules.coreCapture)) return;
+   167→    for (const b of flaggedBuildings(enemy, flag)) out.push(b);
+   168→  };
+   169→
+   170→  if (state.teams.present.length === 0) {
+   171→    for (const enemy of Team.all) push(enemy);
+   172→  } else {
+   173→    for (const data of state.teams.present) push(data.team);
+   174→  }
+   175→  return out;
+   176→}
+   177→
+   178→/**
+   179→ * Java Units.findDamagedTile(team, x, y) — Units.java L212-214: the closest
+   180→ * damaged building of the team (indexer.getDamaged().min(dst2)).
+   181→ */
+   182→export function findDamagedTile(team: Team, x: number, y: number): Building | null {
+   183→  let best: Building | null = null;
+   184→  let bestDst = Infinity;
+   185→  for (const b of state.teams.get(team).buildings as Building[]) {
+   186→    if (b == null || !b.isValid() || b.health >= b.block!.health) continue;
+   187→    const d = Angles2.dist2(x, y, b.x, b.y);
+   188→    if (d < bestDst) {
+   189→      bestDst = d;
+   190→      best = b;
+   191→    }
+   192→  }
+   193→  return best;
+   194→}
+   195→
+   196→// ---------------------------------------------------------------------------
+   197→// AIController
+   198→// ---------------------------------------------------------------------------
+   199→
+   200→/** Java AIController — base class of all unit AIs. */
+   201→export class AIController {
+   202→  /** Java: protected static final float rotateBackTimer = 60f * 5f. */
+   203→  protected static readonly rotateBackTimer = 60 * 5;
+   204→  /** Java timer slot indices. */
+   205→  protected static readonly timerTarget = 0;
+   206→  protected static readonly timerTarget2 = 1;
+   207→  protected static readonly timerTarget3 = 2;
+   208→  protected static readonly timerTarget4 = 3;
+   209→
+   210→  /** Java protected Unit unit (set via unit(unit) / the registry). */
+   211→  unit: Unit | null = null;
+   212→  /** Java Interval timer (4 slots). */
+   213→  protected timer = new Interval(4);
+   214→  /** Java fallback controller (field). */
+   215→  protected fallback: AIController | null = null;
+   216→  protected noTargetTime = 0;
+   217→
+   218→  /** Main target that is being faced (Java @Nullable Teamc target). */
+   219→  target: Teamc | null = null;
+   220→  protected bomberTarget: Teamc | null = null;
+   221→  protected turningAway = false;
+   222→
+   223→  constructor() {
+   224→    this.resetTimers();
+   225→  }
+   226→
+   227→  protected resetTimers(): void {
+   228→    // Java: timer.reset(timerTarget, Mathf.random(40f)) etc.
+   229→    this.timer.reset(AIController.timerTarget, Mathf.random(40));
+   230→    this.timer.reset(AIController.timerTarget2, Mathf.random(60));
+   231→  }
+   232→
+   233→  /** Non-null unit accessor (methods assume unit(unit) was called first). */
+   234→  protected get u(): Unit {
+   235→    return this.unit as Unit;
+   236→  }
+   237→
+   238→  /** Java AIController.updateUnit — the AI tick template. */
+   239→  updateUnit(): void {
+   240→    // use fallback AI when possible
+   241→    if (this.useFallback() && (this.fallback !== null || (this.fallback = this.fallbackController()) !== null)) {
+   242→      if (this.fallback.unit !== this.unit) this.setUnit(this.unit);
+   243→      this.fallback.updateUnit();
+   244→      return;
+   245→    }
+   246→
+   247→    this.updateVisuals();
+   248→    this.updateTargeting();
+   249→    this.updateMovement();
+   250→  }
+   251→
+   252→  /**
+   253→   * Java AIController.unit(Unit) — assign the controlled unit. `init()` runs
+   254→   * whenever the unit changes.
+   255→   */
+   256→  setUnit(unit: Unit | null): void {
+   257→    if (this.unit === unit) return;
+   258→    this.unit = unit;
+   259→    this.init();
+   260→  }
+   261→
+   262→  /** Java hasStance — CommandAI (batch 2) is not ported; always false. */
+   263→  hasStance(_stance: unknown): boolean {
+   264→    return false;
+   265→  }
+   266→
+   267→  /** Java stopShooting. */
+   268→  stopShooting(): void {
+   269→    for (const mount of this.u.mounts) {
+   270→      mount.shoot = false;
+   271→    }
+   272→  }
+   273→
+   274→  /**
+   275→   * Java AIController.fallback() (L93-96) — renamed `fallbackController`
+   276→   * (TS forbids a field and method sharing the name `fallback`).
+   277→   */
+   278→  fallbackController(): AIController | null {
+   279→    return null;
+   280→  }
+   281→
+   282→  useFallback(): boolean {
+   283→    return false;
+   284→  }
+   285→
+   286→  /** Java AIController.updateVisuals — flying units face movement/wobble. */
+   287→  updateVisuals(): void {
+   288→    if (this.u.isFlying()) {
+   289→      // Java: if(unit.type.wobble) unit.wobble(); — visual wobble not ported
+   290→      // (renderer wave); facing matches the port's prefRotation convention.
+   291→      if (this.u.vel.len() > 0.01) this.u.lookAt(this.u.vel.angle());
+   292→    }
+   293→  }
+   294→
+   295→  updateMovement(): void { /* overridden */ }
+   296→
+   297→  /** Java AIController.updateTargeting — weapons targeting (default). */
+   298→  updateTargeting(): void {
+   299→    if (this.u.hasWeapons()) {
+   300→      this.updateWeapons();
+   301→    }
+   302→  }
+   303→
+   304→  /**
+   305→   * Java AIController.faceTarget (L121-129): looks at the target (predictive
+   306→   * intercept in Java; current position here — see header deviation), or the
+   307→   * movement heading. Omni-movement units only (no Mechc in this port).
+   308→   */
+   309→  faceTarget(): void {
+   310→    if (this.u.type.omniMovement) {
+   311→      if (!invalidFor(this.target, this.u, this.u.range()) && this.u.type.faceTarget && this.u.type.hasWeapons()) {
+   312→        // Java AIController.faceTarget L124: predictive look with the FIRST
+   313→        // weapon's bullet (entities/predict.ts interceptBullet = the
+   314→        // intercept(src, dst, BulletType) overload).
+   315→        const to = Predict.interceptBullet(this.u, this.target!, this.u.type.weapons[0].bullet);
+   316→        this.u.lookAtPos(to.x, to.y);
+   317→      } else if (this.u.vel.len() > 0.1) { // Java unit.moving()
+   318→        this.u.lookAt(this.u.vel.angle());
+   319→      }
+   320→    }
+   321→  }
+   322→
+   323→  /** Java AIController.faceMovement. */
+   324→  faceMovement(): void {
+   325→    if (this.u.type.omniMovement && this.u.vel.len() > 0.1) {
+   326→      this.u.lookAt(this.u.vel.angle());
+   327→    }
+   328→  }
+   329→
+   330→  /** Java AIController.invalid(Teamc). */
+   331→  invalid(target: Teamc | null): boolean {
+   332→    return invalidateTarget(target, this.u.team, this.u.x, this.u.y, Number.MAX_VALUE);
+   333→  }
+   334→
+   335→  /** Java AIController.pathfind(pathTarget) overloads (L141-161). */
+   336→  pathfind(pathTarget: number, stopAtTargetTile = true): void {
+   337→    // Java: costType = unit.type.flowfieldPathType (UnitType.initPathType)
+   338→    const costType = this.flowfieldCostType();
+   339→
+   340→    const tile = this.tileOn();
+   341→    if (tile == null) return;
+   342→    const field: Flowfield = Pathfinder.getField(this.u.team, costType, pathTarget);
+   343→    const targetTile = field.getNextTile(tile); // avoidance ids not ported
+   344→
+   345→    if ((tile === targetTile && stopAtTargetTile) || (targetTile != null && !this.canPass(targetTile.x, targetTile.y))) return;
+   346→
+   347→    this.u.movePref(new Vec2(
+   348→      Angles2.trnsx(this.u.angleTo(targetTile!.worldx(), targetTile!.worldy()), this.prefSpeed()),
+   349→      Angles2.trnsy(this.u.angleTo(targetTile!.worldx(), targetTile!.worldy()), this.prefSpeed()),
+   350→    ));
+   351→  }
+   352→
+   353→  /** Java UnitType.initPathType flow-field cost selection (unit.ts L1118-1125). */
+   354→  protected flowfieldCostType(): number {
+   355→    if (this.u.type.naval) return costNaval;
+   356→    if (this.u.type.allowLegStep) return costLegs;
+   357→    if (this.u.type.flying) return costNone;
+   358→    if (this.u.type.hovering) return costHover;
+   359→    return costGround;
+   360→  }
+   361→
+   362→  /** Java UnitComp.tileOn — tile under the unit (world.tileWorld). */
+   363→  protected tileOn(): Tile | null {
+   364→    return world.tile(World.toTile(this.u.x), World.toTile(this.u.y));
+   365→  }
+   366→
+   367→  /** Java VelComp.canPass — solidity() null (flyer/hover) or !solid at tile. */
+   368→  protected canPass(x: number, y: number): boolean {
+   369→    if (this.u.type.hovering || this.u.isFlying()) return true;
+   370→    return !world.solid(x, y);
+   371→  }
+   372→
+   373→  /** Java VelComp.onSolid — solid tile under the unit. */
+   374→  protected onSolid(): boolean {
+   375→    return world.solid(World.toTile(this.u.x), World.toTile(this.u.y));
+   376→  }
+   377→
+   378→  targetInvalidated(): void {
+   379→    // immediately find a new target
+   380→    this.timer.reset(AIController.timerTarget, -1);
+   381→  }
+   382→
+   383→  /**
+   384→   * Java AIController.updateWeapons (L172-256): per-mount autonomous targeting
+   385→   * with retarget timers, single-target mode, shoot gating and the 5-second
+   386→   * rotate-back-to-base behavior when no target has been seen.
+   387→   */
+   388→  updateWeapons(): void {
+   389→    const unit = this.u;
+   390→    const rotation = unit.rotation - 90;
+   391→    const ret = this.retarget();
+   392→
+   393→    if (ret) {
+   394→      this.target = this.findMainTarget(unit.x, unit.y, unit.range(), unit.type.targetAir, unit.type.targetGround);
+   395→    }
+   396→
+   397→    this.noTargetTime += Time.delta;
+   398→
+   399→    if (invalidFor(this.target, unit, Number.MAX_VALUE)) {
+   400→      if (this.target != null && !this.target.isValid()) {
+   401→        this.targetInvalidated();
+   402→      }
+   403→      this.target = null;
+   404→    } else {
+   405→      this.noTargetTime = 0;
+   406→    }
+   407→
+   408→    unit.isShooting = false;
+   409→
+   410→    for (const mount of unit.mounts) {
+   411→      const weapon = mount.weapon;
+   412→      const wrange = weapon.range();
+   413→
+   414→      // let uncontrollable weapons do their own thing
+   415→      if (!weapon.controllable || weapon.noAttack) continue;
+   416→
+   417→      if (!weapon.aiControllable) {
+   418→        mount.rotate = false;
+   419→        continue;
+   420→      }
+   421→
+   422→      const mountX = unit.x + Angles2.trnsx(rotation, weapon.x, weapon.y);
+   423→      const mountY = unit.y + Angles2.trnsy(rotation, weapon.x, weapon.y);
+   424→
+   425→      if (unit.type.singleTarget) {
+   426→        mount.target = this.target;
+   427→      } else {
+   428→        if (ret) {
+   429→          mount.target = this.findTarget(mountX, mountY, wrange, weapon.bullet.collidesAir, weapon.bullet.collidesGround);
+   430→        }
+   431→
+   432→        if (mount.target != null && this.checkTarget(mount.target, mountX, mountY, wrange)) {
+   433→          mount.target = null;
+   434→        }
+   435→      }
+   436→
+   437→      let shoot = false;
+   438→
+   439→      if (mount.target != null) {
+   440→        shoot = Angles2.within(mountX, mountY, mount.target.x, mount.target.y, wrange + targetHitSize(mount.target) / 2) && this.shouldShoot();
+   441→
+   442→        if (unit.type.autoDropBombs && !shoot) {
+   443→          // Java AIController L225-230: bomb-drop assist targets
+   444→          if (this.bomberTarget == null || !this.bomberTarget.isValid() ||
+   445→            !Angles2.within(this.bomberTarget.x, this.bomberTarget.y, unit.x, unit.y, unit.hitSize / 2 + targetHitSize(this.bomberTarget) / 2)) {
+   446→            this.bomberTarget = this.closestTarget(unit.team, unit.x, unit.y, unit.hitSize, (t) => !t.isFlying(), () => true);
+   447→          }
+   448→          shoot = this.bomberTarget != null;
+   449→        }
+   450→
+   451→        // Java AIController L232-234: predictive aim with each weapon's bullet.
+   452→        const to = Predict.interceptBullet(unit, mount.target, weapon.bullet);
+   453→        mount.aimX = to.x;
+   454→        mount.aimY = to.y;
+   455→      }
+   456→
+   457→      mount.shoot = shoot;
+   458→      mount.rotate = shoot;
+   459→      if (!this.shouldFire()) {
+   460→        mount.shoot = false;
+   461→      }
+   462→
+   463→      unit.isShooting = unit.isShooting || mount.shoot;
+   464→
+   465→      if (mount.target == null && !shoot &&
+   466→        !Angles2.withinAngle(mount.rotation, mount.weapon.baseRotation, 0.01) &&
+   467→        this.noTargetTime >= AIController.rotateBackTimer) {
+   468→        mount.rotate = true;
+   469→        const bx = mountX + Angles2.trnsx(unit.rotation + mount.weapon.baseRotation, 5);
+   470→        const by = mountY + Angles2.trnsy(unit.rotation + mount.weapon.baseRotation, 5);
+   471→        mount.aimX = bx;
+   472→        mount.aimY = by;
+   473→      }
+   474→
+   475→      if (shoot) {
+   476→        unit.aimX = mount.aimX;
+   477→        unit.aimY = mount.aimY;
+   478→      }
+   479→    }
+   480→  }
+   481→
+   482→  /** Java AIController.checkTarget (L258-260). */
+   483→  checkTarget(target: Teamc | null, x: number, y: number, range: number): boolean {
+   484→    return invalidateTarget(target, this.u.team, x, y, range);
+   485→  }
+   486→
+   487→  /** Java AIController.shouldFire (L262-265). */
+   488→  shouldFire(): boolean {
+   489→    return true;
+   490→  }
+   491→
+   492→  /** Java AIController.shouldShoot (L267-269). */
+   493→  shouldShoot(): boolean {
+   494→    return true;
+   495→  }
+   496→
+   497→  /** Java AIController.targetFlag (L271-274) — ally (or enemy) flag targets. */
+   498→  targetFlag(x: number, y: number, flag: BlockFlag, enemy: boolean): Teamc | null {
+   499→    if (this.u.team === Team.derelict) return null;
+   500→    return findClosest(x, y, enemy ? enemyFlaggedBuildings(this.u.team, flag) : flaggedBuildings(this.u.team, flag));
+   501→  }
+   502→
+   503→  /**
+   504→   * Java AIController.targetFlagActive (L276-279): flag targets that have
+   505→   * items or are active (status != noInput) and are targetable blocks.
+   506→   */
+   507→  targetFlagActive(x: number, y: number, flag: BlockFlag, enemy: boolean): Teamc | null {
+   508→    if (this.u.team === Team.derelict) return null;
+   509→    const active = (b: Building): boolean =>
+   510→      ((b.items != null && b.items.total > 0) || b.status() !== BlockStatus.noInput) && b.block!.targetable;
+   511→    const list = (enemy ? enemyFlaggedBuildings(this.u.team, flag) : flaggedBuildings(this.u.team, flag)).filter(active);
+   512→    return findClosest(x, y, list);
+   513→  }
+   514→
+   515→  /**
+   516→   * Java AIController.target (L281-283): closest enemy unit or building.
+   517→   * (Renamed `targetAt` — TS forbids a field and method sharing the name
+   518→   * `target`, which Java allows.) Building predicate: ground targeting +
+   519→   * (targetUnderBlocks || !underBullets).
+   520→   */
+   521→  targetAt(x: number, y: number, range: number, air: boolean, ground: boolean): Teamc | null {
+   522→    return this.closestTarget(this.u.team, x, y, range,
+   523→      (u) => u.checkTarget(air, ground),
+   524→      (t) => ground && (this.u.type.targetUnderBlocks || !t.block!.underBullets));
+   525→  }
+   526→
+   527→  /**
+   528→   * Java Units.closestTarget (Units.java L267-281): closest enemy unit first,
+   529→   * then closest enemy building (Java goes through the block indexer; this
+   530→   * port scans present teams' building lists).
+   531→   */
+   532→  protected closestTarget(team: Team, x: number, y: number, range: number,
+   533→    unitPred: (u: Unit) => boolean, tilePred: (t: Building) => boolean = () => true): Teamc | null {
+   534→    if (team === Team.derelict) return null;
+   535→
+   536→    const unit = Groups.unit.closestEnemy(team, x, y, range, unitPred);
+   537→    if (unit != null) return unit;
+   538→
+   539→    // Java indexer.findEnemyTile — nearest enemy building within range
+   540→    let best: Building | null = null;
+   541→    let bestDst = Infinity;
+   542→    const consider = (enemy: Team): void => {
+   543→      if (enemy === team || (enemy === Team.derelict && !state.rules.coreCapture)) return;
+   544→      for (const b of state.teams.get(enemy).buildings as Building[]) {
+   545→        if (b == null || !b.isValid() || !tilePred(b)) continue;
+   546→        const d = Angles2.dist2(x, y, b.x, b.y);
+   547→        if (d < bestDst && d <= (range + targetHitSize(b) / 2) ** 2) {
+   548→          bestDst = d;
+   549→          best = b;
+   550→        }
+   551→      }
+   552→    };
+   553→    if (state.teams.present.length === 0) {
+   554→      for (const enemy of Team.all) consider(enemy);
+   555→    } else {
+   556→      for (const data of state.teams.present) consider(data.team);
+   557→    }
+   558→    return best;
+   559→  }
+   560→
+   561→  /** Java AIController.retarget (L285-287). */
+   562→  retarget(): boolean {
+   563→    return this.timer.get2(AIController.timerTarget, this.target == null ? 40 : 90);
+   564→  }
+   565→
+   566→  /** Java AIController.findMainTarget (L289-291). */
+   567→  findMainTarget(x: number, y: number, range: number, air: boolean, ground: boolean): Teamc | null {
+   568→    return this.findTarget(x, y, range, air, ground);
+   569→  }
+   570→
+   571→  /** Java AIController.findTarget (L293-295). */
+   572→  findTarget(x: number, y: number, range: number, air: boolean, ground: boolean): Teamc | null {
+   573→    return this.targetAt(x, y, range, air, ground);
+   574→  }
+   575→
+   576→  /** Java AIController.getClosestSpawner (L306-308). */
+   577→  getClosestSpawner(): Tile | null {
+   578→    return findClosest(this.u.x, this.u.y, waves.getSpawns() as unknown as { x: number; y: number }[] as Tile[]);
+   579→  }
+   580→
+   581→  /** Java AIController.unloadPayloads (L310-316) — Payloadc not ported (W10-B2). */
+   582→  unloadPayloads(): void { /* no payload units yet */ }
+   583→
+   584→  /** Java AIController.circleAttack (L318-351) — bomber spiral-in orbit. */
+   585→  circleAttack(circleLength: number): void {
+   586→    const unit = this.u;
+   587→    const target = this.target;
+   588→    if (target == null) return;
+   589→
+   590→    const vec = new Vec2(target.x - unit.x, target.y - unit.y);
+   591→
+   592→    const ang = unit.angleTo(target.x, target.y);
+   593→    const diff = Angles2.angleDist(ang, unit.rotation);
+   594→
+   595→    // unit-vs-unit avoidance (same collision layer only; Java PhysicsProcess
+   596→    // layers — legs vs ground vs flying, unit.ts L1068 approximation)
+   597→    const layer = (v: Unit): number => (v.type.allowLegStep ? 2 : v.isGrounded() ? 0 : 1);
+   598→    if (isUnitTarget(target) && layer(target) === layer(unit)) {
+   599→      const avoidDist = target.hitSize * 0.7 + 30; // physicSize() + 30f
+   600→      if (this.turningAway) {
+   601→        this.u.movePref(vec.nor().scl(-this.prefSpeed()));
+   602→        if (!this.u.within(target.x, target.y, unit.type.circleTargetRadius * 0.5 + target.hitSize * 0.7)) {
+   603→          this.turningAway = false;
+   604→        }
+   605→        return;
+   606→      } else if (this.u.within(target.x, target.y, avoidDist)) {
+   607→        this.turningAway = true;
+   608→      }
+   609→    }
+   610→
+   611→    if (diff > 70 && vec.len() < circleLength) {
+   612→      // inside the orbit and facing away from the target: keep heading
+   613→      // (Java: vec.setAngle(unit.vel().angle()) — length is reset below)
+   614→      const velAngle = unit.vel.angle();
+   615→      vec.set(Angles2.trnsx(velAngle, 1), Angles2.trnsy(velAngle, 1));
+   616→    } else if (unit.type.omniMovement) {
+   617→      // non-omni units get their turning smoothed by rotateMove instead
+   618→      const moved = Angles2.moveToward(unit.vel.angle(), vec.angle(), 6);
+   619→      vec.set(Angles2.trnsx(moved, 1), Angles2.trnsy(moved, 1));
+   620→    }
+   621→
+   622→    setLength(vec, this.prefSpeed());
+   623→
+   624→    unit.movePref(vec);
+   625→  }
+   626→
+   627→  /** Java AIController.circle(target, circleLength) — orbit at a radius. */
+   628→  circle(target: Position | null, circleLength: number): void {
+   629→    this.circleAtSpeed(target, circleLength, this.prefSpeed());
+   630→  }
+   631→
+   632→  /** Java AIController.circle(target, circleLength, speed) (L357-369). */
+   633→  circleAtSpeed(target: Position | null, circleLength: number, speed: number): void {
+   634→    if (target == null) return;
+   635→
+   636→    const vec = new Vec2(target.x - this.u.x, target.y - this.u.y);
+   637→
+   638→    if (vec.len() < circleLength) {
+   639→      vec.rotate((circleLength - vec.len()) / circleLength * 180);
+   640→    }
+   641→
+   642→    setLength(vec, speed);
+   643→
+   644→    this.u.movePref(vec);
+   645→  }
+   646→
+   647→  /** Java AIController.moveTo(target, circleLength) (L371-373). */
+   648→  moveTo(target: Position | null, circleLength: number): void {
+   649→    this.moveToSmooth(target, circleLength, 100);
+   650→  }
+   651→
+   652→  /** Java AIController.moveTo(target, circleLength, smooth) (L375-377). */
+   653→  moveToSmooth(target: Position | null, circleLength: number, smooth: number): void {
+   654→    this.moveToFull(target, circleLength, smooth, this.u.isFlying(), null);
+   655→  }
+   656→
+   657→  /**
+   658→   * Java AIController.moveTo (L383-432): approach `target`, slowing down
+   659→   * inside `circleLength` (scaled by `smooth` over ±1), backing off when
+   660→   * `keepDistance` and well inside it, with an optional `arrive` braking lead.
+   661→   * NOTE arc Vec2.setLength(len) squares away the sign, so the scaled vector
+   662→   * always points TOWARD the target with magnitude |speed*length| regardless
+   663→   * of the sign of `length` (see unit.ts L943-944 note).
+   664→   */
+   665→  moveToFull(target: Position | null, circleLength: number, smooth: number,
+   666→    keepDistance: boolean, offset: Vec2 | null, arrive = false): void {
+   667→    if (target == null) return;
+   668→    const unit = this.u;
+   669→
+   670→    const speed = this.prefSpeed();
+   671→
+   672→    const vec = new Vec2(target.x - unit.x, target.y - unit.y);
+   673→
+   674→    const length = circleLength <= 0.001 ? 1 : Mathf.clamp((unit.dstTo(target.x, target.y) - circleLength) / smooth, -1, 1);
+   675→
+   676→    setLength(vec, speed * length);
+   677→
+   678→    if (arrive && length > 0) {
+   679→      // Java Tmp.v3: braking lead toward the target
+   680→      const tx = -unit.vel.x / unit.type.accel * 2 + (target.x - unit.x);
+   681→      const ty = -unit.vel.y / unit.type.accel * 2 + (target.y - unit.y);
+   682→      const lead = new Vec2(tx, ty);
+   683→
+   684→      const cap = Math.abs(speed * length);
+   685→      limitVec(lead, cap);
+   686→
+   687→      if (unit.type.omniMovement || unit.type.rotateMoveFirst) {
+   688→        vec.addv(lead);
+   689→        limitVec(vec, cap);
+   690→      } else {
+   691→        // directly move the unit to prevent a backwards movement vector
+   692→        unit.moveAt(lead);
+   693→      }
+   694→    }
+   695→
+   696→    if (length < -0.5) {
+   697→      if (keepDistance) {
+   698→        vec.rotate(180); // retreat
+   699→      } else {
+   700→        vec.zero();
+   701→      }
+   702→    } else if (length < 0) {
+   703→      vec.zero();
+   704→    }
+   705→
+   706→    if (offset != null) {
+   707→      vec.addv(offset);
+   708→      setLength(vec, speed * length);
+   709→    }
+   710→
+   711→    // ignore invalid movement values
+   712→    if (!Number.isFinite(vec.x) || !Number.isFinite(vec.y) || vec.isZero()) return;
+   713→
+   714→    if (!unit.type.omniMovement && unit.type.rotateMoveFirst) {
+   715→      const angle = vec.angle();
+   716→      unit.lookAt(angle);
+   717→      if (Angles2.withinAngle(unit.rotation, angle, 3)) {
+   718→        unit.movePref(vec);
+   719→      }
+   720→    } else {
+   721→      unit.movePref(vec);
+   722→    }
+   723→  }
+   724→
+   725→  /** Java AIController.prefSpeed (L434-436). */
+   726→  prefSpeed(): number {
+   727→    return this.u.speed();
+   728→  }
+   729→
+   730→  /** Called after this controller is assigned a unit (Java init). */
+   731→  init(): void { /* optional hook */ }
+   732→}
+   733→

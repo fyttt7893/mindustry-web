@@ -90,7 +90,7 @@ export class ArcRand {
     let s1 = this.seed0;
     const s0 = this.seed1;
     this.seed0 = s0;
-    s1 = BigInt.asIntN(64, s1 << 23n);
+    s1 = BigInt.asIntN(64, s1 ^ BigInt.asIntN(64, s1 << 23n)); // s1 ^= s1 << 23 (arc Rand.java L73)
     const next = BigInt.asIntN(
       64,
       s1 ^ s0 ^ (BigInt.asUintN(64, s1) >> 17n) ^ (BigInt.asUintN(64, s0) >> 26n),

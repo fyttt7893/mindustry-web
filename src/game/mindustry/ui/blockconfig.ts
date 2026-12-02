@@ -32,8 +32,8 @@
  *   - ItemSelection filter skips unlockedNow()/isOnPlanet() (no research or
  *     planet system yet — sandbox semantics, like PlacementFragment);
  *   - MessageBlock's TextArea is a single-line TextField (no TextArea widget);
- *   - LogicBlock's ui.logic editor dialog is not ported: pencil button shows a
- *     disabled note instead.
+ *   - LogicBlock's ui.logic editor lives in ui/dialogs-logic.ts (plain-code
+ *     variant; the LCanvas visual editor is a batch-3 gap).
  */
 import { Core } from '@/game/core';
 import { Table } from '@/game/arc/scene/table';
@@ -51,6 +51,8 @@ import { Events, ResetEvent } from '@/game/mindustry/core/events';
 import type { PlayerRef } from '@/game/mindustry/core/events';
 import { Vars } from '@/game/mindustry/core/vars';
 import type { Item, Liquid } from '@/game/mindustry/type/types';
+import type { Block } from '@/game/mindustry/world/block';
+import type { UnitType } from '@/game/mindustry/content/units';
 import type { Building } from '@/game/mindustry/world/building';
 import { renderer } from '@/game/mindustry/graphics/renderer';
 import {
@@ -58,6 +60,11 @@ import {
 } from '@/game/mindustry/world/blocks/distribution';
 import { UnloaderBuild } from '@/game/mindustry/world/blocks/storage';
 import { MessageBuild, LogicBuild } from '@/game/mindustry/world/blocks/logicblocks';
+import {
+  PayloadSourceBuild, PayloadRouterBuild,
+  canProduceBlock, canProduceUnit, canSortBlock, canSortUnit,
+} from '@/game/mindustry/world/blocks/payloads';
+import { showLogicDialog } from './dialogs-logic';
 import { Styles } from './styles';
 import { Icon } from './icons';
 
@@ -77,6 +84,32 @@ function contentLiquids(): Liquid[] {
   return content.byType(ContentType.liquid) as Liquid[];
 }
 
+/**
+ * PayloadSource.java L114-118 buildConfiguration options:
+ * content.blocks().select(canProduce) + content.units().select(canProduce).
+ */
+function payloadSourceOptions(self: Block): Selectable[] {
+  // Java: content.blocks().select(canProduce).<UnlockableContent>as()
+  //   .add(content.units().select(canProduce).as()) — one Seq, blocks first.
+  return [
+    ...(content.byType(ContentType.block) as Block[]).filter((b) => canProduceBlock(b, self)),
+    ...(content.byType(ContentType.unit) as UnitType[]).filter((t) => canProduceUnit(t)),
+  ];
+}
+
+/**
+ * PayloadRouter.java L183-186 buildConfiguration options:
+ * content.blocks().select(canSort) + content.units().select(canSort).
+ */
+function payloadRouterOptions(self: Block): Selectable[] {
+  // Java: content.blocks().select(canSort).<UnlockableContent>as()
+  //   .add(content.units().select(canSort).as()) — one Seq, blocks first.
+  return [
+    ...(content.byType(ContentType.block) as Block[]).filter((b) => canSortBlock(b, self)),
+    ...(content.byType(ContentType.unit) as UnitType[]).filter((t) => canSortUnit(t)),
+  ];
+}
+
 /** Interp.pow3Out — 1 - (1-t)^3 (arc.math.Interp). */
 function pow3Out(t: number): number {
   return 1 - Math.pow(1 - t, 3);
@@ -94,10 +127,10 @@ function pow3Out(t: number): number {
  * Item.frames > 0 — no vanilla item uses frames, so the static '-ui' region is
  * the 1:1 result.
  */
-function uiIconRegion(c: Item | Liquid): TextureRegion | null {
+function uiIconRegion(c: Selectable): TextureRegion | null {
   const atlas = Core.atlas;
   if (atlas == null) return null;
-  const type = c.contentType === ContentType.item ? 'item' : 'liquid';
+  const type = selectableTypeName(c);
   const ui = atlas.opt(`${type}-${c.name}-ui`);
   if (ui != null) return ui;
   for (const key of [`${type}-${c.name}-full`, `${c.name}-full`, c.name, `${type}-${c.name}`, `${c.name}1`]) {
@@ -107,12 +140,56 @@ function uiIconRegion(c: Item | Liquid): TextureRegion | null {
   return null;
 }
 
+/**
+ * Java `item.isHidden()` (ItemSelection.java L68) — polymorphic per type:
+ * Item (Item.java L67-69), Liquid (Liquid.java L102-104) and UnitType
+ * (UnitType.java L783-785) return their `hidden` field; Block overrides it
+ * (Block.java L1542-44) with `!buildVisibility.visible() &&
+ * !state.rules.revealedBlocks.contains(this)` — the port's Block.isHidden()
+ * (block.ts L1537). Without this the payload tables would show build-1..16,
+ * air and legacy blocks as selectable options.
+ */
+function isHidden(item: Selectable): boolean {
+  return item.contentType === ContentType.block
+    ? (item as Block).isHidden()
+    : (item as Item | Liquid | UnitType).hidden;
+}
+
+/**
+ * ContentType.name for the icon-region prefix ("item"/"liquid"/"block"/
+ * "unit") — UnlockableContent.getContentType().name().
+ */
+function selectableTypeName(c: Selectable): string {
+  switch (c.contentType) {
+    case ContentType.item: return 'item';
+    case ContentType.liquid: return 'liquid';
+    case ContentType.unit: return 'unit';
+    default: return 'block';
+  }
+}
+
+/**
+ * Java selectionSize — the clamp argument of ItemSelection's button size
+ * (ItemSelection.java L70): UnlockableContent default 24 (items/liquids,
+ * UnlockableContent.java L44), Block ctor 28 (Block.java L443), UnitType 30
+ * (UnitType.java L532).
+ */
+function selectionSizeOf(c: Selectable): number {
+  switch (c.contentType) {
+    case ContentType.block: return 28;
+    case ContentType.unit: return 30;
+    default: return 24;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // ItemSelection (mindustry.world.blocks.ItemSelection.java)
 // ---------------------------------------------------------------------------
 
-/** Selectable config content — Java's <T extends UnlockableContent> bound. */
-type Selectable = Item | Liquid;
+/** Selectable config content — Java's <T extends UnlockableContent> bound
+ * (ItemSelection.buildTable is generic: items, liquids, blocks AND unit
+ * types — the payload source/router tables pass Block/UnitType). */
+type Selectable = Item | Liquid | Block | UnitType;
 
 /**
  * 1:1 port of ItemSelection.buildTable — the item/liquid selection grid used
@@ -157,13 +234,13 @@ class ItemSelection {
       for (const item of list) {
         // Java: !item.unlockedNow() || !item.isOnPlanet(state.getPlanet()) || item.isHidden()
         // — no research/planet system in this port: only isHidden() applies.
-        if (item.hidden) continue;
+        if (isHidden(item)) continue;
 
         // Java L70-72: cont.button(Tex.whiteui, Styles.clearNoneTogglei,
         //   clamp(item.selectionSize, 0, 40), () -> { if(closeSelect) control.input.config.hideConfig(); })
         //   .tooltip(item.localizedName).group(group).get();
         const button = cont
-          .button(Styles.whiteui, Styles.clearNoneTogglei, 40, () => {
+          .button(Styles.whiteui, Styles.clearNoneTogglei, Math.min(Math.max(selectionSizeOf(item), 0), 40), () => {
             if (closeSelect) blockConfig.hideConfig();
           })
           .tooltip(item.localizedName)
@@ -246,6 +323,17 @@ function buildConfiguration(table: Table, build: Building): void {
   } else if (build instanceof LiquidSourceBuild) {
     // LiquidSource.java L93: buildTable(..., content.liquids(), () -> source, ...) — 5x4.
     ItemSelection.buildTable(table, contentLiquids(), () => build.sourceLiquid, (v) => build.configure(v), 5, 4);
+  } else if (build instanceof PayloadSourceBuild) {
+    // PayloadSource.java L114-118: blocks+units grid (canProduce filters);
+    // selectionRows = selectionColumns = 8 (ctor L36).
+    ItemSelection.buildTable(table, payloadSourceOptions(build.block!),
+      () => build.config() as Selectable | null, (v) => build.configure(v), 8, 8);
+  } else if (build instanceof PayloadRouterBuild) {
+    // PayloadRouter.java L183-187: blocks+units grid (canSort filters), the
+    // 6-arg buildTable overload → Block defaults 5x4; holder = () -> config()
+    // (config() returns `sorted`).
+    ItemSelection.buildTable(table, payloadRouterOptions(build.block!),
+      () => build.config() as Selectable | null, (v) => build.configure(v));
   } else if (build instanceof MessageBuild) {
     buildMessageConfig(table, build);
   } else if (build instanceof LogicBuild) {
@@ -295,20 +383,14 @@ function buildMessageConfig(table: Table, build: MessageBuild): void {
 }
 
 /**
- * LogicBlock.java L741 buildConfiguration: `table.button(Icon.pencil,
+ * LogicBlock.java L741-743 buildConfiguration: `table.button(Icon.pencil,
  * Styles.cleari, this::showEditDialog).size(40)` — showEditDialog opens the
- * ui.logic code editor (LogicDialog), which is not ported yet. The pencil
- * button shows a disabled note instead (W7-13 contract).
+ * ui.logic code editor (ui/dialogs-logic.ts; the opener there is installed by
+ * the showLogicDialog import above).
  */
-function buildLogicConfig(table: Table, _build: LogicBuild): void {
+function buildLogicConfig(table: Table, build: LogicBuild): void {
   table.button(Icon.pencil, Styles.cleari, () => {
-    const dialog = new BaseDialog(bundleGet('logic', 'Logic'));
-    dialog.setFillParent(false);
-    dialog.cont.add('The processor code editor is not available in this port yet.').pad(8);
-    dialog.buttons.button(bundleGet('ok', 'OK'), () => dialog.hide()).size(130, 60);
-    dialog.closeOnBack();
-    dialog.show();
-    blockConfig.hideConfig();
+    showLogicDialog(build);
   }).size(40);
 }
 

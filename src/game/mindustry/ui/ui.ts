@@ -279,6 +279,10 @@ class UIImpl {
     Button.clickSound = () => {
       getSound('uiButton').play(0.9);
     };
+
+    // Java BaseDialog.addCloseButton uses Icon.left on the Back button —
+    // assigned into the arc-layer static hook here (icons are loaded above).
+    BaseDialog.backIcon = Icon.left;
   }
 
   /** UI.init() — build the scene groups, fragments and dialogs. */

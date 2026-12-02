@@ -29,7 +29,11 @@
  *    scaled to hitSize is used (visually equivalent soft blob).
  *  - legs/treads/payloads/mech swaying are not ported (the leg simulation is
  *    not part of the entities wave) — legged/tank units draw body+cell only.
- *  - DrawPart arrays (RegionPart/FlarePart/etc.) are not ported.
+ *  - DrawParts (RegionPart/FlarePart/HoverPart/ShapePart) ARE ported — see
+ *    graphics/drawparts.ts; the weapon under/over passes (Weapon.java L232-281)
+ *    and the unit parts pass (UnitType.java L1558-1576) live in drawWeapon/
+ *    drawUnit below. RegionPart heat glows queue into drawparts' deferred
+ *    z-queue (Java's globally z-sorted batch) and flush at pass end.
  *  - effects.ts Drawf is reused for shadows/triangles/lights (no-op lights).
  */
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
@@ -53,6 +57,7 @@ import type { UnitType, Weapon, WeaponMount, UnitEngine } from '../content/units
 import { Drawf } from '../entities/effects';
 import { Vars } from '../core/vars';
 import { Layer, randomSeedMax } from './layer';
+import { partParams, flushHeatGlows } from './drawparts';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -126,7 +131,7 @@ class UnitRendererImpl {
     const softShadow = atlas.opt('circle-shadow');
 
     for (const unit of Groups.unit.all) {
-      if (!unit.isValid() || !unit.added) continue;
+      if (!unit.added) continue; // falling wrecks (dead-but-added) render like Java
       const type = unit.type;
 
       if (unit.isFlying() || type.shadowElevation > 0) {
@@ -157,13 +162,17 @@ class UnitRendererImpl {
     if (!this.atlasReady()) return;
     this.sortedUnits.length = 0;
     for (const unit of Groups.unit.all) {
-      if (!unit.isValid() || !unit.added || unit.isFlying()) continue;
+      if (!unit.added || unit.isFlying()) continue; // wrecks mid-fall have elevation>=0.09 → drawn
       this.sortedUnits.push(unit);
     }
     this.sortedUnits.sort((a, b) => a.y - b.y || a.id - b.id);
     for (const unit of this.sortedUnits) {
       this.drawUnit(unit);
     }
+    // RegionPart heat glows queue at z+heatLayerOffset — Java's sorted batch
+    // draws them above every same-layer body; flush keeps that order
+    // (before bullets/effects, which sit above groundUnit+1 in Layer.java).
+    flushHeatGlows();
   }
 
   // ── flying units (after effects; Java Layer.flyingUnit) ──────────────────
@@ -173,7 +182,7 @@ class UnitRendererImpl {
     if (!this.atlasReady()) return;
     this.sortedUnits.length = 0;
     for (const unit of Groups.unit.all) {
-      if (!unit.isValid() || !unit.added || !unit.isFlying()) continue;
+      if (!unit.added || !unit.isFlying()) continue;
       this.sortedUnits.push(unit);
     }
     this.sortedUnits.sort((a, b) => a.y - b.y || a.id - b.id);
@@ -181,6 +190,8 @@ class UnitRendererImpl {
       Draw.z(Layer.flyingUnit);
       this.drawUnit(unit);
     }
+    // heat glows at flyingUnit+1 sort above all flying bodies (Java L146).
+    flushHeatGlows();
   }
 
   // ── the unit draw itself (UnitType.draw subset) ──────────────────────────
@@ -270,6 +281,30 @@ class UnitRendererImpl {
         .aof(0.7 * Mathf.clamp(unit.shieldAlpha, 0, 1));
       Fill.light(unit.x, unit.y, Lines.circleVertices(radius), radius, Color.clear, tmpColor2);
       Draw.color();
+    }
+
+    // unit-level DrawParts (Java UnitType.draw L1558-1576 — after shields,
+    // before abilities; each part reads mount[weaponIndex] progress)
+    if (type.parts.length > 0) {
+      for (const part of type.parts) {
+        const mount = unit.mounts.length > part.weaponIndex ? unit.mounts[part.weaponIndex] : null;
+        if (mount != null) {
+          const mountRecoil = Number.isFinite(mount.recoil) ? mount.recoil : 0;
+          partParams.set(mount.warmup, mount.reload / mount.weapon.reload, mount.smoothReload,
+            mount.heat, mountRecoil, mount.charge, unit.x, unit.y, unit.rotation);
+        } else {
+          partParams.set(0, 0, 0, 0, 0, 0, unit.x, unit.y, unit.rotation);
+        }
+
+        // Java: unit instanceof Scaled → params.life = fin() (missiles)
+        if (type.isMissile && unit.lifetime > 0) {
+          partParams.life = unit.time / unit.lifetime;
+        }
+
+        applyColor(unit);
+        part.loadOnce(type.name);
+        part.draw(partParams);
+      }
     }
 
     // NOTE: no world-space health bar — Java UnitType.draw has none; unit
@@ -375,14 +410,10 @@ class UnitRendererImpl {
     Draw.reset();
   }
 
-  /** Java Weapon.draw (region + cell + heat, recoil applied).
-   *  Java: mindustry/type/Weapon.java draw() (v159.7) — mount.recoil /
-   *  mount.rotation are always finite there. The port's content/units.ts
-   *  Weapon.update calls the arc-port Mathf.approachDelta WITHOUT its alpha
-   *  argument (arc/util/math.ts takes 4 args), which yields NaN recoil
-   *  (W8-D2 cross-task #2: "752 NaN draws/min"). Guard the values here so the
-   *  batch never receives non-finite vertices; the root fix belongs in
-   *  content/units.ts (pass Time.delta as the alpha argument). */
+  /** Java Weapon.draw (region + cell + heat, recoil applied, weapon DrawParts
+   *  under L232-244 / over L271-281). mount.recoil/mount.rotation NaN guards
+   *  kept as legacy safety (the root cause — approachDelta without delta — was
+   *  fixed in arc/util/math.ts; see W8-D2 cross-task #2). */
   private drawWeapon(unit: Unit, type: UnitType, mount: WeaponMount): void {
     const atlas = Core.atlas!;
     const weapon: Weapon = mount.weapon;
@@ -408,6 +439,24 @@ class UnitRendererImpl {
       Draw.reset();
     }
 
+    // UNDER weapon parts (Java Weapon.draw L232-244) — drawn before the sprite
+    if (weapon.parts.length > 0) {
+      const mountRecoil = Number.isFinite(mount.recoil) ? mount.recoil : 0;
+      partParams.set(mount.warmup, mount.reload / weapon.reload, mount.smoothReload,
+        mount.heat, mountRecoil, mount.charge, wx, wy, weaponRotation + 90);
+      partParams.sideMultiplier = weapon.flipSprite ? -1 : 1;
+
+      for (const part of weapon.parts) {
+        partParams.setRecoil(part.recoilIndex >= 0 && mount.recoils != null
+          ? mount.recoils[part.recoilIndex] : mountRecoil);
+        if (part.under) {
+          applyColor(unit);
+          part.loadOnce(weapon.name);
+          part.draw(partParams);
+        }
+      }
+    }
+
     // mirrored weapons flip the sprite (Java Draw.xscl *= -sign(flipSprite))
     const prevXscl = Draw.xscl;
     if (weapon.flipSprite) Draw.xscl = -Draw.xscl;
@@ -427,18 +476,34 @@ class UnitRendererImpl {
     }
 
     // heat glow — Java Weapon.draw L261-266 draws the heat region with
-    // Draw.blend(Blending.additive) = (GL_SRC_ALPHA, GL_ONE), then restores
-    // normal blending (arc Blending.additive / Draw.blend()).
+    // Draw.blend(Blending.additive) = (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA)
+    // (arc Blending.java L8), then restores normal blending.
     const heatRegion = atlas.opt(`${weapon.name}-heat`);
     if (heatRegion !== null && mount.heat > 0) {
       Draw.color(weapon.heatColor, Mathf.clamp(mount.heat, 0, 1));
-      Draw.batch!.setBlendFunc(0x0302, 0x0001);
+      Draw.batch!.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
       Draw.rect(heatRegion, wx, wy, weaponRotation);
       Draw.batch!.blend();
       Draw.color();
     }
 
     Draw.xscl = prevXscl;
+
+    // OVER weapon parts (Java Weapon.draw L271-281) — after the sprite + heat
+    if (weapon.parts.length > 0) {
+      for (const part of weapon.parts) {
+        partParams.setRecoil(part.recoilIndex >= 0 && mount.recoils != null
+          ? mount.recoils[part.recoilIndex] : (Number.isFinite(mount.recoil) ? mount.recoil : 0));
+        if (!part.under) {
+          applyColor(unit);
+          part.loadOnce(weapon.name);
+          part.draw(partParams);
+        }
+      }
+    }
+
+    // Java Weapon.draw L283: Draw.xscl = 1f
+    Draw.xscl = 1;
     Draw.z(z);
   }
 

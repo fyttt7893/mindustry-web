@@ -37,8 +37,10 @@
  *   the bullets.ts convention; the effects/audio waves resolve them. Anonymous
  *   inline Effects (MultiEffect/ExplosionEffect/WaveEffect/WrapEffect/custom
  *   lambdas) are mapped to their closest named Fx (see per-site comments).
- * - DrawPart visuals (RegionPart/FlarePart/HoverPart/ShapePart "parts" arrays
- *   on units and weapons) are not ported — renderer wave owns DrawPart.
+ * - DrawPart progress visuals ARE ported (graphics/drawparts.ts): RegionPart /
+ *   FlarePart / HoverPart / ShapePart data below + unitrenderer passes
+ *   (Weapon.java draw() under/over passes, UnitType.java draw() L1558-1576).
+ *   Legs/tentacles (UnitType.drawLegs) are still a later wave.
  * - Abilities are DATA classes (exact Java fields); their per-frame update()
  *   behavior lands with the entities/AI wave. update() is a no-op here.
  * - Weapon.findTarget currently returns enemy UNITS only (no building spatial
@@ -68,6 +70,7 @@ import { Items } from './items';
 import { StatusEffects } from './statuses';
 import { Liquids } from './liquids';
 import { Unit } from '../entities/unit';
+import { Predict } from '../entities/predict';
 import {
   Pal, Bullets, BulletType, BasicBulletType, ArtilleryBulletType, FlakBulletType,
   LaserBulletType, ContinuousLaserBulletType, MissileBulletType, LaserBoltBulletType,
@@ -76,6 +79,11 @@ import {
 } from '../entities/bullets';
 import type { EffectName, SoundName, Bullet } from '../entities/bullets';
 import { Angles2, Groups } from '../entities/groups';
+import {
+  RegionPart, FlarePart, HoverPart, ShapePart, PartMove,
+  PartProgress, pp, arcAbsin, Interp,
+} from '../graphics/drawparts';
+import type { DrawPart } from '../graphics/drawparts';
 import { world } from '../world/world';
 import type { Building } from '../world/building';
 
@@ -110,6 +118,12 @@ function lerpDelta(from: number, to: number, alpha: number): number {
 /** arc Mathf.range — random in [-amount, amount]. */
 function rangeRand(amount: number): number {
   return amount * (Math.random() * 2 - 1);
+}
+
+/** arc Mathf.slope(fin) — 1 - |fin - 0.5|·2 (triangle around 0.5; Mathf.java L594).
+ *  Used by the cleroi spine part data (UnitTypes.java L3257). */
+function arcSlope(fin: number): number {
+  return 1 - Math.abs(fin - 0.5) * 2;
 }
 
 /** arc Mathf.signs. */
@@ -674,6 +688,9 @@ export class Weapon {
   shootOnDeath = false;
   /** If not null, overrides the shoot effect when its owner dies. */
   shootOnDeathEffect: EffectName | null = null;
+  /** Extra animated parts (Java Weapon.parts, Weapon.java L161; drawn by
+   *  unitrenderer around the weapon sprite — Weapon.draw L232-244/L271-281). */
+  parts: DrawPart[] = [];
 
   constructor(name = '') {
     this.name = name;
@@ -809,9 +826,16 @@ export class Weapon {
           : typeof raw.hitSize === 'number' ? raw.hitSize : 0;
         shoot = Angles2.within(mountX, mountY, t.x, t.y, this.bullet.range + Math.abs(this.shootY) + sized / 2) && can;
 
-        // Java uses Predict.intercept here; aims at current position.
-        mount.aimX = t.x;
-        mount.aimY = t.y;
+        // Java Weapon.update L333-340: predictive aim with this weapon's own
+        // bullet (predictTarget defaults true; no vanilla weapon disables it).
+        if (this.predictTarget) {
+          const to = Predict.interceptBullet(unit, t, this.bullet);
+          mount.aimX = to.x;
+          mount.aimY = to.y;
+        } else {
+          mount.aimX = t.x;
+          mount.aimY = t.y;
+        }
       }
 
       mount.shoot = shoot;
@@ -1408,6 +1432,9 @@ export class UnitType extends UnlockableContent {
   fallEngineEffect: EffectName = 'fallSmoke';
   deathExplosionEffect: EffectName = 'dynamicExplosion';
   treadEffect: EffectName | null = null;
+  /** Extra (usually animated) visual parts (Java UnitType.parts, UnitType.java
+   *  L335; drawn at the end of UnitType.draw L1558-1576 by unitrenderer). */
+  parts: DrawPart[] = [];
   /** List of engines / thrusters. */
   engines: UnitEngine[] = [];
   /** If false, thrusters display at normal size regardless of elevation. */
@@ -1674,6 +1701,11 @@ export class UnitType extends UnlockableContent {
     }
 
     if (this.mineBeamOffset === Number.NEGATIVE_INFINITY) this.mineBeamOffset = this.hitSize / 2;
+
+    // Java: UnitType.java L955 — flyingLayer default (missiles are lowAltitude
+    // → Layer.flyingUnitLow = 90, so their FlarePart/ShapePart at Layer.effect
+    // = 110 sort ABOVE the missile body, matching Java's z-sorted batch).
+    if (this.flyingLayer < 0) this.flyingLayer = this.lowAltitude ? Layer.flyingUnitLow : Layer.flyingUnit;
 
     for (const ab of this.abilities) ab.init(this);
 
@@ -4856,7 +4888,60 @@ export const UnitTypes = {
         w.cooldownTime = 110;
         w.minWarmup = 0.9;
 
-        // (RegionPart weapon/unit visuals not ported — renderer wave)
+        // Java: UnitTypes.java L2992-3046 (conquer-weapon parts)
+        w.parts.push(
+          cfg(new RegionPart('-glow'), (p) => {
+            p.color = Color.red.cpy();
+            p.blending = 'additive';
+            p.outline = false;
+            p.mirror = false;
+          }),
+          cfg(new RegionPart('-sides'), (p) => {
+            p.progress = PartProgress.warmup;
+            p.mirror = true;
+            p.under = true;
+            p.moveX = 0.75;
+            p.moveY = 0.75;
+            p.moveRot = 82;
+            p.x = 37 / 4;
+            p.y = 8 / 4;
+          }),
+          cfg(new RegionPart('-sinks'), (p) => {
+            p.progress = PartProgress.warmup;
+            p.mirror = true;
+            p.under = true;
+            p.heatColor = new Color(1, 0.1, 0.1);
+            p.moveX = 17 / 4;
+            p.moveY = -15 / 4;
+            p.x = 32 / 4;
+            p.y = -34 / 4;
+          }),
+          cfg(new RegionPart('-sinks-heat'), (p) => {
+            p.blending = 'additive';
+            p.progress = PartProgress.warmup;
+            p.mirror = true;
+            p.outline = false;
+            p.colorTo = new Color(1, 0, 0, 0.5);
+            p.color = p.colorTo.cpy().aof(0);
+            p.moveX = 17 / 4;
+            p.moveY = -15 / 4;
+            p.x = 32 / 4;
+            p.y = -34 / 4;
+          }),
+        );
+        for (let i = 1; i <= 3; i++) {
+          w.parts.push(cfg(new RegionPart('-blade'), (p) => {
+            p.progress = pp(PartProgress.warmup).delay((3 - i) * 0.3).blend(PartProgress.reload, 0.3).out;
+            p.heatProgress = pp(PartProgress.heat).add(0.3).min(PartProgress.warmup).out;
+            p.heatColor = new Color(1, 0.1, 0.1);
+            p.mirror = true;
+            p.under = true;
+            p.moveRot = -40 * i;
+            p.moveX = 3;
+            p.layerOffset = -0.002;
+            p.x = 11 / 4;
+          }));
+        }
 
         w.bullet = cfg(new BasicBulletType(8, 360), (b) => {
           b.sprite = 'missile-large';
@@ -4915,6 +5000,14 @@ export const UnitTypes = {
             }
           }
         });
+      }));
+
+      // Java: UnitTypes.java L3128-3133 (conquer unit-level -glow part)
+      u.parts.push(cfg(new RegionPart('-glow'), (p) => {
+        p.color = Color.red.cpy();
+        p.blending = 'additive';
+        p.layer = -1;
+        p.outline = false;
       }));
     });
 
@@ -5026,7 +5119,20 @@ export const UnitTypes = {
       u.shadowElevation = 0.2;
       u.groundLayer = Layer.legUnit - 1;
 
-      // (spine RegionParts not ported — renderer wave)
+      // Java: UnitTypes.java L3253-3264 (cleroi spines, 5 segments)
+      for (let i = 0; i < 5; i++) {
+        const fi = i;
+        u.parts.push(cfg(new RegionPart('-spine'), (p) => {
+          p.y = 21 / 4 - (45 / 4) * fi / 4;
+          p.moveX = 21 / 4 + arcSlope(fi / 4) * 1.25;
+          p.moveRot = 10 - fi * 14;
+          const fin = fi / 4;
+          p.progress = pp(PartProgress.reload).inv().mul(1.3).add(0.1)
+            .sustain(fin * 0.34, 0.14, 0.14).out;
+          p.layerOffset = -0.001;
+          p.mirror = true;
+        }));
+      }
 
       u.weapons.push(
         cfg(new Weapon('cleroi-weapon'), (w) => {
@@ -5125,7 +5231,24 @@ export const UnitTypes = {
       u.shadowElevation = 0.2;
       u.groundLayer = Layer.legUnit - 1;
 
-      // (blade RegionParts not ported — renderer wave)
+      // Java: UnitTypes.java L3366-3381 (anthicus blades, 3 segments)
+      for (let j = 0; j < 3; j++) {
+        const i = j;
+        u.parts.push(cfg(new RegionPart('-blade'), (p) => {
+          p.layerOffset = -0.01;
+          p.heatLayerOffset = 0.005;
+          p.x = 2;
+          p.moveX = 6 + i * 1.9;
+          p.moveY = 8 + -4 * i;
+          p.moveRot = 40 - i * 25;
+          p.mirror = true;
+          p.progress = pp(PartProgress.warmup).delay(i * 0.2).out;
+          // Java: heatProgress = p -> Mathf.absin(Time.time + i * 14f, 7f, 1f)
+          p.heatProgress = () => arcAbsin(Time.time + i * 14, 7, 1);
+
+          p.heatColor = Pal.techBlue.cpy();
+        }));
+      }
 
       u.weapons.push(cfg(new Weapon('anthicus-weapon'), (w) => {
         w.shootSound = 'shootMissileLarge';
@@ -5154,7 +5277,27 @@ export const UnitTypes = {
           s.shotDelay = 6;
         });
 
-        // (weapon RegionParts not ported — renderer wave)
+        // Java: UnitTypes.java L3410-3429 (anthicus-weapon blades)
+        w.parts.push(
+          cfg(new RegionPart('-blade'), (p) => {
+            p.mirror = true;
+            p.moveRot = -25;
+            p.under = true;
+            p.moves.push(new PartMove(PartProgress.reload, 1, 0, 0));
+
+            p.heatColor = Color.red.cpy();
+            // (Java cooldownTime = 60f targets the WEAPON — lexical quirk)
+          }),
+          cfg(new RegionPart('-blade'), (p) => {
+            p.mirror = true;
+            p.moveRot = -50;
+            p.moveY = -2;
+            p.moves.push(new PartMove(pp(PartProgress.reload).shorten(0.5).out, 1, 0, -15));
+            p.under = true;
+
+            p.heatColor = Color.red.cpy();
+          }),
+        );
 
         w.bullet = cfg(new PlainBulletType(), (b) => {
           b.shootEffect = 'shootBigColor'; // MultiEffect(shootBigColor, custom, WaveEffect)
@@ -5178,7 +5321,16 @@ export const UnitTypes = {
             m.health = 55;
             m.lowAltitude = true;
 
-            // (FlarePart not ported — renderer wave)
+            // Java: UnitTypes.java L3462-3470 (anthicus-missile FlarePart)
+            m.parts.push(cfg(new FlarePart(), (p) => {
+              p.progress = pp(PartProgress.life).slope().curveInterp(Interp.pow2In).out;
+              p.radius = 0;
+              p.radiusTo = 35;
+              p.stroke = 3;
+              p.rotation = 45;
+              p.y = -5;
+              p.followRotation = true;
+            }));
 
             m.weapons.push(cfg(new Weapon(), (mw) => {
               mw.shootSound = 'none';
@@ -5360,7 +5512,28 @@ export const UnitTypes = {
         w.shoot.shots = 1;
         w.heatColor = Color.red.cpy();
 
-        // (blade RegionParts not ported — renderer wave)
+        // Java: UnitTypes.java L3663-3679 (collaris-weapon blades, 5 segments)
+        for (let i = 0; i < 5; i++) {
+          const fi = i;
+          w.parts.push(cfg(new RegionPart('-blade'), (p) => {
+            p.under = true;
+            p.layerOffset = -0.001;
+            p.heatColor = Pal.techBlue.cpy();
+            p.heatProgress = pp(PartProgress.heat).add(0.2).min(PartProgress.warmup).out;
+            p.progress = pp(PartProgress.warmup).blend(PartProgress.reload, 0.1).out;
+            p.x = 13.5 / 4;
+            p.y = 10 / 4 - fi * 2;
+            p.moveY = 1 - fi * 1;
+            p.moveX = fi * 0.3;
+            p.moveRot = -45 - fi * 17;
+
+            // Java: PartProgress.reload.inv().mul(1.8f).inv().curve(fi / 5f, 0.2f)
+            p.moves.push(new PartMove(
+              pp(PartProgress.reload).inv().mul(1.8).inv().curve(fi / 5, 0.2).out,
+              0, 0, 36,
+            ));
+          }));
+        }
 
         w.bullet = bt(cfg(new ArtilleryBulletType(5.5, 260), (b) => {
           b.collidesTiles = true;
@@ -5470,7 +5643,19 @@ export const UnitTypes = {
         a.teamColor = true;
       }));
 
-      // (HoverParts not ported — renderer wave)
+      // Java: UnitTypes.java L3802-3813 (elude HoverParts)
+      for (const f of [-3, 3]) {
+        u.parts.push(cfg(new HoverPart(), (p) => {
+          p.x = 3.9;
+          p.y = f;
+          p.mirror = true;
+          p.radius = 6;
+          p.phase = 90;
+          p.stroke = 2;
+          p.layerOffset = -0.001;
+          p.color = hexc('bf92f9');
+        }));
+      }
 
       u.weapons.push(cfg(new Weapon('elude-weapon'), (w) => {
         w.shootSound = 'shootElude';
@@ -5596,7 +5781,23 @@ export const UnitTypes = {
         new UnitEngine(38 / 4, -46 / 4, 3.1, 315),
       );
 
-      // (blade RegionParts not ported — renderer wave)
+      // Java: UnitTypes.java L3928-3944 (obviate blade + child side)
+      u.parts.push(cfg(new RegionPart('-blade'), (p) => {
+        p.moveRot = -10;
+        p.moveX = -1;
+        p.moves.push(new PartMove(PartProgress.reload, 2, 1, -5));
+        p.progress = PartProgress.warmup;
+        p.mirror = true;
+
+        p.children.push(cfg(new RegionPart('-side'), (c) => {
+          c.moveX = 2;
+          c.moveY = -2;
+          c.progress = PartProgress.warmup;
+          c.under = true;
+          c.mirror = true;
+          c.moves.push(new PartMove(PartProgress.reload, -2, 2, 0));
+        }));
+      }));
 
       u.weapons.push(cfg(new Weapon(), (w) => {
         w.shootSound = 'explosionObviate';
@@ -5848,7 +6049,19 @@ export const UnitTypes = {
         w.shoot.shotDelay = 5;
         w.inaccuracy = 28;
 
-        // (blade RegionPart not ported — renderer wave)
+        // Java: UnitTypes.java L4200-4211 (disrupt-weapon blade)
+        w.parts.push(cfg(new RegionPart('-blade'), (p) => {
+          p.heatProgress = PartProgress.warmup;
+          p.progress = pp(PartProgress.warmup).blend(PartProgress.reload, 0.15).out;
+          p.heatColor = hexc('9c50ff');
+          p.x = 5 / 4;
+          p.y = 0;
+          p.moveRot = -33;
+          p.moveY = -1;
+          p.moveX = -1;
+          p.under = true;
+          p.mirror = true;
+        }));
 
         w.bullet = cfg(new PlainBulletType(), (b) => {
           b.shootEffect = 'sparkShoot';
@@ -5876,7 +6089,27 @@ export const UnitTypes = {
             m.deathExplosionEffect = 'none';
             m.loopSoundVolume = 0.1;
 
-            // (ShapePart/fin RegionPart not ported — renderer wave)
+            // Java: UnitTypes.java L4236-4254 (disrupt-missile ShapePart + fins)
+            m.parts.push(
+              cfg(new ShapePart(), (p) => {
+                p.layer = Layer.effect;
+                p.circle = true;
+                p.y = -0.25;
+                p.radius = 1.5;
+                p.color = Pal.suppress.cpy();
+                p.colorTo = Color.white.cpy();
+                p.progress = pp(PartProgress.life).curveInterp(Interp.pow5In).out;
+              }),
+              cfg(new RegionPart('-fin'), (p) => {
+                p.mirror = true;
+                p.progress = pp(PartProgress.life).mul(3).curveInterp(Interp.pow5In).out;
+                p.moveRot = 32;
+                p.rotation = -6;
+                p.moveY = 1.5;
+                p.x = 3 / 4;
+                p.y = -6 / 4;
+              }),
+            );
 
             m.weapons.push(cfg(new Weapon(), (mw) => {
               mw.shootCone = 360;

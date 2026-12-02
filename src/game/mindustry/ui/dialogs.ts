@@ -14,7 +14,8 @@
  *   PausedDialog        — pause menu (back/settings/save/load/restart/quit;
  *                         shouldPause ↔ state paused/playing; sandbox rules
  *                         book overlay like Java)
- *   GameOverDialog      — win/lose + animated stat rows + restart/menu
+ *   GameOverDialog      — moved to dialogs-gameover.ts (W10-F7): win/lose +
+ *                        animated stat rows + Continue (campaign) / Menu
  *   JoinDialog          — adapted for the multiplayer PROXY (see
  *                         GAME_ARCHITECTURE "Multiplayer proxy"): proxy URL,
  *                         target host/port, transport, connect/test.
@@ -43,7 +44,6 @@ import { TextureRegion } from '@/game/arc/graphics/region';
 import { Pixmap } from '@/game/arc/graphics/pixmap';
 import { Draw, Fill } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
-import { Time } from '@/game/arc/util/time';
 import { KeyCode } from '@/game/arc/input/input';
 import { settings as sharedSettings } from '@/game/arc/settings';
 import type { Settings } from '@/game/arc/settings';
@@ -53,7 +53,7 @@ import {
   state, State, GameRules, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden,
 } from '@/game/mindustry/core/state';
 import { Vars, platform } from '@/game/mindustry/core/vars';
-import { Events, ResetEvent } from '@/game/mindustry/core/events';
+import { ResetEvent } from '@/game/mindustry/core/events';
 import { maps } from '@/game/mindustry/maps/maps';
 import type { GameMap } from '@/game/mindustry/maps/maps';
 import { SaveIO } from '@/game/mindustry/io/saveio';
@@ -61,6 +61,7 @@ import type { SaveMeta } from '@/game/mindustry/io/saveio';
 import { Team } from '@/game/mindustry/core/teams';
 import { startGame, loadSave, quitToMenu, bindWorldGenerator } from '@/game/mindustry/core/game';
 import { generateWorld } from '@/game/mindustry/gen/generators';
+import type { GenOptions } from '@/game/mindustry/gen/generators';
 import { UI, buttonOf, labelStyle } from './ui';
 import { Styles, Pal, defFont } from './styles';
 import { Icon } from './icons';
@@ -985,7 +986,11 @@ class CustomGameDialogImpl extends BaseDialog {
       // has no import cycles, so a static import here is safe; the binding
       // itself is idempotent). Previously generateWorldImpl stayed null and
       // this button always fell back to a shuffled built-in map.
-      bindWorldGenerator(generateWorld);
+      // GenerateWorldFn adapter: GenOptions.planet is the narrower
+      // 'serpulo'|'erekir' union while GenerateWorldOptions.planet is string
+      // (game.ts's only call site never passes planet; the cast documents
+      // the generator's accepted planets).
+      bindWorldGenerator((opts) => generateWorld({ ...opts, planet: opts.planet as GenOptions['planet'] }));
       void startGame(null, { mode: this.selectedGamemode });
     }).tooltip(bundleGet('map.random', 'Random Map'));
 
@@ -1854,139 +1859,15 @@ export function togglePauseMenu(): void {
 }
 
 // ---------------------------------------------------------------------------
-// GameOverDialog
+// GameOverDialog — moved to dialogs-gameover.ts (W10-F7): full GameOverDialog
+// port (campaign "sector.lost" title + Continue button, @highscore row,
+// Java button set) + the Control-side GameOverEvent chain
+// (Effect.shake + Time.run(3s) → show) that was missing here.
+// Re-exported so `import { gameOverDialog } from './dialogs'` (ui.ts
+// UI.restart) keeps working.
 // ---------------------------------------------------------------------------
 
-/**
- * GameOverDialog.StatLabel — one stat row: outlined stat/value labels on a
- * whiteui panel that flashes Pal.accent → darkestGray and counts the value up
- * (Java Actions.scaleTo/color/delay sequence; the horizontal scale-wipe is
- * omitted — transform-clipped tables are not ported).
- */
-class StatLabel extends Table {
-  constructor(stat: string, value: number, delay: number) {
-    super();
-    this.background(Styles.whiteui);
-    this.setColor(Pal.accent.cpy());
-    this.margin(2);
-
-    const statLabel = new Label(stat, Styles.outlineLabel);
-    statLabel.setWrap(true);
-    const valueLabel = new Label('0', Styles.outlineLabel);
-    valueLabel.setAlignment(Align.right);
-
-    this.add(statLabel).left().growX().uniformX().padLeft(5);
-    this.add(valueLabel).right().growX().uniformX().padRight(5);
-
-    // Java: 0.3s scale-in + color(darkestGray) + delayed value count-up
-    let elapsed = -delay - 0.3;
-    let progress = 0;
-    this.update(() => {
-      elapsed += Time.delta / 60;
-      if (elapsed < 0) return;
-      progress = Math.min(1, progress + Time.delta / 60);
-      this.color.lerp(Pal.darkestGray, Math.min(1, (Time.delta / 60) / 0.3));
-      const shown = value < 10 ? progress * value : slowFast(progress) * value;
-      valueLabel.setText(String(Math.floor(shown)));
-    });
-  }
-}
-
-/** Interp.slowFast — smooth start, fast end (used for values ≥ 10). */
-function slowFast(t: number): number {
-  const t2 = t - 1;
-  return t2 * t2 * t2 * t2 + 1;
-}
-
-class GameOverDialogImpl extends BaseDialog {
-  private winner: Team | null = null;
-  private hudShown = true;
-
-  constructor() {
-    super(bundleGet('gameover'), javaDialogStyle());
-    this.setFillParent(true);
-    this.titleTable.remove();
-
-    this.shown(() => {
-      this.hudShown = UI.hudfrag?.shown ?? true;
-      if (UI.hudfrag != null) UI.hudfrag.shown = false;
-      this.rebuild();
-    });
-    this.hidden(() => {
-      if (UI.hudfrag != null) UI.hudfrag.shown = this.hudShown;
-    });
-
-    Events.on(ResetEvent, () => this.hide());
-  }
-
-  showGameOver(winner: Team | null): void {
-    this.winner = winner;
-    state.afterGameOver = true;
-    this.show();
-  }
-
-  private rebuild(): void {
-    this.buttons.clearChildren();
-    this.cont.clearChildren();
-    this.buttons.margin(10);
-
-    this.cont.table((t) => {
-      if (state.rules.pvp && this.winner != null) {
-        t.add(bundleFormat('gameover.pvp', [this.winner.coloredName()])).center().pad(6);
-      } else {
-        t.add(bundleGet('gameover')).center().pad(6);
-      }
-      t.row();
-
-      t.pane((p) => {
-        p.margin(13);
-        p.left().defaults().left();
-        p.background(Styles.black3);
-
-        p.table((stats) => {
-          const addStat = (name: string, value: number, delay: number): void => {
-            stats.add(new StatLabel(name, value, delay)).top().pad(5).growX().height(50).row();
-          };
-          if (state.rules.waves) addStat(bundleGet('stats.wave'), state.stats.wavesLasted, 0);
-          addStat(bundleGet('stats.unitsCreated'), state.stats.unitsCreated, 0.05);
-          addStat(bundleGet('stats.enemiesDestroyed'), state.stats.enemyUnitsDestroyed, 0.1);
-          addStat(bundleGet('stats.built'), state.stats.buildingsBuilt, 0.15);
-          addStat(bundleGet('stats.destroyed'), state.stats.buildingsDestroyed, 0.2);
-          addStat(bundleGet('stats.deconstructed'), state.stats.buildingsDeconstructed, 0.25);
-        }).top().grow().row();
-        // Java: playtime row only when control.saves.getCurrent() != null —
-        // the port has no current-slot tracking (gap).
-      }).grow().pad(12).top();
-    }).center().minWidth(370).maxWidth(600).maxHeight(550).grow();
-
-    // Java (non-campaign): a single "@menu" 140x60 button; restart is the
-    // web-port addition that keeps the task-listed replay behavior.
-    this.buttons.button(bundleGet('restart', 'Restart'), Styles.defaultt as TextButtonStyle, () => {
-      this.hide();
-      const rules = state.rules;
-      const map = maps.byName(state.map.name);
-      void startGame(map, { rules, mode: gamemodeFromRules(rules) });
-    }).size(140, 60);
-
-    this.buttons.button(bundleGet('menu'), Styles.defaultt as TextButtonStyle, () => {
-      this.hide();
-      void quitToMenu();
-    }).size(140, 60);
-  }
-}
-
-let gameOverInstance: GameOverDialogImpl | null = null;
-
-export function gameOverDialog(): BaseDialog {
-  if (gameOverInstance == null) gameOverInstance = new GameOverDialogImpl();
-  return gameOverInstance;
-}
-
-/** GameOverDialog.show(Team) entry point. */
-export function showGameOver(winner: Team | null): void {
-  const dialog = gameOverDialog() as GameOverDialogImpl;
-  dialog.showGameOver(winner);
-}
+export { gameOverDialog, showGameOver } from './dialogs-gameover';
 
 // ---------------------------------------------------------------------------
 // JoinDialog (proxy configuration)

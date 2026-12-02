@@ -1522,8 +1522,8 @@ export interface Table {
   button(icon: Drawable, isize: number, listener: () => void): Cell<ImageButton>;
   button(icon: Drawable, style: ImageButtonStyle, isize: number, listener: () => void): Cell<ImageButton>;
   button(icon: Drawable, style: ImageButtonStyle, listener: () => void): Cell<ImageButton>;
-  button(text: string, image: Drawable, clicked: () => void): Cell<TextButton>;
-  button(text: string, image: Drawable, imagesize: number, clicked: () => void): Cell<TextButton>;
+  button(text: string, image: Drawable | null, clicked: () => void): Cell<TextButton>;
+  button(text: string, image: Drawable | null, imagesize: number, clicked: () => void): Cell<TextButton>;
   image(drawable?: Drawable | import('../graphics/region').TextureRegion | string | null): Cell<Image>;
   image(drawable: Drawable | import('../graphics/region').TextureRegion | string | null, color: Color): Cell<Image>;
   field(text: string, listener: (text: string) => void): Cell<TextField>;

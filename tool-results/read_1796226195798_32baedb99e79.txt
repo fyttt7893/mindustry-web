@@ -1,0 +1,949 @@
+     1→package mindustry.world.blocks.logic;
+     2→
+     3→import arc.*;
+     4→import arc.Graphics.*;
+     5→import arc.Graphics.Cursor.*;
+     6→import arc.func.*;
+     7→import arc.graphics.*;
+     8→import arc.graphics.g2d.*;
+     9→import arc.math.*;
+    10→import arc.math.geom.*;
+    11→import arc.scene.ui.layout.*;
+    12→import arc.struct.Bits;
+    13→import arc.struct.*;
+    14→import arc.util.*;
+    15→import arc.util.io.*;
+    16→import arc.util.pooling.*;
+    17→import mindustry.ai.types.*;
+    18→import mindustry.core.*;
+    19→import mindustry.gen.*;
+    20→import mindustry.graphics.*;
+    21→import mindustry.io.*;
+    22→import mindustry.io.TypeIO.*;
+    23→import mindustry.logic.*;
+    24→import mindustry.logic.LExecutor.*;
+    25→import mindustry.ui.*;
+    26→import mindustry.world.*;
+    27→import mindustry.world.blocks.ConstructBlock.*;
+    28→import mindustry.world.meta.*;
+    29→
+    30→import java.io.*;
+    31→import java.util.zip.*;
+    32→
+    33→import static mindustry.Vars.*;
+    34→
+    35→public class LogicBlock extends Block{
+    36→    private static final int maxByteLen = 1024 * 100;
+    37→    private static final int maxCompressedLen = 16_000;
+    38→    private static final int maxLinks = 6000;
+    39→    public static final int maxNameLength = 32;
+    40→
+    41→    private static final IntSet usedBuildings = new IntSet();
+    42→    private static final IntSeq waitIndices = new IntSeq();
+    43→    private static final FloatSeq waitValues = new FloatSeq();
+    44→
+    45→    public int maxInstructionScale = 5;
+    46→    public int instructionsPerTick = 1;
+    47→    //privileged only
+    48→    public int maxInstructionsPerTick = 40;
+    49→    public float range = 8 * 10;
+    50→
+    51→    public LogicBlock(String name){
+    52→        super(name);
+    53→        update = true;
+    54→        solid = true;
+    55→        configurable = true;
+    56→        group = BlockGroup.logic;
+    57→        schematicPriority = 5;
+    58→        ignoreResizeConfig = true;
+    59→        drawCached = true;
+    60→        drawDynamic = false;
+    61→
+    62→        //universal, no real requirements
+    63→        envEnabled = Env.any;
+    64→
+    65→        config(byte[].class, (LogicBuild build, byte[] data) -> {
+    66→            if(!accessible()) return;
+    67→
+    68→            build.readCompressed(data, true);
+    69→        });
+    70→
+    71→        config(String.class, (LogicBuild build, String data) -> {
+    72→            if(!accessible() || !privileged) return;
+    73→
+    74→            if(data != null && data.length() < maxNameLength){
+    75→                build.tag = data;
+    76→            }
+    77→        });
+    78→
+    79→        config(Character.class, (LogicBuild build, Character data) -> {
+    80→            if(!accessible() || !privileged) return;
+    81→
+    82→            build.iconTag = data;
+    83→        });
+    84→
+    85→        config(Integer.class, (LogicBuild entity, Integer pos) -> {
+    86→            if(!accessible()) return;
+    87→
+    88→            //if there is no valid link in the first place, nobody cares
+    89→            if(!entity.validLink(world.build(pos))) return;
+    90→            var lbuild = world.build(pos);
+    91→            int x = lbuild.tileX(), y = lbuild.tileY();
+    92→            int oldSize = entity.links.size;
+    93→
+    94→            entity.links.removeAll(l -> world.build(l.x, l.y) == lbuild);
+    95→
+    96→            if(oldSize > entity.links.size){ //check whether any were removed
+    97→                //re-enable the target when unlinking
+    98→                if(lbuild.block.autoResetEnabled && lbuild.lastDisabler == entity){
+    99→                    lbuild.enabled = true;
+   100→                }
+   101→            }else{
+   102→                entity.links.add(new LogicLink(x, y, entity.findLinkName(lbuild.block), true));
+   103→            }
+   104→
+   105→            entity.updateCode(entity.code, true, null);
+   106→        });
+   107→    }
+   108→
+   109→    @Override
+   110→    public boolean checkForceDark(Tile tile){
+   111→        return !accessible();
+   112→    }
+   113→
+   114→    public boolean accessible(){
+   115→        return !privileged || state.rules.editor || state.playtestingMap != null || state.rules.allowEditWorldProcessors;
+   116→    }
+   117→
+   118→    @Override
+   119→    public boolean canBreak(Tile tile){
+   120→        return accessible();
+   121→    }
+   122→
+   123→    public static String getLinkName(Block block){
+   124→        String name = block.name;
+   125→        if(name.contains("-")){
+   126→            String[] split = name.split("-");
+   127→            //filter out 'large' at the end of block names
+   128→            if(split.length >= 2 && (split[split.length - 1].equals("large") || Strings.canParseFloat(split[split.length - 1]))){
+   129→                name = split[split.length - 2];
+   130→            }else{
+   131→                name = split[split.length - 1];
+   132→            }
+   133→        }
+   134→        return name;
+   135→    }
+   136→
+   137→    public static byte[] compress(String code, Seq<LogicLink> links){
+   138→        return compress(code.getBytes(charset), links);
+   139→    }
+   140→
+   141→    public static byte[] compress(byte[] bytes, Seq<LogicLink> links){
+   142→        try{
+   143→            var baos = new ByteArrayOutputStream();
+   144→            var stream = new DataOutputStream(new DeflaterOutputStream(baos));
+   145→
+   146→            //current version of config format
+   147→            stream.write(1);
+   148→
+   149→            //write string data
+   150→            stream.writeInt(bytes.length);
+   151→            stream.write(bytes);
+   152→
+   153→            stream.writeInt(links.size);
+   154→            for(LogicLink link : links){
+   155→                stream.writeUTF(link.name);
+   156→                stream.writeShort(link.x);
+   157→                stream.writeShort(link.y);
+   158→            }
+   159→
+   160→            stream.close();
+   161→
+   162→            return baos.toByteArray();
+   163→        }catch(IOException e){
+   164→            throw new RuntimeException(e);
+   165→        }
+   166→    }
+   167→
+   168→    @Override
+   169→    public void setStats(){
+   170→        super.setStats();
+   171→
+   172→        if(!privileged){
+   173→            stats.add(Stat.linkRange, range / 8, StatUnit.blocks);
+   174→            stats.add(Stat.instructions, instructionsPerTick * 60, StatUnit.perSecond);
+   175→        }
+   176→    }
+   177→
+   178→    @Override
+   179→    public void drawPlace(int x, int y, int rotation, boolean valid){
+   180→        if(privileged) return;
+   181→
+   182→        Drawf.circles(x*tilesize + offset, y*tilesize + offset, range);
+   183→    }
+   184→
+   185→    @Override
+   186→    public Object pointConfig(Object config, Cons<Point2> transformer){
+   187→        if(config instanceof byte[] data && data.length <= maxCompressedLen){
+   188→
+   189→            try(DataInputStream stream = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(data)))){
+   190→                //discard version for now
+   191→                stream.read();
+   192→
+   193→                int bytelen = stream.readInt();
+   194→
+   195→                if(bytelen > maxByteLen) throw new RuntimeException("Logic data too long or malformed! Length: " + bytelen);
+   196→
+   197→                byte[] bytes = new byte[bytelen];
+   198→                stream.readFully(bytes);
+   199→
+   200→                int total = Math.min(stream.readInt(), maxLinks);
+   201→
+   202→                Seq<LogicLink> links = new Seq<>();
+   203→
+   204→                for(int i = 0; i < total; i++){
+   205→                    String name = stream.readUTF();
+   206→                    short x = stream.readShort(), y = stream.readShort();
+   207→
+   208→                    transformer.get(Tmp.p1.set(x, y));
+   209→                    links.add(new LogicLink(Tmp.p1.x, Tmp.p1.y, name, true));
+   210→                }
+   211→
+   212→                return compress(bytes, links);
+   213→            }catch(IOException ignored){
+   214→                //error should not be logged
+   215→            }
+   216→        }
+   217→        return config;
+   218→    }
+   219→
+   220→    public static class LogicLink{
+   221→        public boolean valid;
+   222→        public int x, y;
+   223→        public String name;
+   224→        public Building lastBuild;
+   225→        public @Nullable LVar logicVar;
+   226→
+   227→        public LogicLink(int x, int y, String name, boolean valid){
+   228→            this.x = x;
+   229→            this.y = y;
+   230→            this.name = name;
+   231→            this.valid = valid;
+   232→        }
+   233→
+   234→        public void trySet(LExecutor exec, Object value){
+   235→            if(logicVar != null){
+   236→                logicVar.setconst(value);
+   237→            }else{
+   238→                var foundVar = exec.optionalVar(name);
+   239→                if(foundVar != null){
+   240→                    if(value != null){
+   241→                        //should now become const as it is now a valid link
+   242→                        //note: this will never become non-const even if invalidated
+   243→                        //there isn't really a good reason to use these variables anyway, and it is an edge case
+   244→                        foundVar.constant = true;
+   245→                    }
+   246→                    foundVar.setconst(value);
+   247→                }
+   248→            }
+   249→        }
+   250→
+   251→        public LogicLink copy(){
+   252→            return new LogicLink(x, y, name, valid);
+   253→        }
+   254→    }
+   255→
+   256→    public class LogicBuild extends Building implements Ranged, LReadable, LWritable{
+   257→        /** logic "source code" as list of asm statements */
+   258→        public String code = "";
+   259→        public LExecutor executor = new LExecutor();
+   260→        public float accumulator = 0;
+   261→        public Seq<LogicLink> links = new Seq<>();
+   262→        public @Nullable ObjectIntMap<String> linkMap;
+   263→        public boolean checkedDuplicates = false;
+   264→        //dynamic only for privileged processors
+   265→        public int ipt = instructionsPerTick;
+   266→        /** Display name, for convenience. This is currently only available for world processors. */
+   267→        public @Nullable String tag;
+   268→        public char iconTag;
+   269→        public @Nullable LVar linksVar;
+   270→
+   271→        /** Block of code to run after load. */
+   272→        public @Nullable Runnable loadBlock;
+   273→
+   274→        {
+   275→            executor.privileged = privileged;
+   276→            executor.build = this;
+   277→        }
+   278→
+   279→        public void readCompressed(byte[] data, boolean relative){
+   280→            try(DataInputStream stream = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(data)))){
+   281→                int version = stream.read();
+   282→
+   283→                int bytelen = stream.readInt();
+   284→                if(bytelen > maxByteLen) throw new IOException("Malformed logic data! Length: " + bytelen);
+   285→                byte[] bytes = new byte[bytelen];
+   286→                stream.readFully(bytes);
+   287→
+   288→                links.clear();
+   289→
+   290→                int total = Math.min(stream.readInt(), maxLinks);
+   291→
+   292→                if(version == 0){
+   293→                    //old version just had links, ignore those
+   294→
+   295→                    for(int i = 0; i < total; i++){
+   296→                        stream.readInt();
+   297→                    }
+   298→                }else{
+   299→                    usedBuildings.clear();
+   300→                    for(int i = 0; i < total; i++){
+   301→                        String name = stream.readUTF();
+   302→                        short x = stream.readShort(), y = stream.readShort();
+   303→
+   304→                        if(relative){
+   305→                            x += tileX();
+   306→                            y += tileY();
+   307→                        }
+   308→
+   309→                        Building build = world.build(x, y);
+   310→
+   311→                        if(build != null){
+   312→                            if(!usedBuildings.add(build.id)){
+   313→                                continue;
+   314→                            }
+   315→                            String bestName = getLinkName(build.block);
+   316→                            if(!name.startsWith(bestName)){
+   317→                                name = findLinkName(build.block);
+   318→                            }
+   319→                        }
+   320→
+   321→                        links.add(new LogicLink(x, y, name, false));
+   322→                    }
+   323→                }
+   324→
+   325→                updateCode(new String(bytes, charset));
+   326→            }catch(Exception ignored){
+   327→                //invalid logic doesn't matter here
+   328→            }
+   329→        }
+   330→
+   331→        public String findLinkName(Block block){
+   332→            String bname = getLinkName(block);
+   333→            Bits taken = new Bits(links.size);
+   334→            int max = 1;
+   335→
+   336→            for(LogicLink others : links){
+   337→                if(others.name.startsWith(bname)){
+   338→
+   339→                    String num = others.name.substring(bname.length());
+   340→                    try{
+   341→                        int val = Integer.parseInt(num);
+   342→                        taken.set(val);
+   343→                        max = Math.max(val, max);
+   344→                    }catch(NumberFormatException ignored){
+   345→                        //ignore failed parsing, it isn't relevant
+   346→                    }
+   347→                }
+   348→            }
+   349→
+   350→            int outnum = 0;
+   351→
+   352→            for(int i = 1; i < max + 2; i++){
+   353→                if(!taken.get(i)){
+   354→                    outnum = i;
+   355→                    break;
+   356→                }
+   357→            }
+   358→
+   359→            return bname + outnum;
+   360→        }
+   361→
+   362→        public void updateCode(String str){
+   363→            updateCode(str, false, null);
+   364→        }
+   365→
+   366→        public void updateCode(String str, boolean keep, Cons<LAssembler> assemble){
+   367→            linkMap = null;
+   368→            if(str != null){
+   369→                code = str;
+   370→
+   371→                try{
+   372→                    //create assembler to store extra variables
+   373→                    LAssembler asm = LAssembler.assemble(str, privileged);
+   374→
+   375→                    //store connections
+   376→                    for(LogicLink link : links){
+   377→                        link.valid = validLink(world.build(link.x, link.y));
+   378→                        if(link.valid){
+   379→                            link.logicVar = asm.putConst(link.name, world.build(link.x, link.y));
+   380→                        }
+   381→                    }
+   382→
+   383→                    //store link objects
+   384→                    executor.links = new Building[links.count(l -> l.valid)];
+   385→                    executor.linkIds.clear();
+   386→
+   387→                    int index = 0;
+   388→                    for(LogicLink link : links){
+   389→                        if(link.valid){
+   390→                            Building build = world.build(link.x, link.y);
+   391→                            executor.links[index ++] = build;
+   392→                            if(build != null) executor.linkIds.add(build.id);
+   393→                        }
+   394→                    }
+   395→
+   396→                    linksVar = asm.putConst("@links", executor.links.length);
+   397→                    asm.putConst("@ipt", instructionsPerTick);
+   398→
+   399→                    Object oldUnit = null;
+   400→
+   401→                    if(keep){
+   402→                        oldUnit = executor.unit.objval;
+   403→                        //store any older variables
+   404→                        for(LVar var : executor.vars){
+   405→                            if(!var.constant){
+   406→                                LVar dest = asm.getVar(var.name);
+   407→                                if(dest != null && !dest.constant){
+   408→                                    dest.set(var);
+   409→                                }
+   410→                            }
+   411→                        }
+   412→                    }
+   413→
+   414→                    //inject any extra variables
+   415→                    if(assemble != null){
+   416→                        assemble.get(asm);
+   417→
+   418→                        if(oldUnit == null && asm.getVar("@unit") != null && asm.getVar("@unit").objval instanceof Unit u){
+   419→                            oldUnit = u;
+   420→                        }
+   421→                    }
+   422→
+   423→                    asm.getVar("@this").setconst(this);
+   424→                    asm.putConst("@thisx", World.conv(x));
+   425→                    asm.putConst("@thisy", World.conv(y));
+   426→
+   427→                    executor.load(asm);
+   428→                    executor.unit.objval = oldUnit;
+   429→                    executor.unit.isobj = true;
+   430→                }catch(Exception e){
+   431→                    //handle malformed code and replace it with nothing
+   432→                    executor.load(LAssembler.assemble(code = "", privileged));
+   433→                }
+   434→            }
+   435→        }
+   436→
+   437→        //editor-only processors cannot be damaged or destroyed
+   438→        @Override
+   439→        public boolean collide(Bullet other){
+   440→            return !privileged || destructible;
+   441→        }
+   442→
+   443→        @Override
+   444→        public boolean displayable(){
+   445→            return accessible();
+   446→        }
+   447→
+   448→        @Override
+   449→        public void damage(float damage){
+   450→            if(!privileged || destructible){
+   451→                super.damage(damage);
+   452→            }
+   453→        }
+   454→
+   455→        @Override
+   456→        public void removeFromProximity(){
+   457→            super.removeFromProximity();
+   458→
+   459→            for(var link : executor.links){
+   460→                if(!link.enabled && link.lastDisabler == this){
+   461→                    link.enabled = true;
+   462→                }
+   463→            }
+   464→        }
+   465→
+   466→        @Override
+   467→        public Cursor getCursor(){
+   468→            return !accessible() ? SystemCursor.arrow : super.getCursor();
+   469→        }
+   470→
+   471→        //logic blocks cause write problems when picked up
+   472→        @Override
+   473→        public boolean canPickup(){
+   474→            return false;
+   475→        }
+   476→
+   477→        @Override
+   478→        public float range(){
+   479→            return range;
+   480→        }
+   481→
+   482→        @Override
+   483→        public void updateTile(){
+   484→            checkReadCode();
+   485→
+   486→            executor.team = team;
+   487→
+   488→            if(!checkedDuplicates){
+   489→                checkedDuplicates = true;
+   490→                var removal = new IntSet();
+   491→                var removeLinks = new Seq<LogicLink>();
+   492→                for(var link : links){
+   493→                    var build = world.build(link.x, link.y);
+   494→                    if(build != null){
+   495→                        if(!removal.add(build.id)){
+   496→                            removeLinks.add(link);
+   497→                        }
+   498→                    }
+   499→                }
+   500→                links.removeAll(removeLinks);
+   501→            }
+   502→
+   503→            //check for previously invalid links to add after configuration
+   504→            boolean changed = false, updates = true;
+   505→
+   506→            while(updates){
+   507→                updates = false;
+   508→
+   509→                for(int i = 0; i < links.size; i++){
+   510→                    LogicLink l = links.get(i);
+   511→
+   512→                    var cur = world.build(l.x, l.y);
+   513→
+   514→                    boolean valid = validLink(cur);
+   515→                    Block lastBlock = (l.lastBuild == null ? null : l.lastBuild.block);
+   516→                    if(l.lastBuild == null) l.lastBuild = cur;
+   517→                    if(valid != l.valid || l.lastBuild != cur){
+   518→                        l.lastBuild = cur;
+   519→                        changed = true;
+   520→                        l.valid = valid;
+   521→
+   522→                        l.trySet(executor, null); //always clear old variable, it may get a new name
+   523→
+   524→                        if(valid){
+   525→
+   526→                            if(lastBlock != null && cur.block != lastBlock){
+   527→                                l.logicVar = null; //name was reassigned because block type changed, the old cached logic var is no longer relevant
+   528→                                l.name = "";
+   529→                                l.name = findLinkName(cur.block);
+   530→                            }
+   531→
+   532→                            //remove redundant links
+   533→                            links.removeAll(o -> {
+   534→                                boolean remove = world.build(o.x, o.y) == cur && o != l;
+   535→                                if(remove) o.trySet(executor, null); //clear value when removing the link
+   536→                                return remove;
+   537→                            });
+   538→
+   539→                            //set the newly assigned building value
+   540→                            l.trySet(executor, cur);
+   541→
+   542→                            //break to prevent concurrent modification
+   543→                            updates = true;
+   544→                            break;
+   545→                        }
+   546→                    }
+   547→                }
+   548→            }
+   549→
+   550→            if(changed){
+   551→                updateLinks();
+   552→            }
+   553→
+   554→            if(!privileged){
+   555→                ipt = instructionsPerTick;
+   556→            }
+   557→
+   558→            if(state.rules.disableWorldProcessors && privileged) return;
+   559→
+   560→            if(enabled && executor.initialized()){
+   561→                if(accumulator > maxInstructionScale * ipt) accumulator = maxInstructionScale * ipt;
+   562→
+   563→                while(accumulator >= 1f){
+   564→                    executor.runOnce();
+   565→                    if(executor.yield){
+   566→                        executor.yield = false;
+   567→                        break;
+   568→                    }
+   569→                    accumulator --;
+   570→                }
+   571→
+   572→                // Do not move in front of the loop, otherwise the curTime accumulated in WaitI
+   573→                // may get out of sync with the accumulator increase.
+   574→                accumulator += edelta() * ipt;
+   575→            }
+   576→        }
+   577→
+   578→        public void updateLinks(){
+   579→            if(linksVar == null) return;
+   580→
+   581→            int valids = links.count(l -> l.valid);
+   582→            executor.links = new Building[valids];
+   583→            executor.linkIds.clear();
+   584→
+   585→            int index = 0;
+   586→            for(LogicLink link : links){
+   587→                if(link.valid){
+   588→                    Building build = world.build(link.x, link.y);
+   589→                    executor.links[index ++] = build;
+   590→                    if(build != null) executor.linkIds.add(build.id);
+   591→                }
+   592→            }
+   593→
+   594→            linksVar.numval = valids;
+   595→        }
+   596→
+   597→        @Override
+   598→        public boolean readable(LExecutor exec){
+   599→            return isValid() && (exec.privileged || (this.team == exec.team && !this.block.privileged));
+   600→        }
+   601→
+   602→        @Override
+   603→        public void read(LVar position, LVar output){
+   604→            if(position.isobj && position.objval instanceof String varName){
+   605→                LVar ret = executor.optionalVar(varName);
+   606→                if(ret == null){
+   607→                    output.setobj(optionalLink(varName));
+   608→                    return;
+   609→                }
+   610→                if(output.constant) return;
+   611→                output.set(ret);
+   612→            }else{
+   613→                int index = position.numi();
+   614→                output.setobj(index >= 0 && index < executor.links.length ? executor.links[index] : null);
+   615→            }
+   616→        }
+   617→
+   618→        public @Nullable Building optionalLink(String name){
+   619→            if(name == null || name.isEmpty()) return null;
+   620→            // Quick check the name can even be a link to avoid building/using the map needlessly
+   621→            char ch = name.charAt(name.length() - 1);
+   622→            if(ch < '0' || ch > '9') return null;
+   623→
+   624→            if(linkMap == null){
+   625→                linkMap = new ObjectIntMap<>();
+   626→                for(int i = 0; i < links.size; i++){
+   627→                    linkMap.put(links.get(i).name, i);
+   628→                }
+   629→            }
+   630→            int index = linkMap.get(name, -1);
+   631→            return index >= 0 && index < links.size && links.get(index).valid ? links.get(index).lastBuild : null;
+   632→        }
+   633→
+   634→        @Override
+   635→        public boolean writable(LExecutor exec){
+   636→            return readable(exec);
+   637→        }
+   638→
+   639→        @Override
+   640→        public void write(LVar position, LVar value){
+   641→            if(position.isobj && position.objval instanceof String varName){
+   642→                LVar at = executor.optionalVar(varName);
+   643→                if(at == null || at.constant) return;
+   644→                at.set(value);
+   645→            }
+   646→        }
+   647→
+   648→        @Override
+   649→        public byte[] config(){
+   650→            return compress(code, relativeConnections());
+   651→        }
+   652→
+   653→        public Seq<LogicLink> relativeConnections(){
+   654→            var copy = new Seq<LogicLink>(links.size);
+   655→            for(var l : links){
+   656→                var c = l.copy();
+   657→                c.x -= tileX();
+   658→                c.y -= tileY();
+   659→                copy.add(c);
+   660→            }
+   661→            return copy;
+   662→        }
+   663→
+   664→        @Override
+   665→        public void drawConfigure(){
+   666→            super.drawConfigure();
+   667→
+   668→            if(!privileged){
+   669→                Drawf.circles(x, y, range);
+   670→            }
+   671→
+   672→            for(LogicLink l : links){
+   673→                Building build = world.build(l.x, l.y);
+   674→                if(validLink(build)){
+   675→                    Drawf.square(build.x, build.y, build.block.size * tilesize / 2f + 1f, Pal.place);
+   676→                }
+   677→            }
+   678→
+   679→            //draw top text on separate layer
+   680→            for(LogicLink l : links){
+   681→                Building build = world.build(l.x, l.y);
+   682→                if(validLink(build)){
+   683→                    build.block.drawPlaceText(l.name, build.tileX(), build.tileY(), true);
+   684→                }
+   685→            }
+   686→        }
+   687→
+   688→        @Override
+   689→        public void drawSelect(){
+   690→            if(!accessible()) return;
+   691→
+   692→            Groups.unit.each(u -> u.controller() instanceof LogicAI ai && ai.controller == this, unit -> {
+   693→                Drawf.square(unit.x, unit.y, unit.hitSize, unit.rotation + 45);
+   694→            });
+   695→
+   696→            //draw tag over processor (world processor only)
+   697→            if(!(renderer.pixelate || !privileged || tag == null || tag.isEmpty())){
+   698→                Font font = Fonts.outline;
+   699→                GlyphLayout l = Pools.obtain(GlyphLayout.class, GlyphLayout::new);
+   700→                boolean ints = font.usesIntegerPositions();
+   701→                font.getData().setScale(1 / 4f / Scl.scl(1f));
+   702→                font.setUseIntegerPositions(false);
+   703→
+   704→                l.setText(font, tag, Color.white, 90f, Align.left, true);
+   705→                float offset = 1f;
+   706→
+   707→                //Draw.color(0f, 0f, 0f, 0.1f);
+   708→                //Fill.rect(x, y + tilesize/2f - l.height/2f - offset, l.width + offset*2f, l.height + offset*2f);
+   709→                Draw.color();
+   710→                font.setColor(1f, 1f, 1f, 0.5f);
+   711→                font.draw(tag, x - l.width/2f, y + tilesize + 2f - offset, 90f, Align.left, true);
+   712→                font.setUseIntegerPositions(ints);
+   713→
+   714→                font.getData().setScale(1f);
+   715→
+   716→                Pools.free(l);
+   717→            }
+   718→
+   719→            if(iconTag != 0){
+   720→                TextureRegion icon = Fonts.getLargeIcon(Fonts.unicodeToName(iconTag));
+   721→                if(icon.found()){
+   722→                    Draw.alpha(0.5f);
+   723→
+   724→                    Draw.rect(icon, x, y, tilesize, tilesize / icon.ratio());
+   725→
+   726→                    Draw.color();
+   727→                }
+   728→            }
+   729→        }
+   730→
+   731→        public boolean validLink(Building other){
+   732→            return other != null && other.isValid() && (privileged || (!other.block.privileged && other.team == team && other.within(this, range + other.block.size*tilesize/2f))) && !(privileged && !state.rules.worldProcessorPlayerLink && other.team == state.rules.defaultTeam) && !(other instanceof ConstructBuild);
+   733→        }
+   734→
+   735→        @Override
+   736→        public boolean shouldShowConfigure(Player player){
+   737→            return accessible();
+   738→        }
+   739→
+   740→        @Override
+   741→        public void buildConfiguration(Table table){
+   742→            table.button(Icon.pencil, Styles.cleari, this::showEditDialog).size(40);
+   743→        }
+   744→
+   745→        public void showEditDialog(){
+   746→            showEditDialog(false);
+   747→        }
+   748→
+   749→        public void showEditDialog(boolean forceEditor){
+   750→            ui.logic.show(code, executor, privileged, code -> {
+   751→                boolean prev = state.rules.editor;
+   752→                //this is a hack to allow configuration to work correctly in the editor for privileged processors
+   753→                if(forceEditor) state.rules.editor = true;
+   754→                byte[] bytes = compress(code, relativeConnections());
+   755→                if(bytes.length > maxCompressedLen){
+   756→                    ui.showErrorMessage(Core.bundle.format("logic.error.toolong", maxCompressedLen, bytes.length));
+   757→                }else{
+   758→                    configure(bytes);
+   759→                    state.rules.editor = prev;
+   760→                }
+   761→            });
+   762→        }
+   763→
+   764→        @Override
+   765→        public boolean onConfigureBuildTapped(Building other){
+   766→            if(this == other || !accessible()){
+   767→                deselect();
+   768→                return false;
+   769→            }
+   770→
+   771→            if(validLink(other)){
+   772→                configure(other.pos());
+   773→                return false;
+   774→            }
+   775→
+   776→            return super.onConfigureBuildTapped(other);
+   777→        }
+   778→
+   779→        @Override
+   780→        public byte version(){
+   781→            return 4;
+   782→        }
+   783→
+   784→        @Override
+   785→        public void write(Writes write){
+   786→            super.write(write);
+   787→
+   788→            byte[] compressed = compress(code, links);
+   789→            write.i(compressed.length);
+   790→            write.b(compressed);
+   791→
+   792→            boolean writeUnit = executor.unit != null && executor.unit.objval != null;
+   793→
+   794→            //only write non-null values; constants cannot be contained in executor.vars
+   795→            int count = Structs.count(executor.vars, v -> !(v.isobj && v.objval == null)) + (writeUnit ? 1 : 0);
+   796→
+   797→            write.i(count);
+   798→
+   799→            //the unit is technically a constant that isn't the variable pool, so write that separately
+   800→            if(writeUnit){
+   801→                write.str("@unit");
+   802→                TypeIO.writeObject(write, executor.unit.objval);
+   803→            }
+   804→
+   805→            for(int i = 0; i < executor.vars.length; i++){
+   806→                LVar v = executor.vars[i];
+   807→
+   808→                //null is the default variable value, so waste no time serializing that
+   809→                if(v.isobj && v.objval == null) continue;
+   810→
+   811→                //write the name and the object value
+   812→                write.str(v.name);
+   813→
+   814→                Object value = v.isobj ? v.objval : v.numval;
+   815→                TypeIO.writeObject(write, value);
+   816→            }
+   817→
+   818→            //no memory
+   819→            write.i(0);
+   820→
+   821→            if(privileged){
+   822→                write.s(Mathf.clamp(ipt, 1, maxInstructionsPerTick));
+   823→            }
+   824→
+   825→            TypeIO.writeString(write, tag);
+   826→            write.s(iconTag);
+   827→
+   828→            waitIndices.clear();
+   829→            waitValues.clear();
+   830→            for(int i = 0; i < executor.instructions.length; i ++){
+   831→                if(executor.instructions[i] instanceof WaitI wait){
+   832→                    waitValues.add(wait.curTime);
+   833→                    waitIndices.add(i);
+   834→                }
+   835→            }
+   836→
+   837→            write.s(waitIndices.size);
+   838→            for(int i = 0; i < waitIndices.size; i++){
+   839→                write.s(waitIndices.get(i));
+   840→                write.f(waitValues.get(i));
+   841→            }
+   842→
+   843→            write.f(accumulator);
+   844→        }
+   845→
+   846→        public void checkReadCode(){
+   847→            if(loadBlock != null){
+   848→                loadBlock.run();
+   849→                loadBlock = null;
+   850→            }
+   851→        }
+   852→
+   853→        @Override
+   854→        public void afterReadAll(){
+   855→            checkReadCode();
+   856→        }
+   857→
+   858→        @Override
+   859→        public void read(Reads read, byte revision){
+   860→            super.read(read, revision);
+   861→
+   862→            if(revision >= 1){
+   863→                int compl = read.i();
+   864→                byte[] bytes = new byte[compl];
+   865→                read.b(bytes);
+   866→                readCompressed(bytes, false);
+   867→            }else{
+   868→                code = read.str();
+   869→                links.clear();
+   870→                short total = read.s();
+   871→                for(int i = 0; i < total; i++){
+   872→                    read.i();
+   873→                }
+   874→            }
+   875→
+   876→            int varcount = read.i();
+   877→
+   878→            //variables need to be temporarily stored in an array until they can be used
+   879→            String[] names = new String[varcount];
+   880→            Object[] values = new Object[varcount];
+   881→
+   882→            for(int i = 0; i < varcount; i++){
+   883→                String name = read.str();
+   884→                Object value = TypeIO.readObjectBoxed(read, true);
+   885→
+   886→                names[i] = name;
+   887→                values[i] = value;
+   888→            }
+   889→
+   890→            int memory = read.i();
+   891→            //skip memory, it isn't used anymore
+   892→            read.skip(memory * 8);
+   893→
+   894→            if(privileged && revision >= 2){
+   895→                ipt = Mathf.clamp(read.s(), 1, maxInstructionsPerTick);
+   896→            }
+   897→
+   898→            if(revision >= 3){
+   899→                tag = TypeIO.readString(read);
+   900→                iconTag = (char)read.us();
+   901→            }
+   902→
+   903→            IntSeq waitIndices = new IntSeq();
+   904→            FloatSeq waitValues = new FloatSeq();
+   905→
+   906→            //read wait times into list for processing once the asm is loaded
+   907→            if(revision >= 4){
+   908→                int waits = read.us();
+   909→                for(int i = 0; i < waits; i++){
+   910→                    int index = read.us();
+   911→                    float value = read.f();
+   912→                    waitIndices.add(index);
+   913→                    waitValues.add(value);
+   914→                }
+   915→
+   916→                accumulator = read.f();
+   917→            }
+   918→
+   919→            loadBlock = () -> updateCode(code, false, asm -> {
+   920→                //load up the variables that were stored
+   921→                for(int i = 0; i < varcount; i++){
+   922→                    LVar var = asm.getVar(names[i]);
+   923→                    if(var != null && (!var.constant || var.name.equals("@unit"))){
+   924→                        var value = values[i];
+   925→                        if(value instanceof Boxed<?> boxed) value = boxed.unbox();
+   926→
+   927→                        if(value instanceof Number num){
+   928→                            var.numval = num.doubleValue();
+   929→                            var.isobj = false;
+   930→                        }else{
+   931→                            var.objval = value;
+   932→                            var.isobj = true;
+   933→                        }
+   934→                    }
+   935→                }
+   936→
+   937→                //wait times can only be applied once the instructions are loaded and exist
+   938→                for(int i = 0; i < waitIndices.size; i++){
+   939→                    int waitIndex = waitIndices.get(i);
+   940→                    if(waitIndex >= 0 && waitIndex < asm.instructions.length && asm.instructions[waitIndex] instanceof WaitI wait){
+   941→                        wait.curTime = waitValues.get(i);
+   942→                    }
+   943→                }
+   944→            });
+   945→
+   946→        }
+   947→    }
+   948→}
+   949→

@@ -70,6 +70,13 @@ class LogicImpl {
   update(): void {
     if (!state.isGame) return;
 
+    // Java Control.java L739-741: campaign sectors are always paused once the
+    // game is in the afterGameOver state (GameOverDialog.show sets it) — the
+    // world freezes behind the dialog until the player leaves via Continue.
+    if (state.isCampaign && state.afterGameOver) {
+      state.set(State.paused);
+    }
+
     // enemy count (Java: state.enemies = Groups.unit.count(...); clientside)
     let enemies = 0;
     for (const unit of Groups.unit.all) {
@@ -126,7 +133,11 @@ class LogicImpl {
     const units = Groups.unit.all.slice();
     for (let i = 0; i < units.length; i++) {
       const unit = units[i];
-      if (unit.dead || !unit.added) continue;
+      // Java Groups.unit.update runs DEAD-but-added units until remove():
+      // UnitComp's wreck fall simulation (unit.ts updateUnitCompTail,
+      // UnitComp.java L783-810) needs these frame updates. updateController
+      // is already gated on !dead inside Unit.update (UnitComp.java L839).
+      if (!unit.added) continue;
       guarded(unit.id, () => unit.update());
     }
 

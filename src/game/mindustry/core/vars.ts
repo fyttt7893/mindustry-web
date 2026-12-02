@@ -106,6 +106,8 @@ export class Player {
   public con: unknown | null = null;
   public locale = 'en';
   public color = new Color();
+  /** Java PlayerComp.boosting (@SyncLocal) — boost input for canBoost units. */
+  public boosting = false;
 }
 
 // ===========================================================================

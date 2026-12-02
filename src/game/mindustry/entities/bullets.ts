@@ -42,8 +42,15 @@
  *   BuildingComp.collision) because world/building.ts's collide() is a no-op
  *   stub owned by another wave.
  * - Fires (incend), puddles and lightning VISUAL rendering are no-op TODO
- *   hooks; lightning DAMAGE is real (createLightningBolt spawns per-step
+ *   hooks here; lightning DAMAGE is real (createLightningBolt spawns per-step
  *   damageLightning bullets exactly like Java Lightning.createLightningInternal).
+ *   (W10-C2 update: incend/puddle/fire runtime now lives in entities/fires.ts
+ *   + entities/puddles.ts and is wired below — see createIncend/createPuddles/
+ *   makeFire and the LiquidBulletType/FireBulletType overrides; the fire/
+ *   puddle ENTITIES draw themselves via renderer.drawOverlays, registered in
+ *   those modules at ClientLoadEvent. Bullet-SHAPE drawing for
+ *   LiquidBulletType/FireBulletType orbs is dispatched in
+ *   graphics/unitrenderer.ts (unowned) — see the W10-C2-R2 report.)
  * - `Pal` subset exported from this file (full Pal is the graphics wave's).
  */
 import { Color } from '../../arc/graphics/color';
@@ -55,7 +62,8 @@ import { World, world } from '../world/world';
 import { Point2 } from '../world/tile';
 import type { Tile } from '../world/tile';
 import { Content, ContentType, content } from '../core/content';
-import { Events, UnitDamageEvent, UnitBulletDestroyEvent, BuildingBulletDestroyEvent } from '../core/events';
+import { Events, UnitDamageEvent, UnitBulletDestroyEvent, BuildingBulletDestroyEvent, ClientLoadEvent } from '../core/events';
+import { randomSeedMax } from '../graphics/layer';
 import { state } from '../core/state';
 import { Team } from '../core/teams';
 import { Vars } from '../core/vars';
@@ -66,6 +74,24 @@ import { Groups, Angles2 } from './groups';
 import { Fx } from './effects';
 import { writeObject, readObject } from '../io/typeio';
 import type { Unit } from './unit';
+// W10-C2: fire/puddle runtimes (side-effect imports — both register their
+// frame-loop hooks at module eval; neither dereferences this module then).
+import { Fires } from './fires';
+import { Puddles } from './puddles';
+// W10-C2: weather runtime bootstrap — type/weather.ts registers its update/
+// render/sound hooks at module eval (no runtime imports back into bullets).
+import '../type/weather';
+// W10-C2: Erekir 0.75× bullet rebalance (Java ErekirTechTree.rebalance, L17-48).
+// W10-C2-R2: content/units and world/blocks/turrets read THIS module's classes
+// at their top level (units.ts: `new BasicBulletType(...)` ×74 + Bullets.placeholder
+// field default; turrets.ts: `class PlainBulletType extends BulletType {}`), and
+// the launcher imports bullets.ts before both — a static import here evaluates
+// them mid-bullets → TDZ ReferenceError. Type-only + lazy import() at
+// ClientLoadEvent (below) keeps the graph acyclic at evaluation time.
+import type { ErekirUnitType } from '../content/units';
+import type { bulletFromAmmoData } from '../world/blocks/turrets';
+import { Items } from '../content/items';
+import { ItemTurretBlock, ContinuousTurretBlock, ContinuousLiquidTurretBlock } from '../content/blocks-def';
 
 // ---------------------------------------------------------------------------
 // Pal subset (mindustry.graphics.Pal — values from Pal.java v159.7)
@@ -118,6 +144,11 @@ function vecLimit(v: Vec2, limit: number): Vec2 {
   if (l > limit && l > 0) v.scl(limit / l);
   return v;
 }
+
+/** arc math.geom.Geometry.d4 (unit-square offsets). */
+const D4 = [
+  { x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 },
+];
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -769,6 +800,9 @@ export abstract class BulletType extends Content {
     if (createFrags && this.fragOnHit) {
       this.createFrags(b, x, y);
     }
+    // Java BulletType.hit L562-563: puddles → incend (before splash)
+    this.createPuddles(b, x, y);
+    this.createIncend(b, x, y);
     this.createSplashDamage(b, x, y);
 
     // Java hit(): lightning bolts on impact (Lightning.create(b, ...))
@@ -792,6 +826,38 @@ export abstract class BulletType extends Content {
 
       if (this.status != null && this.status !== StatusEffects.none) {
         Damage.status(b.team, x, y, this.splashDamageRadius, this.status, this.statusDuration, this.collidesAir, this.collidesGround);
+      }
+
+      // Java L606-609: makeFire bullets ignite every enemy building in the
+      // splash radius (indexer.eachBlock(null, x, y, radius, team != b.team,
+      // Fires.create(other.tile)); BlockIndexer.allBuildings L435-450 keeps a
+      // building when within(x, y, range + hitSize/2) and skips privileged
+      // blocks)
+      if (this.makeFire) {
+        for (const other of world.builds()) {
+          if (other.dead || other.team === b.team) continue;
+          if (other.block != null && other.block.privileged) continue;
+          if (Angles2.within(x, y, other.x, other.y, this.splashDamageRadius + other.hitSize() / 2)) {
+            Fires.create(other.tile);
+          }
+        }
+      }
+    }
+  }
+
+  /** Java createIncend(Bullet b, float x, float y) (BulletType L578-581). */
+  createIncend(_b: Bullet, x: number, y: number): void {
+    if (this.incendChance > 0 && (this.incendChance >= 1 || Math.random() < this.incendChance)) {
+      Damage.createIncend(x, y, this.incendSpread, this.incendAmount);
+    }
+  }
+
+  /** Java createPuddles(Bullet b, float x, float y) (BulletType L583-590). */
+  createPuddles(_b: Bullet, x: number, y: number): void {
+    if (this.puddleLiquid != null && this.puddles > 0) {
+      for (let i = 0; i < this.puddles; i++) {
+        const tile = world.tileWorld(x + Mathfrandom(-this.puddleRange, this.puddleRange), y + Mathfrandom(-this.puddleRange, this.puddleRange));
+        if (tile != null) Puddles.deposit(tile, this.puddleLiquid, this.puddleAmount);
       }
     }
   }
@@ -868,7 +934,11 @@ export abstract class BulletType extends Content {
 
   /** Java hitTile(Bullet b, Building build, float x, float y, float initialHealth, boolean direct). */
   hitTile(b: Bullet, build: Building, x: number, y: number, initialHealth: number, direct = true): void {
-    // makeFire: TODO fires wave
+    // Java L458-460: makeFire bullets ignite enemy buildings they hit
+    if (this.makeFire && build.team !== b.team) {
+      Fires.create(build.tile);
+    }
+
     if (this.heals() && build.team === b.team) {
       fireEffect(this.healEffect, build.x, build.y, 0, this.healColor);
       build.heal(this.healPercent / 100 * build.maxHealth + this.healAmount);
@@ -1385,6 +1455,59 @@ export class LiquidBulletType extends BulletType {
     this.knockback = 0.55;
     this.displayAmmoMultiplier = false;
   }
+
+  /** Java LiquidBulletType.update (L59-68): boil-away + fire extinguishing. */
+  override updateBullet(b: Bullet): void {
+    super.updateBullet(b);
+    if (this.liquid == null) return;
+
+    // Java: liquid.willBoil() && b.time >= Mathf.randomSeed(b.id, boilTime)
+    // (Liquid.willBoil L111-113: Attribute.heat.env() >= boilPoint — the
+    // boilTime here is the BulletType field, NOT a Liquid field)
+    if (this.liquid.willBoil(state.envAttrs.get('heat')) && b.time >= randomSeedMax(b.id, this.boilTime)) {
+      Fx.vaporSmall.at(b.x, b.y, 0, this.liquid.gasColor);
+      b.remove();
+      return;
+    }
+
+    // Java: liquid.canExtinguish() → put out fires the bullet flies over
+    // (Liquid.java L115-117: flammability < 0.1 && temperature <= 0.5)
+    if (this.liquid.canExtinguish()) {
+      const tile = world.tileWorld(b.x, b.y);
+      if (tile != null && Fires.has(tile.x, tile.y)) {
+        Fires.extinguish(tile, 100);
+        b.remove();
+        this.hitBullet(b);
+      }
+    }
+  }
+
+  /** Java LiquidBulletType.hit (L94-103): deposit a puddle + extinguish. */
+  override hitBullet(b: Bullet, x = b.x, y = b.y, _createFrags = true): void {
+    if (this.liquid == null) return;
+    fireEffect(this.hitEffect, x, y, 0, this.liquid.color);
+    const tile = world.tileWorld(x, y);
+    if (tile != null) Puddles.deposit(tile, this.liquid, this.puddleSize);
+
+    // Java: cold non-flammable liquids put out fires where they land, plus
+    // the 4 neighboring tiles (hit L99-108: Geometry.d4 * tilesize)
+    if (this.liquid.temperature <= 0.5 && this.liquid.flammability < 0.3) {
+      const intensity = 400 * this.puddleSize / 6;
+      if (tile != null) Fires.extinguish(tile, intensity);
+      for (const p of D4) {
+        Fires.extinguish(world.tileWorld(x + p.x * Vars.tilesize, y + p.y * Vars.tilesize), intensity);
+      }
+    }
+  }
+
+  /** Java LiquidBulletType.despawned (L71-79): no puddle is created when the
+   *  projectile despawns, but the hit effect still plays (unless boiling). */
+  override despawnedBullet(b: Bullet): void {
+    super.despawnedBullet(b);
+    if (this.liquid != null && !this.liquid.willBoil(state.envAttrs.get('heat'))) {
+      fireEffect(this.hitEffect, b.x, b.y, b.rotationValue(), this.liquid.color);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,6 +1849,24 @@ export class FireBulletType extends BulletType {
     const len = this.velMin + Math.random() * (this.velMax - this.velMin);
     vecTrns(b.vel, b.rotationValue(), len);
   }
+
+  /** Java FireBulletType.update (L51-64): fire trail + flame effects. */
+  override updateBullet(b: Bullet): void {
+    super.updateBullet(b);
+
+    // Java: Mathf.chanceDelta(fireTrailChance) → Fires.create(b.tileOn())
+    if (Math.random() < this.fireTrailChance * Time.delta) {
+      Fires.create(world.tileWorld(b.x, b.y));
+    }
+
+    if (Math.random() < this.fireEffectChance * Time.delta) {
+      fireEffect(this.trailEffect, b.x, b.y, b.rotationValue(), null);
+    }
+
+    if (Math.random() < this.fireEffectChance2 * Time.delta) {
+      fireEffect(this.trailEffect2, b.x, b.y, b.rotationValue(), null);
+    }
+  }
 }
 
 /** Space liquid orb (Bullets.spaceLiquid). */
@@ -1744,11 +1885,6 @@ export class SpaceLiquidBulletType extends BulletType {
     this.hittable = false;
   }
 }
-
-/** arc math.geom.Geometry.d4 (unit-square offsets). */
-const D4 = [
-  { x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 },
-];
 
 /** Whether a segment intersects an axis-aligned rectangle (slab test). */
 function segmentIntersectsRect(x1: number, y1: number, x2: number, y2: number, rx: number, ry: number, rw: number, rh: number): boolean {
@@ -1812,7 +1948,11 @@ export const Damage = {
       damage = Damage.applyArmor(damage, build.block!.armor * t.armorMultiplier * t.blockArmorMultiplier);
     }
 
-    build.damage(damage);
+    // Java L1771: damage(other, other.team, damage) — the bullet-source
+    // overload (BuildingComp L1786-89) fires the reused BuildDamageEvent
+    // (→ attack indicators + minimap warning pulses). Plain damage() would
+    // leave those dormant.
+    build.damageBullet(other, other.team, damage);
 
     if (build.health <= 0 && !wasDead) {
       const ev = new BuildingBulletDestroyEvent();
@@ -1894,6 +2034,21 @@ export const Damage = {
     for (const unit of Groups.unit.all.slice()) {
       if (unit.team === team || !unit.checkTarget(air, ground) || !unit.hittable() || !Angles2.within(x, y, unit.x, unit.y, radius)) continue;
       unit.apply(effect, duration);
+    }
+  },
+
+  /**
+   * Java Damage.createIncend (Damage.java L135-144) — random fires in a range.
+   * W10-C2: wired to the Fires runtime (entities/fires.ts).
+   */
+  createIncend(x: number, y: number, range: number, amount: number): void {
+    for (let i = 0; i < amount; i++) {
+      const cx = x + Mathfrandom(-range, range);
+      const cy = y + Mathfrandom(-range, range);
+      const tile = world.tileWorld(cx, cy);
+      if (tile != null) {
+        Fires.create(tile);
+      }
     }
   },
 
@@ -2098,8 +2253,6 @@ export const Damage = {
     return null;
   },
 
-  /** TODO: fires wave. */
-  createIncend(_x: number, _y: number, _range: number, _amount: number): void { /* fires wave */ },
 };
 
 // ---------------------------------------------------------------------------
@@ -2590,3 +2743,99 @@ export const Bullets = {
     this.spaceLiquid.drag = 0.01;
   },
 };
+
+// ---------------------------------------------------------------------------
+// Erekir 0.75× bullet rebalance — Java ErekirTechTree (L17-48)
+// ---------------------------------------------------------------------------
+
+/**
+ * Java ErekirTechTree.rebalanceBullet (L19-23): multiply a bullet type's
+ * damage by 0.75f, ONCE per bullet type (IntSet `balanced` guard). Java's
+ * literal 0.75f is used here; content/techtree.ts exports the same value as
+ * `ErekirRebalanceFactor` (imported circularly via units/research, so the
+ * literal + comment is used instead — see W10-C2 report).
+ */
+const rebalancedBullets = new Set<BulletType>();
+
+/** Java ErekirTechTree.rebalanceBullet. */
+export function rebalanceBullet(bullet: BulletType | null): void {
+  if (bullet == null || rebalancedBullets.has(bullet)) return;
+  rebalancedBullets.add(bullet);
+  bullet.damage *= 0.75;
+}
+
+/** Type of the lazily-imported content/units ErekirUnitType class. */
+type ErekirUnitTypeClass = typeof ErekirUnitType;
+/** Type of the lazily-imported turrets.ts AmmoData→BulletType converter. */
+type BulletFromAmmoData = typeof bulletFromAmmoData;
+
+/**
+ * Java ErekirTechTree.rebalance() (L26-48), run from ErekirTechTree.load()
+ * at content load: every ErekirUnitType weapon bullet, plus every Turret
+ * whose requirements contain a NON-serpulo item (ItemTurret ammoTypes /
+ * ContinuousLiquidTurret ammoTypes / ContinuousTurret shootType), gets
+ * damage × 0.75 once per bullet type. NOTE: some Java content pre-compensates
+ * this factor (e.g. Blocks.java breach carbide `325f/0.75f`) — without the
+ * rebalance those deal 433 instead of 325.
+ *
+ * Applied at ClientLoadEvent (all content + tech tree initialized by then;
+ * nothing shoots during boot, so the load-time mutation timing is equivalent).
+ * The ErekirUnitType class + bulletFromAmmoData are passed in by the listener
+ * because importing their modules statically here is a boot TDZ cycle (see
+ * the import note at the top of this file).
+ */
+export function applyErekirRebalance(erekirClass: ErekirUnitTypeClass, bulletFrom: BulletFromAmmoData): void {
+  // for(var unit : content.units().select(u -> u instanceof ErekirUnitType))
+  for (const unit of content.byType(ContentType.unit)) {
+    if (unit instanceof erekirClass) {
+      for (const weapon of unit.weapons) {
+        rebalanceBullet(weapon.bullet);
+      }
+    }
+  }
+
+  // for(var block : content.blocks()) if Turret && has non-serpulo requirement
+  for (const block of content.byType(ContentType.block)) {
+    const isRelevantTurret = block instanceof ItemTurretBlock ||
+      block instanceof ContinuousLiquidTurretBlock || block instanceof ContinuousTurretBlock;
+    if (!isRelevantTurret) continue;
+
+    // Java: Structs.contains(block.requirements, i -> !Items.serpuloItems.contains(i.item))
+    const hasErekirItem = block.requirements.some(
+      (stack) => !Items.serpuloItems.includes(stack.item),
+    );
+    if (!hasErekirItem) continue;
+
+    if (block instanceof ContinuousTurretBlock) {
+      // Java: rebalanceBullet(cont.shootType) — PowerTurret shootType is NOT
+      // rebalanced in Java; only the ContinuousTurret branch is.
+      if (block.shootType != null) {
+        rebalanceBullet(bulletFrom(block.shootType));
+      }
+    } else {
+      // Java: for(var bullet : item.ammoTypes.values()) rebalanceBullet(bullet)
+      // (ItemTurret + ContinuousLiquidTurret)
+      for (const ammo of block.ammoTypes.values()) {
+        rebalanceBullet(bulletFrom(ammo));
+      }
+    }
+  }
+}
+
+// ErekirTechTree.load() calls rebalance() at tech-tree load; the port's boot
+// sequence reaches ClientLoadEvent after initTechTree(), so this is the
+// earliest shared hook where units + blocks + tech tree all exist. Both
+// modules are long-evaluated by then, so the lazy import() resolves from the
+// module cache (same lazy-load pattern as core/game.ts → game/logic).
+Events.on(ClientLoadEvent, () => {
+  void Promise.all([
+    import('../content/units'),
+    import('../world/blocks/turrets'),
+  ])
+    .then(([unitsMod, turretsMod]) => {
+      applyErekirRebalance(unitsMod.ErekirUnitType, turretsMod.bulletFromAmmoData);
+    })
+    .catch(() => {
+      // chunk load failure — rebalance simply doesn't apply this boot
+    });
+});

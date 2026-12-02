@@ -102,7 +102,9 @@ import {
   MessageBuild,
   SwitchBuild,
   logicConfig,
+  logicIconConfig,
   logicLinkConfig,
+  logicTagConfig,
   messageConfig,
   switchConfig,
 } from './logicblocks';
@@ -533,7 +535,12 @@ export function applyBlockBehaviors(): void {
   for (const name of ['micro-processor', 'logic-processor', 'hyper-processor', 'world-processor']) {
     const b = attach('processor', name, () => new LogicBuild(), { update: true });
     if (b !== null) {
-      b.config('String', logicConfig);
+      // Java LogicBlock.init (LogicBlock.java L65-106): byte[] →
+      // readCompressed(data, true); String → tag (privileged); Character →
+      // iconTag (privileged); Integer → link toggle.
+      b.config('Uint8Array', logicConfig);
+      b.config('String', logicTagConfig);
+      b.config('Character', logicIconConfig);
       b.config('Integer', logicLinkConfig);
     }
   }

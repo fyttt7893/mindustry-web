@@ -1,0 +1,933 @@
+     1→/**
+     2→ * heat.ts — Erekir heat economy behaviors (W10-B1, gap G5).
+     3→ *
+     4→ * Java sources (Mindustry v159.7 @ c9686eb5):
+     5→ *   world/blocks/heat/HeatBlock.java         — producer interface (heat/heatFrac)
+     6→ *   world/blocks/heat/HeatConsumer.java      — consumer interface (sideHeat/heatRequirement)
+     7→ *   world/blocks/heat/HeatConductor.java     — conductor build (graph propagation)
+     8→ *   world/blocks/heat/HeatProducer.java      — crafter + heat output
+     9→ *   world/blocks/production/HeatCrafter.java — crafter + heat input
+    10→ *   world/blocks/power/VariableReactor.java  — flux reactor (heat → power + instability)
+    11→ *   world/blocks/power/HeaterGenerator.java  — neoplasia reactor (generator + heat output)
+    12→ *   world/blocks/power/PowerGenerator.java   — GeneratorBuild reactor explosion (L109-142)
+    13→ *   world/blocks/defense/turrets/Turret.java — turret heat requirement (L53-55, L295-296,
+    14→ *                                               L538-540, L619-625, L669-674)
+    15→ *   entities/comp/BuildingComp.java          — calculateHeat (L412-464),
+    16→ *                                               relativeTo(Building) float variant (L536-545)
+    17→ *   world/draw/DrawHeatOutput.java           — output glow (top1/top2 + heat + glow regions)
+    18→ *   world/draw/DrawHeatInput.java            — per-side input glow
+    19→ *   world/draw/DrawHeatRegion.java           — heat fraction glow region
+    20→ *   content/Blocks.java                      — per-block heat configs
+    21→ *     (heat producers L1427-1527 + 1687-1699 + 6749-6754, HeatCrafters L1398-1685,
+    22→ *      flux-reactor L2763-2797, neoplasia-reactor L2799-2861, turret heat L5123/L6241)
+    23→ *
+    24→ * v159.7 heat transport is BLOCK-ADJACENCY (no heat conduits/beams from the old
+    25→ * beta): heaters output from their facing side, redirectors pass heat through,
+    26→ * routers split it over 3 faces, consumers read the summed contact heat.
+    27→ *
+    28→ * Wiring: content/blocks.ts heat rows call pinHeatBuild() so the factories
+    29→ * survive the later apply.ts attach() overwrites for the 'crafter' (HeatCrafter
+    30→ * blocks) and 'power-turret' (afflict/malign) families. apply.ts is NOT edited
+    31→ * (ownership); its stale gap() console notes for these blocks should be removed
+    32→ * by an apply.ts owner (see W10-B1 report).
+    33→ */
+    34→import { Mathf } from '@/game/arc/util/math';
+    35→import { Time } from '@/game/arc/util/time';
+    36→import { Reads, Writes } from '@/game/arc/util/io';
+    37→import { Draw } from '@/game/arc/graphics/batch';
+    38→import { Color } from '@/game/arc/graphics/color';
+    39→import { state } from '@/game/mindustry/core/state';
+    40→import { Vars } from '@/game/mindustry/core/vars';
+    41→import { Building } from '../building';
+    42→import type { Block } from '../block';
+    43→import { HeatConductorBlock } from '../../content/blocks-def';
+    44→import { Damage } from '../../entities/damage';
+    45→import { Layer, drawZ } from '../../graphics/layer';
+    46→import { LAccess } from '../../logic/logic';
+    47→import type { LAccessE } from '../../logic/logic';
+    48→import type { Liquid } from '../../type/types';
+    49→import {
+    50→  BehaviorBuild,
+    51→  approachDelta,
+    52→  canDraw,
+    53→  chanceDelta,
+    54→  findRegion,
+    55→  lerpDelta,
+    56→  playSound,
+    57→  runEffect,
+    58→  st,
+    59→} from './behavior-bridge';
+    60→import { GenericCrafterBuild } from './production';
+    61→import { ConsumeGeneratorBuild, GeneratorBuild } from './powerblocks';
+    62→import { PowerTurretBuild } from './turrets';
+    63→
+    64→const tilesize = Vars.tilesize;
+    65→
+    66→// ===========================================================================
+    67→// stat interfaces (populated by content/blocks-def.ts + content/blocks.ts rows)
+    68→// ===========================================================================
+    69→
+    70→/** HeatProducer.java / HeaterGenerator.java fields. */
+    71→export interface HeatProducerStats {
+    72→  heatOutput?: number;
+    73→  warmupRate?: number;
+    74→}
+    75→
+    76→/** HeatConductor.java fields. */
+    77→export interface HeatConductorStats {
+    78→  visualMaxHeat?: number;
+    79→  splitHeat?: boolean;
+    80→}
+    81→
+    82→/** HeatCrafter.java fields. */
+    83→export interface HeatCrafterStats {
+    84→  heatRequirement?: number;
+    85→  overheatScale?: number;
+    86→  maxEfficiency?: number;
+    87→}
+    88→
+    89→/** VariableReactor.java fields (flux-reactor). */
+    90→export interface VariableReactorStats {
+    91→  maxHeat?: number;
+    92→  unstableSpeed?: number;
+    93→  warmupSpeed?: number;
+    94→  effectChance?: number;
+    95→  explosionRadius?: number;
+    96→  explosionDamage?: number;
+    97→  explosionMinWarmup?: number;
+    98→  explodeEffect?: string;
+    99→  explodeSound?: string;
+   100→  explosionPuddles?: number;
+   101→  explosionPuddleRange?: number;
+   102→  explosionPuddleLiquid?: Liquid | null;
+   103→  explosionPuddleAmount?: number;
+   104→}
+   105→
+   106→/** Turret.java heat fields (afflict / malign). */
+   107→export interface TurretHeatStats {
+   108→  heatRequirement?: number;
+   109→  maxHeatEfficiency?: number;
+   110→}
+   111→
+   112→// ===========================================================================
+   113→// runtime interfaces (Java HeatBlock / HeatConsumer — duck-typed, see below)
+   114→// ===========================================================================
+   115→
+   116→/** Java HeatBlock: any building that produces heat. */
+   117→export interface HeatBlockLike {
+   118→  /** Current heat level. */
+   119→  heat(): number;
+   120→  /** Heat as a fraction of max heat. */
+   121→  heatFrac(): number;
+   122→}
+   123→
+   124→/** Java HeatConsumer: any building that consumes adjacent heat. */
+   125→export interface HeatConsumerLike {
+   126→  sideHeat(): number[];
+   127→  heatRequirement(): number;
+   128→}
+   129→
+   130→/** Java `build instanceof HeatBlock` — method-shaped duck check (turret `heat` is a NUMBER field, so it never matches). */
+   131→function heatProducerOf(build: Building): HeatBlockLike | null {
+   132→  const h = (build as unknown as { heat?: unknown }).heat;
+   133→  const f = (build as unknown as { heatFrac?: unknown }).heatFrac;
+   134→  if (typeof h === 'function' && typeof f === 'function') return build as unknown as HeatBlockLike;
+   135→  return null;
+   136→}
+   137→
+   138→// ===========================================================================
+   139→// calculateHeat — Java BuildingComp.java L412-464 (the entire propagation model)
+   140→// ===========================================================================
+   141→
+   142→/**
+   143→ * Sums the heat this building receives from adjacent HeatBlocks.
+   144→ *
+   145→ * - a non-split heater (producer or redirector) must FACE this building
+   146→ *   (`(relativeTo(heater)+2)%4 == heater.rotation`);
+   147→ * - a split heat-router must face AWAY (`relativeTo(heater) != heater.rotation`)
+   148→ *   — its facing side is the input, the other 3 are outputs;
+   149→ * - heat is distributed over the number of contact tiles: `heater.heat / size * contactPoints`;
+   150→ * - routers divide by 3 (Java L440-442);
+   151→ * - cycles are cut via `cameFrom` (Java L431, L449-454);
+   152→ * - adjacent conductors get their own heat calculated lazily, once per frame
+   153→ *   (the "massive hack", Java L456-459).
+   154→ */
+   155→export function calculateHeat(build: Building, sideHeat: number[], cameFrom: Set<number> | null): number {
+   156→  // Java: Arrays.fill(sideHeat, 0f); if(cameFrom != null) cameFrom.clear();
+   157→  sideHeat.fill(0);
+   158→  if (cameFrom !== null) cameFrom.clear();
+   159→
+   160→  let heat = 0;
+   161→
+   162→  for (const other of build.proximity) {
+   163→    const heater = other !== null ? heatProducerOf(other) : null;
+   164→    if (heater === null) continue;
+   165→    // Java: if(build != null && build.team == team && build instanceof HeatBlock heater)
+   166→    if (other.team !== build.team) continue;
+   167→
+   168→    // Java: boolean split = build.block instanceof HeatConductor cond && cond.splitHeat;
+   169→    const split = other.block instanceof HeatConductorBlock && other.block.splitHeat;
+   170→
+   171→    // Java L428: non-routers must face us, routers must face away
+   172→    if (!other.block!.rotate
+   173→      || (!split && (build.relativeTo(other) + 2) % 4 === other.rotation)
+   174→      || (split && build.relativeTo(other) !== other.rotation)) {
+   175→
+   176→      const conductor = other instanceof HeatConductorBuild ? other : null;
+   177→
+   178→      // Java L430-431: if there's a cycle, ignore its heat
+   179→      if (!(conductor !== null && conductor.cameFrom.has(build.id))) {
+   180→        // Java L433: x/y coordinate difference across point of contact
+   181→        const diff = Math.min(Math.abs(other.x - build.x), Math.abs(other.y - build.y)) / tilesize;
+   182→        // Java L435: number of points that this block had contact with
+   183→        const contactPoints = Math.min(
+   184→          Math.trunc(build.block!.size / 2 + other.block!.size / 2 - diff),
+   185→          Math.min(other.block!.size, build.block!.size)
+   186→        );
+   187→
+   188→        // Java L438: heat is distributed across building size
+   189→        let add = (heater.heat() / other.block!.size) * contactPoints;
+   190→        if (split) {
+   191→          // Java L440-442: heat routers split heat across 3 surfaces
+   192→          add /= 3;
+   193→        }
+   194→
+   195→        sideHeat[Mathf.mod(build.relativeTo(other), 4)] += add;
+   196→        heat += add;
+   197→      }
+   198→
+   199→      // Java L448-454: register traversed cycles
+   200→      if (cameFrom !== null) {
+   201→        cameFrom.add(other.id);
+   202→        if (conductor !== null) {
+   203→          for (const v of conductor.cameFrom) cameFrom.add(v);
+   204→        }
+   205→      }
+   206→
+   207→      // Java L456-459: "massive hack but I don't really care anymore"
+   208→      if (conductor !== null) {
+   209→        conductor.updateHeat();
+   210→      }
+   211→    }
+   212→  }
+   213→  return heat;
+   214→}
+   215→
+   216→// ===========================================================================
+   217→// heat glow drawing (Java world/draw/DrawHeatOutput / DrawHeatInput / DrawHeatRegion)
+   218→// ===========================================================================
+   219→
+   220→/** Java DrawHeatOutput/DrawHeatInput defaults (DrawHeatOutput.java L17-18). */
+   221→const HEAT_COLOR = new Color(1, 0.22, 0.22, 0.8);
+   222→const HEAT_PULSE = 0.3;
+   223→const HEAT_PULSE_SCL = 10;
+   224→/** Java DrawHeatOutput.glowMult (L18). */
+   225→const GLOW_MULT = 1.2;
+   226→
+   227→/** arc Blending.additive (Blending.java L8): srcAlpha, one, one, oneMinusSrcAlpha. */
+   228→const GL_SRC_ALPHA = 0x0302;
+   229→const GL_ONE = 0x0001;
+   230→const GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+   231→
+   232→/** Java Draw.blend(Blending.additive) … Draw.blend() — no-op when headless. */
+   233→function withAdditiveBlend(run: () => void): void {
+   234→  const batch = Draw.batch;
+   235→  if (batch === null) {
+   236→    run();
+   237→    return;
+   238→  }
+   239→  batch.setBlendFunc(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+   240→  run();
+   241→  batch.blend();
+   242→}
+   243→
+   244→/** Java heat pulse alpha: `color.a * (1 - pulse + Mathf.absin(scl, pulse))` (Mathf.absin uses Time.time). */
+   245→function pulseAlpha(color: Color): number {
+   246→  return color.a * (1 - HEAT_PULSE + Mathf.absin(Time.time, HEAT_PULSE_SCL, HEAT_PULSE));
+   247→}
+   248→
+   249→/**
+   250→ * Java DrawHeatOutput.draw (DrawHeatOutput.java L31-45) for one output face.
+   251→ * `rotOffset`/`drawGlow` come from the per-block drawer config (Blocks.java).
+   252→ */
+   253→function drawHeatOutputFace(
+   254→  build: Building, heatBlock: HeatBlockLike, rotOffset: number, drawGlow: boolean
+   255→): void {
+   256→  const rotdeg = (build.rotation + rotOffset) * 90;
+   257→  // Java L33: Draw.rect(mod(rotation + rotOffset, 4) > 1 ? top2 : top1, x, y, rotdeg)
+   258→  const top = findRegion(`${build.block!.name}${Mathf.mod(build.rotation + rotOffset, 4) > 1 ? '-top2' : '-top1'}`);
+   259→  if (top !== null) Draw.rect(top, build.x, build.y, rotdeg);
+   260→
+   261→  if (heatBlock.heat() > 0) {
+   262→    const name = build.block!.name;
+   263→    const x = build.x;
+   264→    const y = build.y;
+   265→    const alpha = heatBlock.heatFrac() * pulseAlpha(HEAT_COLOR);
+   266→    // Java L36-43: additive glow at Layer.blockAdditive
+   267→    drawZ(Layer.blockAdditive, () => {
+   268→      withAdditiveBlend(() => {
+   269→        Draw.color(HEAT_COLOR, alpha);
+   270→        // Java L39: if(heat.found()) Draw.rect(heat, x, y, rotdeg)
+   271→        const heatRegion = findRegion(`${name}-heat`);
+   272→        if (heatRegion !== null) Draw.rect(heatRegion, x, y, rotdeg);
+   273→        // Java L40-41: Draw.color(Draw.getColor().mul(glowMult)); if(drawGlow && glow.found()) ...
+   274→        if (drawGlow) {
+   275→          const c = Draw.getColor();
+   276→          Draw.color(c.r * GLOW_MULT, c.g * GLOW_MULT, c.b * GLOW_MULT, c.a * GLOW_MULT);
+   277→          const glowRegion = findRegion(`${name}-glow`);
+   278→          if (glowRegion !== null) Draw.rect(glowRegion, x, y);
+   279→        }
+   280→      });
+   281→      // Java L43: Draw.color()
+   282→      Draw.color();
+   283→    });
+   284→  }
+   285→}
+   286→
+   287→/**
+   288→ * Java DrawHeatInput.draw (DrawHeatInput.java L33-49): one rotated `-heat`
+   289→ * overlay per side that carries heat, alpha scaled by `sideHeat[i] / heatRequirement()`.
+   290→ */
+   291→function drawHeatInputSides(build: Building, consumer: HeatConsumerLike, suffix = '-heat'): void {
+   292→  const side = consumer.sideHeat();
+   293→  const req = consumer.heatRequirement();
+   294→  const name = build.block!.name;
+   295→  const x = build.x;
+   296→  const y = build.y;
+   297→  drawZ(Layer.blockAdditive, () => {
+   298→    const region = findRegion(`${name}${suffix}`);
+   299→    if (region === null) return;
+   300→    for (let i = 0; i < 4; i++) {
+   301→      if (side[i] > 0) {
+   302→        withAdditiveBlend(() => {
+   303→          Draw.color(HEAT_COLOR, (side[i] / req) * pulseAlpha(HEAT_COLOR));
+   304→          Draw.rect(region, x, y, i * 90);
+   305→          Draw.color();
+   306→        });
+   307→      }
+   308→    }
+   309→  });
+   310→}
+   311→
+   312→/**
+   313→ * Java DrawHeatRegion.draw (DrawHeatRegion.java L32-45): a single heat-fraction
+   314→ * glow region (surge-crucible "-glow"/"-vents", cyanogen "-heat-top",
+   315→ * phase-synthesizer "-vents").
+   316→ */
+   317→function drawHeatRegionGlow(
+   318→  build: Building, heat: number, heatRequirement: number, suffix: string, color: Color
+   319→): void {
+   320→  if (heat <= 0) return;
+   321→  const name = build.block!.name;
+   322→  const x = build.x;
+   323→  const y = build.y;
+   324→  const alpha = Mathf.clamp(heat / heatRequirement, 0, 1) * pulseAlpha(color);
+   325→  drawZ(Layer.blockAdditive, () => {
+   326→    const region = findRegion(`${name}${suffix}`);
+   327→    if (region === null) return;
+   328→    withAdditiveBlend(() => {
+   329→      Draw.color(color, alpha);
+   330→      Draw.rect(region, x, y);
+   331→      Draw.color();
+   332→    });
+   333→  });
+   334→}
+   335→
+   336→// ===========================================================================
+   337→// HeatConductor — Java HeatConductor.java (heat-redirector/-router family)
+   338→// ===========================================================================
+   339→
+   340→/** Per-block drawer config from Blocks.java L1494-1527 (DrawHeatOutput args). */
+   341→const conductorDrawers: Record<string, { outputs: { rotOffset: number; drawGlow: boolean }[]; inputSuffix: string }> = {
+   342→  // heat-redirector (Blocks.java L1501): DrawDefault, DrawHeatOutput(), DrawHeatInput("-heat")
+   343→  'heat-redirector': { outputs: [{ rotOffset: 0, drawGlow: true }], inputSuffix: '-heat' },
+   344→  // small-heat-redirector (Blocks.java L1513): same as above
+   345→  'small-heat-redirector': { outputs: [{ rotOffset: 0, drawGlow: true }], inputSuffix: '-heat' },
+   346→  // heat-router (Blocks.java L1524): DrawHeatOutput(-1,false), DrawHeatOutput(), DrawHeatOutput(1,false), DrawHeatInput("-heat")
+   347→  'heat-router': {
+   348→    outputs: [
+   349→      { rotOffset: -1, drawGlow: false },
+   350→      { rotOffset: 0, drawGlow: true },
+   351→      { rotOffset: 1, drawGlow: false },
+   352→    ],
+   353→    inputSuffix: '-heat',
+   354→  },
+   355→};
+   356→
+   357→/** Java HeatConductor.HeatConductorBuild (L54-113). */
+   358→export class HeatConductorBuild extends BehaviorBuild implements HeatBlockLike, HeatConsumerLike {
+   359→  heatv = 0;
+   360→  sideHeatArr = new Array<number>(4).fill(0);
+   361→  /** Java IntSet cameFrom — cycle detection during propagation. */
+   362→  cameFrom = new Set<number>();
+   363→  lastHeatUpdate = -1;
+   364→
+   365→  get stats(): HeatConductorStats {
+   366→    return st<HeatConductorStats>(this.block);
+   367→  }
+   368→
+   369→  // Java L72-79: HeatConsumer interface
+   370→  sideHeat(): number[] {
+   371→    return this.sideHeatArr;
+   372→  }
+   373→
+   374→  heatRequirement(): number {
+   375→    return this.stats.visualMaxHeat ?? 15;
+   376→  }
+   377→
+   378→  updateTile(): void {
+   379→    // Java L82-84
+   380→    this.updateHeat();
+   381→  }
+   382→
+   383→  /** Java L86-91: once per state.updateId, disabled conductors carry 0 heat. */
+   384→  updateHeat(): void {
+   385→    if (this.lastHeatUpdate === state.updateId) return;
+   386→
+   387→    this.lastHeatUpdate = state.updateId;
+   388→    this.heatv = this.enabled ? calculateHeat(this, this.sideHeatArr, this.cameFrom) : 0;
+   389→  }
+   390→
+   391→  // Java L100-107: HeatBlock interface (warmup() == heat())
+   392→  heat(): number {
+   393→    return this.heatv;
+   394→  }
+   395→
+   396→  heatFrac(): number {
+   397→    // Java L110-112
+   398→    return this.heatv / (this.stats.visualMaxHeat ?? 15) / (this.stats.splitHeat === true ? 3 : 1);
+   399→  }
+   400→
+   401→  override warmup(): number {
+   402→    // Java L100-102
+   403→    return this.heatv;
+   404→  }
+   405→
+   406→  override sense(sensor: LAccessE): number {
+   407→    // Java L93-97
+   408→    if (sensor === LAccess.heat) return this.heatv;
+   409→    return super.sense(sensor);
+   410→  }
+   411→
+   412→  draw(): void {
+   413→    if (!canDraw()) return;
+   414→    // DrawDefault (HeatConductor.rotateDraw = false → unrotated base region)
+   415→    const region = findRegion(this.block.name);
+   416→    if (region !== null) Draw.rect(region, this.x, this.y);
+   417→
+   418→    const cfg = conductorDrawers[this.block.name] ?? { outputs: [{ rotOffset: 0, drawGlow: true }], inputSuffix: '-heat' };
+   419→    for (const out of cfg.outputs) {
+   420→      drawHeatOutputFace(this, this, out.rotOffset, out.drawGlow);
+   421→    }
+   422→    drawHeatInputSides(this, this, cfg.inputSuffix);
+   423→  }
+   424→}
+   425→
+   426→// ===========================================================================
+   427→// HeatProducer — Java HeatProducer.java (oxidation-chamber, electric-heater,
+   428→// slag-heater, phase-heater, heat-reactor, heat-source)
+   429→// ===========================================================================
+   430→
+   431→/** Java HeatProducer.HeatProducerBuild (L43-81). */
+   432→export class HeatProducerBuild extends GenericCrafterBuild implements HeatBlockLike {
+   433→  heatv = 0;
+   434→
+   435→  private get pstats(): HeatProducerStats {
+   436→    return st<HeatProducerStats>(this.block);
+   437→  }
+   438→
+   439→  updateTile(): void {
+   440→    // Java L47-52: heat approaches target at the same speed regardless of
+   441→    // efficiency (approachDelta's extra Time.delta factor is Java behavior —
+   442→    // kept 1:1, see behavior-bridge.approachDelta).
+   443→    super.updateTile();
+   444→    this.heatv = approachDelta(
+   445→      this.heatv,
+   446→      (this.pstats.heatOutput ?? 10) * this.efficiency,
+   447→      (this.pstats.warmupRate ?? 0.15) * this.delta()
+   448→    );
+   449→  }
+   450→
+   451→  heatFrac(): number {
+   452→    // Java L55-58
+   453→    return this.heatv / (this.pstats.heatOutput ?? 10);
+   454→  }
+   455→
+   456→  heat(): number {
+   457→    return this.heatv;
+   458→  }
+   459→
+   460→  override sense(sensor: LAccessE): number {
+   461→    // Java L65-68
+   462→    if (sensor === LAccess.heat) return this.heatv;
+   463→    return super.sense(sensor);
+   464→  }
+   465→
+   466→  draw(): void {
+   467→    if (!canDraw()) return;
+   468→    // Java drawer: DrawMulti(DrawDefault, DrawHeatOutput) — rotateDraw = false
+   469→    const region = findRegion(this.block.name);
+   470→    if (region !== null) Draw.rect(region, this.x, this.y);
+   471→    drawHeatOutputFace(this, this, 0, true);
+   472→  }
+   473→
+   474→  write(write: Writes): void {
+   475→    // Java L71-74
+   476→    super.write(write);
+   477→    write.f(this.heatv);
+   478→  }
+   479→
+   480→  read(read: Reads, revision: number): void {
+   481→    // Java L77-80
+   482→    super.read(read, revision);
+   483→    this.heatv = read.f();
+   484→  }
+   485→}
+   486→
+   487→// ===========================================================================
+   488→// HeatCrafter — Java HeatCrafter.java (atmospheric-concentrator, carbide- and
+   489→// surge-crucible, cyanogen-synthesizer, phase-synthesizer)
+   490→// ===========================================================================
+   491→
+   492→/** Per-block heat-drawer config from Blocks.java (DrawHeatInput + DrawHeatRegion entries). */
+   493→const crafterHeatDrawers: Record<string, { inputSuffix: string; regions: { suffix: string; color: Color }[] }> = {
+   494→  // atmospheric-concentrator (Blocks.java L1403): DrawHeatInput()
+   495→  'atmospheric-concentrator': { inputSuffix: '-heat', regions: [] },
+   496→  // carbide-crucible (Blocks.java L1543): DrawHeatInput()
+   497→  'carbide-crucible': { inputSuffix: '-heat', regions: [] },
+   498→  // surge-crucible (Blocks.java L1608-1614): DrawHeatInput(), DrawHeatRegion(){{color="ff6060ff"}},
+   499→  //   DrawHeatRegion("-vents"){{color.a=1}}
+   500→  'surge-crucible': {
+   501→    inputSuffix: '-heat',
+   502→    regions: [
+   503→      { suffix: '-glow', color: new Color(1, 0x60 / 255, 0x60 / 255, 1) },
+   504→      { suffix: '-vents', color: new Color(1, 0.22, 0.22, 1) },
+   505→    ],
+   506→  },
+   507→  // cyanogen-synthesizer (Blocks.java L1637): DrawHeatInput(), DrawHeatRegion("-heat-top")
+   508→  'cyanogen-synthesizer': {
+   509→    inputSuffix: '-heat',
+   510→    regions: [{ suffix: '-heat-top', color: new Color(1, 0.22, 0.22, 0.8) }],
+   511→  },
+   512→  // phase-synthesizer (Blocks.java L1678-1680): DrawHeatInput(), DrawHeatRegion("-vents"){{color=(1,0.4,0.3,1)}}
+   513→  'phase-synthesizer': {
+   514→    inputSuffix: '-heat',
+   515→    regions: [{ suffix: '-vents', color: new Color(1, 0.4, 0.3, 1) }],
+   516→  },
+   517→};
+   518→
+   519→/** Java HeatCrafter.HeatCrafterBuild (L43-86). */
+   520→export class HeatCrafterBuild extends GenericCrafterBuild implements HeatConsumerLike {
+   521→  sideHeatArr = new Array<number>(4).fill(0);
+   522→  heatv = 0;
+   523→
+   524→  get cstats(): HeatCrafterStats {
+   525→    return st<HeatCrafterStats>(this.block);
+   526→  }
+   527→
+   528→  updateTile(): void {
+   529→    // Java L48-53: heat is calculated BEFORE the crafter logic so
+   530→    // shouldConsume/efficiencyScale see the current frame's heat
+   531→    this.heatv = calculateHeat(this, this.sideHeatArr, null);
+   532→    super.updateTile();
+   533→  }
+   534→
+   535→  shouldConsume(): boolean {
+   536→    // Java L56-58: no crafting without any heat
+   537→    return ((this.cstats.heatRequirement ?? 10) <= 0 || this.heatv > 0) && super.shouldConsume();
+   538→  }
+   539→
+   540→  heatRequirement(): number {
+   541→    // Java L61-63
+   542→    return this.cstats.heatRequirement ?? 10;
+   543→  }
+   544→
+   545→  sideHeat(): number[] {
+   546→    // Java L66-68
+   547→    return this.sideHeatArr;
+   548→  }
+   549→
+   550→  override warmupTarget(): number {
+   551→    // Java L71-73
+   552→    return Mathf.clamp(this.heatv / (this.cstats.heatRequirement ?? 10), 0, 1);
+   553→  }
+   554→
+   555→  override sense(sensor: LAccessE): number {
+   556→    // Java L76-79
+   557→    if (sensor === LAccess.heat) return this.heatv;
+   558→    return super.sense(sensor);
+   559→  }
+   560→
+   561→  override efficiencyScale(): number {
+   562→    // Java L82-85: overheat formula (all vanilla Erekir crafters cap at
+   563→    // maxEfficiency 1, but the full formula is kept 1:1)
+   564→    const req = this.cstats.heatRequirement ?? 10;
+   565→    const over = Math.max(this.heatv - req, 0);
+   566→    return Math.min(
+   567→      Mathf.clamp(this.heatv / req, 0, 1) + (over / req) * (this.cstats.overheatScale ?? 1),
+   568→      this.cstats.maxEfficiency ?? 4
+   569→    );
+   570→  }
+   571→
+   572→  draw(): void {
+   573→    // base crafter draw (region + warmup lights approximation), then the
+   574→    // per-block heat drawer entries
+   575→    super.draw();
+   576→    if (!canDraw()) return;
+   577→    drawHeatInputSides(this, this, crafterHeatDrawers[this.block.name]?.inputSuffix ?? '-heat');
+   578→    for (const r of crafterHeatDrawers[this.block.name]?.regions ?? []) {
+   579→      drawHeatRegionGlow(this, this.heatv, this.heatRequirement(), r.suffix, r.color);
+   580→    }
+   581→  }
+   582→}
+   583→
+   584→// ===========================================================================
+   585→// HeaterGenerator — Java HeaterGenerator.java (neoplasia-reactor)
+   586→// ===========================================================================
+   587→
+   588→/** Java HeaterGenerator.HeaterGeneratorBuild (L45-83) + PowerGenerator.GeneratorBuild explosion. */
+   589→export class HeaterGeneratorBuild extends ConsumeGeneratorBuild implements HeatBlockLike {
+   590→  heatv = 0;
+   591→
+   592→  private get hstats(): HeatProducerStats & { explodeEffect?: string; explodeSound?: string; explosionRadius?: number; explosionDamage?: number; explosionMinWarmup?: number } {
+   593→    return st<HeatProducerStats & { explodeEffect?: string; explodeSound?: string; explosionRadius?: number; explosionDamage?: number; explosionMinWarmup?: number }>(this.block);
+   594→  }
+   595→
+   596→  updateTile(): void {
+   597→    // Java L48-54
+   598→    super.updateTile();
+   599→    this.heatv = approachDelta(
+   600→      this.heatv,
+   601→      (this.hstats.heatOutput ?? 10) * this.efficiency,
+   602→      (this.hstats.warmupRate ?? 0.15) * this.delta()
+   603→    );
+   604→  }
+   605→
+   606→  heatFrac(): number {
+   607→    // Java L57-59
+   608→    return this.heatv / (this.hstats.heatOutput ?? 10);
+   609→  }
+   610→
+   611→  heat(): number {
+   612→    return this.heatv;
+   613→  }
+   614→
+   615→  override sense(sensor: LAccessE): number {
+   616→    // Java L67-70
+   617→    if (sensor === LAccess.heat) return this.heatv;
+   618→    return super.sense(sensor);
+   619→  }
+   620→
+   621→  // ---- Java PowerGenerator.GeneratorBuild L109-142 (reactor explosion) ----
+   622→
+   623→  shouldExplode(): boolean {
+   624→    // Java L117-119 (warmup() = ConsumeGeneratorBuild warmup)
+   625→    return this.warmup() >= (this.hstats.explosionMinWarmup ?? 0);
+   626→  }
+   627→
+   628→  createExplosion(): void {
+   629→    // Java L121-142
+   630→    if (!this.shouldExplode()) return;
+   631→
+   632→    if ((this.hstats.explosionDamage ?? 0) > 0) {
+   633→      // Java: Damage.damage(x, y, explosionRadius * tilesize, explosionDamage) — no team, hits everyone
+   634→      Damage.damage(null, this.x, this.y, (this.hstats.explosionRadius ?? 12) * tilesize, this.hstats.explosionDamage ?? 0);
+   635→    }
+   636→
+   637→    // neoplasia-reactor explodeEffect (Blocks.java L2818): MultiEffect(bigShockwave,
+   638→    // WrapEffect(titanSmoke, neoplasm.color), neoplasmSplat) — first entry used
+   639→    runEffect(this.hstats.explodeEffect ?? 'bigShockwave', this.x, this.y);
+   640→    playSound(this.hstats.explodeSound ?? 'none', this.x, this.y);
+   641→
+   642→    // Java L130-136: explosionPuddles (neoplasm ×80) — Puddles system not
+   643→    // ported (gap G12); explosionShake is 0 for all vanilla generators.
+   644→  }
+   645→
+   646→  override onDestroyed(): void {
+   647→    // Java L109-115
+   648→    super.onDestroyed();
+   649→    if (state.rules.reactorExplosions) {
+   650→      this.createExplosion();
+   651→    }
+   652→  }
+   653→
+   654→  draw(): void {
+   655→    if (!canDraw()) return;
+   656→    // Java drawer (Blocks.java L2834-2860): DrawRegion("-bottom"), DrawLiquidTile,
+   657→    // DrawCircles, DrawRegion("-center"), DrawCells, DrawDefault, DrawHeatOutput,
+   658→    // DrawGlowRegion — bottom/center/default + heat output ported; circles/cells
+   659→    // are DrawBlock gap V2.
+   660→    const bottom = findRegion(`${this.block.name}-bottom`);
+   661→    if (bottom !== null) Draw.rect(bottom, this.x, this.y);
+   662→    const center = findRegion(`${this.block.name}-center`);
+   663→    if (center !== null) Draw.rect(center, this.x, this.y);
+   664→    const region = findRegion(this.block.name);
+   665→    if (region !== null) Draw.rect(region, this.x, this.y);
+   666→    drawHeatOutputFace(this, this, 0, true);
+   667→  }
+   668→
+   669→  write(write: Writes): void {
+   670→    // Java L73-76
+   671→    super.write(write);
+   672→    write.f(this.heatv);
+   673→  }
+   674→
+   675→  read(read: Reads, revision: number): void {
+   676→    // Java L79-82
+   677→    super.read(read, revision);
+   678→    this.heatv = read.f();
+   679→  }
+   680→}
+   681→
+   682→// ===========================================================================
+   683→// VariableReactor — Java VariableReactor.java (flux-reactor)
+   684→// ===========================================================================
+   685→
+   686→/** Java VariableReactor.java visual constants (L27-32, ctor L42-45). */
+   687→const FLUX_EFFECT_COLOR = new Color().setHex('ffdf9d');
+   688→const FLUX_FLASH_THRESHOLD = 0.01;
+   689→const FLUX_FLASH_ALPHA = 0.4;
+   690→const FLUX_FLASH_SPEED = 7;
+   691→const FLUX_FLASH_COLOR1 = new Color(1, 0, 0, 1); // Color.red
+   692→const FLUX_FLASH_COLOR2 = new Color().setHex('89e8b6');
+   693→
+   694→/** Java VariableReactor.VariableReactorBuild (L74-178). */
+   695→export class VariableReactorBuild extends GeneratorBuild implements HeatConsumerLike {
+   696→  sideHeatArr = new Array<number>(4).fill(0);
+   697→  heatv = 0;
+   698→  instability = 0;
+   699→  totalProgressv = 0;
+   700→  warmupv = 0;
+   701→  flash = 0;
+   702→
+   703→  private get rstats(): VariableReactorStats {
+   704→    return st<VariableReactorStats>(this.block);
+   705→  }
+   706→
+   707→  updateTile(): void {
+   708→    // Java L79-94
+   709→    this.heatv = calculateHeat(this, this.sideHeatArr, null);
+   710→
+   711→    this.productionEfficiency = this.efficiency;
+   712→    this.warmupv = lerpDelta(this.warmupv, this.productionEfficiency > 0 ? 1 : 0, this.rstats.warmupSpeed ?? 0.1);
+   713→
+   714→    if (this.instability >= 1) {
+   715→      this.kill();
+   716→      return;
+   717→    }
+   718→
+   719→    this.totalProgressv += this.productionEfficiency * Time.delta;
+   720→
+   721→    // Java L91-93: Mathf.chanceDelta(effectChance * warmup) → Fx.fluxVapor at effectColor
+   722→    if (chanceDelta((this.rstats.effectChance ?? 0.05) * this.warmupv)) {
+   723→      runEffect('fluxVapor', this.x, this.y, 0, FLUX_EFFECT_COLOR.packRgba());
+   724→    }
+   725→  }
+   726→
+   727→  // ---- Java PowerGenerator.GeneratorBuild L109-142 (reactor explosion) ----
+   728→
+   729→  shouldExplode(): boolean {
+   730→    // Java VariableReactor L96-99: override — hot reactor explodes on death
+   731→    return this.heatv > 0;
+   732→  }
+   733→
+   734→  createExplosion(): void {
+   735→    // Java PowerGenerator L121-142
+   736→    if (!this.shouldExplode()) return;
+   737→
+   738→    if ((this.rstats.explosionDamage ?? 0) > 0) {
+   739→      Damage.damage(null, this.x, this.y, (this.rstats.explosionRadius ?? 12) * tilesize, this.rstats.explosionDamage ?? 0);
+   740→    }
+   741→
+   742→    // Java ctor L44: MultiEffect(Fx.bigShockwave, WrapEffect(Fx.titanSmoke, "e3ae6f"))
+   743→    runEffect(this.rstats.explodeEffect ?? 'bigShockwave', this.x, this.y);
+   744→    // Java ctor L45: Sounds.explosionReactor2
+   745→    playSound(this.rstats.explodeSound ?? 'explosionReactor2', this.x, this.y);
+   746→
+   747→    // Java ctor L47-50: 70 slag puddles (explosionPuddleLiquid) — Puddles not
+   748→    // ported (gap G12).
+   749→  }
+   750→
+   751→  override onDestroyed(): void {
+   752→    // Java PowerGenerator.GeneratorBuild L109-115
+   753→    super.onDestroyed();
+   754→    if (state.rules.reactorExplosions) {
+   755→      this.createExplosion();
+   756→    }
+   757→  }
+   758→
+   759→  override updateEfficiencyMultiplier(): void {
+   760→    // Java L127-143: at this stage efficiency = coolant provided fraction
+   761→    const maxHeat = this.rstats.maxHeat ?? 100;
+   762→
+   763→    // target efficiency value
+   764→    const target = Mathf.clamp(this.heatv / maxHeat, 0, 1);
+   765→
+   766→    // fraction of coolant provided (from what is needed)
+   767→    const efficiencyMet = Mathf.clamp(Mathf.zero(target) ? 1 : this.efficiency / target, 0, 1);
+   768→    const met = efficiencyMet >= 0.99999;
+   769→
+   770→    // requirements met → instability falls at 50% speed; unmet → rises scaled by the shortfall
+   771→    this.instability = approachDelta(
+   772→      this.instability,
+   773→      met ? 0 : 1,
+   774→      met ? 0.5 : (this.rstats.unstableSpeed ?? 1 / 60 / 3) * (1 - efficiencyMet)
+   775→    );
+   776→
+   777→    // scale efficiency by the heat target
+   778→    this.efficiency *= target;
+   779→  }
+   780→
+   781→  sideHeat(): number[] {
+   782→    // Java L146-148
+   783→    return this.sideHeatArr;
+   784→  }
+   785→
+   786→  heatRequirement(): number {
+   787→    // Java L151-153
+   788→    return this.rstats.maxHeat ?? 100;
+   789→  }
+   790→
+   791→  override sense(sensor: LAccessE): number {
+   792→    // Java L156-159
+   793→    if (sensor === LAccess.heat) return this.heatv;
+   794→    return super.sense(sensor);
+   795→  }
+   796→
+   797→  override totalProgress(): number {
+   798→    // Java L117-119
+   799→    return this.totalProgressv;
+   800→  }
+   801→
+   802→  override warmup(): number {
+   803→    // Java L121-124
+   804→    return this.warmupv;
+   805→  }
+   806→
+   807→  draw(): void {
+   808→    if (!canDraw()) return;
+   809→    // Java drawer (Blocks.java L2780-2796): DrawRegion("-bottom"), DrawLiquidTile(cyanogen),
+   810→    // DrawRegion("-mid"), DrawSoftParticles, DrawDefault, DrawHeatInput,
+   811→    // DrawGlowRegion("-ventglow") — bottom/mid/default + heat input ported;
+   812→    // liquid tile, particles and the vent glow are DrawBlock gap V2.
+   813→    const bottom = findRegion(`${this.block.name}-bottom`);
+   814→    if (bottom !== null) Draw.rect(bottom, this.x, this.y);
+   815→    const mid = findRegion(`${this.block.name}-mid`);
+   816→    if (mid !== null) Draw.rect(mid, this.x, this.y);
+   817→    const region = findRegion(this.block.name);
+   818→    if (region !== null) Draw.rect(region, this.x, this.y);
+   819→    drawHeatInputSides(this, this);
+   820→
+   821→    // Java VariableReactorBuild.draw L102-114: instability flash on the lights region
+   822→    if (this.instability > FLUX_FLASH_THRESHOLD) {
+   823→      const x = this.x;
+   824→      const y = this.y;
+   825→      if (!state.isPaused) {
+   826→        this.flash += (1 + ((this.instability - FLUX_FLASH_THRESHOLD) / (1 - FLUX_FLASH_THRESHOLD)) * FLUX_FLASH_SPEED) * Time.delta;
+   827→      }
+   828→      const t = (this.instability - FLUX_FLASH_THRESHOLD) / (1 - FLUX_FLASH_THRESHOLD);
+   829→      drawZ(Layer.blockAdditive, () => {
+   830→        const lights = findRegion(`${this.block.name}-lights`);
+   831→        if (lights === null) return;
+   832→        withAdditiveBlend(() => {
+   833→          Draw.colorLerp(FLUX_FLASH_COLOR1, FLUX_FLASH_COLOR2, Mathf.absin(this.flash, 8, 1));
+   834→          Draw.alpha(FLUX_FLASH_ALPHA * Mathf.clamp(t * 4, 0, 1));
+   835→          Draw.rect(lights, x, y);
+   836→        });
+   837→        Draw.color();
+   838→      });
+   839→    }
+   840→  }
+   841→
+   842→  write(write: Writes): void {
+   843→    // Java L162-168
+   844→    super.write(write);
+   845→    write.f(this.heatv);
+   846→    write.f(this.instability);
+   847→    write.f(this.warmupv);
+   848→  }
+   849→
+   850→  read(read: Reads, revision: number): void {
+   851→    // Java L171-177
+   852→    super.read(read, revision);
+   853→    this.heatv = read.f();
+   854→    this.instability = read.f();
+   855→    this.warmupv = read.f();
+   856→  }
+   857→}
+   858→
+   859→// ===========================================================================
+   860→// Heat turret — Java Turret.java heat section (afflict, malign)
+   861→// ===========================================================================
+   862→
+   863→/**
+   864→ * Java TurretBuild heat handling, split across Turret.java:
+   865→ *   L538-540 updateTile: `if(heatRequirement > 0) heatReq = calculateHeat(sideHeat);`
+   866→ *   L619-625 canConsume: no shooting without heat
+   867→ *   L669-674 updateEfficiencyMultiplier: `efficiency *= min(max(heatReq /
+   868→ *       heatRequirement, cheating() ? 1 : 0), maxHeatEfficiency)`
+   869→ * Attached to the PowerTurret afflict (heatRequirement 20, Blocks.java L5123)
+   870→ * and malign (144, L6241) — both with maxHeatEfficiency 1.
+   871→ */
+   872→export class HeatTurretBuild extends PowerTurretBuild {
+   873→  heatReq = 0;
+   874→  sideHeatArr = new Array<number>(4).fill(0);
+   875→
+   876→  private get tstats(): TurretHeatStats {
+   877→    return st<TurretHeatStats>(this.block);
+   878→  }
+   879→
+   880→  updateTile(): void {
+   881→    // Java L538-540 (before the rest of the turret update)
+   882→    if ((this.tstats.heatRequirement ?? -1) > 0) {
+   883→      this.heatReq = calculateHeat(this, this.sideHeatArr, null);
+   884→    }
+   885→    super.updateTile();
+   886→  }
+   887→
+   888→  override canConsume(): boolean {
+   889→    // Java L619-625
+   890→    if ((this.tstats.heatRequirement ?? -1) > 0 && this.heatReq <= 0) {
+   891→      return false;
+   892→    }
+   893→    return super.canConsume();
+   894→  }
+   895→
+   896→  override updateEfficiencyMultiplier(): void {
+   897→    // Java L669-674 (replaces the base method entirely)
+   898→    const req = this.tstats.heatRequirement ?? -1;
+   899→    if (req > 0) {
+   900→      this.efficiency *= Math.min(
+   901→        Math.max(this.heatReq / req, this.cheating() ? 1 : 0),
+   902→        this.tstats.maxHeatEfficiency ?? 3
+   903→      );
+   904→    }
+   905→  }
+   906→}
+   907→
+   908→// ===========================================================================
+   909→// wiring — pin the heat build factories onto the content defs
+   910→// ===========================================================================
+   911→
+   912→/**
+   913→ * Sets `block.buildType` in a way that survives the later `apply.ts`
+   914→ * `attach()` assignments for the families it still attaches ('crafter' for the
+   915→ * HeatCrafters, 'power-turret' for afflict/malign): a getter returns the heat
+   916→ * factory, the setter absorbs the overwrite. For blocks apply.ts does NOT
+   917→ * attach (conductors, producers, flux/neoplasia reactors — gap()d there), the
+   918→ * plain assignment below would already be enough.
+   919→ *
+   920→ * This is deliberately confined to the heat rows of content/blocks.ts (W10-B1
+   921→ * ownership); the proper long-term wiring is moving these attaches into
+   922→ * apply.ts, whose owner can replace the pin with a normal attach().
+   923→ */
+   924→export function pinHeatBuild(block: Block, factory: () => Building): void {
+   925→  block.buildType = factory;
+   926→  Object.defineProperty(block, 'buildType', {
+   927→    get: () => factory,
+   928→    set: () => { /* apply.ts attach() overwrite — heat behavior pinned */ },
+   929→    configurable: true,
+   930→    enumerable: true,
+   931→  });
+   932→}
+   933→

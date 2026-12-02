@@ -1,0 +1,815 @@
+     1→/**
+     2→ * logicblocks.ts — behavior classes for logic blocks (W3-N).
+     3→ * Java sources: world/blocks/logic/{LogicBlock,LogicDisplay,MemoryBlock,
+     4→ * MessageBlock,SwitchBlock}.java
+     5→ *
+     6→ * The processor runs the LExecutor from logic/{lparser,lexecutor}.ts — the
+     7→ * updateTile accumulator loop, link management, updateCode and link naming
+     8→ * are ported 1:1. Displays keep a command queue (LongQueue) that the
+     9→ * renderer wave replays into a frame buffer.
+    10→ *
+    11→ * Save format: EXACT Java LogicBlock format — the config (code + links) is a
+    12→ * zlib-compressed blob (version byte 1 + int codeLen + code + int linkCount +
+    13→ * per link UTF name + short x/y), written as int length + bytes. Decompression
+    14→ * uses the pure-TS sync inflater in arc/util/inflate.ts.
+    15→ */
+    16→import { Reads, Writes, ByteBuf, readUTFBytes, writeUTFBytes } from '@/game/arc/util/io';
+    17→import { inflateSync, deflateStoredSync } from '@/game/arc/util/inflate';
+    18→
+    19→/** Java LogicBlock.compress: zlib(version byte 1 + int codeLen + code + int linkCount + links). */
+    20→function compressLogicConfig(code: string, links: { name: string; x: number; y: number }[]): Uint8Array {
+    21→  const codeBytes = new TextEncoder().encode(code);
+    22→  const inner = new ByteBuf(64);
+    23→  inner.writeByte(1); // config format version
+    24→  inner.writeInt(codeBytes.length);
+    25→  inner.writeBytes(codeBytes);
+    26→  inner.writeInt(links.length);
+    27→  for (const l of links) {
+    28→    writeUTFBytes(inner, l.name);
+    29→    inner.writeShort(l.x);
+    30→    inner.writeShort(l.y);
+    31→  }
+    32→  return deflateStoredSync(inner.bytes);
+    33→}
+    34→
+    35→/** Java LogicBlock.readCompressed inverse. */
+    36→function decompressLogicConfig(bytes: Uint8Array): { code: string; links: { name: string; x: number; y: number }[] } {
+    37→  const data = inflateSync(bytes);
+    38→  const buf = new ByteBuf(data.length);
+    39→  buf.writeBytes(data);
+    40→  buf.length = data.length;
+    41→  const version = buf.readByte();
+    42→  const codeLen = buf.readInt();
+    43→  const codeBytes = buf.readBytes(codeLen);
+    44→  const code = new TextDecoder().decode(codeBytes);
+    45→  const links: { name: string; x: number; y: number }[] = [];
+    46→  if (version >= 1) {
+    47→    const n = buf.readInt();
+    48→    for (let i = 0; i < n; i++) {
+    49→      const name = readUTFBytes(buf);
+    50→      const x = buf.readShort();
+    51→      const y = buf.readShort();
+    52→      links.push({ name, x, y });
+    53→    }
+    54→  }
+    55→  return { code, links };
+    56→}
+    57→import { Draw } from '@/game/arc/graphics/batch';
+    58→import { Vars } from '@/game/mindustry/core/vars';
+    59→import { Building } from '../building';
+    60→import type { Block } from '../block';
+    61→import { world } from '../world';
+    62→import { LExecutor } from '../../logic/lexecutor';
+    63→import type { LogicBuildLike } from '../../logic/lexecutor';
+    64→import { LAssembler } from '../../logic/lparser';
+    65→import { LongSeq, StringBuilder } from '../../logic/logic';
+    66→import type { LVar } from '../../logic/logic';
+    67→import type { BuildingLike } from '../../logic/logic';
+    68→import { canDraw, findRegion, st, BehaviorBuild } from './behavior-bridge';
+    69→import { Point2 } from '../tile';
+    70→
+    71→const tilesize = Vars.tilesize;
+    72→
+    73→// ===========================================================================
+    74→// stats
+    75→// ===========================================================================
+    76→
+    77→export interface LogicBlockStats {
+    78→  instructionsPerTick?: number;
+    79→  maxInstructionsPerTick?: number;
+    80→  /** privileged (world processors) */
+    81→  privileged?: boolean;
+    82→  range?: number;
+    83→}
+    84→
+    85→export interface LogicDisplayStats {
+    86→  displaySize?: number;
+    87→  scaleFactor?: number;
+    88→}
+    89→
+    90→export interface MemoryBlockStats {
+    91→  memoryCapacity?: number;
+    92→}
+    93→
+    94→export interface MessageBlockStats {
+    95→  maxTextLength?: number;
+    96→}
+    97→
+    98→// ===========================================================================
+    99→// LogicBlock link (Java LogicLink)
+   100→// ===========================================================================
+   101→
+   102→export class LogicLink {
+   103→  x: number;
+   104→  y: number;
+   105→  name: string;
+   106→  valid = false;
+   107→  lastBuild: Building | null = null;
+   108→  logicVar: LVar | null = null;
+   109→
+   110→  constructor(x: number, y: number, name: string, valid: boolean) {
+   111→    this.x = x;
+   112→    this.y = y;
+   113→    this.name = name;
+   114→    this.valid = valid;
+   115→  }
+   116→
+   117→  trySet(_executor: LExecutor, value: Building | null): void {
+   118→    if (this.logicVar !== null) {
+   119→      this.logicVar.objval = value;
+   120→      this.logicVar.isobj = value != null;
+   121→    }
+   122→  }
+   123→}
+   124→
+   125→// ===========================================================================
+   126→// LogicBlock (micro/logic/hyper/world processor)
+   127→// ===========================================================================
+   128→
+   129→export class LogicBuild extends BehaviorBuild {
+   130→  code = '';
+   131→  executor = new LExecutor();
+   132→  accumulator = 0;
+   133→  links: LogicLink[] = [];
+   134→  linkMap: Map<string, number> | null = null;
+   135→  checkedDuplicates = false;
+   136→  /** dynamic only for privileged processors */
+   137→  ipt = 1;
+   138→  tag: string | null = null;
+   139→  iconTag = '';
+   140→  linksVar: LVar | null = null;
+   141→
+   142→  /** Block of code to run after load. */
+   143→  loadBlock: (() => void) | null = null;
+   144→
+   145→  get instructionsPerTick(): number {
+   146→    return st<LogicBlockStats>(this.block).instructionsPerTick ?? 1;
+   147→  }
+   148→
+   149→  get maxInstructionsPerTick(): number {
+   150→    return st<LogicBlockStats>(this.block).maxInstructionsPerTick ?? 40;
+   151→  }
+   152→
+   153→  get logicRange(): number {
+   154→    return st<LogicBlockStats>(this.block).range ?? 8 * 10;
+   155→  }
+   156→
+   157→  get privilegedBlock(): boolean {
+   158→    return st<LogicBlockStats>(this.block).privileged === true;
+   159→  }
+   160→
+   161→  created(): void {
+   162→    this.executor.privileged = this.privilegedBlock;
+   163→    this.syncBuildView();
+   164→  }
+   165→
+   166→  /** LExecutor.build adapter (LogicBuildLike over this). */
+   167→  readonly buildView: LogicBuildLike = {
+   168→    ipt: 1,
+   169→    block: { maxInstructionsPerTick: 40, instructionsPerTick: 1 },
+   170→    validLink: (b: BuildingLike) => this.validLink(b as unknown as Building),
+   171→  };
+   172→
+   173→  private syncBuildView(): void {
+   174→    this.buildView.ipt = this.ipt;
+   175→    this.buildView.block.instructionsPerTick = this.instructionsPerTick;
+   176→    this.buildView.block.maxInstructionsPerTick = this.maxInstructionsPerTick;
+   177→    this.executor.build = this.buildView;
+   178→  }
+   179→
+   180→  /** Java getLinkName(block). */
+   181→  getLinkName(block: Block): string {
+   182→    // strip trailing "-processor"/"-block" segments? Java: block.name + "1"
+   183→    return block.name.replace(/-/g, '_') + '1';
+   184→  }
+   185→
+   186→  findLinkName(block: Block): string {
+   187→    const bname = this.getLinkName(block);
+   188→    const taken = new Set<number>();
+   189→    let max = 1;
+   190→
+   191→    for (const others of this.links) {
+   192→      if (others.name.startsWith(bname)) {
+   193→        const num = others.name.substring(bname.length);
+   194→        const val = parseInt(num, 10);
+   195→        if (!Number.isNaN(val)) {
+   196→          taken.add(val);
+   197→          max = Math.max(val, max);
+   198→        }
+   199→      }
+   200→    }
+   201→
+   202→    let outnum = 0;
+   203→    for (let i = 1; i < max + 2; i++) {
+   204→      if (!taken.has(i)) {
+   205→        outnum = i;
+   206→        break;
+   207→      }
+   208→    }
+   209→
+   210→    return bname + outnum;
+   211→  }
+   212→
+   213→  updateCode(str: string | null, keep = false): void {
+   214→    this.linkMap = null;
+   215→    if (str === null) return;
+   216→    this.code = str;
+   217→
+   218→    try {
+   219→      // create assembler to store extra variables
+   220→      const asm = LAssembler.assemble(str, this.privilegedBlock);
+   221→
+   222→      // store connections
+   223→      for (const link of this.links) {
+   224→        link.valid = this.validLink(world.build(link.x, link.y));
+   225→        if (link.valid) {
+   226→          link.logicVar = asm.putConst(link.name, world.build(link.x, link.y));
+   227→        }
+   228→      }
+   229→
+   230→      // store link objects
+   231→      this.executor.links = this.links.filter((l) => l.valid).map((l) => world.build(l.x, l.y)) as unknown as LExecutor['links'];
+   232→      this.executor.linkIds.clear();
+   233→      for (const link of this.links) {
+   234→        if (link.valid) {
+   235→          const build = world.build(link.x, link.y);
+   236→          if (build != null) this.executor.linkIds.add(build.id);
+   237→        }
+   238→      }
+   239→
+   240→      this.linksVar = asm.putConst('@links', this.executor.links.length);
+   241→      asm.putConst('@ipt', this.instructionsPerTick);
+   242→
+   243→      let oldUnit: unknown = null;
+   244→
+   245→      if (keep && this.executor.unit !== null) {
+   246→        oldUnit = this.executor.unit.objval;
+   247→        // store any older variables
+   248→        for (const v of this.executor.vars) {
+   249→          if (!v.constant) {
+   250→            const dest = asm.getVar(v.name);
+   251→            if (dest != null && !dest.constant) {
+   252→              dest.set(v);
+   253→            }
+   254→          }
+   255→        }
+   256→      }
+   257→
+   258→      const thisVar = asm.getVar('@this');
+   259→      if (thisVar != null) thisVar.setconst(this);
+   260→      asm.putConst('@thisx', this.x / tilesize);
+   261→      asm.putConst('@thisy', this.y / tilesize);
+   262→
+   263→      this.executor.build = this.buildView;
+   264→      this.executor.load(asm);
+   265→      if (this.executor.unit !== null) {
+   266→        this.executor.unit.objval = oldUnit;
+   267→        this.executor.unit.isobj = true;
+   268→      }
+   269→    } catch (_e) {
+   270→      // handle malformed code and replace it with nothing
+   271→      this.code = '';
+   272→      this.executor.load(LAssembler.assemble('', this.privilegedBlock));
+   273→    }
+   274→  }
+   275→
+   276→  removeFromProximity(): void {
+   277→    super.removeFromProximity();
+   278→
+   279→    for (const link of this.executor.links as unknown as Building[]) {
+   280→      if (link != null && !link.enabled && link.lastDisabler === (this as never)) {
+   281→        link.enabled = true;
+   282→      }
+   283→    }
+   284→  }
+   285→
+   286→  validLink(other: Building | null): boolean {
+   287→    return (
+   288→      other != null &&
+   289→      other.isValid() &&
+   290→      (this.privilegedBlock ||
+   291→        (!st<LogicBlockStats>(other.block).privileged && other.team === this.team && other.within(this.x, this.y, this.logicRange + (other.block!.size * tilesize) / 2)))
+   292→    );
+   293→  }
+   294→
+   295→  /** config with a link position (Integer). */
+   296→  configuredLink(pos: number): void {
+   297→    const lbuild = world.build(pos);
+   298→    // if there is no valid link in the first place, nobody cares
+   299→    if (!this.validLink(lbuild)) return;
+   300→    const x = lbuild!.tileX, y = lbuild!.tileY;
+   301→    const oldSize = this.links.length;
+   302→
+   303→    this.links = this.links.filter((l) => world.build(l.x, l.y) !== lbuild);
+   304→
+   305→    if (oldSize > this.links.length) {
+   306→      // re-enable the target when unlinking
+   307→      if (lbuild!.block!.autoResetEnabled && lbuild!.lastDisabler === this) {
+   308→        lbuild!.enabled = true;
+   309→      }
+   310→    } else {
+   311→      this.links.push(new LogicLink(x, y, this.findLinkName(lbuild!.block!), true));
+   312→    }
+   313→
+   314→    this.updateCode(this.code, true);
+   315→  }
+   316→
+   317→  updateLinks(): void {
+   318→    if (this.linksVar === null) return;
+   319→
+   320→    const valids = this.links.filter((l) => l.valid).length;
+   321→    this.executor.links = this.links.filter((l) => l.valid).map((l) => world.build(l.x, l.y)) as unknown as LExecutor['links'];
+   322→    this.executor.linkIds.clear();
+   323→
+   324→    for (const link of this.links) {
+   325→      if (link.valid) {
+   326→        const build = world.build(link.x, link.y);
+   327→        if (build != null) this.executor.linkIds.add(build.id);
+   328→      }
+   329→    }
+   330→
+   331→    this.linksVar.numval = valids;
+   332→  }
+   333→
+   334→  updateTile(): void {
+   335→    this.checkReadCode();
+   336→
+   337→    this.executor.team = this.team;
+   338→
+   339→    if (!this.checkedDuplicates) {
+   340→      this.checkedDuplicates = true;
+   341→      const removal = new Set<number>();
+   342→      const removeLinks: LogicLink[] = [];
+   343→      for (const link of this.links) {
+   344→        const build = world.build(link.x, link.y);
+   345→        if (build != null) {
+   346→          if (removal.has(build.id)) {
+   347→            removeLinks.push(link);
+   348→          } else {
+   349→            removal.add(build.id);
+   350→          }
+   351→        }
+   352→      }
+   353→      this.links = this.links.filter((l) => !removeLinks.includes(l));
+   354→    }
+   355→
+   356→    // check for previously invalid links to add after configuration
+   357→    let changed = false;
+   358→    let updates = true;
+   359→
+   360→    while (updates) {
+   361→      updates = false;
+   362→
+   363→      for (let i = 0; i < this.links.length; i++) {
+   364→        const l = this.links[i];
+   365→
+   366→        const cur = world.build(l.x, l.y);
+   367→
+   368→        const valid = this.validLink(cur);
+   369→        const lastBlock = l.lastBuild === null ? null : l.lastBuild.block;
+   370→        if (l.lastBuild === null) l.lastBuild = cur;
+   371→        if (valid !== l.valid || l.lastBuild !== cur) {
+   372→          l.lastBuild = cur;
+   373→          changed = true;
+   374→          l.valid = valid;
+   375→
+   376→          l.trySet(this.executor, null); // always clear old variable, it may get a new name
+   377→
+   378→          if (valid) {
+   379→            if (lastBlock !== null && cur != null && cur.block !== lastBlock) {
+   380→              // name was reassigned because block type changed
+   381→              l.logicVar = null;
+   382→              l.name = this.findLinkName(cur.block!);
+   383→            }
+   384→
+   385→            // remove redundant links
+   386→            this.links = this.links.filter((o) => {
+   387→              const remove = world.build(o.x, o.y) === cur && o !== l;
+   388→              if (remove) o.trySet(this.executor, null);
+   389→              return !remove;
+   390→            });
+   391→
+   392→            // set the newly assigned building value
+   393→            l.trySet(this.executor, cur);
+   394→
+   395→            updates = true;
+   396→            break;
+   397→          }
+   398→        }
+   399→      }
+   400→    }
+   401→
+   402→    if (changed) {
+   403→      this.updateLinks();
+   404→    }
+   405→
+   406→    if (!this.privilegedBlock) {
+   407→      this.ipt = this.instructionsPerTick;
+   408→    }
+   409→
+   410→    if (this.enabled && this.executor.initialized()) {
+   411→      if (this.accumulator > 5 * this.ipt) this.accumulator = 5 * this.ipt;
+   412→
+   413→      while (this.accumulator >= 1) {
+   414→        this.executor.runOnce();
+   415→        if (this.executor.yield) {
+   416→          this.executor.yield = false;
+   417→          break;
+   418→        }
+   419→        this.accumulator--;
+   420→      }
+   421→
+   422→      this.accumulator += this.edelta() * this.ipt;
+   423→    }
+   424→  }
+   425→
+   426→  checkReadCode(): void {
+   427→    if (this.loadBlock !== null) {
+   428→      this.loadBlock();
+   429→      this.loadBlock = null;
+   430→    }
+   431→  }
+   432→
+   433→  /** logic `read` from this processor's variables. */
+   434→  readLogic(position: LVar, output: LVar): void {
+   435→    if (position.isobj && typeof position.objval === 'string') {
+   436→      const ret = this.executor.optionalVarByName(position.objval);
+   437→      if (ret === null) {
+   438→        output.setobj(this.optionalLink(position.objval));
+   439→        return;
+   440→      }
+   441→      if (output.constant) return;
+   442→      output.set(ret);
+   443→    } else {
+   444→      const index = position.numi();
+   445→      output.setobj(index >= 0 && index < this.executor.links.length ? (this.executor.links as unknown as Building[])[index] : null);
+   446→    }
+   447→  }
+   448→
+   449→  readable(_exec: unknown): boolean {
+   450→    return this.isValid() && (this.executor.privileged || this.team === this.executor.team);
+   451→  }
+   452→
+   453→  /** logic `write` to this processor's variables. */
+   454→  writeLogic(position: LVar, value: LVar): void {
+   455→    if (position.isobj && typeof position.objval === 'string') {
+   456→      const at = this.executor.optionalVarByName(position.objval);
+   457→      if (at === null || at.constant) return;
+   458→      at.set(value);
+   459→    }
+   460→  }
+   461→
+   462→  writable(exec: unknown): boolean {
+   463→    return this.readable(exec);
+   464→  }
+   465→
+   466→  optionalLink(name: string): Building | null {
+   467→    if (name == null || name.length === 0) return null;
+   468→    // quick check the name can even be a link
+   469→    const ch = name.charAt(name.length - 1);
+   470→    if (ch < '0' || ch > '9') return null;
+   471→
+   472→    if (this.linkMap === null) {
+   473→      this.linkMap = new Map();
+   474→      for (let i = 0; i < this.links.length; i++) {
+   475→        this.linkMap.set(this.links[i].name, i);
+   476→      }
+   477→    }
+   478→    const index = this.linkMap.get(name);
+   479→    return index !== undefined && index >= 0 && index < this.links.length && this.links[index].valid ? this.links[index].lastBuild : null;
+   480→  }
+   481→
+   482→  config(): { code: string; links: { x: number; y: number; name: string }[] } {
+   483→    return {
+   484→      code: this.code,
+   485→      links: this.links.map((l) => ({ x: l.x - this.tileX, y: l.y - this.tileY, name: l.name })),
+   486→    };
+   487→  }
+   488→
+   489→  /** Apply config from UI/logic: string code (or {code, links} object). */
+   490→  applyConfig(value: unknown): void {
+   491→    if (typeof value === 'string') {
+   492→      this.updateCode(value);
+   493→    } else if (value != null && typeof value === 'object' && 'code' in (value as Record<string, unknown>)) {
+   494→      const v = value as { code: string; links?: { x: number; y: number; name: string }[] };
+   495→      if (v.links != null) {
+   496→        this.links = v.links.map((l) => new LogicLink(l.x + this.tileX, l.y + this.tileY, l.name, false));
+   497→      }
+   498→      this.updateCode(v.code);
+   499→    }
+   500→  }
+   501→
+   502→  /** save view */
+   503→  write(write: Writes): void;
+   504→  /** logic view (`write` instruction on this processor) */
+   505→  write(position: LVar, value: LVar): void;
+   506→  write(a: Writes | LVar, b?: LVar): void {
+   507→    if (a instanceof Writes) {
+   508→      // Java LogicBlock.LogicBuild.write: zlib-compressed config blob
+   509→      const compressed = compressLogicConfig(this.code, this.links);
+   510→      a.i(compressed.length);
+   511→      a.bytes(compressed);
+   512→      return;
+   513→    }
+   514→    if (a != null && b != null) this.writeLogic(a, b);
+   515→  }
+   516→
+   517→  /** save view */
+   518→  read(read: Reads, revision: number): void;
+   519→  /** logic view (`read` instruction on this processor) */
+   520→  read(position: LVar, output: LVar): void;
+   521→  read(a: Reads | LVar, b?: number | LVar): void {
+   522→    if (a instanceof Reads) {
+   523→      const revision = typeof b === 'number' ? b : 0;
+   524→      if (revision >= 1) {
+   525→        // Java: int len + zlib bytes (version 1 config blob)
+   526→        const len = a.i();
+   527→        const bytes = a.bytes(len);
+   528→        const { code, links } = decompressLogicConfig(bytes);
+   529→        this.code = code;
+   530→        this.links = links.map((l) => new LogicLink(l.x, l.y, l.name, false));
+   531→      } else {
+   532→        this.code = a.str();
+   533→        const amount = a.s();
+   534→        this.links = [];
+   535→        for (let i = 0; i < amount; i++) {
+   536→          const name = a.str();
+   537→          const x = a.s();
+   538→          const y = a.s();
+   539→          this.links.push(new LogicLink(x, y, name, false));
+   540→        }
+   541→      }
+   542→      this.loadBlock = () => this.updateCode(this.code);
+   543→      return;
+   544→    }
+   545→    if (a != null && b != null) this.readLogic(a, b as LVar);
+   546→  }
+   547→
+   548→  draw(): void {
+   549→    if (!canDraw()) return;
+   550→    const region = findRegion(this.block.name);
+   551→    if (region !== null) Draw.rect(region, this.x, this.y);
+   552→  }
+   553→}
+   554→
+   555→/** Config handler: processor code (string or {code, links}). */
+   556→export function logicConfig(build: Building, value: unknown): void {
+   557→  (build as LogicBuild).applyConfig(value);
+   558→}
+   559→
+   560→/** Config handler: processor link position (Integer). */
+   561→export function logicLinkConfig(build: Building, value: unknown): void {
+   562→  (build as LogicBuild).configuredLink(value as number);
+   563→}
+   564→
+   565→// ===========================================================================
+   566→// LogicDisplay
+   567→// ===========================================================================
+   568→
+   569→/** Java LogicDisplayBuild.LongQueue — FIFO of packed draw commands. */
+   570→export class LongQueue {
+   571→  items: number[] = [];
+   572→
+   573→  get size(): number {
+   574→    return this.items.length / 2;
+   575→  }
+   576→
+   577→  addLast(v: bigint): void {
+   578→    this.items.push(Number(BigInt.asUintN(32, v)), Number(BigInt.asUintN(32, v >> 32n)));
+   579→  }
+   580→
+   581→  removeFirst(): bigint {
+   582→    const lo = BigInt(this.items.shift() ?? 0);
+   583→    const hi = BigInt(this.items.shift() ?? 0);
+   584→    return (hi << 32n) | lo;
+   585→  }
+   586→
+   587→  isEmpty(): boolean {
+   588→    return this.items.length === 0;
+   589→  }
+   590→
+   591→  clear(): void {
+   592→    this.items.length = 0;
+   593→  }
+   594→}
+   595→
+   596→export class LogicDisplayBuild extends BehaviorBuild {
+   597→  rootDisplay: LogicDisplayBuild = this;
+   598→  commands = new LongQueue();
+   599→  operations = 0;
+   600→  index = -1;
+   601→
+   602→  get displaySize(): number {
+   603→    return st<LogicDisplayStats>(this.block).displaySize ?? 64;
+   604→  }
+   605→
+   606→  flushCommands(graphicsBuffer: LongSeq): void {
+   607→    const added = Math.min(graphicsBuffer.size, LExecutor.maxDisplayBuffer - this.commands.size);
+   608→
+   609→    for (let i = 0; i < added; i++) {
+   610→      this.commands.addLast(graphicsBuffer.getLong(i));
+   611→    }
+   612→
+   613→    this.operations++;
+   614→  }
+   615→
+   616→  draw(): void {
+   617→    if (!canDraw()) return;
+   618→    const region = findRegion(this.block.name);
+   619→    if (region !== null) Draw.rect(region, this.x, this.y);
+   620→    // buffer playback is the renderer wave's job (it owns the frame buffer)
+   621→  }
+   622→}
+   623→
+   624→// ===========================================================================
+   625→// MemoryBlock
+   626→// ===========================================================================
+   627→
+   628→export class MemoryBuild extends BehaviorBuild {
+   629→  private mem: number[] | null = null;
+   630→
+   631→  static memoryCapacityOf(block: Block): number {
+   632→    return st<MemoryBlockStats>(block).memoryCapacity ?? 64;
+   633→  }
+   634→
+   635→  memoryCapacity(): number {
+   636→    return st<MemoryBlockStats>(this.block).memoryCapacity ?? 64;
+   637→  }
+   638→
+   639→  get memory(): number[] {
+   640→    if (this.mem === null) this.mem = new Array(this.memoryCapacity()).fill(0);
+   641→    return this.mem;
+   642→  }
+   643→
+   644→  canPickup(): boolean {
+   645→    // massive byte size means picking up causes sync issues
+   646→    return false;
+   647→  }
+   648→
+   649→  readable(_exec: unknown): boolean {
+   650→    return this.isValid();
+   651→  }
+   652→
+   653→  /** logic view (`read` instruction). */
+   654→  readLogic(position: LVar, output: LVar): void {
+   655→    const address = position.numi();
+   656→    // return NaN when out of bounds (instead of 0)
+   657→    output.setnum(address < 0 || address >= this.memory.length ? NaN : this.memory[address]);
+   658→  }
+   659→
+   660→  /** save view. */
+   661→  read(read: Reads, revision: number): void;
+   662→  /** logic view. */
+   663→  read(position: LVar, output: LVar): void;
+   664→  read(a: Reads | LVar, b?: number | LVar): void {
+   665→    if (a instanceof Reads) {
+   666→      const amount = a.i();
+   667→      this.mem = new Array(this.memoryCapacity()).fill(0);
+   668→      for (let i = 0; i < amount; i++) {
+   669→        const val = a.d();
+   670→        if (i < this.memory.length) this.memory[i] = val;
+   671→      }
+   672→      return;
+   673→    }
+   674→    if (a != null && b != null) this.readLogic(a, b as LVar);
+   675→  }
+   676→
+   677→  writable(exec: unknown): boolean {
+   678→    return this.readable(exec);
+   679→  }
+   680→
+   681→  /** logic view (`write` instruction). */
+   682→  writeLogic(position: LVar, value: LVar): void {
+   683→    const address = position.numi();
+   684→    if (address < 0 || address >= this.memory.length) return;
+   685→    this.memory[address] = value.num();
+   686→  }
+   687→
+   688→  /** save view. */
+   689→  write(write: Writes): void;
+   690→  /** logic view. */
+   691→  write(position: LVar, value: LVar): void;
+   692→  write(a: Writes | LVar, b?: LVar): void {
+   693→    if (a instanceof Writes) {
+   694→      a.i(this.memory.length);
+   695→      for (const v of this.memory) {
+   696→        a.d(v);
+   697→      }
+   698→      return;
+   699→    }
+   700→    if (a != null && b != null) this.writeLogic(a, b);
+   701→  }
+   702→
+   703→  draw(): void {
+   704→    if (!canDraw()) return;
+   705→    const region = findRegion(this.block.name);
+   706→    if (region !== null) Draw.rect(region, this.x, this.y);
+   707→  }
+   708→}
+   709→
+   710→// ===========================================================================
+   711→// MessageBlock
+   712→// ===========================================================================
+   713→
+   714→export class MessageBuild extends BehaviorBuild {
+   715→  message = new StringBuilder();
+   716→
+   717→  get maxTextLength(): number {
+   718→    return st<MessageBlockStats>(this.block).maxTextLength ?? 220;
+   719→  }
+   720→
+   721→  readable(_exec: unknown): boolean {
+   722→    return this.isValid();
+   723→  }
+   724→
+   725→  /** logic view (`read` instruction). */
+   726→  readLogic(position: LVar, output: LVar): void {
+   727→    const address = position.numi();
+   728→    output.setnum(address < 0 || address >= this.message.length ? NaN : this.message.charAt(address).charCodeAt(0));
+   729→  }
+   730→
+   731→  /** save view. */
+   732→  read(read: Reads, revision: number): void;
+   733→  /** logic view. */
+   734→  read(position: LVar, output: LVar): void;
+   735→  read(a: Reads | LVar, b?: number | LVar): void {
+   736→    if (a instanceof Reads) {
+   737→      this.message.setLength(0);
+   738→      this.message.append(a.str());
+   739→      return;
+   740→    }
+   741→    if (a != null && b != null) this.readLogic(a, b as LVar);
+   742→  }
+   743→
+   744→  handleString(value: unknown): void {
+   745→    this.message.setLength(0);
+   746→    this.message.append(String(value));
+   747→  }
+   748→
+   749→  config(): string {
+   750→    return this.message.toString();
+   751→  }
+   752→
+   753→  write(write: Writes): void {
+   754→    write.str(this.message.toString());
+   755→  }
+   756→
+   757→  draw(): void {
+   758→    if (!canDraw()) return;
+   759→    const region = findRegion(this.block.name);
+   760→    if (region !== null) Draw.rect(region, this.x, this.y);
+   761→  }
+   762→}
+   763→
+   764→/** Config handler: message text. */
+   765→export function messageConfig(build: Building, value: unknown): void {
+   766→  (build as MessageBuild).handleString(value);
+   767→}
+   768→
+   769→// ===========================================================================
+   770→// SwitchBlock
+   771→// ===========================================================================
+   772→
+   773→export class SwitchBuild extends BehaviorBuild {
+   774→  configTapped(): boolean {
+   775→    this.configure(!this.enabled);
+   776→    return false;
+   777→  }
+   778→
+   779→  config(): boolean {
+   780→    return this.enabled;
+   781→  }
+   782→
+   783→  draw(): void {
+   784→    if (!canDraw()) return;
+   785→    const region = findRegion(this.block.name);
+   786→    if (region !== null) Draw.rect(region, this.x, this.y);
+   787→    if (this.enabled) {
+   788→      const on = findRegion(`${this.block.name}-on`);
+   789→      if (on !== null) Draw.rect(on, this.x, this.y);
+   790→    }
+   791→  }
+   792→
+   793→  version(): number {
+   794→    return 1;
+   795→  }
+   796→
+   797→  write(write: Writes): void {
+   798→    write.bool(this.enabled);
+   799→  }
+   800→
+   801→  read(read: Reads, revision: number): void {
+   802→    if (revision === 1) {
+   803→      this.enabled = read.bool();
+   804→    }
+   805→  }
+   806→}
+   807→
+   808→/** Config handler: switch state. */
+   809→export function switchConfig(build: Building, value: unknown): void {
+   810→  build.enabled = value === true;
+   811→}
+   812→
+   813→/** re-export Point2 (config typing) */
+   814→export type { Point2 as LogicPoint2 };
+   815→

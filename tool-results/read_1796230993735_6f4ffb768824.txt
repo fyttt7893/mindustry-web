@@ -1,0 +1,808 @@
+     1→/**
+     2→ * type/weather.ts — Weather RUNTIME, port of mindustry.type.Weather's entity
+     3→ * side + the weather parts of the frame loop (v159.7).
+     4→ *
+     5→ * Sources:
+     6→ *   mindustry/core/src/mindustry/type/Weather.java
+     7→ *     - WeatherStateComp (L295-342): intensity/opacity/life/effectTimer/
+     8→ *       windVector, fade in/out, update()/draw() layer split.
+     9→ *     - Weather.updateEffect (L87-106): status application + sound loop.
+    10→ *     - Weather.drawParticles (L116-155), drawRain (L157-189),
+    11→ *       drawSplashes (L191-236) — bit-exact arc Rand streams (rand.setSeed(0)).
+    12→ *     - Weather.WeatherEntry (L262-293) — data half already in core/state.ts.
+    13→ *   mindustry/core/src/mindustry/type/weather/ParticleWeather.java
+    14→ *     (update force impulses L42-51, drawOver noise+particles L54-88)
+    15→ *   mindustry/core/src/mindustry/type/weather/RainWeather.java (L30-37)
+    16→ *   mindustry/core/src/mindustry/entities/effect/NoiseEffect.java
+    17→ *     (drawNoise/drawNoiseLayers — camera-covering scrolled noise texture)
+    18→ *   mindustry/core/src/mindustry/core/Logic.java
+    19→ *     - updateWeather (L376-390): per-frame rules.weather cooldown ticking.
+    20→ *     - PlayEvent listener (L91-97): shuffled cooldown reset on play.
+    21→ *     - envAttrs recompute (L595-598): rules.attributes + weather attrs.
+    22→ *   mindustry/core/src/mindustry/maps/generators/PlanetGenerator.java
+    23→ *     addWeather (L102-160): terrain scan → rules.weather entries (campaign).
+    24→ *
+    25→ * DEVIATIONS (documented):
+    26→ *  - Weather states live in a flat array here (Java: pooled WeatherState
+    27→ *    entities in Groups.weather). `Weather.isActive()/instance()` are attached
+    28→ *    to the Weather class by the prototype patch below — which also makes the
+    29→ *    world-processor SetWeatherI/SenseWeatherI logic (logic/lexecutor.ts) and
+    30→ *    env-binding createWeather work; they call exactly these methods.
+    31→ *    instance() CREATES a state when none is active (Java returns null) so
+    32→ *    that the existing env-binding createWeather — which calls
+    33→ *    `weather.instance().setLife(duration)` — reproduces Java
+    34→ *    Call.createWeather's `weather.create(intensity, duration)` instead of
+    35→ *    crashing. Once env-binding switches to createWeatherState(), instance()
+    36→ *    can revert to find-only.
+    37→ *  - Layering: Java draws drawOver at Layer.weather (130, above flying units
+    38→ *    115) and drawUnder at Layer.debris (20, below blocks). The renderer
+    39→ *    pipeline (graphics/renderer.ts, unowned here) only exposes the
+    40→ *    `renderer.drawOverlays` hook (post-flying-unit, z=120): everything is
+    41→ *    drawn there — weather-over is z-correct, splashes/fires/puddles render
+    42→ *    above ground units instead of below. Renderer owner: insert a
+    43→ *    `drawWeatherRender(false)`-style under-pass between `this.blocks.draw()`
+    44→ *    and `this.units.drawUnder()` for exact layering.
+    45→ *  - Weather update runs on Trigger.afterGameUpdate (fires after entity
+    46→ *    updates; Java runs updateWeather before entity updates) — one-frame
+    47→ *    ordering difference only.
+    48→ *  - Sound loops: Java SoundControl.loop accumulates volumes and adjusts a
+    49→ *    persistent looping voice via Core.audio.set(id, pan, vol). The arc
+    50→ *    Sound port has no set(id, vol); the loop voice is re-created when the
+    51→ *    smoothed volume drifts ≥0.1 from the voice's creation volume. Java's
+    52→ *    lerpDelta(0.11) smoothing is reproduced.
+    53→ *  - renderer.weatherAlpha (Java lerps to 1, 0 during launch) is a local
+    54→ *    variable here (launch animator not ported; the lerp still fades weather
+    55→ *    in over the first ~2s of a run).
+    56→ */
+    57→import { Core } from '@/game/core';
+    58→import { Color } from '@/game/arc/graphics/color';
+    59→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    60→import { Texture } from '@/game/arc/graphics/texture';
+    61→import { TextureRegion } from '@/game/arc/graphics/region';
+    62→import { Mathf, Rect, Vec2 } from '@/game/arc/util/math';
+    63→import { Time } from '@/game/arc/util/time';
+    64→import { Noise } from '@/game/arc/util/noise';
+    65→import { getSound, Sound } from '@/game/arc/audio/audio';
+    66→import { content, ContentType } from '@/game/mindustry/core/content';
+    67→import { state, WeatherEntry } from '@/game/mindustry/core/state';
+    68→import { Events, PlayEvent, ResetEvent, ClientLoadEvent, WorldLoadEvent, Trigger } from '@/game/mindustry/core/events';
+    69→import { world } from '@/game/mindustry/world/world';
+    70→import { Groups } from '@/game/mindustry/entities/groups';
+    71→import { ArcRand } from '@/game/mindustry/entities/effects';
+    72→import { renderer } from '@/game/mindustry/graphics/renderer';
+    73→import { Weathers } from '@/game/mindustry/content/weathers';
+    74→import { Liquids } from '@/game/mindustry/content/liquids';
+    75→import { Weather, ParticleWeather, RainWeather } from '@/game/mindustry/type/types';
+    76→import type { Liquid } from '@/game/mindustry/type/types';
+    77→
+    78→// ---------------------------------------------------------------------------
+    79→// module augmentation — Weather gains the runtime accessors (Java methods)
+    80→// ---------------------------------------------------------------------------
+    81→
+    82→declare module './types' {
+    83→  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    84→  interface Weather {
+    85→    /** Java Weather.isActive(). */
+    86→    isActive(): boolean;
+    87→    /** Java Weather.instance() — the active WeatherState (creates one when
+    88→     *  none is active — see deviations; Java returns null). */
+    89→    instance(): WeatherState | null;
+    90→  }
+    91→}
+    92→
+    93→// ---------------------------------------------------------------------------
+    94→// WeatherState — Weather.WeatherStateComp
+    95→// ---------------------------------------------------------------------------
+    96→
+    97→/** Java: WeatherStateComp.fadeTime = 60 * 4. */
+    98→const fadeTime = 60 * 4;
+    99→
+   100→/** Global render random (Java Weather.rand — arc Rand, reseeded per draw). */
+   101→const rand = new ArcRand();
+   102→
+   103→/** Java: Weather.boundMax = 10000 * 8f. */
+   104→const boundMax = 10000 * 8;
+   105→
+   106→export class WeatherState {
+   107→  weather: Weather;
+   108→  intensity = 1;
+   109→  opacity = 0;
+   110→  life = 0;
+   111→  effectTimer = 0;
+   112→  windVector = new Vec2();
+   113→
+   114→  added = false;
+   115→  dead = false;
+   116→
+   117→  constructor(weather: Weather) {
+   118→    this.weather = weather;
+   119→    // Java WeatherStateComp: Vec2().setToRandomDirection()
+   120→    const theta = Math.random() * Math.PI * 2;
+   121→    this.windVector.set(Math.cos(theta), Math.sin(theta));
+   122→  }
+   123→
+   124→  /** Java WeatherStateComp.update (L309-324). */
+   125→  update(): void {
+   126→    if (this.life < fadeTime) {
+   127→      this.opacity = Math.min(this.life / fadeTime, this.opacity);
+   128→    } else {
+   129→      this.opacity = Mathf.lerpDelta(this.opacity, 1, 0.004);
+   130→    }
+   131→
+   132→    this.life -= Time.delta;
+   133→
+   134→    weatherUpdate(this.weather, this);
+   135→    updateEffect(this.weather, this);
+   136→
+   137→    if (this.life < 0) {
+   138→      this.remove();
+   139→    }
+   140→  }
+   141→
+   142→  add(): void {
+   143→    this.added = true;
+   144→    this.dead = false;
+   145→    weatherStates.push(this);
+   146→  }
+   147→
+   148→  /** Java WeatherStateComp.remove. */
+   149→  remove(): void {
+   150→    if (!this.added) return;
+   151→    this.added = false;
+   152→    this.dead = true;
+   153→    const i = weatherStates.indexOf(this);
+   154→    if (i !== -1) weatherStates.splice(i, 1);
+   155→  }
+   156→
+   157→  /** logic binding convenience (env-binding createWeather: setLife). */
+   158→  setLife(v: number): void { this.life = v; }
+   159→}
+   160→
+   161→/** All active weather states (Java Groups.weather). */
+   162→export const weatherStates: WeatherState[] = [];
+   163→
+   164→// ---------------------------------------------------------------------------
+   165→// Weather runtime methods (Java Weather + ParticleWeather + RainWeather)
+   166→// ---------------------------------------------------------------------------
+   167→
+   168→/** Java Weather.create(intensity, duration) (L60-67). */
+   169→export function createWeatherState(weather: Weather, intensity = 1, duration = weather.duration): WeatherState {
+   170→  const entity = new WeatherState(weather);
+   171→  entity.intensity = Mathf.clamp(intensity, 0, 1);
+   172→  entity.life = duration;
+   173→  entity.add();
+   174→  return entity;
+   175→}
+   176→
+   177→/** Java Weather.isActive/instance — attached to the class prototype. */
+   178→const weatherProto = Weather.prototype as unknown as {
+   179→  isActive?: (this: Weather) => boolean;
+   180→  instance?: (this: Weather) => WeatherState | null;
+   181→};
+   182→weatherProto.isActive = function (this: Weather): boolean {
+   183→  for (let i = 0; i < weatherStates.length; i++) {
+   184→    if (weatherStates[i].weather === this) return true;
+   185→  }
+   186→  return false;
+   187→};
+   188→weatherProto.instance = function (this: Weather): WeatherState | null {
+   189→  for (let i = 0; i < weatherStates.length; i++) {
+   190→    if (weatherStates[i].weather === this) return weatherStates[i];
+   191→  }
+   192→  // DEViation (see header): env-binding's createWeather calls
+   193→  // instance().setLife() — create-on-missing makes it behave like Java's
+   194→  // Call.createWeather (weather.create(intensity, duration)) instead of
+   195→  // crashing on null.
+   196→  return createWeatherState(this, 1, this.duration);
+   197→};
+   198→
+   199→/** Java Weather.update(WeatherState) — base: no-op (L83-85). */
+   200→function weatherUpdate(weather: Weather, state: WeatherState): void {
+   201→  if (weather instanceof ParticleWeather) {
+   202→    // Java ParticleWeather.update (L42-51) — wind force impulses on all units.
+   203→    const speed = weather.force * state.intensity * Time.delta;
+   204→    if (speed > 0.001) {
+   205→      const windx = state.windVector.x * speed;
+   206→      const windy = state.windVector.y * speed;
+   207→      Groups.unit.each((unit) => unit.impulse(windx, windy));
+   208→    }
+   209→  }
+   210→}
+   211→
+   212→/** Java Weather.updateEffect (L87-106) — status application + sound loop. */
+   213→function updateEffect(weather: Weather, state: WeatherState): void {
+   214→  if (weather.status != null) {
+   215→    if (state.effectTimer <= 0) {
+   216→      state.effectTimer = weather.statusDuration - 5;
+   217→
+   218→      Groups.unit.each((u) => {
+   219→        if (u.checkTarget(weather.statusAir, weather.statusGround)) {
+   220→          u.apply(weather.status, weather.statusDuration);
+   221→        }
+   222→      });
+   223→    } else {
+   224→      state.effectTimer -= Time.delta;
+   225→    }
+   226→  }
+   227→
+   228→  if (weather.sound !== 'none') {
+   229→    const noise = weather.soundVolOscMag > 0
+   230→      ? Math.abs(Noise.rawNoise(Time.time / weather.soundVolOscScl)) * weather.soundVolOscMag
+   231→      : 0;
+   232→    soundLoop(weather.sound, Math.max((weather.soundVol + noise) * state.opacity, weather.soundVolMin));
+   233→  }
+   234→}
+   235→
+   236→// ---------------------------------------------------------------------------
+   237→// draw helpers (Rect/Circle extras the port's Rect lacks)
+   238→// ---------------------------------------------------------------------------
+   239→
+   240→function rectSetCentered(r: Rect, x: number, y: number, w: number, h: number): void {
+   241→  r.x = x - w / 2;
+   242→  r.y = y - h / 2;
+   243→  r.width = w;
+   244→  r.height = h;
+   245→}
+   246→
+   247→function rectGrow(r: Rect, amount: number): void {
+   248→  r.x -= amount;
+   249→  r.y -= amount;
+   250→  r.width += amount * 2;
+   251→  r.height += amount * 2;
+   252→}
+   253→
+   254→function rectArea(r: Rect): number { return r.width * r.height; }
+   255→
+   256→/** Java Circle.setCentered(x,y,r).overlaps(Rect). */
+   257→function circleOverlapsRect(cx: number, cy: number, cr: number, r: Rect): boolean {
+   258→  const closestX = Math.max(r.x, Math.min(cx, r.x + r.width));
+   259→  const closestY = Math.max(r.y, Math.min(cy, r.y + r.height));
+   260→  const dx = cx - closestX, dy = cy - closestY;
+   261→  return dx * dx + dy * dy < cr * cr;
+   262→}
+   263→
+   264→/** Java Angles.angle(x, y) — atan2 in degrees, [0, 360). */
+   265→function angleOf(x: number, y: number): number {
+   266→  let a = Math.atan2(y, x) * 180 / Math.PI;
+   267→  if (a < 0) a += 360;
+   268→  return a;
+   269→}
+   270→
+   271→/** Java Mathf.sin(x, scl, mag). */
+   272→function sinSclMag(x: number, scl: number, mag: number): number {
+   273→  return Math.sin(x / scl * Math.PI * 2) * mag;
+   274→}
+   275→
+   276→// scratch (Java Tmp.r1/r2, Tmp.c1)
+   277→const r1 = new Rect(), r2 = new Rect();
+   278→const tmpColor = new Color();
+   279→
+   280→/** Java Weather draw bound rect (L124/L161/L192): camera-sized, scaled. */
+   281→function cameraRect(growAmount: number): void {
+   282→  rectSetCentered(
+   283→    r1,
+   284→    renderer.camera.position.x, renderer.camera.position.y,
+   285→    Core.graphics !== null ? Core.graphics.width / renderer.minScale() : 800,
+   286→    Core.graphics !== null ? Core.graphics.height / renderer.minScale() : 600,
+   287→  );
+   288→  rectGrow(r1, growAmount);
+   289→  renderer.camera.bounds(r2);
+   290→}
+   291→
+   292→// ---------------------------------------------------------------------------
+   293→// noise textures (ParticleWeather.drawNoise → NoiseEffect.drawNoise)
+   294→// ---------------------------------------------------------------------------
+   295→
+   296→const noiseTextureCache = new Map<string, Texture | null>();
+   297→
+   298→/** Loads sprites/<path>.png as a repeating texture (Java ParticleWeather.load L36-38). */
+   299→function loadNoiseTexture(path: string): Texture | null {
+   300→  if (noiseTextureCache.has(path)) return noiseTextureCache.get(path) ?? null;
+   301→  noiseTextureCache.set(path, null); // pending/failed sentinel
+   302→  if (Core.graphics === null) return null;
+   303→  const gl = Core.graphics.getGL();
+   304→  void fetch(`/assets/sprites/${path}.png`)
+   305→    .then((res) => (res.ok ? res.blob() : null))
+   306→    .then(async (blob) => {
+   307→      if (blob == null) return;
+   308→      const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+   309→      // Java: noise.setWrap(repeat); noise.setFilter(linear)
+   310→      const tex = Texture.fromImage(gl, bmp, { wrapX: 'repeat', wrapY: 'repeat', minFilter: 'linear', magFilter: 'linear' });
+   311→      bmp.close();
+   312→      noiseTextureCache.set(path, tex);
+   313→    })
+   314→    .catch(() => { /* headless/missing — stays null */ });
+   315→  return null;
+   316→}
+   317→
+   318→const noiseRegion = new TextureRegion();
+   319→
+   320→/**
+   321→ * Java NoiseEffect.drawNoise (L60-72): the noise texture scrolled by wind over
+   322→ * the camera bounds. (Java draws with negative height to flip V; this port
+   323→ * flips the V order in the UVs instead — same texel mapping.)
+   324→ */
+   325→export function drawNoise(
+   326→  noise: Texture, color: Color, noisescl: number, opacity: number, baseSpeed: number,
+   327→  intensity: number, vwindx: number, vwindy: number, offset: number,
+   328→): void {
+   329→  Draw.alpha(opacity);
+   330→  Draw.color(color);
+   331→
+   332→  const speed = baseSpeed * intensity;
+   333→  const windx = vwindx * speed, windy = vwindy * speed;
+   334→
+   335→  const scale = 1 / noisescl;
+   336→  const scroll = Time.time * scale + offset;
+   337→  renderer.camera.bounds(r1);
+   338→  noiseRegion.texture = noise;
+   339→  const du = -windx * scroll;
+   340→  const dv = -windy * scroll;
+   341→  noiseRegion.setUV(
+   342→    r1.x * scale + du, (r1.y + r1.height) * scale + dv,
+   343→    (r1.x + r1.width) * scale + du, r1.y * scale + dv,
+   344→  );
+   345→  Draw.rect(noiseRegion, renderer.camera.position.x, renderer.camera.position.y, renderer.camera.width, renderer.camera.height);
+   346→}
+   347→
+   348→// ---------------------------------------------------------------------------
+   349→// Weather.drawParticles / drawRain / drawSplashes (bit-exact ports)
+   350→// ---------------------------------------------------------------------------
+   351→
+   352→/** Java Weather.drawParticles (L116-155). */
+   353→export function drawWeatherParticles(
+   354→  regionName: string, color: Color,
+   355→  sizeMin: number, sizeMax: number,
+   356→  density: number, intensity: number, opacity: number,
+   357→  windx: number, windy: number,
+   358→  minAlpha: number, maxAlpha: number,
+   359→  sinSclMin: number, sinSclMax: number, sinMagMin: number, sinMagMax: number,
+   360→  randomParticleRotation: boolean,
+   361→): void {
+   362→  if (Core.atlas === null || !Core.atlas.has(regionName)) return;
+   363→  const region = Core.atlas.find(regionName);
+   364→  rand.setSeed(0n);
+   365→  cameraRect(sizeMax * 1.5);
+   366→  const total = Math.trunc(rectArea(r1) / density * intensity);
+   367→  Draw.color(color, opacity);
+   368→
+   369→  for (let i = 0; i < total; i++) {
+   370→    const scl = rand.random(0.5, 1);
+   371→    const scl2 = rand.random(0.5, 1);
+   372→    const size = rand.random(sizeMin, sizeMax);
+   373→    let x = rand.random(0, boundMax) + Time.time * windx * scl2;
+   374→    const y = rand.random(0, boundMax) + Time.time * windy * scl;
+   375→    const alpha = rand.random(minAlpha, maxAlpha);
+   376→    const rotation = randomParticleRotation ? rand.random(0, 360) : 0;
+   377→
+   378→    x += sinSclMag(y, rand.random(sinSclMin, sinSclMax), rand.random(sinMagMin, sinMagMax));
+   379→
+   380→    x -= r1.x;
+   381→    let y2 = y - r1.y;
+   382→    x = Mathf.mod(x, r1.width);
+   383→    y2 = Mathf.mod(y2, r1.height);
+   384→    x += r1.x;
+   385→    y2 += r1.y;
+   386→
+   387→    if (circleOverlapsRect(x, y2, size, r2)) {
+   388→      Draw.alpha(alpha * opacity);
+   389→      Draw.rect(region, x, y2, size, size, rotation);
+   390→    }
+   391→  }
+   392→
+   393→  Draw.reset();
+   394→}
+   395→
+   396→/** Java Weather.drawRain (L157-189). */
+   397→export function drawWeatherRain(
+   398→  sizeMin: number, sizeMax: number, xspeed: number, yspeed: number,
+   399→  density: number, intensity: number, stroke: number, color: Color,
+   400→): void {
+   401→  rand.setSeed(0n);
+   402→  cameraRect(sizeMax * 0.9);
+   403→  const total = Math.trunc(rectArea(r1) / density * intensity);
+   404→  Lines.stroke(stroke);
+   405→  const alpha = Draw.getColorAlpha();
+   406→  Draw.color(color);
+   407→
+   408→  for (let i = 0; i < total; i++) {
+   409→    const scl = rand.random(0.5, 1);
+   410→    const scl2 = rand.random(0.5, 1);
+   411→    const size = rand.random(sizeMin, sizeMax);
+   412→    let x = rand.random(0, boundMax) + Time.time * xspeed * scl2;
+   413→    const y = rand.random(0, boundMax) - Time.time * yspeed * scl;
+   414→    const tint = rand.random(1) * alpha;
+   415→
+   416→    x -= r1.x;
+   417→    let y2 = y - r1.y;
+   418→    x = Mathf.mod(x, r1.width);
+   419→    y2 = Mathf.mod(y2, r1.height);
+   420→    x += r1.x;
+   421→    y2 += r1.y;
+   422→
+   423→    if (circleOverlapsRect(x, y2, size, r2)) {
+   424→      Draw.alpha(tint);
+   425→      Lines.lineAngle(x, y2, angleOf(xspeed * scl2, -yspeed * scl), size / 2);
+   426→    }
+   427→  }
+   428→}
+   429→
+   430→/** Java Weather.drawSplashes (L191-236). */
+   431→export function drawWeatherSplashes(
+   432→  padding: number, density: number, intensity: number, opacity: number,
+   433→  timeScale: number, stroke: number, color: Color, splasher: Liquid | null,
+   434→): void {
+   435→  if (Core.atlas === null) return;
+   436→  cameraRect(padding);
+   437→  const total = Math.trunc(rectArea(r1) / density * intensity / 2);
+   438→  Lines.stroke(stroke);
+   439→  rand.setSeed(0n);
+   440→
+   441→  const t = Time.time / timeScale;
+   442→
+   443→  for (let i = 0; i < total; i++) {
+   444→    const offset = rand.random(0, 1);
+   445→    const time = t + offset;
+   446→
+   447→    const pos = Math.trunc(time);
+   448→    const life = time % 1;
+   449→    let x = rand.random(0, boundMax) + pos * 953;
+   450→    const y = rand.random(0, boundMax) - pos * 453;
+   451→
+   452→    x -= r1.x;
+   453→    let y2 = y - r1.y;
+   454→    x = Mathf.mod(x, r1.width);
+   455→    y2 = Mathf.mod(y2, r1.height);
+   456→    x += r1.x;
+   457→    y2 += r1.y;
+   458→
+   459→    if (circleOverlapsRect(x, y2, life * 4, r2)) {
+   460→      const tile = world.tileWorld(x, y2);
+   461→      const floor = tile === null ? null : (tile.floor as unknown as
+   462→        { liquidDrop?: Liquid | null; solid?: boolean; mapColor?: Color });
+   463→
+   464→      // only create splashes on specific liquid.
+   465→      if (tile !== null && floor !== null && splasher !== null && floor.liquidDrop === splasher) {
+   466→        Draw.color(tmpColor.set(floor.mapColor ?? Color.black).mulFloat(1.5).aof(opacity));
+   467→        const name = `splash-${Math.min(Math.trunc(life * (12 - 1)), 11)}`;
+   468→        if (Core.atlas.has(name)) {
+   469→          Draw.rect(Core.atlas.find(name), x, y2);
+   470→        }
+   471→      } else if (tile !== null && floor !== null && floor.liquidDrop == null && floor.solid !== true) {
+   472→        Draw.color(color);
+   473→        Draw.alpha(Mathf.slope(life) * opacity);
+   474→
+   475→        const space = 45;
+   476→        for (const j of [-1, 1]) {
+   477→          const ang = 90 + j * space;
+   478→          const len = 1 + 5 * life;
+   479→          const vx = x + Math.cos(ang * Math.PI / 180) * len;
+   480→          const vy = y2 + Math.sin(ang * Math.PI / 180) * len;
+   481→          Lines.lineAngle(vx, vy, 90 + j * space, 3 * (1 - life));
+   482→        }
+   483→      }
+   484→    }
+   485→  }
+   486→}
+   487→
+   488→// ---------------------------------------------------------------------------
+   489→// per-weather draw dispatch (ParticleWeather.drawOver / RainWeather over+under)
+   490→// ---------------------------------------------------------------------------
+   491→
+   492→function drawWeatherOver(weather: Weather, state: WeatherState): void {
+   493→  if (weather instanceof ParticleWeather) {
+   494→    let windx: number, windy: number;
+   495→    if (weather.useWindVector) {
+   496→      const speed = weather.baseSpeed * state.intensity;
+   497→      windx = state.windVector.x * speed;
+   498→      windy = state.windVector.y * speed;
+   499→    } else {
+   500→      windx = weather.xspeed;
+   501→      windy = weather.yspeed;
+   502→    }
+   503→
+   504→    if (weather.drawNoise) {
+   505→      const noise = loadNoiseTexture(weather.noisePath);
+   506→      if (noise !== null) {
+   507→        // Java ParticleWeather.drawOver L73-83
+   508→        let sspeed = 1, sscl = 1, salpha = 1, offset = 0;
+   509→        for (let i = 0; i < weather.noiseLayers; i++) {
+   510→          drawNoise(
+   511→            noise, weather.noiseColor, weather.noiseScale * sscl,
+   512→            state.opacity * salpha * weather.opacityMultiplier,
+   513→            sspeed * (weather.useWindVector ? 1 : weather.baseSpeed),
+   514→            state.intensity, windx, windy, offset,
+   515→          );
+   516→          sspeed *= weather.noiseLayerSpeedM;
+   517→          salpha *= weather.noiseLayerAlphaM;
+   518→          sscl *= weather.noiseLayerSclM;
+   519→          offset += 0.29;
+   520→        }
+   521→      }
+   522→    }
+   523→
+   524→    if (weather.drawParticles) {
+   525→      drawWeatherParticles(
+   526→        weather.particleRegion, weather.color, weather.sizeMin, weather.sizeMax,
+   527→        weather.density, state.intensity, state.opacity, windx, windy,
+   528→        weather.minAlpha, weather.maxAlpha, weather.sinSclMin, weather.sinSclMax,
+   529→        weather.sinMagMin, weather.sinMagMax, weather.randomParticleRotation,
+   530→      );
+   531→    }
+   532→  } else if (weather instanceof RainWeather) {
+   533→    drawWeatherRain(weather.sizeMin, weather.sizeMax, weather.xspeed, weather.yspeed,
+   534→      weather.density, state.intensity, weather.stroke, weather.color);
+   535→  }
+   536→}
+   537→
+   538→function drawWeatherUnder(weather: Weather, state: WeatherState): void {
+   539→  if (weather instanceof RainWeather) {
+   540→    drawWeatherSplashes(weather.sizeMax, weather.density, state.intensity, state.opacity,
+   541→      weather.splashTimeScale, weather.stroke, weather.color, weather.liquid);
+   542→  }
+   543→}
+   544→
+   545→// ---------------------------------------------------------------------------
+   546→// sound loops (Java SoundControl.loop subset — see deviations note)
+   547→// ---------------------------------------------------------------------------
+   548→
+   549→class LoopData {
+   550→  volume = 0;
+   551→  curVolume = 0;
+   552→  voiceId = 0;
+   553→  voiceVol = -1;
+   554→  constructor(public sound: Sound) {}
+   555→}
+   556→
+   557→const soundLoops = new Map<string, LoopData>();
+   558→
+   559→function soundLoop(name: string, volume: number): void {
+   560→  if (volume <= 0.00001) return;
+   561→  let data = soundLoops.get(name);
+   562→  if (data === undefined) {
+   563→    data = new LoopData(getSound(name));
+   564→    soundLoops.set(name, data);
+   565→  }
+   566→  // Java SoundControl.loop: data.volume += vol, clamp 0..1
+   567→  data.volume = Mathf.clamp(data.volume + volume, 0, 1);
+   568→}
+   569→
+   570→/** Java SoundControl.updateLoops (L408-445, subset — no pan, no pitch). */
+   571→function updateSoundLoops(): void {
+   572→  if (!state.isGame) {
+   573→    for (const data of soundLoops.values()) {
+   574→      if (data.voiceId > 0) data.sound.stopVoice(data.voiceId);
+   575→      data.voiceId = 0;
+   576→      data.voiceVol = -1;
+   577→      data.curVolume = 0;
+   578→    }
+   579→    soundLoops.clear();
+   580→    return;
+   581→  }
+   582→  if (state.isPaused) return;
+   583→
+   584→  const avol = (Core.settings?.getInt('ambientvol', 100) ?? 100) / 100;
+   585→
+   586→  for (const data of soundLoops.values()) {
+   587→    data.curVolume = Mathf.lerpDelta(data.curVolume, data.volume * avol, 0.11);
+   588→
+   589→    const play = data.curVolume > 0.01;
+   590→    if (data.voiceId <= 0) {
+   591→      if (play) {
+   592→        data.voiceId = data.sound.loop(data.curVolume, 0, 1, false);
+   593→        data.voiceVol = data.curVolume;
+   594→      }
+   595→    } else if (data.curVolume <= 0.001) {
+   596→      data.sound.stopVoice(data.voiceId);
+   597→      data.voiceId = 0;
+   598→      data.voiceVol = -1;
+   599→    } else if (data.voiceVol >= 0 && Math.abs(data.curVolume - data.voiceVol) >= 0.1) {
+   600→      // DEViation: no Core.audio.set(id, vol) — re-anchor the loop voice
+   601→      data.sound.stopVoice(data.voiceId);
+   602→      data.voiceId = data.sound.loop(data.curVolume, 0, 1, false);
+   603→      data.voiceVol = data.curVolume;
+   604→    }
+   605→
+   606→    data.volume = 0;
+   607→  }
+   608→}
+   609→
+   610→// ---------------------------------------------------------------------------
+   611→// frame loop — Logic.updateWeather + envAttrs + state updates
+   612→// ---------------------------------------------------------------------------
+   613→
+   614→/** Java Logic.updateWeather (L376-390). */
+   615→export function updateWeather(): void {
+   616→  for (let i = state.rules.weather.length - 1; i >= 0; i--) {
+   617→    const entry = state.rules.weather[i];
+   618→    const weather = entry.weather == null
+   619→      ? null
+   620→      : content.getByName<Weather>(ContentType.weather, entry.weather);
+   621→
+   622→    if (weather == null) {
+   623→      // Java: state.rules.weather.removeAll(w -> w.weather == null)
+   624→      state.rules.weather.splice(i, 1);
+   625→      continue;
+   626→    }
+   627→
+   628→    // update cooldown
+   629→    entry.cooldown -= Time.delta;
+   630→
+   631→    // create new event when not active
+   632→    if ((entry.cooldown < 0 || entry.always) && !weather.isActive()) {
+   633→      const duration = entry.always ? Number.POSITIVE_INFINITY : Mathf.random(entry.minDuration, entry.maxDuration);
+   634→      entry.cooldown = duration + Mathf.random(entry.minFrequency, entry.maxFrequency);
+   635→      // Java: Tmp.v1.setToRandomDirection(); Call.createWeather(...)
+   636→      const theta = Math.random() * Math.PI * 2;
+   637→      const st = createWeatherState(weather, entry.intensity, duration);
+   638→      st.windVector.set(Math.cos(theta), Math.sin(theta));
+   639→    }
+   640→  }
+   641→}
+   642→
+   643→/** Java Logic.update weather-attributes tail (L595-598). */
+   644→function applyEnvAttributes(): void {
+   645→  state.envAttrs.clear();
+   646→  state.envAttrs.add(state.rules.attributes);
+   647→  for (const w of weatherStates) {
+   648→    state.envAttrs.add(w.weather.attrs, w.opacity);
+   649→  }
+   650→}
+   651→
+   652→/** All per-frame weather logic (Trigger.afterGameUpdate — see deviations). */
+   653→function updateWeatherRuntime(): void {
+   654→  if (!state.isGame || state.isEditor) return;
+   655→
+   656→  updateWeather();
+   657→
+   658→  // WeatherState.update (snapshot: updates may remove states)
+   659→  const snapshot = weatherStates.slice();
+   660→  for (const w of snapshot) {
+   661→    if (w.dead || !w.added) continue;
+   662→    w.update();
+   663→  }
+   664→
+   665→  applyEnvAttributes();
+   666→  updateSoundLoops();
+   667→}
+   668→
+   669→// ---------------------------------------------------------------------------
+   670→// campaign weather — PlanetGenerator.addWeather (L102-160)
+   671→// ---------------------------------------------------------------------------
+   672→
+   673→/**
+   674→ * Terrain scan → rules.weather (Java PlanetGenerator.addWeather, called from
+   675→ * World.setSectorRules for every campaign sector load).
+   676→ */
+   677→export function addWeatherFromTerrain(rules: typeof state.rules): void {
+   678→  rules.weather.length = 0;
+   679→
+   680→  // apply weather based on terrain
+   681→  const floorc = new Map<string, number>();
+   682→  const contentSet = new Set<unknown>();
+   683→
+   684→  for (const tile of world.tiles) {
+   685→    if (world.getDarkness(tile.x, tile.y) >= 3) {
+   686→      continue;
+   687→    }
+   688→
+   689→    const floor = tile.floor as unknown as { name: string; liquidDrop?: Liquid | null; itemDrop?: unknown };
+   690→    const overlay = tile.overlay as unknown as { name: string; itemDrop?: unknown };
+   691→    const liquid = floor.liquidDrop ?? null;
+   692→    if (floor.itemDrop != null) contentSet.add(floor.itemDrop);
+   693→    if (overlay.itemDrop != null) contentSet.add(overlay.itemDrop);
+   694→    if (liquid != null) contentSet.add(liquid);
+   695→
+   696→    if (!tile.block.isStatic()) {
+   697→      floorc.set(floor.name, (floorc.get(floor.name) ?? 0) + 1);
+   698→      if (tile.overlayID !== 0) {
+   699→        floorc.set(overlay.name, (floorc.get(overlay.name) ?? 0) + 1);
+   700→      }
+   701→    }
+   702→  }
+   703→
+   704→  // sort counts in descending order, remove blocks occurring < 30 times
+   705→  const entries = [...floorc.entries()].sort((a, b) => b[1] - a[1]).filter((e) => e[1] >= 30);
+   706→  const floors = entries.map((e) => e[0]);
+   707→
+   708→  const hasSnow = floors.length > 0 && (floors[0].includes('ice') || floors[0].includes('snow'));
+   709→  const hasRain = floors.length > 0 && !hasSnow && contentSet.has(Liquids.water) && !floors[0].includes('sand');
+   710→  const hasDesert = floors.length > 0 && !hasSnow && !hasRain && floors[0] === 'sand';
+   711→  const hasSpores = floors.length > 0 && (floors[0].includes('spore') || floors[0].includes('moss') || floors[0].includes('tainted'));
+   712→
+   713→  const add = (weather: Weather): void => {
+   714→    // Java new WeatherEntry(weather): duration*2/6 spacing, duration/2..*1.5
+   715→    rules.weather.push(new WeatherEntry(weather.name,
+   716→      weather.duration * 2, weather.duration * 6, weather.duration / 2, weather.duration * 1.5));
+   717→  };
+   718→
+   719→  if (hasSnow) add(Weathers.snow);
+   720→  if (hasRain) {
+   721→    add(Weathers.rain);
+   722→    add(Weathers.fog);
+   723→  }
+   724→  if (hasDesert) add(Weathers.sandstorm);
+   725→  if (hasSpores) add(Weathers.sporestorm);
+   726→}
+   727→
+   728→// ---------------------------------------------------------------------------
+   729→// render (registered at ClientLoadEvent — renderer.ts is not evaluated yet at
+   730→// this module's load time; see deviations in the module header)
+   731→// ---------------------------------------------------------------------------
+   732→
+   733→/** Java Renderer.weatherAlpha (L43, L185-190). */
+   734→let weatherAlpha = 0;
+   735→
+   736→/**
+   737→ * The weather render pass. Called every rendered frame from
+   738→ * renderer.drawOverlays (see deviations: drawUnder should be below blocks).
+   739→ */
+   740→export function drawWeatherRender(): void {
+   741→  weatherAlpha = Mathf.lerpDelta(weatherAlpha, 1, 0.08);
+   742→
+   743→  // Java WeatherState.draw gate (L328)
+   744→  if (!(weatherAlpha > 0.0001) || !renderer.drawWeather) return;
+   745→  if (Core.settings !== null && !Core.settings.getBool('showweather', true)) return;
+   746→
+   747→  for (const w of weatherStates) {
+   748→    Draw.alpha(weatherAlpha * w.opacity * w.weather.opacityMultiplier);
+   749→    drawWeatherUnder(w.weather, w);
+   750→    Draw.reset();
+   751→  }
+   752→  for (const w of weatherStates) {
+   753→    Draw.alpha(weatherAlpha * w.opacity * w.weather.opacityMultiplier);
+   754→    drawWeatherOver(w.weather, w);
+   755→    Draw.reset();
+   756→  }
+   757→}
+   758→
+   759→// ---------------------------------------------------------------------------
+   760→// boot wiring
+   761→// ---------------------------------------------------------------------------
+   762→
+   763→// Java Logic.update gates weather on !net.client() && !state.isEditor(); the
+   764→// port's afterGameUpdate trigger fires inside logic.update's unpaused block.
+   765→Events.run(Trigger.afterGameUpdate, updateWeatherRuntime);
+   766→
+   767→// Java Logic Events.on(PlayEvent) (L91-97) — reset weather on play; campaign
+   768→// sectors additionally get their weather from the terrain (World.setSectorRules
+   769→// → PlanetGenerator.addWeather, which runs at sector load, before play).
+   770→Events.on(PlayEvent, () => {
+   771→  if (state.isCampaign) {
+   772→    addWeatherFromTerrain(state.rules);
+   773→  }
+   774→
+   775→  // reset weather on play: shuffled cumulative cooldowns
+   776→  const randomWeather = state.rules.weather.slice();
+   777→  // Java Seq.shuffle (Fisher-Yates on the shared rand)
+   778→  for (let i = randomWeather.length - 1; i > 0; i--) {
+   779→    const j = Math.trunc(Math.random() * (i + 1));
+   780→    const tmp = randomWeather[i];
+   781→    randomWeather[i] = randomWeather[j];
+   782→    randomWeather[j] = tmp;
+   783→  }
+   784→  let sum = 0;
+   785→  for (const weather of randomWeather) {
+   786→    weather.cooldown = sum + Mathf.random(0, weather.maxFrequency);
+   787→    sum += weather.cooldown;
+   788→  }
+   789→});
+   790→
+   791→// world unload / menu return — clear every state (Java Groups.clear)
+   792→function clearWeatherStates(): void {
+   793→  for (const w of weatherStates.slice()) w.remove();
+   794→  for (const data of soundLoops.values()) {
+   795→    if (data.voiceId > 0) data.sound.stopVoice(data.voiceId);
+   796→  }
+   797→  soundLoops.clear();
+   798→  weatherAlpha = 0;
+   799→}
+   800→Events.on(ResetEvent, clearWeatherStates);
+   801→Events.on(WorldLoadEvent, clearWeatherStates);
+   802→
+   803→// renderer hooks — renderer.ts evaluates after this module (launcher import
+   804→// order), so registration waits for ClientLoadEvent (post-boot).
+   805→Events.on(ClientLoadEvent, () => {
+   806→  renderer.drawOverlays.push(drawWeatherRender);
+   807→});
+   808→

@@ -3,11 +3,15 @@
  * (components merged): UnitComp, HealthComp, ShieldComp (damage/armor/shield),
  * StatusComp (statuses), WeaponsComp (mounts/aim), MinerComp (mining),
  * Itemsc (single carried stack), PhysicsComp (mass/impulse), VelComp (move +
- * drag), HitboxComp, TimedKillc (missile lifetime) — with a pragmatic
- * controller: a simplified but REAL AI state machine ('idle' | 'move' |
- * 'attack' | 'mine' | 'retreat') standing in for Java's UnitController classes
- * (GroundAI/FlyingAI/SuicideAI/MinerAI/...). The AI wave replaces
- * updateController() with the real controllers; the API here mirrors Java.
+ * drag), HitboxComp, TimedKillc (missile lifetime), BuilderComp (surface
+ * API only — building unported) — with a pragmatic controller: a simplified
+ * but REAL AI state machine ('idle' | 'move' | 'attack' | 'mine' |
+ * 'retreat') standing in for Java's UnitController classes
+ * (GroundAI/FlyingAI/SuicideAI/MinerAI/...), PLUS a controller-object layer
+ * (unit.controller()/unit.controller(next) callable + StateController adapter
+ * + LogicAI driving — W10-A4a-R2 follow-up #2) so the logic executor's
+ * ucontrol instructions can take over any AI unit, exactly like Java's
+ * Unit.controller()/controller(UnitController) pair.
  *
  * SOURCES: mindustry/entities/comp/{UnitComp,HealthComp,ShieldComp,StatusComp,
  * WeaponsComp,MinerComp,PhysicsComp,VelComp,HitboxComp,ItemsComp}.java,
@@ -18,6 +22,10 @@
  * - Java merges component updates in one generated update(); this port merges
  *   them in update() in a fixed order (statuses → controller → physics →
  *   weapons → timers/bounds).
+ * - The controller STRING states remain the default AI driver (Java uses
+ *   UnitController subclasses); unit.controller is a callable accessor that
+ *   ADAPTER-maps those states (see StateController) and forwards installed
+ *   object controllers (logic/lexecutor.ts LogicAI) to updateLogicAI.
  * - StatusComp read-only multiplier FIELDS keep their Java names
  *   (speedMultiplier, damageMultiplier, healthMultiplier, reloadMultiplier,
  *   buildSpeedMultiplier, dragMultiplier); Java's generated getter
@@ -30,10 +38,10 @@ import { Vec2 } from '../../arc/util/math';
 import { Time } from '../../arc/util/time';
 import { Reads, Writes } from '../../arc/util/io';
 import { world } from '../world/world';
-import { Point2 } from '../world/tile';
+import { Point2, airBlock } from '../world/tile';
 import type { Tile } from '../world/tile';
 import type { Building } from '../world/building';
-import { Events, UnitDestroyEvent } from '../core/events';
+import { Events, UnitDestroyEvent, UnitDrownEvent } from '../core/events';
 import { state } from '../core/state';
 import { Team } from '../core/teams';
 import { Vars } from '../core/vars';
@@ -47,9 +55,13 @@ import { Damage } from './bullets';
 import { Damage as DamageEntities } from './damage';
 import type { BulletOwner } from './bullets';
 import { Effect, Fx } from './effects';
+import { Predict } from './predict';
 import { Pathfinder, costGround, costLegs, costNaval, costNone, costHover, fieldCore } from '../ai/pathfinder';
+import { runUnitAI, clearUnitAI, unitAiFactories } from '../ai'; // W10-C4: per-type AI registry
+import { markUnitWalked, unitSlowdown, drownFloor } from './physics'; // W10-C3: TankComp hooks (acyclic — physics has no runtime unit.ts import)
+import type { BuildPlanLike } from '../logic/logic'; // type-only (logic/logic.ts imports only arc/util)
 import { playSound } from '../world/blocks/behavior-bridge';
-import type { UnitType, WeaponMount } from '../content/units';
+import type { UnitType, WeaponMount, Ability } from '../content/units';
 
 /** Resolves an Effect by its Fx registry name (null when unknown). */
 function fxByName(name: string): Effect | null {
@@ -60,6 +72,11 @@ function fxByName(name: string): Effect | null {
 /** arc Mathf.range — random in [-amount, amount]. */
 function rangeRand(amount: number): number {
   return amount * (Math.random() * 2 - 1);
+}
+
+/** arc Mathf.chanceDelta — chance scaled by frame delta. */
+function chanceDelta(d: number): boolean {
+  return Math.random() < d * Time.delta;
 }
 
 /** arc math helpers with Java semantics (delta-scaled). */
@@ -156,12 +173,81 @@ function readStatusEntry(read: Reads): StatusEntry {
 // ---------------------------------------------------------------------------
 
 /** Simplified controller states (Java UnitController implementations). */
-export type UnitControllerState = 'idle' | 'move' | 'attack' | 'mine' | 'retreat';
+export type UnitControllerState = 'idle' | 'move' | 'attack' | 'mine' | 'retreat' | 'ai';
 
 /** Move/target order for the 'move'/'retreat' states. */
 export interface MoveCommand {
   x: number;
   y: number;
+}
+
+/**
+ * Java UnitController (mindustry/entities/units/UnitController.java) — the
+ * minimal controller-object surface this port + the logic executor consume
+ * (W10-A4a-R2 follow-up #2: ucontrol needs `unit.controller()` resolvable to
+ * a controller object with isLogicControllable()).
+ */
+export interface UnitController {
+  /** Java unit(Unit)/unit() overloads — bind/query the controlled unit. */
+  unit(next?: Unit): Unit | null;
+  /** Java isLogicControllable — whether ucontrol logic can take over. */
+  isLogicControllable(): boolean;
+  /** Java isValidController — invalid controllers reset every update. */
+  isValidController(): boolean;
+  /** Java updateUnit — the controller's per-frame behavior. */
+  updateUnit(): void;
+}
+
+/** The controller accessors' callable shape: unit.controller() / (next). */
+export type UnitControllerFn = (next?: UnitController) => UnitController;
+
+/** Structural view of the logic executor's LogicAI (logic/lexecutor.ts) —
+ *  instances are installed from there via `unit.controller(ai)`; type-only
+ *  (no runtime import of logic/ — module-cycle avoidance). */
+interface LogicAIFields {
+  control: { name: string };
+  aimControl: { name: string };
+  moveX: number;
+  moveY: number;
+  moveRad: number;
+  controlTimer: number;
+  targetTimer: number;
+  shoot: boolean;
+  boost: boolean;
+  mainTarget: { x: number; y: number } | null;
+  posTarget: { x: number; y: number };
+  controller: { isValid(): boolean } | null;
+  /** Lexecutor LogicAI marker (`readonly isLogicAI = true`). */
+  isLogicAI?: boolean;
+  /** Private radar-instruction cache (cleared every 40 ticks, LogicAI L51-56). */
+  radars?: Set<unknown> | null;
+}
+
+/**
+ * Adapter over the port's string-state controller machine (stands in for the
+ * Java AIController family + Player). The states themselves run via
+ * Unit.updateController(); this object only exposes the UnitController API:
+ * AI states are logic-controllable (Java AIController.java L82), the player
+ * controller is not (PlayerComp.java L174).
+ */
+class StateController implements UnitController {
+  constructor(private readonly owner: Unit) {}
+
+  unit(next?: Unit): Unit | null {
+    return next ?? this.owner;
+  }
+
+  isLogicControllable(): boolean {
+    return this.owner.player == null;
+  }
+
+  isValidController(): boolean {
+    return true;
+  }
+
+  updateUnit(): void {
+    this.owner.runControllerState();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +258,34 @@ let nextUnitId = 0;
 
 /** Java UnitComp.warpDst — out-of-bounds repel velocity divisor (UnitComp.java:38). */
 const warpDst = 8;
+
+/** Java HealthComp.hitDuration (HealthComp.java:9) — hitTime decays over 9 ticks. */
+const hitDuration = 9;
+
+/**
+ * Floor stat fields used by UnitComp (FloorBlock in content/blocks-def.ts;
+ * world.floorWorld returns the air block out of bounds, whose defaults match
+ * Java Blocks.air.asFloor()).
+ */
+interface FloorLike {
+  status: StatusEffect | null;
+  statusDuration: number;
+  speedMultiplier?: number;
+  dragMultiplier?: number;
+  isLiquid?: boolean;
+  drownTime?: number;
+  damageTaken?: number;
+}
+
+/**
+ * Copy an ability definition for per-unit state (Java Ability.copy, used by
+ * UnitComp.setType L544; content/units.ts owns the concrete data classes).
+ */
+function copyAbility(a: Ability): Ability {
+  const anyA = a as unknown as { copy?: () => Ability };
+  if (typeof anyA.copy === 'function') return anyA.copy();
+  return Object.assign(Object.create(Object.getPrototypeOf(a)), a) as Ability;
+}
 
 /**
  * Target hit size in world units. Java calls Sized.hitSize() on both units and
@@ -213,6 +327,10 @@ export class Unit implements BulletOwner {
   healTime = 0;
   drownTime = 0;
 
+  /** Java VelComp.drag — recomputed at the end of every UnitComp.update
+   *  (UnitComp.java L770; 0.01 while falling dead, L785). */
+  private drag = 0;
+
   /** Missile lifetime (TimedKillc). */
   lifetime = 0;
   time = 0;
@@ -224,8 +342,45 @@ export class Unit implements BulletOwner {
   isShooting = false;
   isRotate = false;
 
-  // controller (simplified AI)
-  controller: UnitControllerState = 'idle';
+  // controller (simplified AI state machine + object-controller layer)
+  /** Backing string state (`unit.controller = 'attack'` etc. — inputhandler,
+   *  waves.ts). Never read directly: use the controller accessor below. */
+  private controllerState: UnitControllerState = 'idle';
+  /** Installed object controller (logic executor's LogicAI; Java
+   *  UnitComp.controller field). Null while the string state machine runs. */
+  private controllerObject: UnitController | null = null;
+  /** Java AIController.noTargetTime for the LogicAI weapons loop. */
+  private logicNoTargetTime = 0;
+  /** Per-unit adapter mapping the string states to the UnitController API. */
+  private readonly stateController = new StateController(this);
+  /**
+   * Java UnitComp.controller()/controller(next) (UnitComp.java L455-461) as
+   * ONE callable handle (LExecutor.java L323 consumes it): no args returns
+   * the current controller object, a controller argument installs it.
+   * String states keep working through the `controller` setter below.
+   */
+  readonly controllerFn: UnitControllerFn = (next?: UnitController): UnitController => {
+    if (next === undefined) return this.getController();
+    this.setControllerObject(next);
+    return next;
+  };
+
+  /** Java UnitComp.controller() — the current controller (callable handle). */
+  get controller(): UnitControllerFn {
+    return this.controllerFn;
+  }
+
+  /** Java UnitComp.controller(next) for the port's string states: assigning
+   *  a state swaps the state machine and clears any object controller. */
+  set controller(next: UnitControllerState | UnitController) {
+    if (typeof next === 'string') {
+      this.controllerObject = null;
+      this.controllerState = next;
+    } else {
+      this.setControllerObject(next);
+    }
+  }
+
   target: Unit | Building | null = null;
   mineTile: Tile | null = null;
   targetItem: Item | null = null;
@@ -234,6 +389,8 @@ export class Unit implements BulletOwner {
   turningAway = false;
   /** Items to mine (MinerAI). */
   mineItems: Item[] = [];
+  /** Java MinerAI timer(timerTarget2) — 240-tick targetItem refresh clock. */
+  private mineItemTimer = 0;
 
   // ItemsComp: units carry a single item stack
   stack = new ItemStack(Items.copper, 0);
@@ -249,6 +406,13 @@ export class Unit implements BulletOwner {
   armorOverride = -1;
   disarmed = false;
   statuses: StatusEntry[] = [];
+
+  /** Java UnitComp.abilities — per-unit ability COPIES (setType L540-549). */
+  abilities: Ability[] = [];
+
+  /** update() ticks observed while dead — 0 means the game loop is still
+   * skipping dead units (see killed(): unpatched-loop wreck guard). */
+  private deadUpdateTicks = 0;
 
   /** Whether this unit is (indirectly) player controlled. */
   player: unknown | null = null;
@@ -270,6 +434,9 @@ export class Unit implements BulletOwner {
     this.armor = type.armor;
     this.hitSize = type.hitSize;
     this.setupWeapons(type);
+    // Java UnitComp.setType L540-549: abilities are per-unit COPIES so their
+    // runtime state never leaks into the shared type definition.
+    this.abilities = type.abilities.map((a) => copyAbility(a));
     this.elevation = type.flying ? 1 : 0;
     if (type.isMissile) this.lifetime = type.lifetime;
   }
@@ -329,16 +496,81 @@ export class Unit implements BulletOwner {
   /** Java UnitComp.range. */
   range(): number { return this.type.maxRange; }
 
+  // -- Hitboxc / floor helpers (UnitComp.java) ---------------------------------
+
+  /** Java Hitboxc.deltaX — per-frame movement (x - lastX). The port moves by
+   *  vel·delta every update (VelComp), which is the same quantity. */
+  deltaX(): number { return this.vel.x * Time.delta; }
+  deltaY(): number { return this.vel.y * Time.delta; }
+
+  /** Java UnitComp.floorOn — floor of the tile under the unit (air out of
+   *  bounds, like Java Blocks.air.asFloor()). */
+  floorOn(): FloorLike {
+    return world.floorWorld(this.x, this.y) as unknown as FloorLike;
+  }
+
+  /** Java PosComp.onSolid (PosComp.java L64-67). */
+  onSolid(): boolean {
+    return this.solidAt(this.x, this.y);
+  }
+
+  /** Java VelComp.canPassOn (VelComp.java L53-55): whether the unit can exist
+   *  on its current tile (its solidity predicate is not violated there). */
+  canPassOn(): boolean {
+    return this.solidity() == null || !this.solidAt(this.x, this.y);
+  }
+
+  /** Java UnitComp.canDrown (UnitComp.java L86-88). */
+  canDrown(): boolean {
+    return this.isGrounded() && this.type.canDrown;
+  }
+
+  /** Java PosComp.tileOn — the tile under the unit (null out of bounds). */
+  tileOn(): Tile | null {
+    return world.tileWorld(this.x, this.y);
+  }
+
+  /** Java UnitComp.physicSize (UnitComp.java L169-171). */
+  physicSize(): number {
+    return this.hitSize * 0.7;
+  }
+
+  /** Java UnitComp.canLand (UnitComp.java L174-176): solid-free ground with
+   *  no grounded unit occupying the landing spot (Units.count rect check). */
+  canLand(): boolean {
+    if (this.onSolid()) return false;
+    const size = this.physicSize();
+    let count = 0;
+    for (const u of Groups.unit.all) {
+      if (u !== this && u.isGrounded() &&
+        Math.abs(u.x - this.x) < size / 2 && Math.abs(u.y - this.y) < size / 2) {
+        count++;
+      }
+    }
+    return count === 0;
+  }
+
+  /** Java UnitComp.updateBoosting (UnitComp.java L115-127): rise when the
+   *  boost input is held, over solid tiles, or when airborne without a safe
+   *  landing spot; descend otherwise. */
+  updateBoosting(boost: boolean): void {
+    if (!this.type.canBoost || this.dead) return;
+
+    const shouldBoost = boost || this.onSolid() || (this.isFlying() && !this.canLand());
+    this.elevation = approachDelta(this.elevation, shouldBoost ? 1 : 0, shouldBoost ? this.type.riseSpeed : this.type.descentSpeed);
+  }
+
   // -- speed ------------------------------------------------------------------
 
-  /** Java UnitComp.floorSpeedMultiplier. */
+  /** Java UnitComp.floorSpeedMultiplier (UnitComp.java L105-108): flying or
+   *  hovering units are on the AIR floor; grounded units on the tile floor. */
   floorSpeedMultiplier(): number {
-    let mult = 1;
-    if (this.isGrounded() && !this.type.hovering) {
-      const floor = world.floorWorld(this.x, this.y);
-      mult = Math.pow((floor as unknown as { speedMultiplier?: number }).speedMultiplier ?? 1, this.type.floorMultiplier);
-    }
-    return mult * this.speedMultiplier;
+    const on = (this.isFlying() || this.type.hovering
+      ? airBlock()
+      : world.floorWorld(this.x, this.y)) as unknown as FloorLike;
+    // W10-C3: × tank/crawl wall-overlap slowdown (TankComp.java L105, L115-121
+    // / CrawlComp.java L100 via entities/physics.ts unitSlowdown).
+    return Math.pow(on.speedMultiplier ?? 1, this.type.floorMultiplier) * this.speedMultiplier * unitSlowdown(this);
   }
 
   /** Java UnitComp.speed — UnitComp.java L187-191.
@@ -357,6 +589,9 @@ export class Unit implements BulletOwner {
 
   /** Java UnitComp.moveAt(vector, acceleration). */
   moveAt(vector: Vec2, acceleration = this.type.accel): void {
+    // W10-C3: Java TankComp.moveAt L130-135 — walked flag (tank tread
+    // animation + grinding a wall while blocked). Negated arc isZero(0.001f).
+    if (Math.abs(vector.x) >= 0.001 || Math.abs(vector.y) >= 0.001) markUnitWalked(this);
     const tx = vector.x - this.vel.x;
     const ty = vector.y - this.vel.y;
     const len = Math.sqrt(tx * tx + ty * ty);
@@ -369,6 +604,8 @@ export class Unit implements BulletOwner {
 
   /** Java UnitComp.approach. */
   approach(vector: Vec2): void {
+    // W10-C3: Java TankComp.approach L137-143 — walked flag (see moveAt).
+    if (Math.abs(vector.x) >= 0.001 || Math.abs(vector.y) >= 0.001) markUnitWalked(this);
     const tx = vector.x - this.vel.x;
     const ty = vector.y - this.vel.y;
     const len = Math.sqrt(tx * tx + ty * ty);
@@ -496,6 +733,56 @@ export class Unit implements BulletOwner {
     this.stack.amount = 0;
   }
 
+  /** Java ItemsComp.maxAccepted (L47-49) — capacity left for this item. */
+  maxAccepted(item: Item): number {
+    return this.stack.item !== item && this.stack.amount > 0
+      ? 0
+      : this.type.itemCapacity - this.stack.amount;
+  }
+
+  // -- building (BuilderComp surface; behavior unported — logic executor API) --
+
+  /** Java BuilderComp.plans — build plan queue. Building itself is not
+   *  ported; ucontrol's build/deconstruct push stub plans here so their
+   *  `plans.length === 0` reset checks still observe them. */
+  plans: BuildPlanLike[] = [];
+  /** Java BuilderComp.updateBuilding (@SyncLocal L33, default true). */
+  updateBuilding = true;
+
+  /** Java BuilderComp.isBuilding (L261-263). */
+  isBuilding(): boolean {
+    return this.plans.length !== 0;
+  }
+
+  /** Java BuilderComp.clearBuilding (L267-269). */
+  clearBuilding(): void {
+    this.plans.length = 0;
+  }
+
+  /** Java BuilderComp.addBuild (L272-296): queue a plan, replacing any plan
+   *  already on that tile (progress carry-over needs ConstructBuild —
+   *  building is unported, so plans only queue). */
+  addBuild(place: BuildPlanLike): void {
+    if (!this.canBuild()) return;
+    for (let i = 0; i < this.plans.length; i++) {
+      if (this.plans[i].x === place.x && this.plans[i].y === place.y) {
+        this.plans.splice(i, 1);
+        break;
+      }
+    }
+    this.plans.push(place);
+  }
+
+  /** Java BuilderComp.canBuild (L40-42). */
+  canBuild(): boolean {
+    return this.type.buildSpeed > 0 && this.buildSpeedMultiplier > 0;
+  }
+
+  /** Java UnitComp.isAI — the controller is an AI (not the player). */
+  isAI(): boolean {
+    return this.player == null;
+  }
+
   // -- statuses (StatusComp) -------------------------------------------------------
 
   /** Java StatusComp.apply. */
@@ -558,8 +845,25 @@ export class Unit implements BulletOwner {
     this.statuses.length = 0;
   }
 
+  /** Java StatusComp.unapply (L83-91) — remove every entry of an effect. */
+  unapply(effect: StatusEffect): void {
+    for (let i = 0; i < this.statuses.length; i++) {
+      if (this.statuses[i].effect === effect) {
+        this.statuses.splice(i, 1);
+        i--;
+      }
+    }
+  }
+
   /** Java StatusComp.update — ticks entries and recomputes the multipliers. */
   updateStatuses(): void {
+    // Java StatusComp.update L179-184: grounded non-hovering units take their
+    // floor's status EVERY tick (wet on water, freezing on cryo fluid, ...).
+    if (this.isGrounded() && !this.type.hovering) {
+      const floor = this.floorOn();
+      this.apply(floor.status, floor.statusDuration);
+    }
+
     this.armorOverride = -1;
     this.speedMultiplier = this.damageMultiplier = this.healthMultiplier = this.reloadMultiplier = this.buildSpeedMultiplier = this.dragMultiplier = 1;
     this.disarmed = false;
@@ -596,29 +900,24 @@ export class Unit implements BulletOwner {
 
       this.disarmed = this.disarmed || effect.disarm;
 
-      // StatusEffect.update: damage/heal ticks
+      // StatusEffect.update (StatusEffect.java L145-162): continuous damage/
+      // heal is applied PER FRAME (piercing — armor must not eat burn damage),
+      // interval damage is a FLAT amount on its own clock with remainder.
       if (effect.damage > 0) {
-        entry.damageTime += Time.delta;
-        if (entry.damageTime >= 1) {
-          this.damageContinuous(effect.damage * entry.damageTime);
-          entry.damageTime = 0;
-        }
+        this.damageContinuousPierce(effect.damage);
       } else if (effect.damage < 0) {
-        entry.damageTime += Time.delta;
-        if (entry.damageTime >= 1) {
-          this.heal(-effect.damage * entry.damageTime);
-          entry.damageTime = 0;
-        }
+        // heal unit
+        this.heal(-effect.damage * Time.delta);
       }
-      if (effect.intervalDamage > 0 && effect.intervalDamageTime > 0) {
+      if (effect.intervalDamageTime > 0) {
         entry.damageTime += Time.delta;
         if (entry.damageTime >= effect.intervalDamageTime) {
+          entry.damageTime %= effect.intervalDamageTime;
           if (effect.intervalDamagePierce) {
-            this.damagePierce(effect.intervalDamage * entry.damageTime);
+            this.damagePierce(effect.intervalDamage);
           } else {
-            this.damageContinuous(effect.intervalDamage * entry.damageTime);
+            this.damage(effect.intervalDamage);
           }
-          entry.damageTime = 0;
         }
       }
     }
@@ -649,8 +948,16 @@ export class Unit implements BulletOwner {
     if (!withEffect) this.hitTime = pre;
   }
 
+  /** Java HealthComp.damageContinuous (HealthComp.java L91-93). */
   damageContinuous(amount: number): void {
-    this.damage(amount * Time.delta, this.hitTime <= -10 + 9);
+    this.damage(amount * Time.delta, this.hitTime <= -10 + hitDuration);
+  }
+
+  /** Java HealthComp.damageContinuousPierce (HealthComp.java L95-97) — used
+   *  by StatusEffect damage (burning/melting): armor does NOT apply and the
+   *  hit flash only re-triggers after ~2× hitDuration without one. */
+  damageContinuousPierce(amount: number): void {
+    this.damagePierce(amount * Time.delta, this.hitTime <= -20 + hitDuration);
   }
 
   /** Java ShieldComp.rawDamage — shields absorb first. */
@@ -670,8 +977,12 @@ export class Unit implements BulletOwner {
       if (this.health <= 0 && !this.dead) {
         this.kill();
       }
+
+      // Java ShieldComp.rawDamage L77-79: shield-just-broken flash ring
+      if (hadShields && this.shield <= 0.0001) {
+        Fx.unitShieldBreak.at(this.x, this.y, 0, this.type.shieldColor ?? this.team.color, this);
+      }
     }
-    // Fx.unitShieldBreak: TODO effects wave
   }
 
   heal(): void;
@@ -706,7 +1017,7 @@ export class Unit implements BulletOwner {
     this.killed();
   }
 
-  /** Java UnitComp.killed. */
+  /** Java UnitComp.killed (UnitComp.java L960-971). */
   killed(): void {
     this.health = Math.min(this.health, 0);
     this.dead = true;
@@ -715,12 +1026,18 @@ export class Unit implements BulletOwner {
     if (!this.type.flying || !this.type.createWreck) {
       this.destroy();
     } else {
-      // flying units fall as wrecks and explode on impact (Java: wreck physics
-      // + type.wreckSound); without the wreck renderer the fall is shortened
-      // to a fixed delay so the unit is still removed + explodes.
+      // flying units fall as wrecks: the UnitComp.update fall simulation
+      // (elevation -= fallSpeed + fall smoke, UnitComp.java L783-810) destroys
+      // them on ground contact / overkill — Java has NO fixed delay here.
       playSound(this.type.wreckSound, this.x, this.y, this.type.wreckSoundVolume, 1);
-      Time.run(30, () => {
-        if (this.dead && this.added) this.destroy();
+
+      // SAFETY (port-specific): if the game loop still skips dead units
+      // (logic.ts updateEntities not yet updated), the fall simulation never
+      // runs — destroy after 90 ticks so wrecks cannot linger as ghosts. When
+      // dead units ARE updated, deadUpdateTicks > 0 and this guard no-ops
+      // (landing takes ~1/fallSpeed ≈ 56 ticks < 90).
+      Time.run(90, () => {
+        if (this.dead && this.added && this.deadUpdateTicks === 0) this.destroy();
       });
     }
   }
@@ -769,6 +1086,12 @@ export class Unit implements BulletOwner {
       Damage.damage(this.team, this.x, this.y, Math.pow(this.hitSize, 0.94) * 1.25, crashDamage, true, false, true);
     }
 
+    // Java UnitComp.destroy L922-924: ability death behaviors
+    // (SpawnDeathAbility, LiquidExplodeAbility, ...).
+    for (const a of this.abilities) {
+      (a as unknown as { death?: (unit: Unit) => void }).death?.(this);
+    }
+
     this.remove();
   }
 
@@ -786,6 +1109,7 @@ export class Unit implements BulletOwner {
       }
     }
     Groups.unit.remove(this);
+    clearUnitAI(this); // W10-C4: drop AI controller state (ai/index.ts WeakMap)
   }
 
   /** Java Entityc.add. */
@@ -798,8 +1122,10 @@ export class Unit implements BulletOwner {
 
   // -- mining (MinerComp) ----------------------------------------------------------
 
-  /** Java MinerComp.canMine(Item). */
-  canMine(item: Item | null): boolean {
+  /** Java MinerComp.canMine(Item) + the no-arg canMine() overload
+   *  (MinerComp.java L67-68 — used by ucontrol's mine instruction). */
+  canMine(item?: Item | null): boolean {
+    if (item === undefined) return this.canMineAtAll();
     if (item == null) return false;
     return this.type.mineTier >= item.hardness;
   }
@@ -848,9 +1174,12 @@ export class Unit implements BulletOwner {
     if (core != null && item != null && !this.acceptsItem(item) && this.within(core.x, core.y, Vars.mineTransferRange) && !this.offloadImmediately()) {
       const accepted = core.acceptStack(this.stack.item, this.stack.amount, this);
       if (accepted > 0) {
-        // Call.transferItemTo: stack decrement + core deposit (visuals: effects wave)
-        this.stack.amount -= accepted;
+        // Java MinerComp.update L78-86: Call.transferItemTo deposits the
+        // accepted amount (item-flight visual: effects wave), then
+        // clearItem() wipes the WHOLE stack — even the unaccepted remainder
+        // (1:1 quirk of the Java offload).
         core.handleStack(this.stack.item, accepted, this);
+        this.clearItem();
       }
     }
 
@@ -892,9 +1221,22 @@ export class Unit implements BulletOwner {
     }
   }
 
-  /** Java UnitComp.closestCore. */
+  /**
+   * Java TeamComp.closestCore (TeamComp.java L32-34) → Teams.closestCore
+   * (Teams.java L56-58, Geometry.findClosest): the NEAREST core of the unit's
+   * own team by position — NOT team.core() (first-inserted).
+   */
   closestCore(): Building | null {
-    return this.team.core() as Building | null;
+    let best: Building | null = null;
+    let bestDist = Infinity;
+    for (const core of this.team.data().cores as Building[]) {
+      const d = Angles2.dist2(this.x, this.y, core.x, core.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = core;
+      }
+    }
+    return best;
   }
 
   /**
@@ -907,11 +1249,11 @@ export class Unit implements BulletOwner {
     let bestDist = Infinity;
     for (const data of state.teams.active) {
       if (data.team === this.team) continue;
-      for (const core of data.cores) {
+      for (const core of data.cores as Building[]) {
         const d = Angles2.dist2(this.x, this.y, core.x, core.y);
         if (d < bestDist) {
           bestDist = d;
-          best = core as Building;
+          best = core;
         }
       }
     }
@@ -922,9 +1264,37 @@ export class Unit implements BulletOwner {
   // Controller (simplified AI; Java ai/types/*.java)
   // ---------------------------------------------------------------------------
 
-  /** Called by the game loop (Java AIController.updateUnit via Groups). */
+  /** Called by the game loop (Java UnitComp.update L838-846:
+   *  controller.updateUnit(), then invalid controllers are reset). */
   updateController(): void {
-    switch (this.controller) {
+    // installed object controller (logic executor's LogicAI — ucontrol)
+    const obj = this.controllerObject;
+    if (obj != null) {
+      const la = obj as unknown as Partial<LogicAIFields>;
+      if (la.isLogicAI === true) {
+        this.updateLogicAI(la as LogicAIFields);
+      } else {
+        // generic UnitController (future controller classes)
+        obj.updateUnit();
+      }
+      if (!obj.isValidController()) this.resetController();
+      return;
+    }
+
+    // Java PlayerComp.update L228-234: the player controller drives boost
+    // elevation for canBoost units (input via player.boosting — inputhandler;
+    // auto over solid tiles / when airborne without a safe landing spot).
+    if (this.isPlayer()) this.updatePlayerBoosting();
+
+    this.runControllerState();
+  }
+
+  /** The string-state machine (+ the W10-C4 per-type AI registry). Internal
+   *  entry point for StateController.updateUnit (Java controller.updateUnit). */
+  runControllerState(): void {
+    // dedicated per-type AI (W10-C4 ai/index.ts registry; Java UnitController)
+    if (this.controllerState === 'ai' && runUnitAI(this)) return;
+    switch (this.controllerState) {
       case 'attack': this.updateAttack(); break;
       case 'mine': this.updateMineAI(); break;
       case 'move':
@@ -932,6 +1302,64 @@ export class Unit implements BulletOwner {
         this.updateMove(); break;
       default: break; // idle
     }
+  }
+
+  /**
+   * Java UnitComp.controller() (L458-461): the current controller object —
+   * the installed object controller, or the adapter for the string-state
+   * machine (see StateController).
+   */
+  getController(): UnitController {
+    return this.controllerObject ?? this.stateController;
+  }
+
+  /** Java UnitComp.controller(UnitController) (L455-457): install an object
+   *  controller and bind it to this unit. */
+  private setControllerObject(next: UnitController): void {
+    this.controllerObject = next;
+    this.logicNoTargetTime = 0;
+    // Java: if(controller.unit() != self()) controller.unit(self());
+    const u = next as { unit?: (unit?: Unit) => Unit | null };
+    if (typeof u.unit === 'function' && u.unit() !== this) u.unit(this);
+  }
+
+  /**
+   * Java UnitComp.resetController (L465-467): re-create the type's default
+   *  controller — here: drop the installed object controller and revert to
+   *  the spawn default state ('ai' when the type has a registry AI, else
+   *  'attack'; player units go 'idle' — Java CommandAI/player).
+   */
+  resetController(): void {
+    this.controllerObject = null;
+    this.logicNoTargetTime = 0;
+    this.controllerState = this.player == null
+      ? (unitAiFactories[this.type.name] != null ? 'ai' : 'attack')
+      : 'idle';
+  }
+
+  /**
+   * Java PlayerComp.update L228-234 — the player-controller boost block for
+   * canBoost units (nova/pulsar/quasar-family): rise while boosting, over
+   * solid tiles, or airborne without a safe landing spot; descend otherwise.
+   */
+  private updatePlayerBoosting(): void {
+    if (!this.type.canBoost || this.dead) return;
+    const boosting = (this.player as { boosting?: boolean } | null)?.boosting === true;
+    const shouldBoost = this.onSolid() || boosting || (this.isFlying() && !this.canLand());
+    this.elevation = approachDelta(this.elevation, shouldBoost ? 1 : 0, shouldBoost ? this.type.riseSpeed : this.type.descentSpeed);
+  }
+
+  /**
+   * Java UnitComp.prefRotation (L194-202): the angle the unit wants to face —
+   * its build plan (unported), the mine tile, the movement heading, or its
+   * current rotation.
+   */
+  prefRotation(): number {
+    if (this.mineTile != null) return this.angleTo(this.mineTile.worldx(), this.mineTile.worldy());
+    if ((Math.abs(this.vel.x) >= 0.01 || Math.abs(this.vel.y) >= 0.01) && this.type.omniMovement) {
+      return this.vel.angle();
+    }
+    return this.rotation;
   }
 
   /**
@@ -977,7 +1405,10 @@ export class Unit implements BulletOwner {
       Angles2.within(this.x, this.y, t.x, t.y, this.range() + targetHitSize(t) / 2) &&
       (!isUnitTarget(t) || (!t.dead && t.added));
     if (valid && this.type.faceTarget && this.hasWeapons()) {
-      this.lookAtPos(t!.x, t!.y);
+      // Java AIController.faceTarget L124: lookAt(Predict.intercept(unit,
+      // target, first weapon bullet)) — ground units LEAD moving targets too.
+      const to = Predict.interceptBullet(this, t!, this.type.weapons[0].bullet);
+      this.lookAtPos(to.x, to.y);
     } else if (this.vel.len() > 0.1) {
       this.lookAt(this.vel.angle());
     }
@@ -1022,6 +1453,11 @@ export class Unit implements BulletOwner {
       if (core == null || !this.within(core.x, core.y, this.type.range * 0.5)) {
         this.pathfindTowardCore();
       }
+      // Java GroundAI.updateMovement L57-59: descend once airborne over
+      // passable ground (boosting was only to cross an obstacle).
+      if (this.type.canBoost && this.elevation > 0.001 && !this.onSolid()) {
+        this.elevation = approachDelta(this.elevation, 0, this.type.descentSpeed);
+      }
       this.faceTargetOrMovement();
     } else if (this.target != null) {
       // Java FlyingAI.updateMovement L23-24: moveTo(target, range*0.8) — smooth
@@ -1032,13 +1468,37 @@ export class Unit implements BulletOwner {
 
     // aim + fire
     if (this.target != null) {
-      this.aim(this.target.x, this.target.y);
+      // Java AIController.updateWeapons L193-255: every controllable,
+      // aiControllable, non-noAttack weapon leads the target via
+      // Predict.intercept with its OWN bullet speed (L232-234); uncontrollable
+      // by AI weapons keep the aim their own autoTarget update set.
+      for (const mount of this.mounts) {
+        const weapon = mount.weapon;
+        if (!weapon.controllable || weapon.noAttack) continue;
+        if (!weapon.aiControllable) {
+          mount.rotate = false;
+          continue;
+        }
+        const to = Predict.interceptBullet(this, this.target, weapon.bullet);
+        mount.aimX = to.x;
+        mount.aimY = to.y;
+      }
       // Java AIController.updateWeapons: wrange + (target instanceof Sized s ?
       // s.hitSize()/2f : 0f) — HALF the target hit size, resolved for both the
       // Unit field and the Building hitSize() method.
       const margin = targetHitSize(this.target) / 2;
       const inRange = this.within(this.target.x, this.target.y, this.type.maxRange + margin);
       this.controlWeapons(inRange, inRange && this.canShoot());
+      // Java L251-254: the unit aim follows the firing mount's aim.
+      if (inRange && this.canShoot()) {
+        for (const mount of this.mounts) {
+          if (mount.weapon.controllable && mount.shoot) {
+            this.aimX = mount.aimX;
+            this.aimY = mount.aimY;
+            break;
+          }
+        }
+      }
     } else {
       this.controlWeapons(false, false);
     }
@@ -1126,8 +1586,32 @@ export class Unit implements BulletOwner {
 
   /** MinerAI subset: find ore of targetItem, fly to it, mine. */
   private updateMineAI(): void {
+    const core = this.closestCore();
+
+    // Java MinerAI.updateMovement L37-43: refresh targetItem every 240 ticks
+    // — the mineable item the CORE has the FEWEST of (indexer.hasOre is
+    // approximated by the scan in findOreTile finding one).
+    this.mineItemTimer -= Time.delta;
+    if (core != null && (this.mineItemTimer <= 0 || this.targetItem == null)) {
+      this.mineItemTimer = 60 * 4;
+      let best: Item | null = null;
+      let bestCount = Infinity;
+      const candidates = this.type.mineItems.length > 0 ? this.type.mineItems : [Items.copper];
+      for (const i of candidates) {
+        if (!this.canMine(i)) continue;
+        const count = core.items != null ? core.items.get(i) : 0;
+        if (count < bestCount) {
+          bestCount = count;
+          best = i;
+        }
+      }
+      this.targetItem = best;
+    }
+
     if (this.mineTile == null || !this.validMine(this.mineTile, false)) {
-      this.mineTile = this.findOreTile();
+      // Java MinerAI L56-60: ore search anchors at the CORE
+      // (indexer.findClosestOre(core.x, core.y, targetItem)).
+      this.mineTile = this.findOreTile(core);
     }
     if (this.mineTile != null) {
       const tx = this.mineTile.worldx(), ty = this.mineTile.worldy();
@@ -1139,23 +1623,41 @@ export class Unit implements BulletOwner {
       }
       // NOTE: mining progress itself runs in update() (MinerComp merged update);
       // the AI only steers toward ore + deposits when full.
-      const core = this.closestCore();
       const item = this.item();
       if (core != null && item != null && !this.acceptsItem(item) && this.within(core.x, core.y, Vars.mineTransferRange)) {
         const ang = this.angleTo(core.x, core.y);
         this.movePref(new Vec2(Angles2.trnsx(ang, this.speed()), Angles2.trnsy(ang, this.speed())));
       }
     }
+
+    // Java MinerAI.updateMovement L90-92: ground miner units boost while
+    // mining over ducts, damaging floors or deep liquid (isDeep = drownTime>0).
+    if (!this.type.flying) {
+      const floor = this.floorOn() as FloorLike & { isDuct?: boolean };
+      this.updateBoosting(
+        this.type.boostWhenMining ||
+        floor.isDuct === true ||
+        (floor.damageTaken ?? 0) > 0 ||
+        (floor.drownTime ?? 0) > 0,
+      );
+    }
   }
 
-  /** Find the nearest tile that drops a mineable item. */
-  private findOreTile(): Tile | null {
+  /**
+   * Find the nearest tile that drops the target item. Java searches the ore
+   * indexer from the CORE (MinerAI.java L56-60); without a spatial index the
+   * scan anchors at the core position and falls back to the unit when no
+   * core exists.
+   */
+  private findOreTile(core?: Building | null): Tile | null {
     if (this.targetItem == null) {
       this.targetItem = (this.type.mineItems.length > 0 ? this.type.mineItems : [Items.copper])[0];
     }
+    const anchorX = core != null ? core.x : this.x;
+    const anchorY = core != null ? core.y : this.y;
     const range = Math.min(this.type.mineRange * 2, 200);
-    const baseX = Math.floor(this.x / Vars.tilesize);
-    const baseY = Math.floor(this.y / Vars.tilesize);
+    const baseX = Math.floor(anchorX / Vars.tilesize);
+    const baseY = Math.floor(anchorY / Vars.tilesize);
     const r = Math.ceil(range / Vars.tilesize);
     let best: Tile | null = null;
     let bestDist = Infinity;
@@ -1187,16 +1689,156 @@ export class Unit implements BulletOwner {
   }
 
   // ---------------------------------------------------------------------------
+  // Logic-controlled units (Java LogicAI; driven by logic/lexecutor.ts)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Java LogicAI.updateUnit (LogicAI.java L49-123, via AIController.updateUnit:
+   * updateTargeting → updateWeapons, then updateMovement). The logic
+   * executor's ucontrol instructions write the ai fields; this applies them
+   * every frame.
+   */
+  private updateLogicAI(ai: LogicAIFields): void {
+    // -- updateWeapons (AIController.java L193-255 with LogicAI's overrides:
+    // target() maps aimControl → posTarget/mainTarget (L151-158), checkTarget/
+    // invalid always false, shouldShoot() = shoot && !(canBoost && boost)
+    // (L145-148), retarget always true). (autoDropBombs omitted — no vanilla
+    // logic-controlled bombers.) --
+    const aim: { x: number; y: number } | null =
+      ai.aimControl.name === 'target' ? ai.posTarget
+        : ai.aimControl.name === 'targetp' ? ai.mainTarget
+          : null;
+    const rotation = this.rotation - 90;
+    let noTarget = aim == null;
+    this.isShooting = false;
+
+    for (const mount of this.mounts) {
+      const weapon = mount.weapon;
+      if (!weapon.controllable || weapon.noAttack) continue;
+      if (!weapon.aiControllable) {
+        mount.rotate = false;
+        continue;
+      }
+
+      const mountX = this.x + Angles2.trnsx(rotation, weapon.x, weapon.y);
+      const mountY = this.y + Angles2.trnsy(rotation, weapon.x, weapon.y);
+      let shoot = false;
+
+      if (aim != null) {
+        shoot = Angles2.within(mountX, mountY, aim.x, aim.y, weapon.range() + targetHitSize(aim as Unit) / 2) &&
+          ai.shoot && !(this.type.canBoost && ai.boost);
+        // Java AIController L232-234: predictive aim with each weapon's bullet.
+        const to = Predict.interceptBullet(this, aim, weapon.bullet);
+        mount.aimX = to.x;
+        mount.aimY = to.y;
+      }
+
+      mount.shoot = shoot;
+      mount.rotate = shoot;
+      this.isShooting = this.isShooting || shoot;
+
+      // rotate back to base after 5s without a target (L243-252;
+      // AIController.rotateBackTimer = 60f * 5f)
+      if (aim == null && !shoot && !Angles2.withinAngle(mount.rotation, weapon.baseRotation, 0.01) &&
+        this.logicNoTargetTime >= 300) {
+        mount.rotate = true;
+        mount.aimX = mountX + Angles2.trnsx(this.rotation + weapon.baseRotation, 5);
+        mount.aimY = mountY + Angles2.trnsy(this.rotation + weapon.baseRotation, 5);
+      }
+
+      if (shoot) {
+        this.aimX = mount.aimX;
+        this.aimY = mount.aimY;
+      }
+    }
+    this.logicNoTargetTime = noTarget ? this.logicNoTargetTime + Time.delta : 0;
+
+    // -- updateMovement (LogicAI.java L50-123) --
+    // radar instruction cache reset (L51-56)
+    if (ai.targetTimer > 0) {
+      ai.targetTimer -= Time.delta;
+    } else {
+      ai.radars?.clear();
+      ai.targetTimer = 40;
+    }
+
+    // timeout when not controlled by logic for a while → default controller
+    // (L58-64; controlTimer is refreshed by every ucontrol instruction)
+    const exec = ai.controller;
+    if (ai.controlTimer > 0 && exec != null && exec.isValid()) {
+      ai.controlTimer -= Time.delta;
+    } else {
+      this.resetController();
+      return;
+    }
+
+    const movePos = { x: ai.moveX, y: ai.moveY };
+    switch (ai.control.name) {
+      case 'move':
+        // Java: moveTo(v, 1f, 30f) — keepDistance defaults to isFlying()
+        this.moveToTarget(movePos, 1, 30, this.isFlying());
+        break;
+      case 'approach':
+        // Java: moveTo(v, moveRad - 7f, 7, true, null)
+        this.moveToTarget(movePos, ai.moveRad - 7, 7, true);
+        break;
+      case 'pathfind':
+        // Java routes around buildings via ControlPath.getPathPosition (not
+        // ported) — move straight toward the destination instead.
+        this.moveToTarget(movePos, 1, 30, this.isFlying());
+        break;
+      case 'autoPathfind': {
+        // Java L83-106: head for the enemy core (the wave-spawner proximity
+        // exception for defenders is ai/-wave state — not wired here).
+        const core = this.closestEnemyCore();
+        if (core == null || !this.within(core.x, core.y, this.range() * 0.5)) {
+          if (this.isFlying()) {
+            if (core != null) {
+              this.moveToTarget(core, this.range() * 0.5, 100, this.isFlying());
+            }
+          } else {
+            this.pathfindTowardCore();
+          }
+        }
+        break;
+      }
+      case 'stop':
+        this.clearBuilding();
+        break;
+      default:
+        break;
+    }
+
+    // boost handling while logic-controlled (L112-115)
+    if (this.type.canBoost && !this.type.flying) {
+      this.updateBoosting(ai.boost);
+    }
+
+    // look where moving if there's nothing to aim at (L117-122)
+    if (!ai.shoot || !this.type.omniMovement) {
+      this.lookAt(this.prefRotation());
+    } else if (this.hasWeapons() && this.mounts.length > 0 && !this.mounts[0].weapon.ignoreRotation) {
+      this.lookAtPos(this.mounts[0].aimX, this.mounts[0].aimY);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Frame update (merged component updates)
   // ---------------------------------------------------------------------------
 
-  /** Called once per frame by the game loop. */
+  /** Called once per frame by the game loop. DEAD-but-added units keep
+   *  updating (Java Groups.unit.update runs them until remove()): the
+   *  controller is gated on !dead (UnitComp.java L839), the fall simulation
+   * (updateUnitCompTail) destroys them on ground contact. */
   update(): void {
+    if (this.dead || this.health <= 0) this.deadUpdateTicks++;
+
     // StatusComp
     this.updateStatuses();
 
-    // controller AI
-    this.updateController();
+    // controller AI — Java UnitComp.update L839: `!net.client() && !dead
+    // && shouldUpdateController()`
+    if (!this.dead) this.updateController();
 
     // MinerComp.update — mining progress (no-op without a mineTile; the
     // input handler sets mineTile for players, the MinerAI for AI units)
@@ -1208,8 +1850,12 @@ export class Unit implements BulletOwner {
     // WeaponsComp: update all mounts
     this.updateWeapons();
 
+    // UnitComp.update tail: drowning, abilities, drag, wreck fall,
+    // floor damage, kill-on-solid (UnitComp.java L630-836)
+    this.updateUnitCompTail();
+
     // HealthComp.update: hitTime
-    this.hitTime -= Time.delta / 9;
+    this.hitTime -= Time.delta / hitDuration;
 
     // ShieldComp.update: shieldAlpha
     this.shieldAlpha -= Time.delta / 15;
@@ -1230,17 +1876,119 @@ export class Unit implements BulletOwner {
     this.updateBounds();
   }
 
-  /** Java VelComp.update + UnitComp drag calculation. */
-  updatePhysics(): void {
-    const floor = world.floorWorld(this.x, this.y);
-    const floorDrag = this.isGrounded() ? ((floor as unknown as { dragMultiplier?: number }).dragMultiplier ?? 1) : 1;
-    const drag = this.type.drag * floorDrag * this.dragMultiplier * state.rules.dragMultiplier;
+  /** Java UnitComp.updateDrowning (UnitComp.java L630-649). */
+  updateDrowning(): void {
+    // Java L631: floor = drownFloor() — floorOn() (UnitComp.java L90) for most
+    // units; tanks/crawlers replace it with their tracked deep floor
+    // (TankComp.java L123-127 via entities/physics.ts — null when under-75%-deep,
+    // i.e. no drowning on mixed terrain, like Java).
+    const comps = this.type.entityComponents;
+    const tankLike = comps.includes('Tankc') || comps.includes('Crawlc');
+    const floor: FloorLike | null = tankLike
+      ? (drownFloor(this) as unknown as FloorLike | null)
+      : this.floorOn();
 
+    if (floor != null && floor.isLiquid && (floor.drownTime ?? 0) > 0 && this.canDrown()) {
+      this.drownTime += Time.delta / (this.hitSize / 8 * this.type.drownTimeMultiplier * floor.drownTime!);
+      // floor.drownUpdateEffect (Fx.bubble): floor effect field not in the
+      // port's floor data yet — effects wave.
+
+      if (this.drownTime >= 0.999) {
+        this.kill();
+        Events.fire(new UnitDrownEvent(this));
+      }
+    } else {
+      this.drownTime -= Time.delta / 50;
+    }
+
+    this.drownTime = Math.min(Math.max(this.drownTime, 0), 1);
+  }
+
+  /**
+   * The UnitComp.update tail that runs after physics, in Java order
+   * (UnitComp.java L630-836): drowning → abilities → drag hand-off →
+   * dead/wreck fall simulation → floor damage → kill-on-solid.
+   */
+  private updateUnitCompTail(): void {
+    this.updateDrowning();
+
+    // Java UnitComp.update L756-758: ability behaviors (vela shields, corvus
+    // repair, ...). Bodies are stubs in content/units.ts until the abilities
+    // wave — the loop + per-unit copies are the UnitComp side.
+    for (const a of this.abilities) {
+      a.update(this);
+    }
+
+    // Java UnitComp.update L770: drag for the NEXT physics frame.
+    const floorDrag = this.isGrounded() ? (this.floorOn().dragMultiplier ?? 1) : 1;
+    this.drag = this.type.drag * floorDrag * this.dragMultiplier * state.rules.dragMultiplier;
+
+    // simulate falling down (Java UnitComp.update L783-810)
+    if (this.dead || this.health <= 0) {
+      // less drag when dead
+      this.drag = 0.01;
+
+      // standard fall smoke (Tmp.v1.rnd(range(hitSize)): random direction,
+      // random signed length)
+      if (chanceDelta(0.1)) {
+        const a = Math.random() * 360;
+        const len = rangeRand(this.hitSize);
+        fxByName(this.type.fallEffect)?.at(
+          this.x + Angles2.trnsx(a, len),
+          this.y + Angles2.trnsy(a, len),
+        );
+      }
+
+      // thruster fall trail
+      if (chanceDelta(0.2)) {
+        const offset = this.type.engineOffset / 2 + (this.type.engineOffset / 2) * this.elevation;
+        const range = rangeRand(this.type.engineSize);
+        fxByName(this.type.fallEngineEffect)?.at(
+          this.x + Angles2.trnsx(this.rotation + 180, offset) + rangeRand(range),
+          this.y + Angles2.trnsy(this.rotation + 180, offset) + rangeRand(range),
+          Math.random(),
+        );
+      }
+
+      // move down
+      this.elevation -= this.type.fallSpeed * Time.delta;
+
+      if (this.isGrounded() || this.health <= -this.maxHealth * this.type.wreckHealthMultiplier) {
+        // Java Call.unitDestroy → Units.unitDestroy → destroy()
+        this.destroy();
+        return;
+      }
+    }
+
+    const tile = this.tileOn();
+
+    if (tile != null && this.isGrounded() && !this.type.hovering) {
+      // apply floor damage (Java UnitComp.update L822-825)
+      const floor = this.floorOn();
+      if ((floor.damageTaken ?? 0) > 0) {
+        this.damageContinuous(floor.damageTaken!);
+      }
+    }
+
+    // kill entities on tiles that are solid to them (Java L828-836): boost
+    // away if possible (a canBoost unit overlapped by a new wall lifts off),
+    // otherwise die.
+    if (tile != null && !this.canPassOn()) {
+      if (this.type.canBoost) {
+        this.elevation = 1;
+      } else {
+        this.kill();
+      }
+    }
+  }
+
+  /** Java VelComp.update + UnitComp drag field (see updateUnitCompTail). */
+  updatePhysics(): void {
     const px = this.x, py = this.y;
     this.move(this.vel.x * Time.delta, this.vel.y * Time.delta);
     if (px === this.x) this.vel.x = 0;
     if (py === this.y) this.vel.y = 0;
-    this.vel.scl(Math.max(1 - drag * Time.delta, 0));
+    this.vel.scl(Math.max(1 - this.drag * Time.delta, 0));
   }
 
   /** Java WeaponsComp.update. */
@@ -1300,20 +2048,24 @@ export class Unit implements BulletOwner {
   write(write: Writes): void {
     write.s(Unit.saveRevision);
 
-    // abilities: TypeIO.writeAbilities — byte length + float data each
-    // (no unit abilities in this port yet)
-    write.b(0);
+    // abilities: TypeIO.writeAbilities (TypeIO.java L332-337) — byte length +
+    // ONE float (a.data) per ability
+    write.b(this.abilities.length);
+    for (const a of this.abilities) {
+      write.f((a as unknown as { data?: number }).data ?? 0);
+    }
 
     // aimX / aimY: @NoSerialize (WeaponsComp) — skipped, like Java
 
     // controller: TypeIO.writeController — only the TYPE is written, never the
-    // AI state ("no real unit controller state is written")
+    // AI state ("no real unit controller state is written"); afterRead
+    // rebuilds the default controller (resetController)
     const player = this.player as { id: number } | null;
     if (player != null) {
       write.b(0); // player
       write.i(player.id);
     } else {
-      write.b(2); // generic AI — the port's state machine resets to 'idle'
+      write.b(2); // generic AI — resetController maps back to 'ai'/'attack'
     }
 
     write.f(this.elevation);
@@ -1371,7 +2123,11 @@ export class Unit implements BulletOwner {
       throw new Error(`Unknown unit revision ${rev} (expected ${Unit.saveRevision})`);
     }
 
-    // abilities (TypeIO.readAbilities — data floats only, no ability objects)
+    // abilities (TypeIO.readAbilities L315-329): count byte + one data float
+    // per ability; the real ability instances are re-created from the type by
+    // setType() below (data floats carry no behavior yet — Ability.update is
+    // still a stub), so they are consumed + discarded like Java's
+    // EmptyDataAbility placeholders would be.
     const abilityCount = read.b();
     for (let i = 0; i < abilityCount; i++) read.f();
 
@@ -1459,6 +2215,11 @@ export class Unit implements BulletOwner {
     this.setType(this.type);
     this.elevation = elevation;
     this.dead = false; // HealthComp.dead is transient
+
+    // Java UnitComp.afterRead L577-584: re-create the type's default
+    // controller after load (no controller state is persisted — only the
+    // player/AI controller TYPE, which resetController maps back to a state).
+    this.resetController();
   }
 
   toString(): string {

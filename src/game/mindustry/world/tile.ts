@@ -118,20 +118,30 @@ export const Geometry = {
     return this.d8edge[Mathf.mod(i, 4)];
   },
 
-  /** circle over the map, clipped to [0,width)x[0,height). */
+  /**
+   * circle over the map, clipped to [0,width)x[0,height).
+   * Java: Geometry.circle (arc/math/geom/Geometry.java L73-81) — the test is
+   * `Mathf.within(dx, dy, x, y, radius)`, and within is STRICT `<`
+   * (Mathf.java L684-691: dst2 < dst*dst), so the boundary ring is EXCLUDED
+   * (r=2 samples the 3x3 square = 9 tiles, not 13).
+   */
   circle(x: number, y: number, width: number, height: number, radius: number, cons: (x: number, y: number) => void): void {
     for (let dx = Math.max(x - radius, 0); dx <= Math.min(x + radius, width - 1); dx++) {
       for (let dy = Math.max(y - radius, 0); dy <= Math.min(y + radius, height - 1); dy++) {
-        if (Mathf.dst2(dx, dy, x, y) <= radius * radius) cons(dx, dy);
+        if (Mathf.dst2(dx, dy, x, y) < radius * radius) cons(dx, dy);
       }
     }
   },
 
-  /** unclipped circle. */
+  /**
+   * unclipped circle.
+   * Java: Geometry.circle (Geometry.java L63-71) — `Mathf.within(dx, dy,
+   * radius)` is STRICT `<` (Mathf.java L689-691): dx*dx + dy*dy < radius*radius.
+   */
   circleUnclipped(x: number, y: number, radius: number, cons: (x: number, y: number) => void): void {
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dy = -radius; dy <= radius; dy++) {
-        if (dx * dx + dy * dy <= radius * radius) cons(dx + x, dy + y);
+        if (dx * dx + dy * dy < radius * radius) cons(dx + x, dy + y);
       }
     }
   },

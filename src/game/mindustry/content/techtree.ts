@@ -761,44 +761,44 @@ const serpuloRoot: TechNode = {
                                     },
                                   ],
                                 },
+                              ],
+                            },
+                            {
+                              content: 'coastline',
+                              objectives: [
+                                complete('tarFields'), complete('saltFlats'),
+                                research('naval-factory'), research('payload-conveyor'),
+                              ],
+                              children: [
                                 {
-                                  content: 'coastline',
+                                  content: 'testingGrounds',
                                   objectives: [
-                                    complete('tarFields'), complete('saltFlats'),
-                                    research('naval-factory'), research('payload-conveyor'),
+                                    complete('coastline'), research('cryofluid-mixer'),
+                                    research('cryofluid'), research('water-extractor'), research('ripple'),
+                                  ],
+                                },
+                                {
+                                  content: 'navalFortress',
+                                  objectives: [
+                                    complete('coastline'), complete('extractionOutpost'),
+                                    research('core-nucleus'), research('mass-driver'), research('oxynoe'),
+                                    research('minke'), research('bryde'), research('cyclone'),
+                                    research('ripple'),
                                   ],
                                   children: [
                                     {
-                                      content: 'testingGrounds',
+                                      content: 'sunkenPier',
                                       objectives: [
-                                        complete('coastline'), research('cryofluid-mixer'),
-                                        research('cryofluid'), research('water-extractor'), research('ripple'),
+                                        complete('navalFortress'), complete('coastline'),
+                                        research('multiplicative-reconstructor'),
                                       ],
                                     },
                                     {
-                                      content: 'navalFortress',
+                                      content: 'weatheredChannels',
                                       objectives: [
-                                        complete('coastline'), complete('extractionOutpost'),
-                                        research('core-nucleus'), research('mass-driver'), research('oxynoe'),
-                                        research('minke'), research('bryde'), research('cyclone'),
-                                        research('ripple'),
-                                      ],
-                                      children: [
-                                        {
-                                          content: 'sunkenPier',
-                                          objectives: [
-                                            complete('navalFortress'), complete('coastline'),
-                                            research('multiplicative-reconstructor'),
-                                          ],
-                                        },
-                                        {
-                                          content: 'weatheredChannels',
-                                          objectives: [
-                                            complete('impact0078'), complete('navalFortress'),
-                                            research('bryde'), research('surge-smelter'),
-                                            research('overdrive-projector'),
-                                          ],
-                                        },
+                                        complete('impact0078'), complete('navalFortress'),
+                                        research('bryde'), research('surge-smelter'),
+                                        research('overdrive-projector'),
                                       ],
                                     },
                                   ],
@@ -1178,48 +1178,48 @@ const erekirRoot: TechNode = {
                     },
                   ],
                 },
+              ],
+            },
+            {
+              content: 'beam-tower',
+              objectives: [onSector('peaks')],
+              children: [
+                { content: 'beam-link', objectives: [onSector('crossroads')] },
+              ],
+            },
+            {
+              content: 'regen-projector',
+              objectives: [onSector('peaks')],
+              children: [
                 {
-                  content: 'beam-tower',
-                  objectives: [onSector('peaks')],
+                  content: 'build-tower',
+                  objectives: [onSector('stronghold')],
                   children: [
-                    { content: 'beam-link', objectives: [onSector('crossroads')] },
-                  ],
-                },
-                {
-                  content: 'regen-projector',
-                  objectives: [onSector('peaks')],
-                  children: [
-                    {
-                      content: 'build-tower',
-                      objectives: [onSector('stronghold')],
-                      children: [
-                        { content: 'shockwave-tower', objectives: [onSector('siege')] },
-                      ],
-                    },
+                    { content: 'shockwave-tower', objectives: [onSector('siege')] },
                   ],
                 },
               ],
             },
+          ],
+        },
+        {
+          content: 'reinforced-conduit',
+          objectives: [onSector('aegis')],
+          children: [
+            { content: 'reinforced-pump', objectives: [onSector('basin')] },
             {
-              content: 'reinforced-conduit',
-              objectives: [onSector('aegis')],
+              content: 'reinforced-liquid-junction',
               children: [
-                { content: 'reinforced-pump', objectives: [onSector('basin')] },
+                { content: 'reinforced-bridge-conduit' },
                 {
-                  content: 'reinforced-liquid-junction',
+                  content: 'reinforced-liquid-router',
                   children: [
-                    { content: 'reinforced-bridge-conduit' },
                     {
-                      content: 'reinforced-liquid-router',
+                      content: 'reinforced-liquid-container',
                       children: [
                         {
-                          content: 'reinforced-liquid-container',
-                          children: [
-                            {
-                              content: 'reinforced-liquid-tank',
-                              objectives: [complete('intersect')],
-                            },
-                          ],
+                          content: 'reinforced-liquid-tank',
+                          objectives: [complete('intersect')],
                         },
                       ],
                     },
@@ -1227,68 +1227,71 @@ const erekirRoot: TechNode = {
                 },
               ],
             },
+          ],
+        },
+        {
+          content: 'cliff-crusher',
+          children: [
             {
-              content: 'cliff-crusher',
+              content: 'silicon-arc-furnace',
               children: [
                 {
-                  content: 'silicon-arc-furnace',
+                  content: 'electrolyzer',
+                  objectives: [onSector('atlas')],
                   children: [
                     {
-                      content: 'electrolyzer',
-                      objectives: [onSector('atlas')],
+                      content: 'oxidation-chamber',
+                      objectives: [research('tank-refabricator'), onSector('marsh')],
                       children: [
+                        { content: 'surge-crucible', objectives: [onSector('ravine')] },
                         {
-                          content: 'oxidation-chamber',
-                          objectives: [research('tank-refabricator'), onSector('marsh')],
+                          content: 'heat-redirector',
+                          objectives: [onSector('ravine')],
                           children: [
-                            { content: 'surge-crucible', objectives: [onSector('ravine')] },
                             {
-                              content: 'heat-redirector',
-                              objectives: [onSector('ravine')],
+                              content: 'electric-heater',
+                              objectives: [onSector('ravine'), research('afflict')],
                               children: [
+                                { content: 'slag-heater', objectives: [onSector('caldera-erekir')] },
                                 {
-                                  content: 'electric-heater',
-                                  objectives: [onSector('ravine'), research('afflict')],
+                                  content: 'atmospheric-concentrator',
+                                  objectives: [onSector('caldera-erekir')],
                                   children: [
-                                    { content: 'slag-heater', objectives: [onSector('caldera-erekir')] },
                                     {
-                                      content: 'atmospheric-concentrator',
-                                      objectives: [onSector('caldera-erekir')],
-                                      children: [
-                                        {
-                                          content: 'cyanogen-synthesizer',
-                                          objectives: [onSector('siege')],
-                                        },
-                                      ],
-                                    },
-                                    {
-                                      content: 'carbide-crucible',
-                                      objectives: [onSector('crevice')],
-                                      children: [
-                                        {
-                                          content: 'phase-synthesizer',
-                                          objectives: [onSector('karst')],
-                                          children: [
-                                            {
-                                              content: 'phase-heater',
-                                              objectives: [research('phase-synthesizer')],
-                                            },
-                                          ],
-                                        },
-                                      ],
-                                    },
-                                    {
-                                      content: 'heat-router',
-                                      children: [{ content: 'small-heat-redirector' }],
+                                      content: 'cyanogen-synthesizer',
+                                      objectives: [onSector('siege')],
                                     },
                                   ],
                                 },
+                                {
+                                  content: 'carbide-crucible',
+                                  objectives: [onSector('crevice')],
+                                  children: [
+                                    {
+                                      content: 'phase-synthesizer',
+                                      objectives: [onSector('karst')],
+                                      children: [
+                                        {
+                                          content: 'phase-heater',
+                                          objectives: [research('phase-synthesizer')],
+                                        },
+                                      ],
+                                    },
+                                  ],
+                                },
+                                {
+                                  content: 'heat-router',
+                                  children: [{ content: 'small-heat-redirector' }],
+                                },
                               ],
                             },
-                            { content: 'slag-incinerator', objectives: [onSector('basin')] },
                           ],
                         },
                       ],
+                    },
+                    {
+                      content: 'slag-incinerator',
+                      objectives: [onSector('basin')],
                     },
                   ],
                 },
@@ -1357,17 +1360,17 @@ const erekirRoot: TechNode = {
                     },
                   ],
                 },
+              ],
+            },
+            {
+              content: 'disperse',
+              objectives: [onSector('stronghold')],
+              children: [
                 {
-                  content: 'disperse',
-                  objectives: [onSector('stronghold')],
+                  content: 'scathe',
+                  objectives: [onSector('siege')],
                   children: [
-                    {
-                      content: 'scathe',
-                      objectives: [onSector('siege')],
-                      children: [
-                        { content: 'malign', objectives: [complete('karst')] },
-                      ],
-                    },
+                    { content: 'malign', objectives: [complete('karst')] },
                   ],
                 },
               ],
@@ -1576,11 +1579,11 @@ const erekirRoot: TechNode = {
                                     },
                                   ],
                                 },
-                                {
-                                  content: 'peaks',
-                                  objectives: [complete('marsh'), complete('split')],
-                                },
                               ],
+                            },
+                            {
+                              content: 'peaks',
+                              objectives: [complete('marsh'), complete('split')],
                             },
                           ],
                         },

@@ -63,18 +63,18 @@ import type { Settings } from '@/game/arc/settings';
 import { getSound } from '@/game/arc/audio/audio';
 import { state, State } from '@/game/mindustry/core/state';
 import {
-  Events, WaveEvent, ResetEvent, StateChangeEvent, Trigger, WorldLoadEvent, BlockInfoEvent, UnlockEvent,
+  Events, ResetEvent, Trigger, WorldLoadEvent, BlockInfoEvent, UnlockEvent, PlayEvent,
 } from '@/game/mindustry/core/events';
 import { Vars } from '@/game/mindustry/core/vars';
 import { content, ContentType } from '@/game/mindustry/core/content';
-import { contentUnlockedNow } from '@/game/mindustry/game/research';
-import { Category, CategoryAll, BuildVisibility, ConsumeLiquid, Block } from '@/game/mindustry/world/block';
-import type { Item, StatusEffect } from '@/game/mindustry/type/types';
+import { contentUnlockedNow, placementUnlocked } from '@/game/mindustry/game/research';
+import { Category, CategoryAll, ConsumeLiquid, Block } from '@/game/mindustry/world/block';
+import type { Item, Liquid, StatusEffect } from '@/game/mindustry/type/types';
 import type { Building } from '@/game/mindustry/world/building';
 import type { Unit } from '@/game/mindustry/entities/unit';
 import type { Tile, FloorBlock } from '@/game/mindustry/world/tile';
 import { Blocks } from '@/game/mindustry/content/blocks';
-import { CoreBlockDef } from '@/game/mindustry/content/blocks-def';
+import { CoreBlockDef, OreBlock } from '@/game/mindustry/content/blocks-def';
 import { Groups } from '@/game/mindustry/entities/groups';
 import { world } from '@/game/mindustry/world/world';
 import { World } from '@/game/mindustry/world/world';
@@ -87,7 +87,6 @@ import { getUnicodeStr } from './icons';
 import { UI, labelStyle, buttonOf } from './ui';
 import { Styles, Pal, atlasDrawable } from './styles';
 import { Icon, formatIcons } from './icons';
-import { showGameOver } from './dialogs';
 import { showContentInfo } from './dialogs-info';
 import { blockConfig } from './blockconfig';
 
@@ -904,14 +903,11 @@ class HudFragment {
   private readonly lastCoreHealth = new Map<CoreHealthLike, number>();
 
   build(parent: Group): void {
-    // game over detection → GameOverDialog (Logic.gameOver subset)
-    const checkGameOver = (): void => {
-      if (state.gameOver && !state.afterGameOver) {
-        showGameOver(null);
-      }
-    };
-    Events.on(WaveEvent, checkGameOver);
-    Events.on(StateChangeEvent, checkGameOver);
+    // GameOverDialog wiring lives in dialogs-gameover.ts (W10-F7): the
+    // Control-side GameOverEvent handler (Effect.shake + Time.run(3s) →
+    // ui.restart.show) — Java Control.java L132-137 / Logic.java L433-439.
+    // (The previous WaveEvent/StateChangeEvent listener here never fired:
+    // logic.gameOver fires GameOverEvent, which this block did not hear.)
     Events.on(ResetEvent, () => {
       // Java: coreItems.resetUsed() + coreItems.clear()
       this.coreItems.resetUsed();
@@ -983,19 +979,31 @@ class HudFragment {
         if (input == null) return;
         const field = Core.scene?.hasField() ?? false;
         const dialog = Core.scene?.hasDialog() ?? false;
+        const keyboard = Core.scene?.hasKeyboard() ?? false;
 
         // Java HudFragment cont.update: toggleMenus (C) flips HUD visibility
         if (input.keyTap(KeyCode.c) && !chatfrag.shown() && !dialog && !field) {
           this.shown = !this.shown;
         }
 
-        // Control.java: Binding.pause (Space) toggles the paused state;
-        // Binding.menu (Esc) opens the pause menu (chat first, like Java)
-        if (input.keyTap(KeyCode.space) && !field && !dialog && (state.isPaused || state.isPlaying)
+        // Control.java L731-737: Binding.pause (Space) — this HUD fragment is
+        // the SOLE pause-key owner (the duplicate inputhandler.ts handler was
+        // removed — W10-R1 H3; keyTap is true for the whole frame, so two
+        // handlers toggled twice = net no-op). Java gates on
+        // !scene.hasDialog() && !scene.hasKeyboard() && !ui.restart.isShown();
+        // a pauseDisabled ruleset shows a toast in Java (not ported — the
+        // toggle is simply refused).
+        if (input.keyTap(KeyCode.space) && !dialog && !keyboard && !UI.restart.isShown()
+          && (state.isPaused || state.isPlaying)
           && !state.rules.pauseDisabled && !(state.isCampaign && state.afterGameOver)) {
           state.set(state.isPaused ? State.playing : State.paused);
         }
-        if (input.keyTap(KeyCode.escape) && !state.gameOver && !minimapfrag.shown()) {
+        // Java Control.java L743-752: Binding.menu (ESC) — opens the pause
+        // menu, gated on !ui.restart.isShown() (NOT on state.gameOver: once
+        // the GameOverDialog is closed, ESC works again — Java has no
+        // gameOver gate here). The old !state.gameOver gate left the game in
+        // a zombie state when the core died (W10-V1b finding).
+        if (input.keyTap(KeyCode.escape) && !UI.restart.isShown() && !minimapfrag.shown()) {
           if (chatfrag.shown()) {
             chatfrag.hide();
           } else if (!(Core.scene?.hasDialog() ?? false)) {
@@ -1536,6 +1544,11 @@ class PlacementFragment {
   private lastDisplayState: unknown = null;
   private wasHovered = false;
   private lastTeam: unknown = null;
+  /** Rules-stamp: last (rules, sector, planet, editor) the menu was built for. */
+  private stampRules: unknown = null;
+  private stampSector: string | null = null;
+  private stampPlanet = '';
+  private stampEditor = false;
 
   constructor() {
     // Java PlacementFragment ctor L78-96: world load resets category/selection
@@ -1554,12 +1567,50 @@ class PlacementFragment {
         this.rebuild();
       }
     });
+    // PORT-ONLY (W10-A3): the staged world loader (worldLoad.run, one frame per
+    // stage) fires WorldLoadEvent in the 'contentcreate' stage BEFORE the
+    // 'Starting game' stage assigns state.rules (logic.beginRun) — so the posted
+    // rebuild above runs with the stale menu rules (sector=null → campaign
+    // gating off → every block listed) and nothing rebuilds afterwards. Java
+    // never hits this: Control.playMap (L400-410) runs rules assignment +
+    // logic.play inside one synchronous loadAnd body. PlayEvent fires from
+    // logic.play AFTER state.rules is final — re-evaluate the menu there.
+    Events.on(PlayEvent, () => {
+      Core.app?.post(() => this.rebuild());
+    });
   }
 
   build(parent: Group): void {
+    // the fragment reflects the CURRENT rules; the update guard below only
+    // needs to catch changes AFTER this build (stamps initialized here).
+    this.stampRules = state.rules;
+    this.stampSector = state.rules.sector;
+    this.stampPlanet = state.rules.planet;
+    this.stampEditor = state.rules.editor;
+
     fillTable(parent, (full) => {
       this.toggler = full;
       full.bottom().right().setVisible(() => hudfrag.shown);
+
+      // PORT-ONLY (W10-A3) safety net for the staged world loader (see the
+      // PlayEvent note in the ctor): if the rules the menu gates on (campaign
+      // sector / planet / editor) changed since this fragment was built and no
+      // event rebuild caught it (e.g. in-place rules mutations), rebuild next
+      // frame. Cheap reference/field compares; no-op in the steady state.
+      full.update(() => {
+        if (
+          this.stampRules !== state.rules ||
+          this.stampSector !== state.rules.sector ||
+          this.stampPlanet !== state.rules.planet ||
+          this.stampEditor !== state.rules.editor
+        ) {
+          this.stampRules = state.rules;
+          this.stampSector = state.rules.sector;
+          this.stampPlanet = state.rules.planet;
+          this.stampEditor = state.rules.editor;
+          Core.app?.post(() => this.rebuild());
+        }
+      });
 
       full.table((frame) => {
         // top table with hover info (visible only while relevant — Java
@@ -1668,32 +1719,43 @@ class PlacementFragment {
 
   private blockPane: ScrollPane | null = null;
 
-  /** Java getByCategory: category + isVisible + environmentBuildable. */
+  /** Java getByCategory (L767-769): category + isVisible + environmentBuildable. */
   private getByCategory(cat: Category): Block[] {
     const all = content.byType(ContentType.block) as Block[];
     return all.filter((block) => block.category === cat && block.isVisible() && block.environmentBuildable());
   }
 
   /**
-   * Java getUnlockedByCategory (L771-772) + unlocked(block) (L779-781):
-   * category + isVisible + unlocked(block), where unlocked(block) gates on
-   * block.unlockedNowHost() — outside the campaign everything is unlocked,
-   * inside it only researched / always-unlocked blocks (W9-T1 research.ts).
+   * Java PlacementFragment.unlocked(block) (L779-781), via research.ts
+   * placementUnlocked: unlockedNowHost() && placeablePlayer &&
+   * environmentBuildable() && supportsEnv(rules.env). Outside the campaign
+   * everything is unlocked (unlockedNowHost); inside it only researched /
+   * always-unlocked blocks (W9-T1 research.ts).
    */
-  private getUnlockedByCategory(cat: Category): Block[] {
-    return this.getByCategory(cat).filter((block) => {
-      const vis = block.buildVisibility;
-      if (vis === BuildVisibility.debugOnly || vis === BuildVisibility.hidden) return false;
-      if (vis === BuildVisibility.sandboxOnly && !state.rules.infiniteResources) return false;
-      return contentUnlockedNow(block);
-    });
+  private unlocked(block: Block): boolean {
+    return placementUnlocked(block);
   }
 
-  /** Java getSelectedBlock: the category's remembered block, else its first unlocked block. */
+  /**
+   * Java getUnlockedByCategory (L771-773): category + isVisible() +
+   * unlocked(block), sorted placeable-first
+   * (`Boolean.compare(!b1.isPlaceable(), !b2.isPlaceable())` — banned /
+   * env-unsupported blocks sort last, mirroring the Java stable sort).
+   */
+  private getUnlockedByCategory(cat: Category): Block[] {
+    return this.getByCategory(cat)
+      .filter((block) => this.unlocked(block))
+      .sort((a, b) => Number(!a.isPlaceable()) - Number(!b.isPlaceable()));
+  }
+
+  /**
+   * Java getSelectedBlock (L775-777): the category's remembered block, else the
+   * first unlocked block of the FULL category list (getByCategory.find).
+   */
   private getSelectedBlock(cat: Category): Block | null {
     const remembered = this.selectedBlocks.get(cat);
     if (remembered != null) return remembered;
-    return this.getUnlockedByCategory(cat)[0] ?? null;
+    return this.getByCategory(cat).find((block) => this.unlocked(block)) ?? null;
   }
 
   /**
@@ -1853,11 +1915,17 @@ class PlacementFragment {
 
     const blocks = this.getUnlockedByCategory(this.currentCategory);
     for (const block of blocks) {
+      // Java L295: double safety — skip anything that locked since the list
+      // was built (the list is already filtered, this mirrors the Java loop).
+      if (!this.unlocked(block)) continue;
       if (index++ % rowWidth === 0) this.blockTable.row();
 
       const region = this.blockUiRegion(block);
       const button = new ImageButton(region != null ? new TextureRegionDrawable(region) : null, Styles.selecti);
       button.clicked(() => {
+        // Java L301: only unlocked blocks can be selected (click is a no-op on
+        // a locked button — e.g. one left over from a stale pre-rebuild list).
+        if (!this.unlocked(block)) return;
         const current = control.selectedBlock();
         control.pickBlock(current === block ? null : block);
         this.selectedBlocks.set(this.currentCategory, current === block ? null : block);
@@ -2065,16 +2133,17 @@ class PlacementFragment {
     const block = build.block;
     if (block == null) return;
 
-    // header (Java L1568-1572)
+    // header (Java L1565-1569: block.getDisplayIcon(tile)/getDisplayName(tile)
+    // — tile.build != null → BuildingComp.getDisplayName L1546-1553, i.e. the
+    // derelict "\n<block.derelict>" suffix or the enemy-team emoji suffix).
     const header = table.table().growX().left().get();
     header.left();
     header.add(new Image(contentIconRegion('block', block.name), 'fit')).size(8 * 4);
-    const team = build.team;
-    const suffix = team === Vars.player.team || (team.emoji ?? '').length === 0 ? '' : ` ${team.emoji}`;
-    labelStyle(labelWrapProv(header, () => block.localizedName + suffix).left().width(190).padLeft(5),
+    labelStyle(labelWrapProv(header, () => build.getDisplayName()).left().width(190).padLeft(5),
       Styles.defaultLabel);
 
     // only display everything else if the team is the same (Java L1576)
+    const team = build.team;
     if (team === Vars.player.team) {
       table.row();
       const bars = table.table().growX().get();
@@ -2197,9 +2266,36 @@ class PlacementFragment {
         : tile.floor;
     const header = table.table().growX().left().get();
     header.left();
-    header.add(new Image(contentIconRegion('block', toDisplay.name), 'fit')).size(8 * 4);
-    labelStyle(labelWrapProv(header, () => toDisplay.localizedName).left().width(190).padLeft(5),
+    // Java L716-717: toDisplay.getDisplayIcon(this) / getDisplayName(this)
+    header.add(new Image(this.tileDisplayIcon(toDisplay), 'fit')).size(8 * 4);
+    labelStyle(labelWrapProv(header, () => this.tileDisplayName(toDisplay)).left().width(190).padLeft(5),
       Styles.defaultLabel);
+  }
+
+  /**
+   * Java Block.getDisplayName(Tile) (L587-588) + overrides. displayTile only
+   * receives building-less tiles (displayHovered routes builds to
+   * displayBuilding), so the base case reduces to localizedName:
+   *  - OreBlock L87-89: bare itemDrop.localizedName (its localizedName
+   *    override appends " Wall Ore"; the display name does NOT)
+   *  - Floor L209-210: liquidDrop.localizedName (deep water → "Water")
+   */
+  private tileDisplayName(block: Block | FloorBlock): string {
+    if (block instanceof OreBlock && block.itemDrop != null) return block.itemDrop.localizedName;
+    const liquid = (block as FloorBlock).liquidDrop;
+    if (liquid != null) return liquid.localizedName;
+    return block.localizedName;
+  }
+
+  /**
+   * Java Block.getDisplayIcon(Tile) (L583-584) + Floor override (L204-205):
+   * floors with a liquid drop show the LIQUID's uiIcon instead of their own
+   * (OreBlock inherits Block's default → block uiIcon).
+   */
+  private tileDisplayIcon(block: Block | FloorBlock): TextureRegion | null {
+    const liquid = (block as FloorBlock).liquidDrop;
+    if (liquid != null) return contentUiIconRegion('liquid', liquid.name);
+    return contentIconRegion('block', block.name);
   }
 
   /** Java core.items.get(item) on the player's core (topTable requirement text). */
@@ -2222,7 +2318,8 @@ class PlacementFragment {
       toggler.remove();
       this.build(group);
       // build() re-assigned this.toggler — restore z-index on the NEW table
-      this.toggler.setZIndex(index);
+      // (guard: build() may leave toggler null in the not-yet-built fallback)
+      this.toggler?.setZIndex(index);
     } else {
       this.rebuildCategory();
     }

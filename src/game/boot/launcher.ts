@@ -51,6 +51,7 @@ import { LoadRenderer, BootAssets, FadeInElement, worldLoad } from '../mindustry
 import { UI, loadFonts, fontsInitGL, Fonts } from '../mindustry/ui/ui';
 import { renderer } from '../mindustry/graphics/renderer';
 import { logic } from '../mindustry/game/logic';
+import { updatePhysics } from '../mindustry/entities/physics'; // W10-C3: PhysicsProcess port
 import { control } from '../mindustry/input/inputhandler';
 import { soundctl } from '../mindustry/audio/soundctl';
 import { maps } from '../mindustry/maps/maps';
@@ -448,6 +449,7 @@ async function doBootGame(canvas: HTMLCanvasElement): Promise<void> {
       input.update();
       control.update();
       logic.update();
+      updatePhysics(); // Java ClientLauncher L254-260: async physics after logic update (self-guards on state.isPlaying)
       soundctl.update();
       // menu-state exit cleanup
       if (state.isMenu) {

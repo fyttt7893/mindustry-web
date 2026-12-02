@@ -1,5 +1,5 @@
 /**
- * logicblocks.ts — behavior classes for logic blocks (W3-N).
+ * logicblocks.ts — behavior classes for logic blocks (W3-N; W10-A4a runtime).
  * Java sources: world/blocks/logic/{LogicBlock,LogicDisplay,MemoryBlock,
  * MessageBlock,SwitchBlock}.java
  *
@@ -10,11 +10,21 @@
  *
  * Save format: EXACT Java LogicBlock format — the config (code + links) is a
  * zlib-compressed blob (version byte 1 + int codeLen + code + int linkCount +
- * per link UTF name + short x/y), written as int length + bytes. Decompression
- * uses the pure-TS sync inflater in arc/util/inflate.ts.
+ * per link UTF name + short x/y), written as int length + bytes, followed by
+ * the variable pool, ipt (privileged), tag/iconTag, wait timers and the
+ * accumulator (LogicBlock.java L785-917). Decompression uses the pure-TS
+ * sync inflater in arc/util/inflate.ts. W10-A4a wired the LExecutor to the
+ * real game via logic/env-binding.ts (tickLogicEnv in updateTile).
  */
 import { Reads, Writes, ByteBuf, readUTFBytes, writeUTFBytes } from '@/game/arc/util/io';
 import { inflateSync, deflateStoredSync } from '@/game/arc/util/inflate';
+import { Mathf } from '@/game/arc/util/math';
+import { state } from '@/game/mindustry/core/state';
+import { readObjectBoxed, readString, writeString } from '@/game/mindustry/io/typeio';
+import { Content } from '@/game/mindustry/core/content';
+import { Team } from '@/game/mindustry/core/teams';
+import { Groups } from '@/game/mindustry/entities/groups';
+import { tickLogicEnv } from '@/game/mindustry/logic/env-binding';
 
 /** Java LogicBlock.compress: zlib(version byte 1 + int codeLen + code + int linkCount + links). */
 function compressLogicConfig(code: string, links: { name: string; x: number; y: number }[]): Uint8Array {
@@ -59,7 +69,7 @@ import { Vars } from '@/game/mindustry/core/vars';
 import { Building } from '../building';
 import type { Block } from '../block';
 import { world } from '../world';
-import { LExecutor } from '../../logic/lexecutor';
+import { LExecutor, WaitI } from '../../logic/lexecutor';
 import type { LogicBuildLike } from '../../logic/lexecutor';
 import { LAssembler } from '../../logic/lparser';
 import { LongSeq, StringBuilder } from '../../logic/logic';
@@ -69,6 +79,71 @@ import { canDraw, findRegion, st, BehaviorBuild } from './behavior-bridge';
 import { Point2 } from '../tile';
 
 const tilesize = Vars.tilesize;
+
+// Java LogicBlock constants (LogicBlock.java L36-39).
+const maxByteLen = 1024 * 100;
+const maxLinks = 6000;
+export const maxLogicNameLength = 32;
+/** Java LogicBlock.maxCompressedLen — the editor rejects longer programs. */
+export const maxCompressedLen = 16_000;
+
+/** arc Strings.canParseFloat (used by getLinkName, LogicBlock.java L128). */
+function canParseFloatLocal(s: string): boolean {
+  const t = s.trim();
+  if (t.length === 0) return false;
+  return !Number.isNaN(Number(t));
+}
+
+/** Port Unit duck-type (no instanceof import — unit.ts pulls heavy deps):
+ *  a Unit has a numeric entity `id` and a UnitType `type` object, but no
+ *  `block` (that's a Building). Java writes it as case 17 (TypeIO.java
+ *  L112-114: `object instanceof Unit u`). */
+function isUnitLike(v: object): boolean {
+  return typeof (v as { id?: unknown }).id === 'number' &&
+    (v as { type?: unknown }).type != null && typeof (v as { type?: unknown }).type === 'object' &&
+    !('block' in v);
+}
+
+/**
+ * Java-exact TypeIO.writeObject for logic variable values (TypeIO.java
+ * L50-153 — the cases an LVar can hold). File-local because the shared
+ * writeObject() (io/typeio.ts) writes JS numbers as legacy int(1)/float(3)
+ * cases, while Java always boxes LVar.numval as Double → case 11 + 8-byte
+ * double (TypeIO.java L87-89; verified against onset.msav: `@counter` is
+ * stored as byte 0x0B + 8 zero bytes). It also cannot write Units (no
+ * `__unitRef` marker is ever set), which would throw on `spawn` results.
+ * Unknown objects degrade to case 0 (null) like Java's Seq/Bullet branch
+ * (TypeIO.java L150-151) instead of throwing.
+ */
+function writeLogicVarValue(a: Writes, value: unknown): void {
+  if (value == null) {
+    a.b(0); // Java: null (TypeIO.java L50-52)
+  } else if (typeof value === 'number') {
+    a.b(11); // Java: Double (TypeIO.java L87-89)
+    a.d(value);
+  } else if (typeof value === 'string') {
+    a.b(4); // Java: String (TypeIO.java L54-56)
+    writeString(a, value);
+  } else if (value instanceof Content) {
+    a.b(5); // Java: Content (TypeIO.java L57-60)
+    a.b(value.contentType);
+    a.s(value.id);
+  } else if (typeof value === 'boolean') {
+    a.b(10); // Java: Boolean (TypeIO.java L84-86)
+    a.bool(value);
+  } else if (typeof value === 'object' && typeof (value as Building).pos === 'function' && 'tile' in value) {
+    a.b(12); // Java: Building (TypeIO.java L90-92)
+    a.i((value as Building).pos());
+  } else if (typeof value === 'object' && isUnitLike(value)) {
+    a.b(17); // Java: Unit (TypeIO.java L112-114)
+    a.i((value as { id: number }).id);
+  } else if (value instanceof Team) {
+    a.b(20); // Java: Team (TypeIO.java L131-133)
+    a.b(value.id);
+  } else {
+    a.b(0); // Java: unknown / Seq / Bullet → null (TypeIO.java L150-151)
+  }
+}
 
 // ===========================================================================
 // stats
@@ -177,10 +252,20 @@ export class LogicBuild extends BehaviorBuild {
     this.executor.build = this.buildView;
   }
 
-  /** Java getLinkName(block). */
+  /** Java getLinkName(block) — LogicBlock.java L123-135: split on '-', drop a
+   *  trailing 'large' or numeric segment ("core-bastion" → "bastion"). */
   getLinkName(block: Block): string {
-    // strip trailing "-processor"/"-block" segments? Java: block.name + "1"
-    return block.name.replace(/-/g, '_') + '1';
+    let name = block.name;
+    if (name.includes('-')) {
+      const split = name.split('-');
+      // filter out 'large' at the end of block names
+      if (split.length >= 2 && (split[split.length - 1] === 'large' || canParseFloatLocal(split[split.length - 1]))) {
+        name = split[split.length - 2];
+      } else {
+        name = split[split.length - 1];
+      }
+    }
+    return name;
   }
 
   findLinkName(block: Block): string {
@@ -210,7 +295,7 @@ export class LogicBuild extends BehaviorBuild {
     return bname + outnum;
   }
 
-  updateCode(str: string | null, keep = false): void {
+  updateCode(str: string | null, keep = false, assemble?: (asm: LAssembler) => void): void {
     this.linkMap = null;
     if (str === null) return;
     this.code = str;
@@ -255,6 +340,20 @@ export class LogicBuild extends BehaviorBuild {
         }
       }
 
+      // inject any extra variables (save-load var restore, Java L415-421)
+      if (assemble != null) {
+        assemble(asm);
+
+        if (oldUnit == null && asm.getVar('@unit') != null) {
+          const unitVar = asm.getVar('@unit') as unknown as { objval: unknown };
+          const u = unitVar.objval as { type?: unknown; isValid?: unknown } | null;
+          // Java: objval instanceof Unit
+          if (u != null && u.type != null && typeof u.isValid === 'function') {
+            oldUnit = unitVar.objval;
+          }
+        }
+      }
+
       const thisVar = asm.getVar('@this');
       if (thisVar != null) thisVar.setconst(this);
       asm.putConst('@thisx', this.x / tilesize);
@@ -284,12 +383,25 @@ export class LogicBuild extends BehaviorBuild {
   }
 
   validLink(other: Building | null): boolean {
+    // Java LogicBlock.java L731-733:
+    //   other != null && other.isValid() && (privileged || (!other.block.privileged
+    //     && other.team == team && other.within(this, range + other.block.size*tilesize/2f)))
+    //     && !(privileged && !state.rules.worldProcessorPlayerLink && other.team == state.rules.defaultTeam)
+    //     && !(other instanceof ConstructBuild)
     return (
       other != null &&
       other.isValid() &&
       (this.privilegedBlock ||
-        (!st<LogicBlockStats>(other.block).privileged && other.team === this.team && other.within(this.x, this.y, this.logicRange + (other.block!.size * tilesize) / 2)))
+        (!st<LogicBlockStats>(other.block).privileged && other.team === this.team && other.within(this.x, this.y, this.logicRange + (other.block!.size * tilesize) / 2))) &&
+      !(this.privilegedBlock && !state.rules.worldProcessorPlayerLink && other.team === state.rules.defaultTeam) &&
+      !other.block!.name.startsWith('construct')
     );
+  }
+
+  /** Java accessible() — LogicBlock.java L114-116: privileged processors are
+   *  only editable in the editor / playtest / allowEditWorldProcessors. */
+  accessible(): boolean {
+    return !this.privilegedBlock || state.rules.editor || state.playtestingMap != null || state.rules.allowEditWorldProcessors;
   }
 
   /** config with a link position (Integer). */
@@ -332,6 +444,11 @@ export class LogicBuild extends BehaviorBuild {
   }
 
   updateTile(): void {
+    // W10-A4a: per-tick global logic env update (Java: Logic.update →
+    // logicVars.update(), core/Logic.java L538) — runs once per game tick
+    // before the first processor executes.
+    tickLogicEnv();
+
     this.checkReadCode();
 
     this.executor.team = this.team;
@@ -407,6 +524,11 @@ export class LogicBuild extends BehaviorBuild {
       this.ipt = this.instructionsPerTick;
     }
 
+    // Java LogicBlock.java L558: disabled world processors halt execution but
+    // keep accumulating (the accumulator update below is inside the same
+    // `if` in Java — matching that exactly).
+    if (state.rules.disableWorldProcessors && this.privilegedBlock) return;
+
     if (this.enabled && this.executor.initialized()) {
       if (this.accumulator > 5 * this.ipt) this.accumulator = 5 * this.ipt;
 
@@ -419,6 +541,8 @@ export class LogicBuild extends BehaviorBuild {
         this.accumulator--;
       }
 
+      // Do not move in front of the loop, otherwise the curTime accumulated
+      // in WaitI may get out of sync with the accumulator increase (Java L572).
       this.accumulator += this.edelta() * this.ipt;
     }
   }
@@ -479,17 +603,91 @@ export class LogicBuild extends BehaviorBuild {
     return index !== undefined && index >= 0 && index < this.links.length && this.links[index].valid ? this.links[index].lastBuild : null;
   }
 
-  config(): { code: string; links: { x: number; y: number; name: string }[] } {
-    return {
-      code: this.code,
-      links: this.links.map((l) => ({ x: l.x - this.tileX, y: l.y - this.tileY, name: l.name })),
-    };
+  /** Java config() — LogicBlock.java L648-651: compressed code + RELATIVE
+   *  connections (links relative to this tile). */
+  config(): Uint8Array {
+    return compressLogicConfig(this.code, this.relativeConnections());
   }
 
-  /** Apply config from UI/logic: string code (or {code, links} object). */
+  /** Java relativeConnections() — LogicBlock.java L653-662. */
+  relativeConnections(): { name: string; x: number; y: number }[] {
+    return this.links.map((l) => ({ x: l.x - this.tileX, y: l.y - this.tileY, name: l.name }));
+  }
+
+  /** Java readCompressed — LogicBlock.java L279-329: inflate, read code +
+   *  links (resolving stale names), then updateCode immediately. */
+  readCompressed(data: Uint8Array, relative: boolean): void {
+    try {
+      const inflated = inflateSync(data);
+      const buf = new ByteBuf(inflated.length);
+      buf.writeBytes(inflated);
+      buf.length = inflated.length;
+      const version = buf.readByte();
+
+      const bytelen = buf.readInt();
+      if (bytelen > maxByteLen) throw new Error(`Malformed logic data! Length: ${bytelen}`);
+      const bytes = buf.readBytes(bytelen);
+      const code = new TextDecoder().decode(bytes);
+
+      this.links = [];
+
+      const total = Math.min(buf.readInt(), maxLinks);
+
+      if (version === 0) {
+        // old version just had links, ignore those
+        for (let i = 0; i < total; i++) buf.readInt();
+      } else {
+        const usedBuildings = new Set<number>();
+        for (let i = 0; i < total; i++) {
+          const name = readUTFBytes(buf);
+          let x = buf.readShort();
+          let y = buf.readShort();
+
+          if (relative) {
+            x += this.tileX;
+            y += this.tileY;
+          }
+
+          const build = world.build(x, y);
+
+          if (build != null) {
+            if (usedBuildings.has(build.id)) continue;
+            usedBuildings.add(build.id);
+            const bestName = this.getLinkName(build.block!);
+            if (!name.startsWith(bestName)) {
+              this.links.push(new LogicLink(x, y, this.findLinkName(build.block!), false));
+              continue;
+            }
+          }
+
+          this.links.push(new LogicLink(x, y, name, false));
+        }
+      }
+
+      this.updateCode(code);
+    } catch (_e) {
+      // invalid logic doesn't matter here (Java L326-328)
+    }
+  }
+
+  /** Apply config from UI/logic. Java handlers (LogicBlock.java L65-106):
+   *  byte[] → readCompressed(data, true); String → tag (privileged only);
+   *  Character → iconTag; Integer → link toggle (configuredLink). The
+   *  {code, links} object form is the port's map-import extension. */
   applyConfig(value: unknown): void {
-    if (typeof value === 'string') {
-      this.updateCode(value);
+    if (value instanceof Uint8Array) {
+      this.readCompressed(value, true);
+    } else if (typeof value === 'string') {
+      // Java: privileged processors take the tag through the String config
+      if (this.privilegedBlock && value.length < maxLogicNameLength) {
+        this.tag = value;
+      } else if (!this.privilegedBlock) {
+        // port extension: plain-code string config (used before the editor
+        // dialog wrote compressed configs)
+        this.updateCode(value);
+      }
+    } else if (typeof value === 'number' && Number.isInteger(value)) {
+      this.configuredLink(value);
     } else if (value != null && typeof value === 'object' && 'code' in (value as Record<string, unknown>)) {
       const v = value as { code: string; links?: { x: number; y: number; name: string }[] };
       if (v.links != null) {
@@ -499,50 +697,205 @@ export class LogicBuild extends BehaviorBuild {
     }
   }
 
-  /** save view */
+  /** save view — Java LogicBlock.LogicBuild.write (LogicBlock.java L785-844). */
   write(write: Writes): void;
   /** logic view (`write` instruction on this processor) */
   write(position: LVar, value: LVar): void;
   write(a: Writes | LVar, b?: LVar): void {
     if (a instanceof Writes) {
-      // Java LogicBlock.LogicBuild.write: zlib-compressed config blob
+      // zlib-compressed config blob (code + links)
       const compressed = compressLogicConfig(this.code, this.links);
       a.i(compressed.length);
       a.bytes(compressed);
+
+      const writeUnit = this.executor.unit !== null && this.executor.unit.objval != null;
+
+      // only write non-null values; constants cannot be contained in executor.vars
+      let count = 0;
+      for (const v of this.executor.vars) {
+        if (!(v.isobj && v.objval == null)) count++;
+      }
+      if (writeUnit) count++;
+
+      a.i(count);
+
+      // the unit is technically a constant that isn't the variable pool, so
+      // write that separately
+      if (writeUnit) {
+        a.str('@unit');
+        writeLogicVarValue(a, this.executor.unit!.objval);
+      }
+
+      for (const v of this.executor.vars) {
+        // null is the default variable value, so waste no time serializing it
+        if (v.isobj && v.objval == null) continue;
+
+        a.str(v.name);
+        writeLogicVarValue(a, v.isobj ? v.objval : v.numval);
+      }
+
+      // no memory
+      a.i(0);
+
+      if (this.privilegedBlock) {
+        a.s(Mathf.clamp(this.ipt, 1, this.maxInstructionsPerTick));
+      }
+
+      writeString(a, this.tag);
+      a.s(this.iconTag.length === 0 ? 0 : this.iconTag.charCodeAt(0));
+
+      const waitIndices: number[] = [];
+      const waitValues: number[] = [];
+      for (let i = 0; i < this.executor.instructions.length; i++) {
+        const inst = this.executor.instructions[i];
+        if (inst instanceof WaitI) {
+          waitValues.push(inst.curTime);
+          waitIndices.push(i);
+        }
+      }
+
+      a.s(waitIndices.length);
+      for (let i = 0; i < waitIndices.length; i++) {
+        a.s(waitIndices[i]);
+        a.f(waitValues[i]);
+      }
+
+      a.f(this.accumulator);
       return;
     }
     if (a != null && b != null) this.writeLogic(a, b);
   }
 
-  /** save view */
+  /** save view — Java LogicBlock.LogicBuild.read (LogicBlock.java L859-946). */
   read(read: Reads, revision: number): void;
   /** logic view (`read` instruction on this processor) */
   read(position: LVar, output: LVar): void;
   read(a: Reads | LVar, b?: number | LVar): void {
     if (a instanceof Reads) {
       const revision = typeof b === 'number' ? b : 0;
+
       if (revision >= 1) {
-        // Java: int len + zlib bytes (version 1 config blob)
-        const len = a.i();
-        const bytes = a.bytes(len);
-        const { code, links } = decompressLogicConfig(bytes);
-        this.code = code;
-        this.links = links.map((l) => new LogicLink(l.x, l.y, l.name, false));
+        // int len + zlib bytes (version 1 config blob)
+        const compl = a.i();
+        const bytes = a.bytes(compl);
+        this.readCompressed(bytes, false);
       } else {
         this.code = a.str();
-        const amount = a.s();
         this.links = [];
-        for (let i = 0; i < amount; i++) {
-          const name = a.str();
-          const x = a.s();
-          const y = a.s();
-          this.links.push(new LogicLink(x, y, name, false));
+        const total = a.s();
+        for (let i = 0; i < total; i++) {
+          a.i(); // old link position, ignored
         }
       }
-      this.loadBlock = () => this.updateCode(this.code);
+
+      // variables need to be temporarily stored in an array until they can
+      // be applied once the asm is loaded
+      const varcount = a.i();
+      const names = new Array<string>(varcount);
+      const values = new Array<unknown>(varcount);
+
+      for (let i = 0; i < varcount; i++) {
+        names[i] = a.str();
+        values[i] = readObjectBoxed(a, true);
+      }
+
+      const memory = a.i();
+      // skip memory, it isn't used anymore
+      if (memory > 0) a.bytes(memory * 8);
+
+      if (this.privilegedBlock && revision >= 2) {
+        this.ipt = Mathf.clamp(a.s(), 1, this.maxInstructionsPerTick);
+      }
+
+      if (revision >= 3) {
+        this.tag = readString(a);
+        const icon = a.s() & 0xffff; // read.us()
+        this.iconTag = icon === 0 ? '' : String.fromCharCode(icon);
+      }
+
+      const waitIndices: number[] = [];
+      const waitValues: number[] = [];
+
+      // read wait times into a list for processing once the asm is loaded
+      if (revision >= 4) {
+        const waits = a.s() & 0xffff; // read.us()
+        for (let i = 0; i < waits; i++) {
+          waitIndices.push(a.s() & 0xffff);
+          waitValues.push(a.f());
+        }
+        this.accumulator = a.f();
+      }
+
+      const code = this.code;
+      this.loadBlock = () => this.updateCode(code, false, (asm) => {
+        // load up the variables that were stored (Java L921-935)
+        for (let i = 0; i < varcount; i++) {
+          const v = asm.getVar(names[i]);
+          if (v != null && (!v.constant || v.name === '@unit')) {
+            let value = unboxRef(values[i]);
+
+            if (typeof value === 'number') {
+              v.numval = value;
+              v.isobj = false;
+            } else {
+              v.objval = value;
+              v.isobj = true;
+            }
+          }
+        }
+
+        // wait times can only be applied once the instructions are loaded
+        for (let i = 0; i < waitIndices.length; i++) {
+          const waitIndex = waitIndices[i];
+          if (waitIndex >= 0 && waitIndex < asm.instructions.length && asm.instructions[waitIndex] instanceof WaitI) {
+            (asm.instructions[waitIndex] as WaitI).curTime = waitValues[i];
+          }
+        }
+      });
       return;
     }
     if (a != null && b != null) this.readLogic(a, b as LVar);
+  }
+
+  /** Java afterReadAll → checkReadCode (LogicBlock.java L854-856). */
+  afterReadAll(): void {
+    this.checkReadCode();
+  }
+
+  /** Java version() — LogicBlock.java L780-782. */
+  version(): number {
+    return 4;
+  }
+
+  /** Java shouldShowConfigure — LogicBlock.java L736-738. */
+  shouldShowConfigure(_player: unknown): boolean {
+    return this.accessible();
+  }
+
+  /** Java onConfigureBuildTapped — LogicBlock.java L765-777: tapping another
+   *  building while this processor is selected toggles a link to it. (Needs
+   *  the inputhandler tileTapped hook — see the W10-A4a report.) */
+  onConfigureBuildTapped(other: Building): boolean {
+    if (this === other || !this.accessible()) {
+      this.deselect();
+      return false;
+    }
+
+    if (this.validLink(other)) {
+      this.configure(other.pos());
+      return false;
+    }
+
+    return super.onConfigureBuildTapped(other);
+  }
+
+  /** Java showEditDialog — LogicBlock.java L745-762. The opener is installed
+   *  by ui/dialogs-logic.ts (setLogicEditorOpener) to avoid a world→ui
+   *  import; before that it falls back to nothing. */
+  showEditDialog(forceEditor = false): void {
+    if (logicEditorOpener != null) {
+      logicEditorOpener(this, forceEditor);
+    }
   }
 
   draw(): void {
@@ -552,14 +905,72 @@ export class LogicBuild extends BehaviorBuild {
   }
 }
 
-/** Config handler: processor code (string or {code, links}). */
+/** Config handler: processor compressed config / code (Java byte[] handler,
+ *  LogicBlock.java L65-69 — rejected when !accessible()). */
 export function logicConfig(build: Building, value: unknown): void {
-  (build as LogicBuild).applyConfig(value);
+  const b = build as LogicBuild;
+  if (!b.accessible()) return;
+  b.applyConfig(value);
 }
 
-/** Config handler: processor link position (Integer). */
+/** Config handler: processor link position (Integer; Java L85-106). */
 export function logicLinkConfig(build: Building, value: unknown): void {
-  (build as LogicBuild).configuredLink(value as number);
+  const b = build as LogicBuild;
+  if (!b.accessible()) return;
+  b.configuredLink(value as number);
+}
+
+/** Config handler: world-processor display name tag (Java String handler,
+ *  LogicBlock.java L71-77 — privileged only, max 32 chars). */
+export function logicTagConfig(build: Building, value: unknown): void {
+  const b = build as LogicBuild;
+  if (!b.accessible() || !b.privilegedBlock) return;
+  if (typeof value === 'string' && value.length < maxLogicNameLength) {
+    b.tag = value;
+  }
+}
+
+/** Config handler: world-processor icon tag (Java Character handler,
+ *  LogicBlock.java L79-83 — privileged only). */
+export function logicIconConfig(build: Building, value: unknown): void {
+  const b = build as LogicBuild;
+  if (!b.accessible() || !b.privilegedBlock) return;
+  if (typeof value === 'string') {
+    b.iconTag = value;
+  }
+}
+
+/** Java LogicBlock.compress(code, links) — LogicBlock.java L137-166. Exported
+ *  for the logic editor dialog (ui/dialogs-logic.ts) so it can apply edited
+ *  code through the exact same compressed-config path as Java's
+ *  LogicBuild.showEditDialog consumer (LogicBlock.java L749-762). */
+export function compressProcessorConfig(code: string, links: { name: string; x: number; y: number }[]): Uint8Array {
+  return compressLogicConfig(code, links);
+}
+
+/** Editor-dialog opener — installed by ui/dialogs-logic.ts at load. */
+export let logicEditorOpener: ((build: LogicBuild, forceEditor?: boolean) => void) | null = null;
+/** Installs the logic editor dialog (ui/dialogs-logic.ts). */
+export function setLogicEditorOpener(opener: (build: LogicBuild, forceEditor?: boolean) => void): void {
+  logicEditorOpener = opener;
+}
+
+/** TypeIO Boxed unbox — BuildingBox/UnitBox resolve after the map is loaded
+ *  (TypeIO.java L1305-1330; Java LogicBuild.read L925). */
+function unboxRef(value: unknown): unknown {
+  if (value != null && typeof value === 'object' && '__buildingBox' in (value as Record<string, unknown>)) {
+    return world.build((value as { pos: number }).pos);
+  }
+  // Java TypeIO.UnitBox.unbox() → Groups.unit.getByID(id) (TypeIO.java
+  // L1336-1343); readObjectBoxed returns `{id}` for boxed units, and Groups
+  // is a linear-scan registry in this port.
+  if (value != null && typeof value === 'object' && 'id' in (value as Record<string, unknown>)) {
+    const id = (value as { id: unknown }).id;
+    if (typeof id === 'number') {
+      return Groups.unit.all.find((u) => u.id === id) ?? null;
+    }
+  }
+  return value;
 }
 
 // ===========================================================================

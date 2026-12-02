@@ -177,6 +177,76 @@ import {
   BuildTurretBlock,
   def,
 } from './blocks-def';
+// W10-C1: defense block behaviors (buildType wiring in the defense rows below)
+import {
+  BaseShieldBuild,
+  BuildTurretBuild,
+  ForceProjectorBuild,
+  PointDefenseTurretBuild,
+  RadarBuild,
+  ShockwaveTowerBuild,
+} from '../world/blocks/defense';
+// W10-B1: heat block behaviors (buildType wiring in the heat rows below;
+// pinHeatBuild() keeps the factory alive through apply.ts's later attach() calls)
+import {
+  HeatConductorBuild,
+  HeatCrafterBuild,
+  HeatProducerBuild,
+  HeatTurretBuild,
+  HeaterGeneratorBuild,
+  VariableReactorBuild,
+  pinHeatBuild,
+} from '../world/blocks/heat';
+// W10-D3: DrawBlock drawer chains (Java world/draw/* — attachDrawer() pins the
+// buildType the same way pinHeatBuild does, and the drawer chain replaces the
+// behavior draw exactly like Java GenericCrafterBuild.draw(){ drawer.draw(this); })
+import {
+  DrawArcSmelt,
+  DrawBubbles,
+  DrawCells,
+  DrawCircles,
+  DrawCrucibleFlame,
+  DrawCultivator,
+  DrawFade,
+  DrawGlowRegion,
+  DrawHeatRegion,
+  DrawLiquidRegion,
+  DrawLiquidTile,
+  DrawMultiWeave,
+  DrawParticles,
+  DrawPistons,
+  DrawPulseShape,
+  DrawShape,
+  DrawSoftParticles,
+  DrawSpikes,
+  DrawWarmupRegion,
+  DrawWeave,
+  Interp,
+  attachDrawer,
+  dr,
+  fluxReactorFlash,
+  tweak,
+  type DrawBlockLike,
+} from '../world/blocks/drawers';
+import { Layer } from '../graphics/layer';
+// W10-B3: erekir power/transport behaviors (buildType wiring in the power/
+// distribution rows below)
+import { ImpactReactorBuild, PowerDiodeBuild } from '../world/blocks/power2';
+import { MassDriverBuild, StackConveyorBuild, StackRouterBuild } from '../world/blocks/transport2';
+// W10-B2: payload block behaviors (buildType wiring in the payload rows below)
+import {
+  PayloadConveyorBuild,
+  PayloadDeconstructorBuild,
+  PayloadRouterBuild,
+  PayloadSourceBuild,
+  PayloadVoidBuild,
+  payloadRouterConfig,
+  payloadRouterConfigClear,
+  payloadSourceConfigBlock,
+  payloadSourceConfigClear,
+  payloadSourceConfigUnit,
+} from '../world/blocks/payloads';
+import { Point2 } from '../world/tile';
 
 export const Blocks = {
   // =========================================================================
@@ -1523,6 +1593,8 @@ export const Blocks = {
       b.ambientSoundVolume = 0.07;
       b.consumeItems(withStacks(Items.coal, 1, Items.sand, 2));
       b.consumePower(0.5);
+      // W10-D3 drawer wiring (Java Blocks.java L1077): DrawDefault + DrawFlame(ffef99)
+      attachDrawer(b, [dr.default(), dr.flame('ffef99')]);
     });
 
     this.siliconCrucible = def(H(new AttributeCrafter('silicon-crucible')), (b) => {
@@ -1539,6 +1611,8 @@ export const Blocks = {
       b.ambientSoundVolume = 0.07;
       b.consumeItems(withStacks(Items.coal, 4, Items.sand, 6, Items.pyratite, 1));
       b.consumePower(4);
+      // W10-D3 drawer wiring (Java Blocks.java L1095): DrawDefault + DrawFlame(ffef99)
+      attachDrawer(b, [dr.default(), dr.flame('ffef99')]);
     });
 
     this.kiln = def(H(new GenericCrafter('kiln')), (b) => {
@@ -1552,6 +1626,8 @@ export const Blocks = {
       b.ambientSoundVolume = 0.07;
       b.consumeItems(withStacks(Items.lead, 1, Items.sand, 1));
       b.consumePower(0.6);
+      // W10-D3 drawer wiring (Java Blocks.java L1110): DrawDefault + DrawFlame(ffc099)
+      attachDrawer(b, [dr.default(), dr.flame('ffc099')]);
     });
 
     this.plastaniumCompressor = def(H(new GenericCrafter('plastanium-compressor')), (b) => {
@@ -1568,6 +1644,8 @@ export const Blocks = {
       b.consumeLiquid(Liquids.oil, 0.25);
       b.consumePower(3);
       b.consumeItem(Items.titanium, 2);
+      // W10-D3 drawer wiring (Java Blocks.java L1129): DrawDefault + DrawFade
+      attachDrawer(b, [dr.default(), new DrawFade()]);
     });
 
     this.phaseWeaver = def(H(new GenericCrafter('phase-weaver')), (b) => {
@@ -1583,6 +1661,8 @@ export const Blocks = {
       b.consumeItems(withStacks(Items.thorium, 4, Items.sand, 10));
       b.consumePower(5);
       b.itemCapacity = 30;
+      // W10-D3 drawer wiring (Java Blocks.java L1143): -bottom + DrawWeave + default
+      attachDrawer(b, [dr.region('-bottom'), new DrawWeave(), dr.default()]);
     });
 
     this.surgeSmelter = def(H(new GenericCrafter('surge-smelter')), (b) => {
@@ -1595,6 +1675,8 @@ export const Blocks = {
       b.itemCapacity = 20;
       b.consumePower(4);
       b.consumeItems(withStacks(Items.copper, 3, Items.lead, 4, Items.titanium, 2, Items.silicon, 3));
+      // W10-D3 drawer wiring (Java Blocks.java L1162): DrawDefault + DrawFlame
+      attachDrawer(b, [dr.default(), dr.flame()]);
     });
 
     this.cryofluidMixer = def(H(new GenericCrafter('cryofluid-mixer')), (b) => {
@@ -1614,6 +1696,9 @@ export const Blocks = {
       b.consumePower(1);
       b.consumeItem(Items.titanium);
       b.consumeLiquid(Liquids.water, 12 / 60);
+      // W10-D3 drawer wiring (Java Blocks.java L1179; the {{drawLiquidLight=true}}
+      // initializer only re-sets the enclosing block's default-true flag)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(Liquids.water), dr.liquidTile(Liquids.cryofluid), dr.default()]);
     });
 
     this.pyratiteMixer = def(H(new GenericCrafter('pyratite-mixer')), (b) => {
@@ -1650,6 +1735,8 @@ export const Blocks = {
       b.hasLiquids = b.hasPower = true;
       b.consumePower(1);
       b.consumeItem(Items.scrap, 1);
+      // W10-D3 drawer wiring (Java Blocks.java L1225)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(), dr.default()]);
     });
 
     this.separator = def(H(new SeparatorBlock('separator')), (b) => {
@@ -1665,6 +1752,8 @@ export const Blocks = {
       b.size = 2;
       b.consumePower(1.1);
       b.consumeLiquid(Liquids.slag, 4 / 60);
+      // W10-D3 drawer wiring (Java Blocks.java L1246)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(), dr.region('-spinner', 3, true), dr.default()]);
     });
 
     this.disassembler = def(H(new SeparatorBlock('disassembler')), (b) => {
@@ -1682,6 +1771,8 @@ export const Blocks = {
       b.consumePower(4);
       b.consumeItem(Items.scrap);
       b.consumeLiquid(Liquids.slag, 0.12);
+      // W10-D3 drawer wiring (Java Blocks.java L1266)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(), dr.region('-spinner', 3, true), dr.default()]);
     });
 
     this.sporePress = def(H(new GenericCrafter('spore-press')), (b) => {
@@ -1696,6 +1787,8 @@ export const Blocks = {
       b.craftEffect = 'none';
       b.consumeItem(Items.sporePod, 1);
       b.consumePower(0.7);
+      // W10-D3 drawer wiring (Java Blocks.java L1279-1287)
+      attachDrawer(b, [dr.region('-bottom'), tweak(new DrawPistons(), { sinMag: 1 }), dr.default(), dr.liquidRegion(), dr.region('-top')]);
     });
 
     this.pulverizer = def(H(new GenericCrafter('pulverizer')), (b) => {
@@ -1709,6 +1802,8 @@ export const Blocks = {
       b.ambientSoundVolume = 0.025;
       b.consumeItem(Items.scrap, 1);
       b.consumePower(0.5);
+      // W10-D3 drawer wiring (Java Blocks.java L1300-1303)
+      attachDrawer(b, [dr.default(), tweak(dr.region('-rotator'), { spinSprite: true, rotateSpeed: 2 }), dr.region('-top')]);
     });
 
     this.coalCentrifuge = def(H(new GenericCrafter('coal-centrifuge')), (b) => {
@@ -1749,6 +1844,8 @@ export const Blocks = {
       b.ambientSoundVolume = 0.12;
       b.consumeItems(withStacks(Items.graphite, 1, Items.sand, 4));
       b.consumePower(5);
+      // W10-D3 drawer wiring (Java Blocks.java L1344): -bottom + DrawArcSmelt + default
+      attachDrawer(b, [dr.region('-bottom'), new DrawArcSmelt(), dr.default()]);
     });
 
     this.electrolyzer = def(H(new GenericCrafter('electrolyzer')), (b) => {
@@ -1768,6 +1865,15 @@ export const Blocks = {
       b.regionRotated1 = 3;
       b.outputLiquids = LiquidStack.with(Liquids.ozone, 4 / 60, Liquids.hydrogen, 6 / 60);
       b.liquidOutputDirections = [1, 3];
+      // W10-D3 drawer wiring (Java Blocks.java L1370-1388)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        dr.liquidTile(Liquids.water, 2),
+        tweak(new DrawBubbles('7693e3'), { sides: 10, recurrence: 3, spread: 6, radius: 1.5, amount: 20 }),
+        dr.region(''),
+        dr.liquidOutputs(),
+        tweak(dr.glow(), { alpha: 0.7, color: new Color().setHex('c4bdf3'), glowIntensity: 0.3, glowScale: 6 }),
+      ]);
     });
 
     this.atmosphericConcentrator = def(H(new HeatCrafter('atmospheric-concentrator')), (b) => {
@@ -1784,6 +1890,10 @@ export const Blocks = {
       b.heatRequirement = 24;
       b.outputLiquid = new LiquidStack(Liquids.nitrogen, 16 / 60);
       b.researchCost = withStacks(Items.silicon, 2000, Items.oxide, 900, Items.beryllium, 2400);
+      // W10-B1 runtime wiring (Java HeatCrafterBuild — calculateHeat input; pinned: survives apply.ts crafter attach)
+      pinHeatBuild(b, () => new HeatCrafterBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1403-1411)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(Liquids.nitrogen, 4.1), dr.default(), dr.heatInput(), tweak(new DrawParticles(), { color: new Color().setHex('d4f0ff'), alpha: 0.6, particleSize: 4, particles: 10, particleRad: 12, particleLife: 140 })]);
     });
 
     this.oxidationChamber = def(H(new HeatProducerBlock('oxidation-chamber')), (b) => {
@@ -1801,6 +1911,10 @@ export const Blocks = {
       b.craftTime = 60 * 2;
       b.liquidCapacity = 30;
       b.heatOutput = 5;
+      // W10-B1 runtime wiring (Java HeatProducerBuild)
+      pinHeatBuild(b, () => new HeatProducerBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1440)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidRegion(), dr.default(), dr.heatOutput()]);
     });
 
     this.electricHeater = def(H(new HeatProducerBlock('electric-heater')), (b) => {
@@ -1813,6 +1927,10 @@ export const Blocks = {
       b.ambientSound = 'loopHum';
       b.itemCapacity = 0;
       b.consumePower(100 / 60);
+      // W10-B1 runtime wiring (Java HeatProducerBuild)
+      pinHeatBuild(b, () => new HeatProducerBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1455)
+      attachDrawer(b, [dr.default(), dr.heatOutput()]);
     });
 
     this.slagHeater = def(H(new HeatProducerBlock('slag-heater')), (b) => {
@@ -1827,6 +1945,10 @@ export const Blocks = {
       b.consumeLiquid(Liquids.slag, 40 / 60);
       b.heatOutput = 8;
       b.researchCost = withStacks(Items.tungsten, 1200, Items.oxide, 900, Items.beryllium, 2400);
+      // W10-B1 runtime wiring (Java HeatProducerBuild)
+      pinHeatBuild(b, () => new HeatProducerBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1470)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(Liquids.slag), dr.default(), dr.heatOutput()]);
     });
 
     this.phaseHeater = def(H(new HeatProducerBlock('phase-heater')), (b) => {
@@ -1836,6 +1958,10 @@ export const Blocks = {
       b.craftTime = 60 * 8;
       b.ambientSound = 'loopHum';
       b.consumeItem(Items.phaseFabric);
+      // W10-B1 runtime wiring (Java HeatProducerBuild)
+      pinHeatBuild(b, () => new HeatProducerBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1486)
+      attachDrawer(b, [dr.default(), dr.heatOutput()]);
     });
 
     this.heatRedirector = def(H(new HeatConductorBlock('heat-redirector')), (b) => {
@@ -1844,6 +1970,10 @@ export const Blocks = {
       b.group = BlockGroup.heat;
       b.size = 3;
       b.regionRotated1 = 1;
+      // W10-B1 runtime wiring (Java HeatConductorBuild)
+      pinHeatBuild(b, () => new HeatConductorBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1501)
+      attachDrawer(b, [dr.default(), dr.heatOutput(-1, false), dr.heatOutput(), dr.heatOutput(1, false), dr.heatInput('-heat')]);
     });
 
     this.smallHeatRedirector = def(H(new HeatConductorBlock('small-heat-redirector')), (b) => {
@@ -1853,6 +1983,10 @@ export const Blocks = {
       b.group = BlockGroup.heat;
       b.size = 2;
       b.regionRotated1 = 1;
+      // W10-B1 runtime wiring (Java HeatConductorBuild)
+      pinHeatBuild(b, () => new HeatConductorBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1513)
+      attachDrawer(b, [dr.default(), dr.heatOutput(-1, false), dr.heatOutput(), dr.heatOutput(1, false), dr.heatInput('-heat')]);
     });
 
     this.heatRouter = def(H(new HeatConductorBlock('heat-router')), (b) => {
@@ -1862,6 +1996,10 @@ export const Blocks = {
       b.size = 3;
       b.regionRotated1 = 1;
       b.splitHeat = true;
+      // W10-B1 runtime wiring (Java HeatConductorBuild, splitHeat /3)
+      pinHeatBuild(b, () => new HeatConductorBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1524)
+      attachDrawer(b, [dr.default(), dr.heatOutput(-1, false), dr.heatOutput(), dr.heatOutput(1, false), dr.heatInput('-heat')]);
     });
 
     this.slagIncinerator = def(H(new ItemIncineratorBlock('slag-incinerator')), (b) => {
@@ -1884,6 +2022,10 @@ export const Blocks = {
       b.maxEfficiency = 1;
       b.consumeItems(withStacks(Items.tungsten, 2, Items.graphite, 3));
       b.consumePower(2);
+      // W10-B1 runtime wiring (Java HeatCrafterBuild; pinned: survives apply.ts crafter attach)
+      pinHeatBuild(b, () => new HeatCrafterBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1543): -bottom + DrawCrucibleFlame + default + heat input
+      attachDrawer(b, [dr.region('-bottom'), new DrawCrucibleFlame(), dr.default(), dr.heatInput()]);
     });
 
     this.slagCentrifuge = def(H(new GenericCrafter('slag-centrifuge')), (b) => {
@@ -1895,6 +2037,13 @@ export const Blocks = {
       b.liquidCapacity = 80;
       b.craftTime = 60 * 2;
       b.outputLiquid = new LiquidStack(Liquids.gallium, 1 / 60);
+      // W10-D3 drawer wiring (Java Blocks.java L1564-1576): bottom + slag liquid +
+      // 5 additive glow regions at staggered spin speeds + default
+      const centrifugeDrawers: DrawBlockLike[] = [dr.region('-bottom'), tweak(new DrawLiquidRegion(Liquids.slag), { alpha: 0.7 })];
+      for (let i = 0; i < 5; i++) {
+        centrifugeDrawers.push(tweak(new DrawGlowRegion(-1), { glowIntensity: 0.3, rotateSpeed: 3 / (1 + i / 1.4), alpha: 0.4, color: new Color(1, 0.5, 0.5, 1) }));
+      }
+      attachDrawer(b, [...centrifugeDrawers, dr.default()]);
     });
 
     this.surgeCrucible = def(H(new HeatCrafter('surge-crucible')), (b) => {
@@ -1912,6 +2061,18 @@ export const Blocks = {
       b.consumeItem(Items.silicon, 3);
       b.consumeLiquid(Liquids.slag, 160 / 60);
       b.consumePower(1.5);
+      // W10-B1 runtime wiring (Java HeatCrafterBuild + DrawHeatRegion glow; pinned)
+      pinHeatBuild(b, () => new HeatCrafterBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1603-1614)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        tweak(new DrawCircles(), { color: new Color().setHex('ffc073').aof(0.24), strokeMax: 2.5, radius: 10, amount: 3 }),
+        dr.liquidRegion(Liquids.slag),
+        dr.default(),
+        dr.heatInput(),
+        tweak(new DrawHeatRegion(), { color: new Color().setHex('ff6060ff') }),
+        tweak(dr.heatRegion('-vents'), { color: new Color(1, 0.22, 0.22, 1) }),
+      ]);
     });
 
     this.cyanogenSynthesizer = def(H(new HeatCrafter('cyanogen-synthesizer')), (b) => {
@@ -1927,6 +2088,17 @@ export const Blocks = {
       b.consumeLiquid(Liquids.arkycite, 160 / 60);
       b.consumeItem(Items.graphite);
       b.consumePower(2);
+      // W10-B1 runtime wiring (Java HeatCrafterBuild; pinned)
+      pinHeatBuild(b, () => new HeatCrafterBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1627-1637)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        dr.liquidTile(Liquids.cyanogen),
+        tweak(new DrawParticles(), { color: new Color().setHex('89e8b6'), alpha: 0.5, particleSize: 3, particles: 10, particleRad: 9, particleLife: 200, reverse: true, particleSizeInterp: Interp.one }),
+        dr.default(),
+        dr.heatInput(),
+        dr.heatRegion('-heat-top'),
+      ]);
     });
 
     this.phaseSynthesizer = def(H(new HeatCrafter('phase-synthesizer')), (b) => {
@@ -1943,6 +2115,17 @@ export const Blocks = {
       b.consumeItems(withStacks(Items.thorium, 2, Items.sand, 6));
       b.consumeLiquid(Liquids.ozone, 8 / 60);
       b.consumePower(8);
+      // W10-B1 runtime wiring (Java HeatCrafterBuild; pinned)
+      pinHeatBuild(b, () => new HeatCrafterBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L1669-1680)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        tweak(new DrawSpikes(), { color: new Color().setHex('ffd59e'), stroke: 1.5, layers: 2, amount: 12, rotateSpeed: 0.5, layerSpeed: -0.9 }),
+        tweak(new DrawMultiWeave(), { glowColor: new Color(1, 0.4, 0.4, 0.8) }),
+        dr.default(),
+        dr.heatInput(),
+        tweak(dr.heatRegion('-vents'), { color: new Color(1, 0.4, 0.3, 1) }),
+      ]);
     });
 
     this.heatReactor = def(H(new HeatProducerBlock('heat-reactor')), (b) => {
@@ -1954,6 +2137,8 @@ export const Blocks = {
       b.outputItem = new ItemStack(Items.fissileMatter, 1);
       b.consumeItem(Items.thorium, 3);
       b.consumeLiquid(Liquids.nitrogen, 1 / 60);
+      // W10-B1 runtime wiring (Java HeatProducerBuild, debug-only block)
+      pinHeatBuild(b, () => new HeatProducerBuild());
     });
 
     // endregion crafting
@@ -2226,6 +2411,12 @@ export const Blocks = {
       b.cooldownBrokenBase = 0.35;
       b.consumeItem(Items.phaseFabric).boost();
       b.consumePower(4);
+      // W10-C1 runtime wiring (Java ForceProjector ctor L84-86: ConsumeCoolant
+      // booster, manual update) + init() L91 updateClipRadius
+      b.consume(new ConsumeCoolantDef(b.coolantConsumption)).boost().setUpdate(false);
+      b.timers = 7;
+      b.updateClipRadius(b.radius + b.phaseRadiusBoost + 3);
+      b.buildType = () => new ForceProjectorBuild();
     });
 
     this.shockMine = def(H(new ShockMineBlock('shock-mine')), (b) => {
@@ -2244,6 +2435,9 @@ export const Blocks = {
       b.fogRadius = 34;
       b.researchCost = withStacks(Items.silicon, 70, Items.graphite, 70);
       b.consumePower(0.6);
+      // W10-C1 runtime wiring (RadarBuild — fog reveal stubbed until G10)
+      b.timers = 7;
+      b.buildType = () => new RadarBuild();
     });
 
     this.buildTower = def(H(new BuildTurretBlock('build-tower')), (b) => {
@@ -2254,6 +2448,11 @@ export const Blocks = {
       b.buildSpeed = 1.5;
       b.consumePower(3);
       b.consumeLiquid(Liquids.nitrogen, 3 / 60);
+      // W10-C1 runtime wiring (BuildTurretBuild — auto-rebuilds from team plans;
+      // Java init() L53: elevation defaults to size/2)
+      b.elevation = b.size / 2;
+      b.timers = 7;
+      b.buildType = () => new BuildTurretBuild();
     });
 
     this.regenProjector = def(H(new RegenProjectorBlock('regen-projector')), (b) => {
@@ -2264,6 +2463,16 @@ export const Blocks = {
       b.consumeLiquid(Liquids.hydrogen, 1 / 60);
       b.consumeItem(Items.phaseFabric).boost();
       b.healPercent = 4 / 60;
+      // W10-D3 drawer wiring (Java Blocks.java L2021-2034; Color.sky = 0.5,0.7,1,1)
+      const regenCol = new Color().setHex('8ca9e8');
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        dr.liquidTile(Liquids.hydrogen, 9 / 4),
+        dr.default(),
+        tweak(dr.glow(), { color: new Color(0.5, 0.7, 1, 1) }),
+        tweak(new DrawPulseShape(false), { layer: Layer.effect, color: regenCol }),
+        tweak(new DrawShape(), { layer: Layer.effect, radius: 3.5, useWarmupRadius: true, timeScl: 2, color: regenCol }),
+      ]);
     });
 
     this.shockwaveTower = def(H(new ShockwaveTowerBlock('shockwave-tower')), (b) => {
@@ -2273,6 +2482,9 @@ export const Blocks = {
       b.consumePower(100 / 60);
       b.range = 170;
       b.reload = 80;
+      // W10-C1 runtime wiring (ShockwaveTowerBuild — periodic bullet-destroying wave)
+      b.timers = 7;
+      b.buildType = () => new ShockwaveTowerBuild();
     });
 
     // TODO 5x5??
@@ -2280,6 +2492,10 @@ export const Blocks = {
       b.setupRequirements(Category.effect, BuildVisibility.editorOnly, withStacks());
       b.size = 3;
       b.consumePower(5);
+      // W10-C1 runtime wiring (BaseShieldBuild; Java BaseShield.init() L72 clip radius)
+      b.timers = 7;
+      b.updateClipRadius(b.radius);
+      b.buildType = () => new BaseShieldBuild();
     });
 
     this.largeShieldProjector = def(H(new BaseShieldBlock('large-shield-projector')), (b) => {
@@ -2287,6 +2503,10 @@ export const Blocks = {
       b.size = 4;
       b.radius = 400;
       b.consumePower(5);
+      // W10-C1 runtime wiring (BaseShieldBuild; Java BaseShield.init() L72 clip radius)
+      b.timers = 7;
+      b.updateClipRadius(b.radius);
+      b.buildType = () => new BaseShieldBuild();
     });
 
     // endregion
@@ -2312,6 +2532,8 @@ export const Blocks = {
       b.health = 90;
       b.speed = 4 / 60;
       b.itemCapacity = 10;
+      // W10-B3 runtime wiring (StackConveyorBuild — Java StackConveyor.java)
+      b.buildType = () => new StackConveyorBuild();
     });
 
     this.armoredConveyor = def(H(new ArmoredConveyorBlock('armored-conveyor')), (b) => {
@@ -2397,6 +2619,16 @@ export const Blocks = {
       b.reload = 200;
       b.range = 440;
       b.consumePower(1.75);
+      // W10-B3 runtime wiring (MassDriverBuild — Java MassDriver.java)
+      b.buildType = () => new MassDriverBuild();
+      // Java ctor L58-59: config(Point2 relative) + config(Integer absolute)
+      b.config('Point2', (build, value) => {
+        const p = value as Point2;
+        (build as MassDriverBuild).link = Point2.pack(p.x + build.tileX, p.y + build.tileY);
+      });
+      b.config('Integer', (build, value) => {
+        (build as MassDriverBuild).link = value as number;
+      });
     });
 
     // erekir transport blocks
@@ -2473,6 +2705,8 @@ export const Blocks = {
       b.baseEfficiency = 1;
       b.consumePower(1 / 60);
       b.researchCost = withStacks(Items.surgeAlloy, 30, Items.tungsten, 80);
+      // W10-B3 runtime wiring (StackConveyorBuild — Java StackConveyor.java)
+      b.buildType = () => new StackConveyorBuild();
     });
 
     this.surgeRouter = def(H(new StackRouterBlock('surge-router')), (b) => {
@@ -2486,6 +2720,8 @@ export const Blocks = {
       b.underBullets = true;
       b.solid = false;
       b.consumePower(3 / 60);
+      // W10-B3 runtime wiring (StackRouterBuild — Java StackRouter.java)
+      b.buildType = () => new StackRouterBuild();
     });
 
     this.unitCargoLoader = def(H(new UnitCargoLoaderBlock('unit-cargo-loader')), (b) => {
@@ -2712,12 +2948,16 @@ export const Blocks = {
 
     this.diode = def(H(new PowerDiodeBlock('diode')), (b) => {
       b.setupRequirements(Category.power, withStacks(Items.silicon, 10, Items.plastanium, 5, Items.metaglass, 10));
+      // W10-B3 runtime wiring (PowerDiodeBuild — Java PowerDiode.java)
+      b.buildType = () => new PowerDiodeBuild();
     });
 
     this.battery = def(H(new BatteryBlock('battery')), (b) => {
       b.setupRequirements(Category.power, withStacks(Items.copper, 5, Items.lead, 20));
       b.consumePowerBuffered(4000);
       b.baseExplosiveness = 1;
+      // W10-D3 drawer wiring (Java Battery.java L40-46): default + DrawPower + -top
+      attachDrawer(b, [dr.default(), dr.power(), dr.region('-top')]);
     });
 
     this.batteryLarge = def(H(new BatteryBlock('battery-large')), (b) => {
@@ -2725,6 +2965,8 @@ export const Blocks = {
       b.size = 3;
       b.consumePowerBuffered(50000);
       b.baseExplosiveness = 5;
+      // W10-D3 drawer wiring (Java Battery.java L40-46): default + DrawPower + -top
+      attachDrawer(b, [dr.default(), dr.power(), dr.region('-top')]);
     });
 
     this.combustionGenerator = def(H(new ConsumeGeneratorBlock('combustion-generator')), (b) => {
@@ -2737,6 +2979,8 @@ export const Blocks = {
       b.consume(ConsumeItemFlammable());
       b.consume(new ConsumeItemExplodeDef());
       b.itemDurationMultipliers.set(Items.pyratite, 3);
+      // W10-D3 drawer wiring (Java Blocks.java L2532): DrawDefault + DrawWarmupRegion
+      attachDrawer(b, [dr.default(), dr.warmupRegion()]);
     });
 
     this.thermalGenerator = def(H(new ThermalGeneratorBlock('thermal-generator')), (b) => {
@@ -2763,6 +3007,15 @@ export const Blocks = {
       b.consume(ConsumeItemFlammable());
       b.consume(new ConsumeItemExplodeDef());
       b.itemDurationMultipliers.set(Items.pyratite, 3);
+      // W10-D3 drawer wiring (Java Blocks.java L2562-2574)
+      attachDrawer(b, [
+        dr.default(),
+        dr.warmupRegion(),
+        tweak(dr.region('-turbine'), { rotateSpeed: 2 }),
+        tweak(dr.region('-turbine'), { rotateSpeed: -2, rotation: 45 }),
+        dr.region('-cap'),
+        dr.liquidRegion(),
+      ]);
     });
 
     this.differentialGenerator = def(H(new ConsumeGeneratorBlock('differential-generator')), (b) => {
@@ -2777,6 +3030,8 @@ export const Blocks = {
       b.ambientSoundVolume = 0.12;
       b.consumeItem(Items.pyratite);
       b.consumeLiquid(Liquids.cryofluid, 0.1);
+      // W10-D3 drawer wiring (Java Blocks.java L2588): default + warmup + liquid region
+      attachDrawer(b, [dr.default(), dr.warmupRegion(), dr.liquidRegion()]);
     });
 
     this.rtgGenerator = def(H(new ConsumeGeneratorBlock('rtg-generator')), (b) => {
@@ -2788,6 +3043,8 @@ export const Blocks = {
       b.generateEffect = 'generatespark';
       b.itemDurationMultipliers.set(Items.phaseFabric, 210 / 14);
       b.consume(ConsumeItemRadioactive());
+      // W10-D3 drawer wiring (Java Blocks.java L2603): DrawDefault + DrawWarmupRegion
+      attachDrawer(b, [dr.default(), dr.warmupRegion()]);
     });
 
     this.solarPanel = def(H(new SolarGeneratorBlock('solar-panel')), (b) => {
@@ -2826,6 +3083,20 @@ export const Blocks = {
       b.consumePower(25);
       b.consumeItem(Items.blastCompound);
       b.consumeLiquid(Liquids.cryofluid, 0.25);
+      // W10-B3 runtime wiring (ImpactReactorBuild — Java ImpactReactor.java +
+      // PowerGenerator.java L29-40; the blocks-def defaults 40/900 do not match
+      // the Java ctor, corrected here on my row)
+      b.explosionRadius = 12; // Java PowerGenerator L29 default
+      b.explosionDamage = 1900 * 4; // Java ImpactReactor ctor L38
+      b.explosionMinWarmup = 0.3; // ctor L39
+      b.explodeEffect = 'impactReactorExplosion'; // ctor L40
+      b.explodeSound = 'explosionReactor2'; // ctor L41
+      b.emitLight = true; // ctor L31 (DrawPlasma.load L21 also sets it)
+      b.lightRadius = 115; // ctor L30
+      b.timers = 7; // timerUse (Timers.use) needs >= 4 slots
+      b.buildType = () => new ImpactReactorBuild();
+      // W10-D3 drawer wiring (Java ImpactReactor.java L34): -bottom + DrawPlasma + default
+      attachDrawer(b, [dr.region('-bottom'), dr.plasma(), dr.default()]);
     });
 
     // erekir
@@ -2882,6 +3153,8 @@ export const Blocks = {
       b.liquidCapacity = 20;
       b.fogRadius = 3;
       b.researchCost = withStacks(Items.beryllium, 15);
+      // W10-D3 drawer wiring (Java Blocks.java L2700-2702): default + blur rotator
+      attachDrawer(b, [dr.default(), tweak(dr.blurSpin('-rotator', 0.6 * 9), { blurThresh: 0.01 })]);
     });
 
     this.chemicalCombustionChamber = def(H(new ConsumeGeneratorBlock('chemical-combustion-chamber')), (b) => {
@@ -2894,6 +3167,15 @@ export const Blocks = {
       b.liquidCapacity = 20 * 5;
       b.ambientSound = 'loopSmelter';
       b.ambientSoundVolume = 0.06;
+      // W10-D3 drawer wiring (Java Blocks.java L2717-2724)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        tweak(new DrawPistons(), { sinMag: 3, sinScl: 5 }),
+        dr.region('-mid'),
+        dr.liquidTile(Liquids.arkycite, 37 / 4),
+        dr.default(),
+        tweak(dr.glow(), { alpha: 1, glowScale: 5, color: new Color().setHex('c967b099') }),
+      ]);
     });
 
     this.pyrolysisGenerator = def(H(new ConsumeGeneratorBlock('pyrolysis-generator')), (b) => {
@@ -2907,6 +3189,15 @@ export const Blocks = {
       b.ambientSound = 'loopSmelter';
       b.ambientSoundVolume = 0.06;
       b.researchCostMultiplier = 0.4;
+      // W10-D3 drawer wiring (Java Blocks.java L2737-2746; glow color Pal.slagOrange)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        tweak(new DrawPistons(), { sinMag: 2.75, sinScl: 5, sides: 8, sideOffset: Math.PI / 2 }),
+        dr.region('-mid'),
+        dr.liquidTile(Liquids.arkycite, 38 / 4),
+        dr.default(),
+        tweak(dr.glow(), { alpha: 1, glowScale: 5, color: new Color().setHex('ffa166') }),
+      ]);
     });
 
     this.fluxReactor = def(H(new VariableReactorBlock('flux-reactor')), (b) => {
@@ -2921,6 +3212,19 @@ export const Blocks = {
       b.ambientSound = 'loopFlux';
       b.ambientSoundVolume = 0.15;
       b.size = 5;
+      // W10-B1 runtime wiring (Java VariableReactorBuild — heat→power + instability)
+      pinHeatBuild(b, () => new VariableReactorBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L2780-2796; the flash after the
+      // chain is VariableReactor.java L102-114 — see drawers.fluxReactorFlash)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        dr.liquidTile(Liquids.cyanogen),
+        dr.region('-mid'),
+        tweak(new DrawSoftParticles(), { alpha: 0.35, particleRad: 12, particleSize: 9, particleLife: 120, particles: 27 }),
+        dr.default(),
+        dr.heatInput(),
+        tweak(dr.glow('-ventglow'), { color: new Color().setHex('32603a') }),
+      ], fluxReactorFlash);
     });
 
     this.neoplasiaReactor = def(H(new HeaterGeneratorBlock('neoplasia-reactor')), (b) => {
@@ -2948,6 +3252,19 @@ export const Blocks = {
       b.explosionPuddleAmount = 200;
       b.explosionMinWarmup = 0.5;
       b.consumeEffect = 'neoplasiaSmoke';
+      // W10-B1 runtime wiring (Java HeaterGeneratorBuild — power + 60 heat output)
+      pinHeatBuild(b, () => new HeaterGeneratorBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L2834-2860)
+      attachDrawer(b, [
+        dr.region('-bottom'),
+        dr.liquidTile(Liquids.arkycite, 3),
+        tweak(new DrawCircles(), { color: new Color().setHex('feb380').aof(0.8), strokeMax: 3.25, radius: 65 / 4, amount: 5, timeScl: 200 }),
+        dr.region('-center'),
+        tweak(new DrawCells(), { color: new Color().setHex('c33e2b'), particleColorFrom: new Color().setHex('e8803f'), particleColorTo: new Color().setHex('8c1225'), particles: 50, range: 4 }),
+        dr.default(),
+        dr.heatOutput(),
+        tweak(dr.glow('-glow'), { color: new Color().setHex('70170b'), alpha: 0.7 }),
+      ]);
     });
 
     // endregion power
@@ -3031,7 +3348,8 @@ export const Blocks = {
       b.ambientSound = 'loopCultivator';
       b.ambientSoundVolume = 0.075;
       b.legacyReadWarmup = true;
-      // drawer: DrawMulti(DrawRegion -bottom, DrawLiquidTile water, DrawDefault, DrawCultivator, DrawRegion -top) — visual, skipped
+      // W10-D3 drawer wiring (Java Blocks.java L2952-2958)
+      attachDrawer(b, [dr.region('-bottom'), dr.liquidTile(Liquids.water), dr.default(), new DrawCultivator(), dr.region('-top')]);
       b.maxBoost = 2;
       b.consumePower(80 / 60);
       b.consumeLiquid(Liquids.water, 18 / 60);
@@ -3061,7 +3379,8 @@ export const Blocks = {
       b.baseEfficiency = 0;
       b.displayEfficiency = false;
       b.craftEffect = 'turbinegenerate';
-      // drawer: DrawMulti(DrawRegion -bottom, DrawBlurSpin -rotator, DrawRegion -mid, DrawLiquidTile water, DrawDefault) — visual, skipped
+      // W10-D3 drawer wiring (Java Blocks.java L2990)
+      attachDrawer(b, [dr.region('-bottom'), dr.blurSpin('-rotator', 6), dr.region('-mid'), dr.liquidTile(Liquids.water, 38 / 4), dr.default()]);
       b.craftTime = 120;
       b.size = 3;
       b.ambientSound = 'loopHum';
@@ -3601,6 +3920,9 @@ export const Blocks = {
       b.bulletDamage = 30;
       b.reload = 8;
       b.envEnabled |= Env.space;
+      // W10-C1 runtime wiring (PointDefenseTurretBuild — shoots down bullets)
+      b.timers = 7;
+      b.buildType = () => new PointDefenseTurretBuild();
     });
 
     this.tsunami = def(H(new LiquidTurretBlock('tsunami')), (b) => {
@@ -4062,6 +4384,9 @@ export const Blocks = {
       // Java assigns 1 first, then 1.5 — final value kept
       b.buildCostMultiplier = 1.5;
       b.limitRangeMargin = -55;
+      // W10-B1 runtime wiring (Java TurretBuild heat: heatReq=calculateHeat, L538-540/619-625/669-674;
+      // pinned: survives apply.ts power-turret attach)
+      pinHeatBuild(b, () => new HeatTurretBuild());
     });
 
     this.lustre = def(H(new ContinuousTurretBlock('lustre')), (b) => {
@@ -4199,6 +4524,8 @@ export const Blocks = {
       b.recoil = 0.5;
       b.recoilTime = 30;
       b.shake = 3;
+      // W10-B1 runtime wiring (Java TurretBuild heat sections; pinned)
+      pinHeatBuild(b, () => new HeatTurretBuild());
     });
 
     // endregion
@@ -4528,11 +4855,22 @@ export const Blocks = {
     this.payloadConveyor = def(H(new PayloadConveyorBlock('payload-conveyor')), (b) => {
       b.setupRequirements(Category.units, withStacks(Items.graphite, 10, Items.copper, 10));
       b.canOverdrive = false;
+      // W10-B2 runtime wiring (PayloadConveyorBuild — Java PayloadConveyor.java
+      // ctor L28-40; timers for the dump timer id)
+      b.timers = 7;
+      b.buildType = () => new PayloadConveyorBuild();
     });
 
     this.payloadRouter = def(H(new PayloadRouterBlock('payload-router')), (b) => {
       b.setupRequirements(Category.units, withStacks(Items.graphite, 15, Items.copper, 10));
       b.canOverdrive = false;
+      // W10-B2 runtime wiring (PayloadRouterBuild — Java PayloadRouter.java
+      // ctor L28-39: config(Block/UnitType) → sorted, configClear → null)
+      b.timers = 7;
+      b.buildType = () => new PayloadRouterBuild();
+      b.config('Block', payloadRouterConfig);
+      b.config('UnitType', payloadRouterConfig);
+      b.configClear(payloadRouterConfigClear);
     });
 
     this.reinforcedPayloadConveyor = def(H(new PayloadConveyorBlock('reinforced-payload-conveyor')), (b) => {
@@ -4542,6 +4880,9 @@ export const Blocks = {
       b.health = 800;
       b.researchCostMultiplier = 4;
       b.underBullets = true;
+      // W10-B2 runtime wiring (PayloadConveyorBuild)
+      b.timers = 7;
+      b.buildType = () => new PayloadConveyorBuild();
     });
 
     this.reinforcedPayloadRouter = def(H(new PayloadRouterBlock('reinforced-payload-router')), (b) => {
@@ -4551,6 +4892,12 @@ export const Blocks = {
       b.canOverdrive = false;
       b.researchCostMultiplier = 4;
       b.underBullets = true;
+      // W10-B2 runtime wiring (PayloadRouterBuild + sort config)
+      b.timers = 7;
+      b.buildType = () => new PayloadRouterBuild();
+      b.config('Block', payloadRouterConfig);
+      b.config('UnitType', payloadRouterConfig);
+      b.configClear(payloadRouterConfigClear);
     });
 
     this.payloadMassDriver = def(H(new PayloadMassDriverBlock('payload-mass-driver')), (b) => {
@@ -4583,6 +4930,10 @@ export const Blocks = {
       b.consumePower(1);
       b.size = 3;
       b.deconstructSpeed = 3;
+      // W10-B2 runtime wiring (PayloadDeconstructorBuild — Java
+      // PayloadDeconstructor.java ctor L22-37; hasItems enforced by carrier)
+      b.timers = 7;
+      b.buildType = () => new PayloadDeconstructorBuild();
     });
 
     this.deconstructor = def(H(new PayloadDeconstructorBlock('deconstructor')), (b) => {
@@ -4592,6 +4943,9 @@ export const Blocks = {
       b.consumePower(3);
       b.size = 5;
       b.deconstructSpeed = 6;
+      // W10-B2 runtime wiring (PayloadDeconstructorBuild)
+      b.timers = 7;
+      b.buildType = () => new PayloadDeconstructorBuild();
     });
 
     this.constructor = def(H(new ConstructorBlockDef('constructor')), (b) => {
@@ -4683,12 +5037,23 @@ export const Blocks = {
       b.setupRequirements(Category.units, BuildVisibility.sandboxOnly, withStacks());
       b.size = 5;
       b.alwaysUnlocked = true;
+      // W10-B2 runtime wiring (PayloadSourceBuild — Java PayloadSource.java
+      // ctor L45-68: config(Block/UnitType) + configClear reset the output)
+      b.timers = 7;
+      b.buildType = () => new PayloadSourceBuild();
+      b.config('Block', payloadSourceConfigBlock);
+      b.config('UnitType', payloadSourceConfigUnit);
+      b.configClear(payloadSourceConfigClear);
     });
 
     this.payloadVoid = def(H(new PayloadVoidBlock('payload-void')), (b) => {
       b.setupRequirements(Category.units, BuildVisibility.sandboxOnly, withStacks());
       b.size = 5;
       b.alwaysUnlocked = true;
+      // W10-B2 runtime wiring (PayloadVoidBuild — Java PayloadVoid.java
+      // ctor L14-25: payloadSpeed 1.2 from the carrier)
+      b.timers = 7;
+      b.buildType = () => new PayloadVoidBuild();
     });
 
     this.heatSource = def(H(new HeatProducerBlock('heat-source')), (b) => {
@@ -4703,6 +5068,10 @@ export const Blocks = {
       b.alwaysUnlocked = true;
       b.ambientSound = 'none';
       // TODO(lead): Java-only field Block.allDatabaseTabs (not on Block yet)
+      // W10-B1 runtime wiring (Java HeatProducerBuild, sandbox 1000 heat)
+      pinHeatBuild(b, () => new HeatProducerBuild());
+      // W10-D3 drawer wiring (Java Blocks.java L6751): DrawDefault + DrawHeatOutput
+      attachDrawer(b, [dr.default(), dr.heatOutput()]);
     });
 
     // TODO(Java): move
