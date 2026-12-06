@@ -1,0 +1,333 @@
+/**
+ * Game start/stop flow — the web-port composition of mindustry.core.Control
+ * (control.playMap / control.saves.loadSector subset) and Logic.reset.
+ *
+ * `startGame(map, opts)`:
+ *   1. resets state,
+ *   2. loads the world either from a map file (MapIO.loadMap → SaveIO.load,
+ *      identical reader path) or through the bound world generator
+ *      (W4-G `generateWorld`; falls back to a shuffled built-in map),
+ *   3. applies the rules, sets the map info + wave timer,
+ *   4. switches state to playing, hides the menu UI, shows the HUD and calls
+ *      `control.begin()` (W4-S InputHandler contract),
+ *   5. switches the music to a random game track (SoundControl-lite).
+ *
+ * Sibling contracts defined here (import exactly, do not redefine):
+ *   - `control` (W4-S): pickBlock/isPlacing/cancelPlace/begin — call
+ *     `bindControl()` from input/inputhandler.ts; a no-op fallback is
+ *     installed until then so the UI compiles + runs standalone.
+ *   - `generateWorld` (W4-G): call `bindWorldGenerator()`.
+ */
+import { Core } from '@/game/core';
+import { state, State, GameRules, Gamemode, apply as applyGamemode } from '@/game/mindustry/core/state';
+import { Events, ResetEvent, WorldLoadEvent } from '@/game/mindustry/core/events';
+import { world } from '@/game/mindustry/world/world';
+import { MapIO } from '@/game/mindustry/io/mapio';
+import { maps } from '@/game/mindustry/maps/maps';
+import type { GameMap } from '@/game/mindustry/maps/maps';
+import { worldLoad } from '@/game/mindustry/core/loadrenderer';
+import { getMusic, Musics, initAudioManifest, type Music } from '@/game/arc/audio/audio';
+import { UI } from '@/game/mindustry/ui/ui';
+import { renderer } from '@/game/mindustry/graphics/renderer';
+import type { Block } from '@/game/mindustry/world/block';
+
+// ---------------------------------------------------------------------------
+// Control contract (W4-S input/inputhandler.ts)
+// ---------------------------------------------------------------------------
+
+/** The `control` API the UI uses (mindustry.core.Control subset). */
+export interface ControlApi {
+  /** Selects a block for placement (InputHandler.block = block). */
+  pickBlock(block: Block | null): void;
+  /** The block currently selected for placement (null = none). */
+  selectedBlock(): Block | null;
+  isPlacing(): boolean;
+  cancelPlace(): void;
+  /** Called after a world is loaded (input reset, camera positioning). */
+  begin(): void;
+  /** Java control.input.panCamera (DesktopInput.java L965-969): force the
+   * camera to a position and keep it there (minimap click/drag pan). */
+  panCamera(x: number, y: number): void;
+}
+
+/** No-op fallback control (real one is installed by W4-S via bindControl). */
+const fallbackControl: ControlApi = {
+  pickBlock(_block: Block | null): void { /* W4-S binds the real handler */ },
+  selectedBlock(): Block | null { return null; },
+  isPlacing(): boolean { return false; },
+  cancelPlace(): void { /* noop */ },
+  begin(): void { /* noop */ },
+  panCamera(_x: number, _y: number): void { /* noop */ },
+};
+
+let controlImpl: ControlApi = fallbackControl;
+
+/**
+ * The control singleton used by the UI (mindustry.control). Delegates to the
+ * implementation installed by W4-S (bindControl); no-op until then.
+ */
+export const control: ControlApi = {
+  pickBlock(block: Block | null): void { controlImpl.pickBlock(block); },
+  selectedBlock(): Block | null { return controlImpl.selectedBlock(); },
+  isPlacing(): boolean { return controlImpl.isPlacing(); },
+  cancelPlace(): void { controlImpl.cancelPlace(); },
+  begin(): void { controlImpl.begin(); },
+  panCamera(x: number, y: number): void { controlImpl.panCamera(x, y); },
+};
+
+/** W4-S entry point: installs the real control implementation. */
+export function bindControl(impl: ControlApi): void {
+  controlImpl = impl;
+}
+
+// ---------------------------------------------------------------------------
+// World generator contract (W4-G gen/generators.ts)
+// ---------------------------------------------------------------------------
+
+export interface GenerateWorldOptions {
+  width: number;
+  height: number;
+  seed: number;
+  planet?: string;
+}
+
+export type GenerateWorldFn = (opts: GenerateWorldOptions) => Promise<void>;
+
+let generateWorldImpl: GenerateWorldFn | null = null;
+
+/** W4-G entry point: installs generateWorld(opts). */
+export function bindWorldGenerator(fn: GenerateWorldFn): void {
+  generateWorldImpl = fn;
+}
+
+// ---------------------------------------------------------------------------
+// Music (SoundControl-lite)
+// ---------------------------------------------------------------------------
+
+const GAME_TRACKS = ['game1', 'game2', 'game3', 'game4', 'game5', 'game6', 'game7', 'game8', 'game9'];
+let currentTrack: string | null = null;
+
+function playMusic(name: string): void {
+  if (currentTrack === name) return;
+  for (const key of Object.keys(Musics)) {
+    if (key !== name) Musics[key]?.stop();
+  }
+  currentTrack = name;
+
+  const attempt = (track: Music): void => {
+    track.load()
+      .then(() => {
+        if (currentTrack === name) track.play();
+      })
+      .catch(() => { /* music unavailable — stay silent */ });
+  };
+
+  const track = getMusic(name);
+  if (Musics[name] === track) {
+    attempt(track);
+  } else {
+    // getMusic returned a silent placeholder — the sound manifest is still
+    // loading. Wait for it, then play the real track it registered.
+    void initAudioManifest()
+      .catch(() => { /* already logged by the audio module */ })
+      .then(() => {
+        if (currentTrack !== name) return;
+        const real = Musics[name];
+        if (real == null) return;
+        for (const key of Object.keys(Musics)) {
+          if (key !== name) Musics[key]?.stop();
+        }
+        attempt(real);
+      });
+  }
+}
+
+/** Menu music loop (music/menu.ogg). */
+export function playMenuMusic(): void {
+  playMusic('menu');
+}
+
+/** Random game track (SoundControl.playRandomGameMusic-lite). */
+export function playGameMusic(): void {
+  const name = GAME_TRACKS[Math.floor(Math.random() * GAME_TRACKS.length)];
+  playMusic(name);
+}
+
+// ---------------------------------------------------------------------------
+// Start / quit
+// ---------------------------------------------------------------------------
+
+export interface StartGameOptions {
+  /** Rules override (already gamemode-applied + map-overlaid by the caller). */
+  rules?: GameRules;
+  /** Seed for generated maps. */
+  seed?: number;
+  /** Generated map size (used when map is null). */
+  width?: number;
+  height?: number;
+  /** Gamemode used when picking a random fallback map. */
+  mode?: Gamemode;
+  /** Playtesting an editor map (skips save registration). */
+  playtesting?: boolean;
+}
+
+/** Loads a map (or generated/random map) and enters the game. */
+export async function startGame(map: GameMap | null, opts: StartGameOptions = {}): Promise<void> {
+  const scene = Core.scene;
+
+  // Java: control.playMap → ui.loadAnd("@loading", runnable) — the loading
+  // screen covers the screen while the world loads/generates. The runnable's
+  // body (logic.reset → world.loadMap → rules → logic.play) is split into the
+  // staged progress below; each stage is one virtual "asset" so the chevron
+  // band, the `[[ map ]]` center text and the `NN%` status advance like the
+  // desktop AssetManager-driven screen (mindustry/core/loadrenderer.ts).
+  const mapKey = 'maps/' + (map !== null && map.fi !== null ? map.fi.name() : 'generated.msav');
+  let loadedMap: GameMap | null = map;
+  let rules: GameRules;
+
+  await worldLoad.run([
+    {
+      key: 'system',
+      status: 'Loading...',
+      run: () => {
+        state.reset();
+        // Java World.setSectorRules #1 (World.java L265-297): the sector's
+        // rules are assigned BEFORE generate/load so anything reading
+        // state.rules.sector during the load (fog, mapArea, objectives)
+        // sees it. Campaign launchSector passes final opts.rules (W12-R7 D2).
+        if (opts.rules != null) state.rules = opts.rules;
+      },
+    },
+    {
+      key: mapKey,
+      status: map !== null && map.fi !== null ? 'Loading map' : 'Generating world',
+      run: async () => {
+        if (loadedMap !== null && loadedMap.fi !== null) {
+          // map file: identical reader path as saves (MapIO.loadMap → SaveIO.load)
+          await MapIO.loadMap(loadedMap.fi, world.context);
+        } else {
+          // generated map (W4-G) or shuffled built-in fallback
+          let generated = false;
+          if (generateWorldImpl != null) {
+            await generateWorldImpl({
+              width: opts.width ?? 250,
+              height: opts.height ?? 250,
+              seed: opts.seed ?? Math.floor(Math.random() * 100000),
+            });
+            generated = true;
+          }
+          if (!generated) {
+            const fallback = maps.getNextMap(opts.mode ?? Gamemode.survival, null);
+            if (fallback != null && fallback.fi != null) {
+              loadedMap = fallback;
+              await MapIO.loadMap(fallback.fi, world.context);
+            } else {
+              throw new Error('game: no maps available and no world generator bound (W4-G)');
+            }
+          }
+        }
+      },
+    },
+    {
+      key: 'contentcreate',
+      status: 'Preparing world',
+      run: () => {
+        // rules: caller-provided > map-applied-gamemode defaults
+        rules = opts.rules ?? (loadedMap !== null
+          ? loadedMap.applyRules(opts.mode ?? Gamemode.survival)
+          : applyGamemode(opts.mode ?? Gamemode.survival, new GameRules()));
+
+        state.map = loadedMap !== null
+          ? { name: loadedMap.name(), tags: Object.fromEntries(loadedMap.tags), width: loadedMap.width, height: loadedMap.height, spawns: loadedMap.spawns, teams: loadedMap.teams.size }
+          : { name: 'Generated Map', tags: {} };
+
+        // NOTE: no WorldLoadEvent fire here — world.ts's loadMap finalize
+        // already fired it (Java fires exactly once per load; the duplicate
+        // was W12-R7 D2). The campaign overrides run from logic.beginRun
+        // where state.rules is final.
+
+        // switch UI
+        if (scene != null) UI.hideAll(scene);
+      },
+    },
+    {
+      key: mapKey,
+      status: 'Starting game',
+      run: async () => {
+        // Java Control.playMap tail: state.rules = rules → logic.play() →
+        // Trigger.newGame → state.set(playing). beginRun does exactly this:
+        // wave/gameOver reset, loadout items into cores, 2x waveSpacing grace
+        // timer, PlayEvent, player unit spawn (control.begin) + Trigger.newGame.
+        // (Dynamic import: logic → inputhandler → this module is a static cycle.)
+        const { logic } = await import('@/game/mindustry/game/logic');
+        logic.beginRun(null, rules);
+      },
+    },
+    {
+      key: mapKey,
+      status: 'Ready',
+      run: () => {
+        UI.showHUD();
+        // W14-A3b: while the sector-landing cutscene is playing, the random
+        // game track must NOT start over the land music (Musics.land, started
+        // by launchanim.ts at Trigger.newGame). Java's SoundControl fades out
+        // the previous track and its ambient scheduler only starts a random
+        // track once nothing is playing; the port's approximation starts the
+        // game track when the cutscene ends (CoreLaunchAnimator.endLaunch).
+        if (!renderer.isCutscene()) playGameMusic();
+      },
+    },
+  ]);
+}
+
+/** Load an existing save file into the world and resume. */
+export async function loadSave(fi: import('@/game/arc/files/fi').Fi): Promise<void> {
+  const scene = Core.scene;
+  // Java: LoadDialog.runLoadSave → ui.loadAnd(...) — same loading screen.
+  const key = 'maps/' + fi.name();
+  await worldLoad.run([
+    {
+      key: 'system',
+      status: 'Loading...',
+      run: () => {
+        state.reset();
+      },
+    },
+    {
+      key,
+      status: 'Loading save',
+      run: async () => {
+        const { SaveIO } = await import('@/game/mindustry/io/saveio');
+        await SaveIO.load(fi, world.context);
+        state.rules.editor = false;
+        state.set(State.playing);
+      },
+    },
+    {
+      key,
+      status: 'Starting game',
+      run: () => {
+        if (scene != null) UI.hideAll(scene);
+        UI.showHUD();
+        controlImpl.begin();
+        playGameMusic();
+      },
+    },
+  ]);
+}
+
+/** Logic.reset + return to menu (PausedDialog.runExitSave). */
+export async function quitToMenu(): Promise<void> {
+  const scene = Core.scene;
+  if (scene != null) UI.hideAll(scene);
+  UI.hideHUD();
+  state.reset(); // fires ResetEvent + StateChangeEvent(menu)
+  playMenuMusic();
+}
+
+// stop menu music switching helper for tests
+export function currentMusic(): string | null {
+  return currentTrack;
+}
+
+void ResetEvent;

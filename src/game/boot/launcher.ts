@@ -1,0 +1,496 @@
+/**
+ * WebLauncher — the boot sequence and main loop of Mindustry Web.
+ * Mirrors ClientLauncher/ApplicationCore wiring: platform → assets → content → UI → loop.
+ *
+ * The boot animation is the 1:1 port of mindustry.graphics.LoadRenderer
+ * (v159.7) — the black "tech" loading screen with the diamond matrix, the four
+ * stenciled corner panels (asset text / system bars / frame times / planet
+ * grid), the skewed progress bar band and the `[[ content ]] <release  159.7>`
+ * center text — driven by a virtual AssetManager (BootAssets) whose queue
+ * mirrors the exact ClientLauncher.setup() load order. The renderer itself
+ * lives in `mindustry/core/loadrenderer.ts` (shared with the world-load
+ * overlay, which re-uses the same screen for map loading — the ui.loadAnd
+ * role, drawn from the main loop below).
+ *
+ * After loading finishes, the main menu fades in through a port of
+ * FadeInFragment (black overlay fading out over 40 frames), exactly like
+ * UI.java's `new FadeInFragment().build(group)` on ClientLoad.
+ */
+import Core, { AppListener } from '../core';
+import { WebApplication } from '../platform/webapp';
+import { WebGraphics } from '../platform/graphics';
+import { WebInput } from '../arc/input/input';
+import { WebFiles, Fi } from '../arc/files/fi';
+import { settings } from '../arc/settings';
+import { TextureAtlas } from '../arc/graphics/region';
+import { Texture } from '../arc/graphics/texture';
+import { GL } from '../arc/graphics/gl';
+import { SpriteBatch } from '../arc/graphics/batch';
+import { Draw } from '../arc/graphics/batch';
+import { SpriteShader } from '../arc/graphics/shaders';
+import { Time } from '../arc/util/time';
+import { Log } from '../arc/util/struct';
+import { Mathf } from '../arc/util/math';
+import { audio, initAudioManifest, preloadCoreSounds } from '../arc/audio/audio';
+
+import { content } from '../mindustry/core/content';
+import { world } from '../mindustry/world/world';
+import { Items } from '../mindustry/content/items';
+import { StatusEffects } from '../mindustry/content/statuses';
+import { Liquids } from '../mindustry/content/liquids';
+import { Bullets } from '../mindustry/entities/bullets';
+import { UnitTypes } from '../mindustry/content/units';
+import { Blocks } from '../mindustry/content/blocks';
+import { applyBlockBehaviors } from '../mindustry/world/blocks/apply';
+import { Weathers } from '../mindustry/content/weathers';
+import { Planets, SectorPresets } from '../mindustry/content/planets';
+import { initTechTree, researchApi } from '../mindustry/game/research';
+
+import { loadBundles } from '../mindustry/core/bundles';
+import { LoadRenderer, BootAssets, FadeInElement, worldLoad } from '../mindustry/core/loadrenderer';
+import { UI, loadFonts, fontsInitGL, Fonts } from '../mindustry/ui/ui';
+import { attachCursorElement } from '../arc/graphics/cursor';
+import { renderer } from '../mindustry/graphics/renderer';
+import { logic } from '../mindustry/game/logic';
+import { updatePhysics } from '../mindustry/entities/physics'; // W10-C3: PhysicsProcess port
+import { control } from '../mindustry/input/inputhandler';
+import { soundctl } from '../mindustry/audio/soundctl';
+import { maps } from '../mindustry/maps/maps';
+import { state, State } from '../mindustry/core/state';
+import { Scene } from '../arc/scene/scene';
+import { Events, ClientLoadEvent } from '../mindustry/core/events';
+import { Vars, Version } from '../mindustry/core/vars';
+const ASSETS = '/assets';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Boot sequence
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function loadAtlas(gl: GL): Promise<TextureAtlas> {
+  const res = await fetch(`${ASSETS}/sprites/sprites.aatls`);
+  if (!res.ok) throw new Error(`Failed to load sprites.aatls: ${res.status}`);
+  const data = new Uint8Array(await res.arrayBuffer());
+  return TextureAtlas.load(data, {
+    baseUrl: `${ASSETS}/sprites/`,
+    loadTexture: async (page, url) => {
+      const imgRes = await fetch(url);
+      if (!imgRes.ok) throw new Error(`Failed to load atlas page ${page.image}`);
+      const blob = await imgRes.blob();
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+      const tex = Texture.fromImage(gl.raw, bmp, {
+        minFilter: page.minFilter,
+        magFilter: page.magFilter,
+        wrapX: page.wrapX,
+        wrapY: page.wrapY,
+      });
+      bmp.close();
+      return tex;
+    },
+  });
+}
+
+/** Maps.collectMsavFiles — recursive .msav listing under the internal maps/ dir. */
+async function collectMsavFiles(dir: Fi, out: Fi[]): Promise<void> {
+  let children: Fi[];
+  try {
+    children = await dir.list();
+  } catch {
+    return;
+  }
+  for (const child of children) {
+    if (await child.isDirectory()) {
+      await collectMsavFiles(child, out);
+    } else if (child.extEquals('msav')) {
+      out.push(child);
+    }
+  }
+}
+
+function sleep(ms = 0): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The loading-screen render loop (ClientLauncher.update's `loader.draw()` branch).
+ * Desktop paces asset work with assets.update(1000 / loadingFPS) — 20fps ≈ 50ms
+ * of asset work per frame — while drawing the loader at full frame rate; this
+ * port's boot tasks are fetch/async-driven and yield between steps instead.
+ */
+function startLoadingLoop(
+  app: WebApplication,
+  loader: LoadRenderer,
+): () => void {
+  let running = true;
+  let raf = 0;
+  let last = performance.now();
+  const frame = (): void => {
+    if (!running) return;
+    raf = requestAnimationFrame(frame);
+    const now = performance.now();
+    const dt = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    Time.update(dt);
+    app.applyResize(); // keep the canvas sized while the app loop is not running
+    try {
+      loader.draw();
+    } catch (e) {
+      Log.err('boot', `loading screen frame failed: ${e instanceof Error ? e.message : e}`);
+    }
+  };
+  raf = requestAnimationFrame(frame);
+  return () => {
+    running = false;
+    cancelAnimationFrame(raf);
+  };
+}
+
+/**
+ * withTimeout — never let a single stalled fetch/await freeze the boot splash
+ * forever (dev Fast Refresh mid-boot once left the sequential map loop hung;
+ * the splash then covered the finished menu forever).
+ */
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`boot stage timed out after ${ms}ms: ${label}`)), ms);
+    p.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); },
+    );
+  });
+}
+
+/**
+ * The virtual ClientLauncher.setup() + AssetManager loading phase.
+ * Mirrors the desktop asset order so the loading screen behaves identically.
+ */
+async function runBootTasks(
+  gl: GL,
+  graphics: WebGraphics,
+  assets: BootAssets,
+  loader: LoadRenderer,
+): Promise<void> {
+  // ── pre-frame setup work (Vars.loadSettings: bundles; FileTree audio paths) ──
+  await loadBundles();
+
+  const audioManifest = await initAudioManifest().catch(() => null);
+  const musicPaths: string[] = audioManifest ? Object.values(audioManifest.music) : [];
+  const soundPaths: string[] = audioManifest ? Object.values(audioManifest.sounds) : [];
+
+  // ── ClientLauncher.setup() queue (order matters — it is what the screen shows) ──
+  assets.queue('sprites/error.png', 'Texture');
+  assets.queue('outline', 'Font');
+  assets.queue('tech', 'Font');
+  assets.queue('sprites/sprites.aatls', 'TextureAtlas');
+  assets.queue('maps', 'Map');
+  for (const p of musicPaths) assets.queue(p, 'Music');
+  for (const p of soundPaths) assets.queue(p, 'Sound');
+  assets.queue('contentcreate', 'Content');
+  assets.queue('mods', 'Mods');
+  assets.queue('mergeUI', 'PixmapPacker');
+  assets.queue('default', 'Font');
+  assets.queue('monospace', 'Font');
+  assets.queue('icon', 'Font');
+  assets.queue('iconLarge', 'Font');
+  assets.queue('logic', 'Font');
+  assets.queue('schematics', 'Schematics');
+  assets.queue('contentinit', 'ContentLoader');
+  assets.queue('baseparts', 'BaseRegistry');
+  assets.queue('sprites/schematic-background.png', 'Texture');
+
+  // ── AssetManager.update() — assets complete in queue order ──────────────────
+
+  // sprites/error.png — no web equivalent work
+  assets.current = 'sprites/error.png';
+  assets.complete('sprites/error.png', 'Texture');
+
+  // Fonts.loadDefaultFont(): "outline" + "tech" — our loadFonts builds all faces
+  assets.current = 'outline';
+  await loadFonts();
+  fontsInitGL(gl);
+  if (Fonts.tech != null && Fonts.tech.data.down === Fonts.tech.data.lineHeight) {
+    Fonts.tech.data.down *= 1.5; // Fonts.loadDefaultFont: tech.getData().down *= 1.5f
+  }
+  loader.fontsReady = true;
+  assets.complete('outline', 'Font');
+  assets.current = 'tech';
+  assets.complete('tech', 'Font');
+
+  // sprites/sprites.aatls
+  assets.current = 'sprites/sprites.aatls';
+  const atlas = await loadAtlas(gl);
+  Core.atlas = atlas;
+  Log.info('boot', `atlas: ${atlas.regions.length} regions, ${atlas.textures.length} pages`);
+  assets.complete('sprites/sprites.aatls', 'TextureAtlas');
+
+  // "maps" loadRun — queues every map preview asset (appended at the queue tail)
+  assets.current = 'maps';
+  const mapFiles: Fi[] = [];
+  await collectMsavFiles(Core.files!.internal('maps'), mapFiles);
+  for (const f of mapFiles) assets.queue(f.path(), 'Texture');
+  assets.complete('maps', 'Map');
+
+  // Musics.load() / Sounds.load() — desktop loaders are no-ops (lazy audio);
+  // the web port only preloads the core UI sounds here.
+  for (const p of musicPaths) {
+    assets.current = p;
+    assets.complete(p, 'Music');
+  }
+  try {
+    await preloadCoreSounds();
+  } catch (e) {
+    Log.err('boot', `audio manifest failed (continuing silent): ${e}`);
+  }
+  for (const p of soundPaths) {
+    assets.current = p;
+    assets.complete(p, 'Sound');
+  }
+
+  // contentcreate — createBaseContent + loadColors
+  assets.current = 'contentcreate';
+  Items.load();
+  StatusEffects.load();
+  Liquids.load();
+  Bullets.load();
+  UnitTypes.load();
+  Blocks.load();
+  Weathers.load();
+  Planets.load();
+  SectorPresets.load();
+  applyBlockBehaviors();
+  // Tech trees load after all content (Java: content loader runs
+  // SerpuloTechTree/ErekirTechTree.load once blocks/items/presets exist).
+  initTechTree();
+  content.logContent();
+  assets.complete('contentcreate', 'Content');
+
+  // mods (none on web)
+  assets.current = 'mods';
+  assets.complete('mods', 'Mods');
+
+  // mergeUI (fonts are pre-merged in this port)
+  assets.current = 'mergeUI';
+  assets.complete('mergeUI', 'PixmapPacker');
+
+  // module fonts (already built) + UI module assets: Styles/Icon registration
+  for (const name of ['default', 'monospace', 'icon', 'iconLarge', 'logic']) {
+    assets.current = name;
+    assets.complete(name, 'Font');
+  }
+  assets.current = 'icon';
+  await UI.load();
+
+  // schematics (none at boot on web)
+  assets.current = 'schematics';
+  assets.complete('schematics', 'Schematics');
+
+  // contentinit — renderer shaders
+  assets.current = 'contentinit';
+  renderer.initGL(gl);
+  renderer.resize(graphics.width, graphics.height);
+  assets.complete('contentinit', 'ContentLoader');
+
+  // baseparts
+  assets.current = 'baseparts';
+  assets.complete('baseparts', 'BaseRegistry');
+
+  // sprites/schematic-background.png
+  assets.current = 'sprites/schematic-background.png';
+  assets.complete('sprites/schematic-background.png', 'Texture');
+
+  // ── the 114 map preview assets (queued by "maps", loaded last) ──────────────
+  // Robustness: the whole stage is capped by a timeout — a stalled fetch must
+  // never freeze the boot splash forever (game continues with partial maps).
+  const before = maps.all.length;
+  const total = mapFiles.length;
+  let completed = 0;
+  let done = false;
+  const loadPromise = withTimeout(maps.loadDefaultMaps(), 45_000, 'maps.loadDefaultMaps').then(
+    () => { done = true; },
+    (err: unknown) => {
+      done = true;
+      Log.err('boot', `default map loading failed (continuing): ${err instanceof Error ? err.message : err}`);
+    },
+  );
+  while (!done) {
+    const n = Math.min(maps.all.length - before, total);
+    while (completed < n) {
+      assets.complete(mapFiles[completed]!.path(), 'Texture');
+      completed++;
+    }
+    if (completed < total) assets.current = mapFiles[completed]!.path();
+    await sleep(0); // let the loading screen render
+  }
+  while (completed < total) {
+    assets.complete(mapFiles[completed]!.path(), 'Texture');
+    completed++;
+  }
+  await loadPromise;
+  Log.info('boot', `maps: ${maps.all.length} default maps`);
+
+  assets.current = 'system';
+}
+
+// ── boot singleton ───────────────────────────────────────────────────────────
+// React Fast Refresh remounts the page component mid-boot (effects re-fire,
+// canvas may be re-created). Without a guard a second bootGame runs
+// concurrently with the first: two loading loops fight over one canvas, and a
+// mid-boot module swap strands the first boot's awaits — the splash then
+// covers the screen forever (looked like "garbled menu text"). The guard
+// reuses the in-flight boot when the canvas matches (Fast Refresh keeps the
+// DOM node, so the same GL context keeps rendering), and tears down a stale
+// boot bound to a dead canvas before starting fresh.
+interface ActiveBoot {
+  canvas: HTMLCanvasElement;
+  app: WebApplication | null;
+  stopLoadingLoop: (() => void) | null;
+  promise: Promise<void>;
+}
+let activeBoot: ActiveBoot | null = null;
+
+export async function bootGame(canvas: HTMLCanvasElement): Promise<void> {
+  const prev = activeBoot;
+  if (prev != null) {
+    if (prev.canvas === canvas && prev.promise) {
+      // Same visible canvas: the running boot keeps owning it (Fast Refresh
+      // remount) — just await it.
+      return prev.promise;
+    }
+    // Stale boot on a dead canvas: stop its loops so it cannot draw again.
+    try { prev.stopLoadingLoop?.(); } catch { /* already stopped */ }
+    try { prev.app?.stop(); } catch { /* already stopped */ }
+    if (prev.canvas.isConnected === false && prev.canvas !== canvas) {
+      // old canvas detached — nothing else to do; GL context dies with it.
+    }
+    activeBoot = null;
+  }
+
+  const bootPromise = doBootGame(canvas);
+  activeBoot = { canvas, app: null, stopLoadingLoop: null, promise: bootPromise };
+  try {
+    await bootPromise;
+  } catch (e) {
+    if (activeBoot?.promise === bootPromise) activeBoot = null;
+    throw e;
+  }
+}
+
+async function doBootGame(canvas: HTMLCanvasElement): Promise<void> {
+  // ── 1. platform (ClientLauncher.setup pre-asset phase) ─────────────────────
+  const graphics = new WebGraphics();
+  graphics.init(canvas);
+  Core.graphics = graphics;
+
+  // Java ClientLauncher.setup() L154 — Fonts.loadSystemCursors(): the
+  // arrow/hand/ibeam system cursors become custom sprites right upon startup
+  // (sprite fetches resolve async; CSS keyword fallbacks cover the gap).
+  attachCursorElement(canvas);
+  Fonts.loadSystemCursors();
+
+  const gl = new GL(graphics.getGL());
+
+  const input = new WebInput();
+  input.attach(canvas);
+  Core.input = input;
+
+  const files = new WebFiles();
+  Core.files = files;
+  Core.settings = settings;
+
+  const app = new WebApplication(canvas, graphics);
+  Core.app = app;
+  app.applyResize(); // size the backing buffer for the loading screen
+
+  // batch + shaders exist before any asset loads (Java: setup() creates these)
+  const batch = new SpriteBatch(gl as never, new SpriteShader(gl) as never);
+  Draw.setBatch(batch);
+
+  // ClientLauncher: Time.setDeltaProvider(clamp(deltaSeconds * 60, 0.0001, maxDeltaClient))
+  Time.setDeltaProvider((ds) => {
+    const result = ds * 60;
+    return Number.isNaN(result) || !Number.isFinite(result) ? 1 : Mathf.clamp(result, 0.0001, 4);
+  });
+
+  // audio unlock-on-gesture
+  const unlock = () => audio.unlock();
+  canvas.addEventListener('pointerdown', unlock, { once: true });
+  window.addEventListener('keydown', unlock, { once: true });
+
+  // ── 2. loading screen (ClientLauncher: loader.draw() while assets.update()) ─
+  const assets = new BootAssets();
+  const loader = new LoadRenderer(gl, assets);
+  const beginTime = Time.millis();
+  const stopLoadingLoop = startLoadingLoop(app, loader);
+  if (activeBoot != null) {
+    activeBoot.app = app;
+    activeBoot.stopLoadingLoop = stopLoadingLoop;
+  }
+
+  try {
+    await runBootTasks(gl, graphics, assets, loader);
+  } finally {
+    stopLoadingLoop();
+    loader.dispose();
+  }
+  Log.info('boot', `Total time to load: ${Time.timeSinceMillis(beginTime)}ms`);
+
+  // ── 3. modules init (Java: after assets finish, before the first game frame) ─
+  const scene = new Scene(batch, graphics.width, graphics.height);
+  Core.scene = scene;
+  input.setProcessor(scene as unknown as import('../arc/input/input').InputProcessor);
+  UI.init(scene);
+  UI.showMenu();
+  soundctl.load();
+  control.begin();
+  scene.add(new FadeInElement()); // UI.java: new FadeInFragment().build(group)
+
+  // ── 4. main loop ────────────────────────────────────────────────────────────
+  const listener: AppListener = {
+    init: () => {
+      Events.fire(new ClientLoadEvent());
+      Vars.clientLoaded = true;
+    },
+    resize: (w, h) => {
+      renderer.resize(w, h);
+      UI.resize(scene, w, h);
+    },
+    update: () => {
+      input.update();
+      control.update();
+      logic.update();
+      updatePhysics(); // Java ClientLauncher L254-260: async physics after logic update (self-guards on state.isPlaying)
+      soundctl.update();
+      // menu-state exit cleanup
+      if (state.isMenu) {
+        state.teams.updateTeamStats?.();
+      }
+    },
+    render: () => {
+      const g = graphics.getGL();
+      graphics.applyViewport();
+      g.clearColor(0, 0, 0, 1);
+      g.clear(g.COLOR_BUFFER_BIT | g.DEPTH_BUFFER_BIT);
+      if (!state.isMenu) {
+        renderer.draw();
+      }
+      UI.update(scene);
+      // world-load loading screen (ClientLauncher.update()'s `loader.draw()`
+      // position — drawn over everything while a map loads/generates)
+      worldLoad.renderFrame();
+    },
+    pause: () => {
+      if (!state.isMenu && !state.isPaused && state.isGame) {
+        state.set(State.paused);
+      }
+    },
+    resume: () => {
+      if (state.isPaused) {
+        state.set(State.playing);
+      }
+    },
+  };
+
+  app.start(listener);
+
+  // debug hook (dev)
+  (globalThis as unknown as Record<string, unknown>).__game = { Core, UI, renderer, state, scene, logic, control, batch: Draw.batch, maps, world, content, loader: assets, research: researchApi };
+}
