@@ -165,7 +165,15 @@ export class Scene {
       this.pointerOverActors[pointer] = this.fireEnterAndExit(overLast, this.pointerScreenX[pointer], this.pointerScreenY[pointer], pointer);
     }
     // mouse hover (pointer -1)
-    this.mouseOverElement = this.fireEnterAndExit(this.mouseOverElement, this.mouseScreenX, this.mouseScreenY, -1);
+    // Java: Scene.java L181-189 — desktop/web fires enter/exit for the mouse
+    // element; MOBILE (no real mouse) skips enter/exit entirely and only
+    // refreshes the over-element with a raw hit() — hover styles never flash
+    // while a finger drags across the UI, and hover-only listeners stay cold.
+    if (!sceneIsMobile()) {
+      this.mouseOverElement = this.fireEnterAndExit(this.mouseOverElement, this.mouseScreenX, this.mouseScreenY, -1);
+    } else {
+      this.mouseOverElement = this.hit(this.mouseScreenX, this.mouseScreenY, true);
+    }
 
     if (this.scrollFocusEl != null && (!this.scrollFocusEl.visible || this.scrollFocusEl.getScene() == null)) this.scrollFocusEl = null;
     if (this.keyboardFocusEl != null && (!this.keyboardFocusEl.visible || this.keyboardFocusEl.getScene() == null)) this.keyboardFocusEl = null;
@@ -604,6 +612,11 @@ export class Scene {
   }
 
   protected drawTooltip(batch: SpriteBatch): void {
+    // Java arc Tooltip.enter (Tooltip.java L135-136): `if(Core.app.isMobile())
+    // return;` — hover tooltips NEVER appear on mobile; the only mobile
+    // tooltips are explicit long-press ones (LCanvas palette, allowMobile),
+    // which draw through their own tables, not this scene mechanism.
+    if (sceneIsMobile()) return;
     const over = this.mouseOverElement;
     if (over == null || over.tooltipText == null || over.tooltipText.length === 0) return;
     if (this.tooltipTimer < 0.6) return;
@@ -621,6 +634,12 @@ export class Scene {
     tip.setPosition(Math.max(0, x), Math.max(0, y));
     tip.draw(batch);
   }
+}
+
+/** Java Core.app.isMobile() for the arc layer — set from Vars.mobile at boot
+ * (mindustry/core/vars.ts) so the engine stays decoupled from game code. */
+function sceneIsMobile(): boolean {
+  return (globalThis as unknown as { __mindustryMobile__?: boolean }).__mindustryMobile__ === true;
 }
 
 function mouseButtonToCode(button: number): KeyCode {

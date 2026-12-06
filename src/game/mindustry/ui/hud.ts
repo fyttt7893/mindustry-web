@@ -46,6 +46,7 @@ import { Table, Stack, WidgetGroup } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
 import {
   Label, Image, ImageButton, ScrollPane, ButtonGroup, TextField, TextButton, ImageButtonStyle, TextFieldStyle,
+  openOsTextInput,
 } from '@/game/arc/scene/widgets';
 
 import type { Drawable } from '@/game/arc/scene/drawable';
@@ -74,7 +75,8 @@ import type { Building } from '@/game/mindustry/world/building';
 import type { Unit } from '@/game/mindustry/entities/unit';
 import type { Tile, FloorBlock } from '@/game/mindustry/world/tile';
 import { Blocks } from '@/game/mindustry/content/blocks';
-import { CoreBlockDef, OreBlock, ItemTurretBlock } from '@/game/mindustry/content/blocks-def'; // W13-R1 H3
+import { CoreBlockDef, OreBlock, ItemTurretBlock, UnitFactoryBlock, ReconstructorBlock } from '@/game/mindustry/content/blocks-def'; // W13-R1 H3 + W15-P1 factory bars
+import { UnitFactoryBuild, ReconstructorBuild } from '@/game/mindustry/world/blocks/units'; // W15-P1 factory bars/plan row (runtime instanceof — units.ts imports no UI)
 import { Groups } from '@/game/mindustry/entities/groups';
 import { world } from '@/game/mindustry/world/world';
 import { World } from '@/game/mindustry/world/world';
@@ -95,9 +97,10 @@ import { renderer } from '@/game/mindustry/graphics/renderer';
 import { getUnicodeStr } from './icons';
 import { UI, labelStyle, buttonOf } from './ui';
 import { Styles, Pal, atlasDrawable } from './styles';
-import { Icon, formatIcons } from './icons';
+import { Icon, Iconc, formatIcons } from './icons';
 import { showContentInfo } from './dialogs-info';
 import { blockConfig } from './blockconfig';
+import { blockInv } from './blockinv';
 // W12-A8 updatePick: ConstructBuild.current for the eyedropper (Java
 // PlacementFragment.updatePick L142) — buildblock is world-side, no cycle.
 import { ConstructBuild } from '@/game/mindustry/world/blocks/buildblock';
@@ -1011,6 +1014,13 @@ class HudFragment {
       t.top().right();
     });
 
+    // BlockInventoryFragment (Java InputHandler.add L2261: inv.build(group) —
+    // the input group this whole build() mirrors, added to hudGroup BEFORE
+    // "overlaymarker"; inv's table is added before config's, matching Java's
+    // inv.build → config.build order). Shows the stored-items grid next to a
+    // tapped non-configurable building (tileTapped → blockInv.showFor).
+    blockInv.build(parent);
+
     // BlockConfigFragment (Java InputHandler.buildUI L2262: config.build(group),
     // with the group inserted into hudGroup *before* "overlaymarker" — i.e.
     // below the wave-info table in z-order; the table itself floats at the
@@ -1671,6 +1681,24 @@ const PalPowerBar = new Color().setHex('#ec7b4c');
 /** Java Pal.ammo (Pal.java L64, ff8947) — W13-R1 H3. */
 const PalAmmo = new Color().setHex('#ff8947');
 const PalItems = new Color().setHex('#2ea756');
+/** Java Pal.power (Pal.java L92, fbad67) — UnitFactory/Reconstructor "units" bar. */
+const PalPower = new Color().setHex('#fbad67');
+
+/** Java Units.getCap (Units.java L124-129) — unit cap for the team, MAX for the
+ * wave team / disabled caps. */
+function unitsGetCap(team: { data(): { unitCap: number }; ignoreUnitCap?: boolean }): number {
+  if ((team === state.rules.waveTeam && !state.rules.pvp) || state.rules.disableUnitCap ||
+    team.ignoreUnitCap) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  return Math.max(0, state.rules.unitCapVariable ? state.rules.unitCap + team.data().unitCap : state.rules.unitCap);
+}
+
+/** Java Units.getStringCap (Units.java L131-134): cap as string, ∞ at MAX. */
+function unitsStringCap(team: { data(): { unitCap: number }; ignoreUnitCap?: boolean }): string {
+  const cap = unitsGetCap(team);
+  return cap >= Number.MAX_SAFE_INTEGER - 1 ? '∞' : String(cap);
+}
 
 class PlacementFragment {
   currentCategory: Category = Category.distribution;
@@ -2538,6 +2566,37 @@ class PlacementFragment {
       // displayConsumption + flow lists skipped (gap)
       table.marginBottom(-5);
     }
+
+    // Java UnitFactoryBuild.display (UnitFactory.java L349-364): the
+    // current-plan row (plan icon + name), appended after super.display —
+    // UNCONDITIONAL (enemy factories show it too). W15-P1 (F5 patch #3).
+    if (block instanceof UnitFactoryBlock && build instanceof UnitFactoryBuild) {
+      const fb = build;
+      table.row();
+      table.table((t) => {
+        t.left();
+        // Java t.image().update(i -> { i.setDrawable(...); i.setScaling(fit);
+        //   i.setColor(...) }).size(32).padBottom(-4).padRight(2)
+        const img = new Image(null, 'fit');
+        img.update(() => {
+          const u = fb.unit();
+          if (u == null) {
+            img.setDrawable(Icon.cancel);
+            img.setColor(Color.lightGray);
+          } else {
+            const region = contentUiIconRegion('unit', u.name);
+            img.setDrawable(region != null ? new TextureRegionDrawable(region) : null);
+            img.setColor(Color.white);
+          }
+        });
+        t.add(img).size(32).padBottom(-4).padRight(2);
+        // Java t.label(() -> "@none" / localizedName).wrap().width(230).color(lightGray)
+        labelWrapProv(t, () => {
+          const u = fb.unit();
+          return u == null ? bundleGet('none', 'none') : u.localizedName;
+        }).width(230).color(Color.lightGray);
+      }).left();
+    }
   }
 
   /** Java BuildingComp.displayBars + Block.setBars (portable subset). */
@@ -2577,6 +2636,32 @@ class PlacementFragment {
       const items = build.items;
       bars.add(new Bar(() => bundleFormat('bar.items', [UI.formatAmount(items.total)]),
         () => PalItems, () => items.total / block.itemCapacity));
+      bars.row();
+    }
+
+    // UnitFactory/Reconstructor setBars (Java UnitFactory.java L119-134,
+    // Reconstructor.java L68-83): "progress" (Pal.ammo, fraction()) then
+    // "units" (bar.unitcap readout, Pal.power fill) — appended after the
+    // generic bars, before liquids. W15-P1 (F5 cross-file patch #3).
+    if (block instanceof UnitFactoryBlock || block instanceof ReconstructorBlock) {
+      const fb = build as UnitFactoryBuild | ReconstructorBuild;
+      bars.add(new Bar(() => bundleGet('bar.progress'), () => PalAmmo, () => fb.fraction()));
+      bars.row();
+      bars.add(new Bar(
+        () => {
+          const u = fb.unit();
+          if (u == null) return `[lightgray]${Iconc.cancel}[]`;
+          // Java: Core.bundle.format("bar.unitcap", emoji, countType, capString)
+          return bundleFormat('bar.unitcap', [getUnicodeStr(u.name), build.team.data().countType(u),
+            u.useUnitCap ? unitsStringCap(build.team) : '∞']);
+        },
+        () => PalPower,
+        () => {
+          const u = fb.unit();
+          if (u == null) return 0;
+          return u.useUnitCap ? build.team.data().countType(u) / unitsGetCap(build.team) : 1;
+        },
+      ));
       bars.row();
     }
 
@@ -2829,8 +2914,28 @@ class ChatFragmentImpl extends Table {
   toggle(): void {
     if (this.chatfield == null) return;
     if (!this.shownFlag) {
-      Core.scene?.setKeyboardFocus(this.chatfield);
-      this.shownFlag = true;
+      // Java ChatFragment.java L244-256 (mobile branch): the OS input dialog
+      // takes over — accepted → setText + sendMessage + hide + keyboard off;
+      // canceled → hide. Desktop: keyboard focus + chatfield.fireClick().
+      // Port note: mobile must NOT focus the canvas chatfield first — its
+      // hidden DOM input would steal focus back from the OS bar's field.
+      if (Vars.mobile) {
+        this.shownFlag = true;
+        openOsTextInput({
+          maxLength: Vars.maxTextLength,
+          accepted: (text: string) => {
+            // Java order (L248-251): setText → sendMessage → hide (hide
+            // clears the field, so it must run AFTER the send reads it).
+            this.chatfield?.setText(text);
+            this.sendMessage();
+            this.hide();
+          },
+          canceled: () => this.hide(),
+        });
+      } else {
+        Core.scene?.setKeyboardFocus(this.chatfield);
+        this.shownFlag = true;
+      }
     } else {
       Core.scene?.setKeyboardFocus(null);
       this.shownFlag = false;

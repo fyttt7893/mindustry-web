@@ -85,17 +85,22 @@ import { showConfirmDialog } from './dialogs';
  * (= 1) — NOT applied here, so desktop Scl stays exactly 1 and desktop
  * output is pixel-identical (W14-R4 risk R5).
  *
+ * W15-P2 (W15-R3b CRITICAL #1): the Java formula is applied to the
+ * PHYSICAL-pixel space (Android surface px); the port's whole UI/scene space
+ * is CSS px (= physical/dpr — webapp.ts graphics.setSize, input.ts), so the
+ * result is divided by dpr. dpr 1 → Scl 1 (desktop/B1-verified dpr-1 runs
+ * unchanged); dpr 2 → 0.75; dpr 3 → 0.667 — same on-screen fractions as
+ * vanilla (dialog widths fit, world zoom ≈17 tiles on a 390-CSS-px phone).
+ *
  * Java Fonts.java L249/254 also multiplies the font raster size/borderWidth
- * by Scl — deliberately NOT ported here (font raster is W14-A1/A2 territory;
- * see W14-R4 R5: raster scaling would invalidate their gamma calibration).
- * Interim state on mobile: boxes/buttons scale (Cell/Table sizes apply
- * Scl.scl — arc Table.java L715-738), glyph rasters stay 1x.
+ * by Scl — Font raster ×Scl landed (W15-M2b, font.ts ctor + ui.ts iconLarge
+ * unscaled) — glyph rasters are Scl-scaled on mobile.
  */
 export function applyMobileScl(): void {
   if (!Vars.mobile) return;
-  const density = typeof window !== 'undefined' && window.devicePixelRatio > 0
+  const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0
     ? window.devicePixelRatio : 1;
-  Scl.set(Math.max(Math.round((density / 1.5) / 0.5) * 0.5, 1));
+  Scl.set(Math.max(Math.round((dpr / 1.5) / 0.5) * 0.5, 1) / dpr); // /dpr: CSS-px space ≡ Java physical/dpr
 }
 
 // Module-init: evaluated during the hud.ts → mobileui.ts import chain, i.e.
@@ -277,10 +282,12 @@ export function buildMobilePlacementUI(table: Table): void {
     if (mi != null) (mi as unknown as { lastBlock: Block | null }).lastBlock = impl.block;
   }).update((l) => l.setChecked(impl.mode === PlaceMode.breaking)).name('breakmode');
 
-  // Java L203-206: diagonal swap — flips the "swapdiagonal" setting.
+  // Java L203-206: diagonal swap — flips the "swapdiagonal" setting
+  // (arc Settings default FALSE; SettingsMenuDialog L567 forces false on
+  // desktop — W15-M1 Remaining #2 / F7 leftover).
   table.button(Icon.diagonal ?? null, Styles.clearNoneTogglei, () => {
-    appSettings().put('swapdiagonal', !appSettings().getBool('swapdiagonal', true));
-  }).update((l) => l.setChecked(appSettings().getBool('swapdiagonal', true)));
+    appSettings().put('swapdiagonal', !appSettings().getBool('swapdiagonal', false));
+  }).update((l) => l.setChecked(appSettings().getBool('swapdiagonal', false)));
 
   // Java L209-224: rotate — rotatable block → rotate; else schematic mode.
   table.button(Icon.right ?? null, Styles.clearNoneTogglei, () => {

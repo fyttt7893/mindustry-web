@@ -618,11 +618,13 @@ function ammoStat(val: number): string {
 /**
  * StatValues.withTooltip — a content image that opens ContentInfoDialog on
  * click (Java: Vars.ui.content.show(content)) with a name tooltip.
+ * Java StatValues.java L206-216: tooltip + hand cursor listeners are added
+ * ONLY on desktop (`if(!mobile)`); mobile keeps the plain click-to-info.
  */
 function contentImageCell(c: UnlockableContent, tooltip = true): Image {
   const img = new Image(contentIcon(c), 'fit');
   img.setColor(Color.lightGray.cpy());
-  if (tooltip) img.tooltipText = contentName(c);
+  if (tooltip && !Vars.mobile) img.tooltipText = contentName(c);
   if (!isHiddenContent(c)) {
     img.clicked(() => showContentInfo(c));
   }
@@ -645,7 +647,7 @@ function itemStackElement(stack: ItemStack, tooltip = true): Stack {
     overlay.pack();
     stackEl.add(overlay);
   }
-  if (tooltip) stackEl.tooltipText = contentName(stack.item);
+  if (tooltip && !Vars.mobile) stackEl.tooltipText = contentName(stack.item);
   if (!isHiddenContent(stack.item)) stackEl.clicked(() => showContentInfo(stack.item));
   return stackEl;
 }
@@ -668,7 +670,7 @@ function payloadStackElement(c: UnlockableContent, amount: number, tooltip = tru
     overlay.pack();
     stackEl.add(overlay);
   }
-  if (tooltip) stackEl.tooltipText = contentName(c);
+  if (tooltip && !Vars.mobile) stackEl.tooltipText = contentName(c);
   if (!isHiddenContent(c)) stackEl.clicked(() => showContentInfo(c));
   return stackEl;
 }

@@ -725,8 +725,11 @@ export class BuildPayload implements Payload {
 // region resolution — PayloadBlock.load / findFactoryRegion (L34-49)
 // ===========================================================================
 
-/** PayloadBlock.findFactoryRegion — name+suf → factory{suf}-{size}{regionSuffix}. */
-function findFactoryRegion(block: Block, suf: string): TextureRegion | null {
+/** PayloadBlock.findFactoryRegion — name+suf → factory{suf}-{size}{regionSuffix}.
+ * Exported for world/blocks/units.ts (UnitFactory/Reconstructor draw — they
+ * share this exact fallback chain, Java UnitFactory/Reconstructor inherit
+ * PayloadBlock.load). */
+export function findFactoryRegion(block: Block, suf: string): TextureRegion | null {
   const atlas = Core.atlas;
   if (atlas === null) return null;
   const suffix = st<PayloadBlockStats>(block).regionSuffix ?? '';

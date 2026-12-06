@@ -1317,7 +1317,24 @@ export const saveRegistry = {
 /** Save format header. */
 export const saveHeader = new Uint8Array([0x4d, 0x53, 0x41, 0x56]); // "MSAV"
 
+// Java SaveIO.java L22: versionArray = Save1..Save13 — v1-3 are LegacySaveVersion
+// readers whose meta region framing is identical; the port registers meta-only
+// stubs so old bundled maps (e.g. canyon.msav v2) parse in the map registry like
+// vanilla. Full LegacySaveVersion world readers are W16 scope; playing such a
+// map fails gracefully through recoverFromMapLoadError.
+// Java: mindustry/io/versions/Save1.java, Save2.java, Save3.java
+export class Save1 extends SaveVersion {
+  constructor() { super(1); }
+}
+export class Save2 extends SaveVersion {
+  constructor() { super(2); }
+}
+export class Save3 extends SaveVersion {
+  constructor() { super(3); }
+}
+
 export const versionArray: SaveVersion[] = [
+  new Save1(), new Save2(), new Save3(),
   new Save4(), new Save5(), new Save6(), new Save7(), new Save8(), new Save9(),
   new Save10(), new Save11(), new Save12(), new Save13(),
 ];

@@ -304,7 +304,15 @@ async function runBootTasks(
   const total = mapFiles.length;
   let completed = 0;
   let done = false;
-  const loadPromise = withTimeout(maps.loadDefaultMaps(), 45_000, 'maps.loadDefaultMaps').then(
+  const loadPromise = withTimeout(
+    // W15-P1 (F10b flags): custom maps must RE-load at boot — Java Maps.load()
+    // runs loadDefaultMaps() + loadCustomMaps(); the port only called the
+    // default pass, so editor-imported maps vanished on refresh. Chained
+    // AFTER the default pass so the progress accounting above (114 files)
+    // stays correct; per-file errors are caught inside loadCustomMaps.
+    maps.loadDefaultMaps().then(() => maps.loadCustomMaps()),
+    45_000, 'maps.loadDefaultMaps',
+  ).then(
     () => { done = true; },
     (err: unknown) => {
       done = true;

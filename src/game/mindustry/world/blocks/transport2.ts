@@ -39,7 +39,7 @@ import { Angles2 } from '../../entities/groups';
 import { Layer, drawZ } from '../../graphics/layer';
 import { LAccess } from '../../logic/logic';
 import type { LAccessE } from '../../logic/logic';
-import { DuctRouterBuild, ConveyorBuild } from './distribution';
+import { DuctRouterBuild, ConveyorBuild, blockSquareSprite } from './distribution';
 import {
   canDraw,
   findRegion,
@@ -555,7 +555,7 @@ export class StackConveyorBuild extends BehaviorBuild {
       for (let i = 0; i < 4; i++) {
         const dir = Mathf.mod(this.rotation - i, 4);
         const near = this.nearbyRot(dir);
-        if ((this.blendprox & (1 << i)) !== 0 && i !== 0 && near !== null && near.block !== null && !near.block.squareSprite) {
+        if ((this.blendprox & (1 << i)) !== 0 && i !== 0 && near !== null && near.block !== null && !blockSquareSprite(near.block)) {
           const slice = slicedRegion(`${this.block.name}-0`, 'bottom');
           if (slice !== null) {
             Draw.rect(slice, this.x + Geometry.d4x[dir] * tilesize * 0.75, this.y + Geometry.d4y[dir] * tilesize * 0.75, dir * 90);
@@ -565,7 +565,7 @@ export class StackConveyorBuild extends BehaviorBuild {
     } else if (this.state === stateUnload) {
       // L142-146: front unload ("TOOD hacky front check" — Java comment)
       const front = this.front();
-      if ((this.blendprox & 1) !== 0 && front !== null && front.block !== null && !front.block.squareSprite) {
+      if ((this.blendprox & 1) !== 0 && front !== null && front.block !== null && !blockSquareSprite(front.block)) {
         const slice = slicedRegion(`${this.block.name}-0`, 'top');
         if (slice !== null) {
           Draw.rect(slice, this.x + Geometry.d4x[this.rotation] * tilesize * 0.75, this.y + Geometry.d4y[this.rotation] * tilesize * 0.75, this.rotation * 90);
@@ -611,7 +611,9 @@ export class StackConveyorBuild extends BehaviorBuild {
     // L181-183: when the glow region exists, the stack renders just above it
     const stackZ = glowRegion !== null ? Layer.blockAdditive + 0.01 : Layer.block;
     const stackRot = Mathf.lerp(a, b, interpSmooth(Mathf.clamp(this.cooldown * 2, 0, 1)));
-    const itemRegion = this.lastItem !== null ? findRegion(this.lastItem.name) : null;
+    // Java draws lastItem.fullIcon; this port's atlas ships the item world
+    // sprite as 'item-<name>' (Item.icon()) — bare '<name>' regions don't exist.
+    const itemRegion = this.lastItem !== null ? findRegion(this.lastItem.icon()) : null;
     const stackSize = itemSize * Mathf.lerp(Math.min(this.items!.total / this.block.itemCapacity, 1), 1, 0.4);
     drawZ(stackZ, () => {
       // L186: stack

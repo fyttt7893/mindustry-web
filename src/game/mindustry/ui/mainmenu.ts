@@ -24,8 +24,9 @@
  *                @joingame, @customgame, @loadgame
  *   @database.button → submenu: @schematics (ui.schematics), @database,
  *                @about.button (ui.about)
- *   @editor    → ui.editor (Java opens the editor maps dialog via ui.maps;
- *                W7 contract: the editor dialog field is ui.editor)
+ *   @editor    → ui.maps (EditorMapsDialog — the map list; the editor body
+ *                opens from there via "Open In Editor", MenuFragment.java
+ *                L222/L147, W15-F9)
  *   @mods      → ui.mods
  *   @settings  → ui.settings
  *   @quit      → Core.app.exit (web: window close attempt / info)
@@ -154,7 +155,10 @@ class MenuFragment {
 
     const group = new WidgetGroup();
     group.setFillParent(true);
-    // Java: group.visible(() -> !ui.editor.isShown()) — no editor dialog yet
+    // Java MenuFragment.java L35: group.visible(() -> !ui.editor.isShown()) —
+    // the opaque MapEditorDialog covers the whole screen, so the menu (and its
+    // renderer) must not draw under it (W15-F9 follow-up).
+    group.setVisible(() => !UI.editor.isShown());
     parent.addChild(group);
 
     parent = group;
@@ -254,9 +258,8 @@ class MenuFragment {
     // Java L143-153: the mobile button set — direct buttons, no submenus.
     // (Port notes: Java play → ui.planet = the campaign/planet dialog, which
     // is UI.campaign here — same as the desktop submenu's @campaign entry;
-    // Java editor → ui.maps (the maps dialog is the editor entry point on
-    // mobile) — the port has no separate maps dialog, so UI.editor matches
-    // the desktop port's @editor mapping.)
+    // Java editor → ui.maps, the EditorMapsDialog map list — the editor body
+    // opens from a map's "Open In Editor", MenuFragment.java L147.)
     const play = new MobileButton(Icon.play ?? null, UI.get('campaign'),
       () => this.checkPlay(() => UI.campaign.show()));
     const custom = new MobileButton(Icon.rightOpenOut ?? null, UI.get('customgame'),
@@ -266,7 +269,7 @@ class MenuFragment {
     const join = new MobileButton(Icon.add ?? null, UI.get('joingame'),
       () => this.checkPlay(() => UI.join.show()));
     const editor = new MobileButton(Icon.terrain ?? null, UI.get('editor'),
-      () => this.checkPlay(() => UI.editor.show()));
+      () => this.checkPlay(() => UI.maps.show()));
     const tools = new MobileButton(Icon.settings ?? null, UI.get('settings'),
       () => UI.settings.show());
     const mods = new MobileButton(Icon.book ?? null, UI.get('mods'),
@@ -362,7 +365,7 @@ class MenuFragment {
             new MenuButton(UI.get('database'), Icon.book, () => { showDatabase(); }),
             new MenuButton(UI.get('about.button'), Icon.info, () => UI.about.show()),
           ]),
-        new MenuButton(UI.get('editor'), Icon.terrain, () => this.checkPlay(() => UI.editor.show())),
+        new MenuButton(UI.get('editor'), Icon.terrain, () => this.checkPlay(() => UI.maps.show())),
         new MenuButton(UI.get('mods'), Icon.book, () => UI.mods.show()),
         new MenuButton(UI.get('settings'), Icon.settings, () => UI.settings.show()),
       ];

@@ -101,7 +101,7 @@ import { ConveyorBuild, ConduitBuild } from '@/game/mindustry/world/blocks/distr
 // W11-A1c B2: the line-placement junction pass needs the transport block
 // families (Conveyor/Conduit getReplacement — Java Conveyor.java L112-121 /
 // Conduit.java L123-131).
-import { ConveyorBlock, ConduitBlock, GenericDrill, JunctionBlock, LiquidJunctionBlock, BaseTurretBlock } from '@/game/mindustry/content/blocks-def'; // W13-R2b D1
+import { ConveyorBlock, ConduitBlock, GenericDrill, JunctionBlock, LiquidJunctionBlock, BaseTurretBlock, PowerNodeBlock, BeamNodeBlock, LightBlockDef, ItemBridgeBlock, DirectionBridgeBlock, DuctBridgeBlock, StackConveyorBlock, DuctBlock, FloorBlock as FloorBlockDef, OverlayFloorBlock } from '@/game/mindustry/content/blocks-def'; // W13-R2b D1 + W15-F7 line-mode families + W15-P1 (F8b) floor placement branch
 // W11-A1b ConstructBlock (build sites): the plan queue drives REAL world
 // construction sites — updateBuildPlans opens one lazily when the player unit
 // is in range (Build.beginPlace/beginBreak); the site owns the consumption
@@ -139,6 +139,7 @@ import { drawPowerNodePlanConfigTop } from '@/game/mindustry/world/blocks/powerb
 import { Drawf } from '@/game/mindustry/graphics/drawf'; // W12-F1 R6: canonical selected/dashLineDst
 import { renderer } from '@/game/mindustry/graphics/renderer';
 import { blockConfig } from '@/game/mindustry/ui/blockconfig';
+import { blockInv } from '@/game/mindustry/ui/blockinv';
 // G17 (schematic placement): the tagged .msch config → runtime-value
 // converter + the Schematic type. dialogs-schematics already imports
 // `control` from this module (runtime-only, callback-deferred — see its
@@ -1914,10 +1915,12 @@ class InputHandlerImpl {
     if (type === null) return false;
     const team = Vars.player.team;
 
-    // visibility + banned blocks (Java checkVisible branch)
+    // visibility + banned blocks (Java checkVisible branch — Build.java
+    // L194-196: !type.environmentBuildable() also refuses placement, e.g.
+    // erekir-only blocks on serpulo maps. W15-P1 (F8b patch #3).)
     if (!state.rules.editor) {
       const visible = type.buildVisibility !== BuildVisibility.hidden || state.rules.revealedBlocks.has(type.name);
-      if (!visible || state.rules.isBannedBlock(type.name)) return false;
+      if (!visible || !type.environmentBuildable() || state.rules.isBannedBlock(type.name)) return false;
     }
 
     // enemy core build radius (Java checkCoreRadius / anyEnemyCoresWithinBuildRadius)
@@ -1937,6 +1940,16 @@ class InputHandlerImpl {
     if (tile === null) return false;
 
     if (!type.canPlaceOn(tile, team, rotation)) return false;
+
+    // Java Build.java L224-227: floors have different checks — an overlay
+    // replaces the overlay layer, other floors the floor layer; the same
+    // floor already being there → invalid (early return skips the building
+    // checks below). Port: isFloor()/isOverlay() are block.ts stubs, so
+    // instanceof the blocks-def classes (NOT a block.ts↔blocks-def import
+    // cycle). W15-P1 (F8b patch #1).
+    if (type instanceof FloorBlockDef) {
+      return type instanceof OverlayFloorBlock ? tile.overlay !== type : tile.floor !== type;
+    }
 
     // darkness check
     if (!type.ignoreBuildDarkness && world.getDarkness(x, y) >= 3) return false;
@@ -2092,18 +2105,22 @@ class InputHandlerImpl {
     }
 
     // Java InputHandler.updateLine L1952-1961 (the "blockreplace" setting,
-    // default ON): per plan, block.getReplacement(plan, linePlans) — a
-    // conveyor/conduit line crossing a PERPENDICULAR existing line at a
-    // position with line plans continuing on both sides becomes a JUNCTION.
-    // Ducts never replace in v159.7 (the junctionReplacement assignment is
-    // commented out — Duct.java L69). (Block.handlePlacementLine bridge
-    // chaining — Placement.calculateBridges — is not ported yet; see the
-    // W11-A1c report.)
-    for (const plan of this.linePlans) {
-      const replace = this.lineReplacement(plan);
-      if (replace !== null && replace !== plan.block && contentUnlockedNow(replace)) {
-        plan.block = replace;
+    // default ON, registered by the settings dialog — dialogs.ts checkPref):
+    // per plan, block.getReplacement(plan, linePlans) — a conveyor/conduit
+    // line crossing a PERPENDICULAR existing line at a position with line
+    // plans continuing on both sides becomes a JUNCTION (Ducts never replace
+    // in v159.7 — the junctionReplacement assignment is commented out,
+    // Duct.java L69) — and then block.handlePlacementLine(linePlans), the
+    // per-family bridge pass (W15-F7: calculateBridges + the ItemBridge link
+    // configs, see handlePlacementLine below).
+    if (settings.getBool('blockreplace', true)) {
+      for (const plan of this.linePlans) {
+        const replace = this.lineReplacement(plan);
+        if (replace !== null && replace !== plan.block && contentUnlockedNow(replace)) {
+          plan.block = replace;
+        }
       }
+      this.handlePlacementLine();
     }
   }
 
@@ -2157,6 +2174,10 @@ class InputHandlerImpl {
     const block = this.block;
     const input = Core.input;
     let diagonal = input !== null && input.keyDown(KeyCode.controlLeft);
+    // Java InputHandler.iterateLine L2432-2434: the mobile "swapdiagonal"
+    // setting flips diagonal mode (SettingsMenuDialog.java L567 forces the
+    // setting off on desktop, so this only ever fires on mobile).
+    if (Vars.mobile && settings.getBool('swapdiagonal', false)) diagonal = !diagonal;
     if (block !== null && block.swapDiagonalPlacement) diagonal = !diagonal;
 
     let endRotation = -1;
@@ -2194,6 +2215,14 @@ class InputHandlerImpl {
       }
     }
 
+    // Java InputHandler.iterateLine L2462-2464: block.changePlacementPath(points,
+    // rotation, diagonal) — the per-block line path transform (W15-F7). Vanilla
+    // overrides: power nodes / beam nodes / lights / bridges place SPARSELY
+    // (Placement.calculateNodes) instead of filling every tile of the line.
+    if (block !== null) {
+      this.changePlacementPath(points, block, this.rotation, diagonal);
+    }
+
     const angle = Angles2.angle(startX, startY, endX, endY);
     let baseRotation = this.rotation;
     if (!this.overrideLineRotation || diagonal) {
@@ -2219,7 +2248,10 @@ class InputHandlerImpl {
 
       const next = i === points.length - 1 ? null : points[i + 1];
       let rotation = baseRotation;
-      if ((!this.overrideLineRotation || diagonal) && !(block !== null && block.ignoreLineRotation)) {
+      // Java L2484: `!ignoreLineRotation || mobile` — on mobile even
+      // ignoreLineRotation blocks (turrets, BeamDrill, WallCrafter) keep the
+      // per-segment line rotation; the ignore applies on desktop only.
+      if ((!this.overrideLineRotation || diagonal) && !(block !== null && block.ignoreLineRotation && !Vars.mobile)) {
         let result = baseRotation;
         if (next !== null) {
           result = Tile.relativeToCoords(point.x, point.y, next.x, next.y);
@@ -2237,6 +2269,357 @@ class InputHandlerImpl {
       out.push({ x: point.x, y: point.y, rotation });
     }
     return out;
+  }
+
+  /**
+   * Java InputHandler.iterateLine L2462-2464 → block.changePlacementPath(points,
+   * rotation, diagonal) dispatch (W15-F7). Vanilla overrides:
+   * - PowerNode.java L179-181: Placement.calculateNodes with
+   *   overlaps(world.tile(p), world.tile(o)) — PowerNode.overlaps(Tile, Tile)
+   *   (L216-219). A power node drag places SPARSELY LINKED nodes, not a solid
+   *   line (round-8 item 10).
+   * - BeamNode.java L108-112: same, but ONLY when !diagonal, with a Chebyshev
+   *   range + size - 1 predicate.
+   * - LightBlock.java L55-58: circle with placeRadius2 = pow(radius*0.7/ts, 2)*3.
+   * - ItemBridge.java L193-195 and DirectionBridge.java L90-92 (duct bridges,
+   *   DuctBridge extends DirectionBridge): Chebyshev <= range — bridge drags
+   *   place only the two ends + intermediate nodes that can span the gaps.
+   * All other blocks keep the raw normalized line (Block.changePlacementPath
+   * is a no-op).
+   */
+  private changePlacementPath(points: { x: number; y: number }[], block: Block, rotation: number, diagonal: boolean): void {
+    if (block instanceof PowerNodeBlock) {
+      // PowerNode.overlaps(Tile, Tile) — circle(src.worldx()+offset,
+      // src.worldy()+offset, laserRange*ts) vs rect centered
+      // other.worldx()+offset with THIS block's size (Java L218 quirk: the
+      // other node's rect uses the placed block's size/offset, not its own);
+      // a null tile on either side counts as overlapping (L217).
+      const range = block.laserRange * tilesize;
+      const size = block.size * tilesize;
+      this.calculateNodes(points, block, rotation, (p, o) => {
+        if (world.tile(p.x, p.y) === null || world.tile(o.x, o.y) === null) return true;
+        return circleRectOverlap(
+          p.x * tilesize + block.offset, p.y * tilesize + block.offset, range,
+          o.x * tilesize + block.offset - size / 2, o.y * tilesize + block.offset - size / 2, size, size
+        );
+      });
+    } else if (block instanceof BeamNodeBlock) {
+      // Java BeamNode: `if(!diagonal)` — a Ctrl-drag keeps the raw line.
+      if (!diagonal) {
+        const range = block.range + block.size - 1;
+        this.calculateNodes(points, block, rotation, (p, o) => Math.max(Math.abs(p.x - o.x), Math.abs(p.y - o.y)) <= range);
+      }
+    } else if (block instanceof LightBlockDef) {
+      const placeRadius2 = Math.pow((block.radius * 0.7) / tilesize, 2) * 3;
+      this.calculateNodes(points, block, rotation, (p, o) => {
+        const dx = p.x - o.x, dy = p.y - o.y;
+        return dx * dx + dy * dy <= placeRadius2;
+      });
+    } else if (block instanceof DirectionBridgeBlock) {
+      // DirectionBridge.java L31 `public int range = 4;` — the Java class
+      // default; the port's ItemBridgeBlock base inits range = 0 and the
+      // duct-bridge def does not override it, so the class default is applied
+      // here (Java DuctBridge inherits 4).
+      const range = block.range > 0 ? block.range : 4;
+      this.calculateNodes(points, block, rotation, (p, o) => Math.max(Math.abs(p.x - o.x), Math.abs(p.y - o.y)) <= range);
+    } else if (block instanceof ItemBridgeBlock) {
+      // ItemBridge family: bridge-conveyor / phase-conveyor / bridge-conduit /
+      // phase-conduit (all set `range` in their defs). DirectionBridge is a
+      // separate Java hierarchy (handled above).
+      const range = block.range;
+      this.calculateNodes(points, block, rotation, (p, o) => Math.max(Math.abs(p.x - o.x), Math.abs(p.y - o.y)) <= range);
+    }
+  }
+
+  /**
+   * Placement.calculateNodes (Placement.java L92-125) — "calculates optimal
+   * node placement for nodes with spacing. Used for bridges and power nodes."
+   * Keeps the first/last points and any validPlace point of the line, then
+   * greedily links each kept node to the FURTHEST later node that overlaps it.
+   * Mutates `points` in place (Java clears + refills the same Seq).
+   */
+  private calculateNodes(points: { x: number; y: number }[], block: Block, rotation: number,
+    overlapper: (point: { x: number; y: number }, other: { x: number; y: number }) => boolean): void {
+    // Java L96: base.selectFrom(points, p == first || p == peek || validPlace)
+    const base = points.filter(
+      (p) => p === points[0] || p === points[points.length - 1] || this.validPlace(p.x, p.y, block, rotation)
+    );
+    const result: { x: number; y: number }[] = [];
+    let addedLast = false;
+
+    let i = 0;
+    outer: while (i < base.length) {
+      const point = base[i];
+      result.push(point);
+      if (i === base.length - 1) addedLast = true;
+
+      // find the furthest node that overlaps this one (Java L106-115)
+      for (let j = base.length - 1; j > i; j--) {
+        if (overlapper(point, base[j])) {
+          // add node to list and start searching for node that overlaps the next one
+          i = j;
+          continue outer;
+        }
+      }
+
+      // if it got here, that means nothing was found. try to proceed to the next node anyway
+      i++;
+    }
+
+    if (!addedLast && base.length > 0) result.push(base[base.length - 1]);
+
+    points.length = 0;
+    points.push(...result);
+  }
+
+  /** Placement.isSidePlace (Placement.java L127-129). */
+  private isSidePlace(plans: BuildPlan[]): boolean {
+    return plans.length > 1 &&
+      Mathf.mod(Tile.relativeToCoords(plans[0].x, plans[0].y, plans[1].x, plans[1].y) - plans[0].rotation, 2) === 1;
+  }
+
+  /**
+   * Java ItemBridge.positionsValid (ItemBridge.java L157-164; DirectionBridge
+   * L198-206 — identical bodies): same row/column and within the bridge's
+   * range. `range` here follows the Java class defaults (DirectionBridge
+   * fields default to 4, ItemBridge to its per-block value).
+   */
+  private bridgePositionsValid(bridge: Block, x1: number, y1: number, x2: number, y2: number): boolean {
+    const range = bridge instanceof DirectionBridgeBlock ? (bridge.range > 0 ? bridge.range : 4) : (bridge as ItemBridgeBlock).range;
+    if (x1 === x2) {
+      return Math.abs(y1 - y2) <= range;
+    } else if (y1 === y2) {
+      return Math.abs(x1 - x2) <= range;
+    }
+    return false;
+  }
+
+  /**
+   * The shared placeable predicate of Placement.calculateBridges (ItemBridge
+   * variant L143-145, DirectionBridge variant L218-220): a plan is placeable
+   * when validPlace (or the same block is already there — "don't count the
+   * same block as inaccessible") AND it is not a mis-rotated avoid-family
+   * building (everything except the first plan).
+   */
+  private bridgePlaceable(plans: BuildPlan[], plan: BuildPlan, avoid: (b: Block) => boolean): boolean {
+    const tile = plan.tile();
+    const build = world.build(plan.x, plan.y);
+    return (
+      (this.validPlace(plan.x, plan.y, plan.block!, plan.rotation) || (tile !== null && tile.block === plan.block)) &&
+      !(plan !== plans[0] && build !== null && build.rotation !== plan.rotation && avoid(tile!.block))
+    );
+  }
+
+  /**
+   * Placement.calculateBridges(plans, ItemBridge bridge, hasJunction, avoid)
+   * (Placement.java L131-208) — converts the unplaceable stretches of a
+   * dragged conveyor/conduit line into bridge-conveyor links: both gap ends
+   * become the bridge block and the near end (or far end, `rotated`) carries
+   * the relative Point2 link config. Mutates `plans` in place (plans.set).
+   */
+  private calculateBridges(plans: BuildPlan[], bridge: ItemBridgeBlock, hasJunction: boolean, avoid: (b: Block) => boolean): void {
+    if (this.isSidePlace(plans) || plans.length === 0) return;
+
+    // check for orthogonal placement + unlocked state (Java L138-141)
+    if (!(plans[0].x === plans[plans.length - 1].x || plans[0].y === plans[plans.length - 1].y) || !contentUnlockedNow(bridge)) {
+      return;
+    }
+
+    const placeable = (plan: BuildPlan): boolean => this.bridgePlaceable(plans, plan, avoid);
+
+    const result: BuildPlan[] = [];
+
+    // Java L148: the first plan's tile faces the LAST plan (relative +2) →
+    // the FAR end gets the link config instead of the near one.
+    const firstTile = plans[0].tile();
+    const rotated = firstTile !== null &&
+      firstTile.absoluteRelativeTo(plans[plans.length - 1].x, plans[plans.length - 1].y) === Mathf.mod(plans[0].rotation + 2, 4);
+
+    let i = 0;
+    outer: while (i < plans.length) {
+      const cur = plans[i];
+      result.push(cur);
+
+      // gap found (Java L156)
+      if (i < plans.length - 1 && placeable(cur) && !placeable(plans[i + 1])) {
+        let wereSame = true;
+
+        // find the closest valid position within range
+        for (let j = i + 1; j < plans.length; j++) {
+          const other = plans[j];
+
+          // out of range now, set to current position and keep scanning forward for next occurrence
+          if (!this.bridgePositionsValid(bridge, cur.x, cur.y, other.x, other.y)) {
+            // add 'missed' conveyors
+            for (let k = i + 1; k < j; k++) {
+              result.push(plans[k]);
+            }
+            i = j;
+            continue outer;
+          } else if (placeable(other)) {
+            if (wereSame && hasJunction) {
+              // the gap is fake, it's just conveyors that can be replaced with junctions
+              i++;
+              continue outer;
+            } else {
+              // found a link, assign bridges
+              cur.block = bridge;
+              other.block = bridge;
+              if (rotated) {
+                other.config = new Point2(cur.x - other.x, cur.y - other.y);
+              } else {
+                cur.config = new Point2(other.x - cur.x, other.y - cur.y);
+              }
+
+              i = j;
+              continue outer;
+            }
+          }
+
+          if (other.tile() !== null && !avoid(other.tile()!.block)) {
+            wereSame = false;
+          }
+        }
+
+        // if it got here, that means nothing was found. this likely means there's a bunch of stuff at the end; add it and bail out
+        for (let j = i + 1; j < plans.length; j++) {
+          result.push(plans[j]);
+        }
+        break;
+      } else {
+        i++;
+      }
+    }
+
+    plans.length = 0;
+    plans.push(...result);
+  }
+
+  /**
+   * Placement.calculateBridges(plans, DirectionBridge bridge, hasJunction,
+   * avoid) (Placement.java L210-276) — the duct-bridge variant: same gap
+   * scan, but the linked plans only become the bridge block (duct bridges
+   * auto-link by rotation; no config assignment, no `rotated` case).
+   */
+  private calculateBridgesDirection(plans: BuildPlan[], bridge: DirectionBridgeBlock, hasJunction: boolean, avoid: (b: Block) => boolean): void {
+    if (this.isSidePlace(plans) || plans.length === 0) return;
+
+    // check for orthogonal placement + unlocked state (Java L213-216)
+    if (!(plans[0].x === plans[plans.length - 1].x || plans[0].y === plans[plans.length - 1].y) || !contentUnlockedNow(bridge)) {
+      return;
+    }
+
+    const placeable = (plan: BuildPlan): boolean => this.bridgePlaceable(plans, plan, avoid);
+
+    const result: BuildPlan[] = [];
+
+    let i = 0;
+    outer: while (i < plans.length) {
+      const cur = plans[i];
+      result.push(cur);
+
+      // gap found (Java L230)
+      if (i < plans.length - 1 && placeable(cur) && !placeable(plans[i + 1])) {
+        let wereSame = true;
+
+        // find the closest valid position within range
+        for (let j = i + 1; j < plans.length; j++) {
+          const other = plans[j];
+
+          // out of range now, set to current position and keep scanning forward for next occurrence
+          if (!this.bridgePositionsValid(bridge, cur.x, cur.y, other.x, other.y)) {
+            // add 'missed' conveyors
+            for (let k = i + 1; k < j; k++) {
+              result.push(plans[k]);
+            }
+            i = j;
+            continue outer;
+          } else if (placeable(other)) {
+            if (wereSame && hasJunction) {
+              // the gap is fake, it's just conveyors that can be replaced with junctions
+              i++;
+              continue outer;
+            } else {
+              // found a link, assign bridges
+              cur.block = bridge;
+              other.block = bridge;
+              i = j;
+              continue outer;
+            }
+          }
+
+          if (other.tile() !== null && !avoid(other.tile()!.block)) {
+            wereSame = false;
+          }
+        }
+
+        // if it got here, that means nothing was found. this likely means there's a bunch of stuff at the end; add it and bail out
+        for (let j = i + 1; j < plans.length; j++) {
+          result.push(plans[j]);
+        }
+        break;
+      } else {
+        i++;
+      }
+    }
+
+    plans.length = 0;
+    plans.push(...result);
+  }
+
+  /**
+   * Java InputHandler.updateLine L1960 → block.handlePlacementLine(linePlans)
+   * dispatch (W15-F7). Vanilla overrides:
+   * - Conveyor.java L94-98 (incl. ArmoredConveyor; StackConveyor extends Block
+   *   in Java — no pass): bridges = itemBridge, junction = junction →
+   *   calculateBridges(itemBridge, hasJunction, avoid = Conveyor).
+   * - Duct.java L123-127 (duct/large-duct; OverflowDuct extends Block — no
+   *   pass): bridge = ductBridge, junctionReplacement is commented out in
+   *   v159.7 → hasJunction FALSE, avoid = Duct | StackConveyor | Conveyor.
+   * - Conduit.java L140-148: rotBridge (reinforced-bridge-conduit, a
+   *   DirectionBridge) when set, else bridgeConduit; hasJunction TRUE, avoid
+   *   = Conduit.
+   * - ItemBridge.java L182-190 (bridge-conveyor / phase-conveyor /
+   *   bridge-conduit / phase-conduit): consecutive in-range plans get the
+   *   relative Point2 link config. DirectionBridge (duct bridges) has NO
+   *   handlePlacementLine in Java — they auto-link by rotation.
+   */
+  private handlePlacementLine(): void {
+    const block = this.block;
+    const plans = this.linePlans;
+    if (block === null || plans.length === 0) return;
+
+    if (block instanceof ConveyorBlock) {
+      // Java Conveyor.init L67-68: junctionReplacement = Blocks.junction,
+      // bridgeReplacement = Blocks.itemBridge; hasJunctionReplacement =
+      // junctionReplacement != null → true.
+      this.calculateBridges(plans, Blocks.itemBridge, true, (b) => b instanceof ConveyorBlock);
+    } else if (block instanceof DuctBlock) {
+      // Java Duct.init L68: bridgeReplacement = Blocks.ductBridge; Duct.java
+      // L125: hasJunction = junctionReplacement != null && ... → false.
+      this.calculateBridgesDirection(plans, Blocks.ductBridge, false,
+        (b) => b instanceof DuctBlock || b instanceof StackConveyorBlock || b instanceof ConveyorBlock);
+    } else if (block instanceof ConduitBlock) {
+      // Java Conduit.java L143-147: the rotBridge (reinforced conduit only,
+      // wired in blocks.ts) when it is a DirectionBridge, else the plain
+      // bridgeReplacement (init L65 → bridgeConduit); hasJunction hardcoded
+      // true; avoid = Conduit.
+      const rot = (block as ConduitBlock & { rotBridgeReplacement?: Block | null }).rotBridgeReplacement ?? null;
+      if (rot instanceof DirectionBridgeBlock) {
+        this.calculateBridgesDirection(plans, rot, true, (b) => b instanceof ConduitBlock);
+      } else {
+        this.calculateBridges(plans, Blocks.bridgeConduit, true, (b) => b instanceof ConduitBlock);
+      }
+    } else if (block instanceof ItemBridgeBlock && !(block instanceof DirectionBridgeBlock)) {
+      // Java ItemBridge.handlePlacementLine L182-190.
+      for (let i = 0; i < plans.length - 1; i++) {
+        const cur = plans[i];
+        const next = plans[i + 1];
+        if (this.bridgePositionsValid(block, cur.x, cur.y, next.x, next.y)) {
+          cur.config = new Point2(next.x - cur.x, next.y - cur.y);
+        }
+      }
+    }
   }
 
   /** Placement.normalizeLine — two points into one straight line, no diagonals. */
@@ -2914,11 +3297,10 @@ class InputHandlerImpl {
    * Port notes (documented deviations):
    * - `planConfig.hide()` (L1974) and `commandBuildings` (L1978) are not
    *   ported (no plan-config UI / no command building selection).
-   * - The synthetic-block item inventory `inv.showFor` (L2016-2022) is not
-   *   ported (no BlockInventoryFragment): those taps fall through to
-   *   shooting, like Java does for non-item buildings.
    * - `this.selected` (+ the accent square in drawOverlays) is a port-only
    *   bookkeeping of the last interactable tap; Java has no equivalent field.
+   * - The synthetic-block item inventory `inv.showFor` (L2016-2022) IS ported
+   *   (W15-F6): ui/blockinv.ts BlockInventoryFragment.
    */
   tileTapped(build: Building | null): boolean {
     // Java L1975-1979: ONLY a null build hides the fragments and consumes
@@ -2929,7 +3311,10 @@ class InputHandlerImpl {
     // combined guard hid the config panel on enemy-building taps where
     // vanilla keeps it).
     if (build === null) {
+      // Java L1974-1976: planConfig.hide() (unported) + inv.hide() +
+      // config.hideConfig() (+ commandBuildings.clear(), unported).
       this.selected = null;
+      blockInv.hide();
       blockConfig.hideConfig();
       return false;
     }
@@ -2990,9 +3375,26 @@ class InputHandlerImpl {
       build.tapped();
     }
 
-    // Java L2014-2015: consume the tap if the block consumes taps.
-    if (blk !== null && blk.consumesTap) {
+    // Java L2014-2026: consume the tap if the block consumes taps; otherwise
+    // an interactable SYNTHETIC block with items (core/factory/drill/
+    // conveyor/...) shows the BlockInventoryFragment — unless the tap was
+    // already consumed by a config fragment and the block doesn't allow
+    // inventory-while-configured (allowConfigInventory). Both guards include
+    // `interactable` in Java (L2014/L2016) — the previous port dropped it
+    // from the consumesTap branch (W15-F6 restore).
+    let showedInventory = false;
+    if (interactable && blk !== null && blk.consumesTap) {
       consumed = true;
+    } else if (interactable && blk !== null && blk.synthetic() && (!consumed || blk.allowConfigInventory)) {
+      if (blk.hasItems && build.items !== null && build.items.total > 0) {
+        blockInv.showFor(build);
+        consumed = true;
+        showedInventory = true;
+      }
+    }
+
+    if (!showedInventory) {
+      blockInv.hide();
     }
 
     return consumed;
@@ -3391,6 +3793,44 @@ class InputHandlerImpl {
     return renderer.screenToWorld(sx, sy);
   }
 
+  /** Java arc Input.mouseWorld(x, y) (arc-core/src/arc/Input.java L36-44) —
+   *  screen coords → world WITHOUT reading the tracked mouse.
+   *  W15-P2 (W15-R3b MED #7): MobileInput gesture handlers must use the
+   *  EVENT coords (Java MobileInput.java L526/558/570/608/679 pass screenX/
+   *  screenY through); WebInput only tracks the PRIMARY pointer, so a
+   *  second-finger tap/touchUp would otherwise run at the other finger's
+   *  position. CSS-px local coords (gesturedetector localCoords) — same
+   *  space as input.mouseX/mouseY. */
+  mouseWorldAt(x: number, y: number): Vec2 {
+    const graphics = Core.graphics;
+    if (graphics === null) return new Vec2(world.unitWidth() / 2, world.unitHeight() / 2);
+    const app = Core.app as unknown as { canvas?: HTMLCanvasElement | null } | null;
+    const canvas = app?.canvas ?? null;
+    const cssW = canvas !== null && canvas.clientWidth > 0 ? canvas.clientWidth : graphics.width;
+    const cssH = canvas !== null && canvas.clientHeight > 0 ? canvas.clientHeight : graphics.height;
+    const sx = x * (graphics.width / Math.max(cssW, 1));
+    const sy = y * (graphics.height / Math.max(cssH, 1));
+    return renderer.screenToWorld(sx, sy);
+  }
+
+  /** Java InputHandler.tileX(cursorX)/tileY(cursorY) (L2105-2118) — event-coord
+   *  variants of cursorTileX/Y (same selectedBlock offset logic). */
+  tileXAt(x: number): number {
+    const off = this.block !== null && this.mode !== PlaceMode.breaking ? this.block.offset : 0;
+    return World.toTile(this.mouseWorldAt(x, 0).x - off);
+  }
+
+  /** Java InputHandler.tileY(cursorY) — see tileXAt. */
+  tileYAt(y: number): number {
+    const off = this.block !== null && this.mode !== PlaceMode.breaking ? this.block.offset : 0;
+    return World.toTile(this.mouseWorldAt(0, y).y - off);
+  }
+
+  /** Java InputHandler.tileAt(x, y) (L2092-2094): world.tile(tileX(x), tileY(y)). */
+  cursorTileAt(x: number, y: number): Tile | null {
+    return world.tile(this.tileXAt(x), this.tileYAt(y));
+  }
+
   /** world units per CSS pixel (middle-drag pan scale). */
   private screenToWorldScale(): number {
     const graphics = Core.graphics;
@@ -3474,6 +3914,14 @@ class InputHandlerImpl {
       const cursorX = this.cursorTileX();
       const cursorY = this.cursorTileY();
 
+      // Java DesktopInput.pollInputPlayer L583: `if(scene.hasField()) return;`
+      // — everything below (the drag-rotation lock, the rotate-axis bump and
+      // the R+scroll rotateBlockPlaced) lives inside pollInputPlayer, so a
+      // focused text field (chat input, search boxes) suppresses all of it
+      // (W15-F7). The zoom gate above is in update() and only checks chat /
+      // console fragments, so it stays.
+      const hasField = scene !== null && scene.hasField();
+
       // Java DesktopInput.java:758-765 — the first scroll notch during a
       // dragged line locks the line rotation to the drag direction (further
       // notches rotate the whole line manually; reset on release). Java's
@@ -3483,7 +3931,7 @@ class InputHandlerImpl {
       // without the selectX guard a scroll right after selecting a block
       // computed the angle from (-1,-1) and snapped the ghost to garbage
       // (W12-A8 fix).
-      if (this.mode === PlaceMode.placing && this.block !== null && this.selectX !== -1) {
+      if (!hasField && this.mode === PlaceMode.placing && this.block !== null && this.selectX !== -1) {
         if (
           !this.overrideLineRotation && !diagonal &&
           (this.selectX !== cursorX || this.selectY !== cursorY)
@@ -3497,7 +3945,7 @@ class InputHandlerImpl {
       // Java DesktopInput.java:832-844 — the rotate axis (scroll) bumps the
       // global rotation (the ghost reads it; NOT gated on block.rotate in
       // Java), rebuilds the dragged line, or rotates the schematic ghosts.
-      if (!diagonal) {
+      if (!hasField && !diagonal) {
         this.rotation = Mathf.mod(this.rotation + delta, 4);
         // Java DesktopInput.java L832-837: the same wheel bump also rotates
         // the DRAGGED plan (W12-R12 1) — rotation during drag-move.
@@ -3511,8 +3959,9 @@ class InputHandlerImpl {
 
       // Java DesktopInput.java:894-896 — R (Binding.rotatePlaced) held +
       // scroll over an own rotatable quickRotate building (not placing)
-      // rotates it in place (Call.rotateBlock).
-      if (!this.isPlacing() && rotatePlacedHeld) {
+      // rotates it in place (Call.rotateBlock). Also inside pollInputPlayer
+      // → suppressed while a text field is focused.
+      if (!hasField && !this.isPlacing() && rotatePlacedHeld) {
         const placed = world.build(cursorX, cursorY);
         if (
           placed !== null && placed.interactable(Vars.player.team) &&
@@ -3849,6 +4298,40 @@ class InputHandlerImpl {
       if (preview !== null) Draw.rect(preview, wx, wy, rot);
       const top = findRegion(`${block.name}-top`);
       if (top !== null) Draw.rect(top, wx, wy, rot);
+      Draw.reset();
+      return;
+    }
+
+    // Java Conveyor.drawPlanRegion (Conveyor.java L72-78): the ghost is a belt
+    // frame `regions[bits[0]][0]` (name-0-0), NOT the fullIcon; Duct.
+    // drawPlanRegion (Duct.java L73-83): alpha-0.5 bottom + full top, both
+    // rotated. Simplified vs Java: bits[0]=0 (straight — no getTiling of the
+    // plan list) and no scl flips. W15-P1 (W15-F2 Remaining #1).
+    const gname = block.name;
+    const wx = x * tilesize + block.offset, wy = y * tilesize + block.offset;
+    if (gname === 'conveyor' || gname === 'titanium-conveyor' || gname === 'armored-conveyor') {
+      const region = findRegion(`${gname}-0-0`);
+      if (region !== null) {
+        Draw.color();
+        Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
+        Draw.rect(region, wx, wy, rotation * 90);
+      }
+      Draw.reset();
+      return;
+    }
+    if (gname === 'duct' || gname === 'armored-duct') {
+      const bot = findRegion(`${gname}-bottom-0`);
+      const top = findRegion(`${gname}-top-0`);
+      if (bot !== null || top !== null) {
+        Draw.color();
+        Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
+        if (bot !== null) {
+          Draw.alpha(0.5); // Java: Draw.alpha(0.5f) before the bottom pass
+          Draw.rect(bot, wx, wy, rotation * 90);
+        }
+        Draw.color();
+        if (top !== null) Draw.rect(top, wx, wy, rotation * 90);
+      }
       Draw.reset();
       return;
     }
@@ -4232,6 +4715,22 @@ class InputHandlerImpl {
 // ---------------------------------------------------------------------------
 // control singleton (mindustry.core.Control input subset)
 // ---------------------------------------------------------------------------
+
+/**
+ * Java Intersector.overlaps(Circle, Rect) (arc Intersector.java — circle vs
+ * axis-aligned rect via the closest-point clamp). W15-F7: used by the
+ * PowerNode changePlacementPath drag predicate (PowerNode.overlaps(Tile, Tile),
+ * PowerNode.java L216-219). Local copy — powerblocks.ts has a private
+ * circleOverlapsRect with the same body.
+ */
+function circleRectOverlap(cx: number, cy: number, r: number, rx: number, ry: number, rw: number, rh: number): boolean {
+  const closestX = cx < rx ? rx : cx > rx + rw ? rx + rw : cx;
+  const closestY = cy < ry ? ry : cy > ry + rh ? ry + rh : cy;
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  // arc L659: STRICT < (not <=)
+  return dx * dx + dy * dy < r * r;
+}
 
 const impl = new InputHandlerImpl();
 

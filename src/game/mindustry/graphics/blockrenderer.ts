@@ -1880,6 +1880,9 @@ class BlockRendererImpl {
 
   /** visible-tile cache (Java tileview) + camera key. */
   private tileview: Tile[] = [];
+  /** Java BlockRenderer.tileWithConsumerView (L44): own-team consumer
+   *  buildings in view — the status-square pass (L825-833) iterates it. */
+  private consumerView: Building[] = [];
   private lastCamX = -99;
   private lastCamY = -99;
   private lastRangeX = -1;
@@ -2243,6 +2246,7 @@ class BlockRendererImpl {
     const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
     if (cam === null) {
       this.tileview.length = 0;
+      this.consumerView.length = 0;
       return;
     }
     const avgx = Math.trunc(cam.position.x / Vars.tilesize);
@@ -2283,15 +2287,27 @@ class BlockRendererImpl {
     this.lastRangeY = rangey;
 
     this.tileview.length = 0;
+    this.consumerView.length = 0;
     // Java grows the camera bounds by 2 tiles; the quadtree's spatial order is
     // reproduced with row-major (y-major) iteration for stable painter order.
     const x1 = Math.max(0, avgx - rangex - 2);
     const y1 = Math.max(0, avgy - rangey - 2);
     const x2 = Math.min(world.width() - 1, avgx + rangex + 2);
     const y2 = Math.min(world.height() - 1, avgy + rangey + 2);
+    // Java scanTiles L566/L579-581: Team pteam = player.team(); every tile in
+    // the grown bounds contributes its building to tileWithConsumerView when
+    // it has consumers and is on the player's team (multiblock proxy tiles
+    // share the center build — Java adds it once per covered tile; the
+    // duplicate squares overdraw identically).
+    const pteam = Vars.player.team;
     for (let y = y1; y <= y2; y++) {
       for (let x = x1; x <= x2; x++) {
-        this.tileview.push(world.rawTile(x, y));
+        const tile = world.rawTile(x, y);
+        this.tileview.push(tile);
+        const build = tile.build;
+        if (build !== null && tile.block.hasConsumers && build.team === pteam) {
+          this.consumerView.push(build);
+        }
       }
     }
   }
@@ -2746,6 +2762,24 @@ class BlockRendererImpl {
   /** Test/diagnostic hook: currently visible tile count. */
   visibleTileCount(): number {
     return this.tileview.length;
+  }
+
+  /**
+   * Java BlockRenderer.draw status pass (L825-833): `if(renderer.drawStatus
+   * && Lod.l2){ for(build : tileWithConsumerView) if(build.wasVisible)
+   * build.drawStatus(); }` — the small status square on every visible
+   * own-team consumer building ("blockstatus" setting, default off, F6
+   * toggles). The caller (renderer.draw, after the ground-unit pass) owns the
+   * renderer.drawStatus + Lod.l2 gates; Building.drawStatus draws at
+   * Draw.z(Layer.power + 1 = 71) — over ground units (60), under ventSteam
+   * (79) and the darkness overlay (80), the exact Java sorted-batch layer.
+   */
+  drawStatusPass(): void {
+    if (Draw.batch === null) return;
+    for (let i = 0; i < this.consumerView.length; i++) {
+      const build = this.consumerView[i];
+      if (build.wasVisible) build.drawStatus();
+    }
   }
 }
 

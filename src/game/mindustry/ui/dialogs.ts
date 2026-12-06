@@ -16,9 +16,9 @@
  *                         book overlay like Java)
  *   GameOverDialog      — moved to dialogs-gameover.ts (W10-F7): win/lose +
  *                        animated stat rows + Continue (campaign) / Menu
- *   JoinDialog          — adapted for the multiplayer PROXY (see
- *                         GAME_ARCHITECTURE "Multiplayer proxy"): proxy URL,
- *                         target host/port, transport, connect/test.
+ *   JoinDialog          — 1:1 vanilla port (server cards, community list,
+ *                         add/edit servers, palette, honest bridge connect —
+ *                         see the JoinDialog section for browser limits)
  *
  * Every BaseDialog shell passes `Styles.defaultDialog` explicitly — the exact
  * object Java resolves via `Core.scene.getStyle(DialogStyle.class)` (see
@@ -33,8 +33,8 @@ import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
 import type { DialogStyle } from '@/game/arc/scene/dialog';
 import {
   Label, TextButton, Image, Button, ButtonGroup, Slider, CheckBox, TextField, ScrollPane, ImageButton,
+  TextButtonStyle, ImageButtonStyle,
 } from '@/game/arc/scene/widgets';
-import type { TextButtonStyle } from '@/game/arc/scene/widgets';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { TextureRegionDrawable, ColorDrawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
@@ -52,28 +52,38 @@ import { audio } from '@/game/arc/audio/audio';
 import {
   state, State, GameRules, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden,
 } from '@/game/mindustry/core/state';
-import { Vars, platform } from '@/game/mindustry/core/vars';
+import { Vars, Version, platform } from '@/game/mindustry/core/vars';
+import { isPortrait } from './mobileui'; // W15-P1: MapPlayDialog preview L72 (hoisted fn — cycle-safe vs mobileui's dialogs import)
 import { ResetEvent } from '@/game/mindustry/core/events';
 import { maps } from '@/game/mindustry/maps/maps';
 import type { GameMap } from '@/game/mindustry/maps/maps';
 import { SaveIO } from '@/game/mindustry/io/saveio';
 import type { SaveMeta } from '@/game/mindustry/io/saveio';
 import { Team } from '@/game/mindustry/core/teams';
-import { startGame, loadSave, quitToMenu, bindWorldGenerator } from '@/game/mindustry/core/game';
+import { startGame, loadSave, quitToMenu, bindWorldGenerator, InvalidMapError } from '@/game/mindustry/core/game';
 import { generateWorld } from '@/game/mindustry/gen/generators';
 import type { GenOptions } from '@/game/mindustry/gen/generators';
 import { UI, buttonOf, labelStyle } from './ui';
 import { Styles, Pal, defFont } from './styles';
-import { Icon } from './icons';
+import { Icon, Iconc } from './icons';
 import { loadBundles } from '@/game/mindustry/core/bundles';
 import { renderer } from '@/game/mindustry/graphics/renderer';
+import { WarningBar } from '@/game/mindustry/core/loadrenderer';
 import { soundctl } from '@/game/mindustry/audio/soundctl';
-import { testProxyConnection, connectProxy, DEFAULT_PROXY_URL, type ProxyTransport } from '@/game/mindustry/net/net-client';
+import {
+  testProxyConnection, DEFAULT_PROXY_URL, fetchCommunityServers, communityServersFetched,
+  cachedCommunityGroups, classifyNetError, getUsid, joinConnect, ServerGroup,
+  type Host, type JoinConnectController,
+} from '@/game/mindustry/net/net-client';
 import { Time } from '@/game/arc/util/time';
-import { content, ContentType } from '@/game/mindustry/core/content';
-import type { SectorPreset } from '@/game/mindustry/type/types';
+import { content, ContentType, UnlockableContent } from '@/game/mindustry/core/content';
+import type { SectorPreset, Planet } from '@/game/mindustry/type/types';
 import type { Building } from '@/game/mindustry/world/building';
-import { parseSectorKey } from '@/game/mindustry/game/research';
+import { parseSectorKey, TechTree, clearUnlockContent } from '@/game/mindustry/game/research';
+import type { TechNode } from '@/game/mindustry/game/research';
+import { ByteBuf, CRC32, writeUTFBytes, readUTFBytes, base64Encode } from '@/game/arc/util/io';
+import { inflateRaw } from '@/game/arc/util/inflate';
+import { Planets } from '@/game/mindustry/content/planets';
 import { showFullText } from './dialogs-fulltext';
 
 // ---------------------------------------------------------------------------
@@ -572,9 +582,388 @@ function applyGraphicsSettings(): void {
   renderer.minZoomInGame = renderer.minZoom / s.getFloat('minzoomingamemultiplier', 1);
 }
 
-/** Java SettingsMenuDialog's @settings.data dialog — web subset (cleardata +
- *  clearsaves; the zip export/import, planet/research/campaign clears need
- *  FileChooser/TechTree/sectors which are not ported). */
+// ---------------------------------------------------------------------------
+// Settings → Game Data — Java SettingsMenuDialog.java L173-293 (dataDialog)
+// + L94-171 (planetDataDialog), browser backend:
+//   - "open data directory" (L281) is desktop-only in Java (`if(!mobile)`);
+//     v159.7 has NO html/GWT module in the vanilla repo (modules: android/
+//     core/desktop/ios/server/tests/tools) so there is no vanilla html hiding
+//     rule to mirror — the row is hidden here and the deviation is noted.
+//   - FileChooser.export/open become a blob download / <input type=file>.
+// ---------------------------------------------------------------------------
+
+/** Java L46: `private Planet planet = Planets.serpulo` (planet-data target). */
+let dataPlanet: Planet = Planets.serpulo;
+
+/** Java L107-118 filter: `generator == null || sectors.empty || !accessible`. */
+function planetDataCandidates(): Planet[] {
+  return (content.byType(ContentType.planet) as Planet[])
+    .filter((p) => p.generator !== null && p.sectorSize > 0 && p.accessible);
+}
+
+/** Java UnlockableContent.databaseTabs ∋ planet (predicate per dialogs-info.ts
+ * computeDatabaseTabs: tree membership + Block.shownPlanets). */
+function contentOnPlanet(c: unknown, planet: Planet): boolean {
+  const nodes = TechTree.nodesOf(c as never) as TechNode[] | undefined;
+  if (nodes !== undefined && nodes.some((n) => n.planet === planet)) return true;
+  const shown = (c as { shownPlanets?: string[] }).shownPlanets;
+  return shown !== undefined && shown.includes(planet.name);
+}
+
+/** Java `sec.clearInfo()` (Sector.java L120-123): the port's SectorInfo analog
+ * is the persisted per-sector bank/base/captured settings keys (research.ts). */
+function clearSectorInfo(planetName: string): void {
+  const s = appSettings();
+  for (const key of s.keys()) {
+    if (key.startsWith(`sector-items-${planetName}-`)
+      || key.startsWith(`sector-base-${planetName}-`)
+      || key.startsWith(`sector-captured-${planetName}-`)) {
+      s.remove(key);
+    }
+  }
+}
+
+/** Java `slot.isSector()` (SaveSlot) via the save's rules — sector key set
+ * (the port's rules.sector is the "planet-id" string; see parseSectorKey). */
+async function deleteSectorSaveSlots(planet: Planet | null): Promise<void> {
+  let children: Fi[];
+  try {
+    if (!(await Vars.saveDirectory.exists())) return;
+    children = await Vars.saveDirectory.list();
+  } catch {
+    return;
+  }
+  for (const fi of children) {
+    if (!fi.extEquals('msav')) continue;
+    try {
+      const meta = await SaveIO.loadMeta(fi);
+      const sector = parseSectorKey(meta.rules.sector);
+      if (sector === null) continue;
+      if (planet !== null && sector.planet !== planet.name) continue;
+      await fi.delete();
+    } catch { /* not a save */ }
+  }
+}
+
+// -- zip container (java.util.zip.{Zip,ZipOutput}Stream browser equivalent) --
+
+interface ZipEntry {
+  name: string;
+  data: Uint8Array;
+}
+
+/** Minimal ZIP writer — STORED entries (valid zip, no compression). ZIP is a
+ * LITTLE-endian format (unlike arc ByteBuf's Java big-endian) — a local
+ * little-endian writer is used for the fixed headers. */
+class LeWriter {
+  private buf = new Uint8Array(1024);
+  private view = new DataView(this.buf.buffer);
+  length = 0;
+
+  private ensure(extra: number): void {
+    if (this.length + extra <= this.buf.length) return;
+    let cap = this.buf.length * 2;
+    while (cap < this.length + extra) cap *= 2;
+    const old = this.buf;
+    this.buf = new Uint8Array(cap);
+    this.buf.set(old);
+    this.view = new DataView(this.buf.buffer);
+  }
+
+  u16(v: number): void { this.ensure(2); this.view.setUint16(this.length, v, true); this.length += 2; }
+  u32(v: number): void { this.ensure(4); this.view.setUint32(this.length, v, true); this.length += 4; }
+  bytes(b: Uint8Array): void { this.ensure(b.length); this.buf.set(b, this.length); this.length += b.length; }
+
+  out(): Uint8Array { return this.buf.slice(0, this.length); }
+}
+
+function zipCreate(entries: ZipEntry[]): Uint8Array {
+  const out = new LeWriter();
+  const central = new LeWriter();
+  const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
+  for (const entry of entries) {
+    const name = enc(entry.name);
+    const crc = new CRC32();
+    crc.update(entry.data);
+    const crcVal = crc.getValue();
+    const offset = out.length;
+    // local file header (30 bytes + name)
+    out.u32(0x04034b50); out.u16(20); out.u16(0); out.u16(0);
+    out.u16(0); out.u16(0);
+    out.u32(crcVal); out.u32(entry.data.length); out.u32(entry.data.length);
+    out.u16(name.length); out.u16(0); out.bytes(name); out.bytes(entry.data);
+    // central directory record (46 bytes + name)
+    central.u32(0x02014b50); central.u16(20); central.u16(20);
+    central.u16(0); central.u16(0); central.u16(0); central.u16(0);
+    central.u32(crcVal); central.u32(entry.data.length); central.u32(entry.data.length);
+    central.u16(name.length); central.u16(0); central.u16(0);
+    central.u16(0); central.u16(0); central.u32(0);
+    central.u32(offset); central.bytes(name);
+  }
+  const cdOffset = out.length;
+  const cdBytes = central.out();
+  out.bytes(cdBytes);
+  // end of central directory (22 bytes)
+  out.u32(0x06054b50); out.u16(0); out.u16(0);
+  out.u16(entries.length); out.u16(entries.length);
+  out.u32(cdBytes.length); out.u32(cdOffset); out.u16(0);
+  return out.out();
+}
+
+/** Minimal ZIP reader — STORED + DEFLATE entries (vanilla desktop zips use
+ * deflate, so desktop exports import into the browser). */
+function zipParse(data: Uint8Array): ZipEntry[] {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  // scan for the EOCD signature from the end (max comment 65535)
+  let eocd = -1;
+  for (let i = data.length - 22; i >= Math.max(0, data.length - 22 - 65535); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('zip: end of central directory not found');
+  const count = view.getUint16(eocd + 10, true);
+  let ptr = view.getUint32(eocd + 16, true);
+  const dec = new TextDecoder();
+  const out: ZipEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    if (view.getUint32(ptr, true) !== 0x02014b50) throw new Error('zip: bad central record');
+    const method = view.getUint16(ptr + 10, true);
+    const csize = view.getUint32(ptr + 20, true);
+    const nlen = view.getUint16(ptr + 28, true);
+    const elen = view.getUint16(ptr + 30, true);
+    const clen = view.getUint16(ptr + 32, true);
+    const lho = view.getUint32(ptr + 42, true);
+    const name = dec.decode(data.subarray(ptr + 46, ptr + 46 + nlen));
+    ptr += 46 + nlen + elen + clen;
+    if (name.endsWith('/')) continue; // directory record
+    // local header: fixed 30 bytes + name + extra
+    const lnlen = view.getUint16(lho + 26, true);
+    const lelen = view.getUint16(lho + 28, true);
+    const dataStart = lho + 30 + lnlen + lelen;
+    let bytes: Uint8Array;
+    if (method === 0) {
+      bytes = data.slice(dataStart, dataStart + csize);
+    } else if (method === 8) {
+      bytes = inflateRaw(data, dataStart, csize)[0];
+    } else {
+      throw new Error(`zip: unsupported method ${method}`);
+    }
+    out.push({ name, data: bytes });
+  }
+  return out;
+}
+
+// -- arc Settings settings.bin (arc Settings.java L210-243 saveValues format) --
+
+const SETTINGS_BIN_TYPES = { bool: 0, int: 1, long: 2, float: 3, string: 4, binary: 5 } as const;
+
+/** Serializes the settings store as arc's settings.bin (desktop-compatible). */
+function settingsBinWrite(): Uint8Array {
+  const out = new ByteBuf(1024);
+  const s = appSettings();
+  const keys = s.keys();
+  out.writeInt(keys.length);
+  for (const key of keys) {
+    writeUTFBytes(out, key);
+    const value = s.getObject<unknown>(key, null);
+    if (typeof value === 'boolean') {
+      out.writeByte(SETTINGS_BIN_TYPES.bool); out.writeBool(value);
+    } else if (typeof value === 'number') {
+      if (Number.isInteger(value)) {
+        out.writeByte(SETTINGS_BIN_TYPES.int); out.writeInt(value);
+      } else {
+        out.writeByte(SETTINGS_BIN_TYPES.float); out.writeFloat(value);
+      }
+    } else if (typeof value === 'string') {
+      out.writeByte(SETTINGS_BIN_TYPES.string); writeUTFBytes(out, value);
+    } else {
+      // objects/arrays (JSON values on this backend) are stored as strings
+      out.writeByte(SETTINGS_BIN_TYPES.string); writeUTFBytes(out, JSON.stringify(value));
+    }
+  }
+  return out.bytes.slice();
+}
+
+/** Reads arc settings.bin into key→value pairs (long→number, binary as base64). */
+function settingsBinRead(data: Uint8Array): Record<string, unknown> | null {
+  const buf = new ByteBuf(data.length);
+  buf.writeBytes(data);
+  try {
+    const count = buf.readInt();
+    const out: Record<string, unknown> = {};
+    for (let i = 0; i < count; i++) {
+      const key = readUTFBytes(buf);
+      const type = buf.readByte();
+      switch (type) {
+        case SETTINGS_BIN_TYPES.bool: out[key] = buf.readBool(); break;
+        case SETTINGS_BIN_TYPES.int: out[key] = buf.readInt(); break;
+        case SETTINGS_BIN_TYPES.long: out[key] = Number(buf.readLong()); break;
+        case SETTINGS_BIN_TYPES.float: out[key] = buf.readFloat(); break;
+        case SETTINGS_BIN_TYPES.string: out[key] = readUTFBytes(buf); break;
+        case SETTINGS_BIN_TYPES.binary: {
+          const len = buf.readInt();
+          // byte[] cannot round-trip through the JSON store — keep base64
+          out[key] = base64Encode(buf.readBytes(len));
+          break;
+        }
+        default: return null; // corrupt / unknown type
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** Browser FileChooser.export — downloads bytes as a file. */
+function downloadFile(name: string, mime: string, bytes: Uint8Array): void {
+  if (typeof document === 'undefined') return;
+  const blob = new Blob([bytes as BlobPart], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+/** Browser FileChooser.open — picks one file, resolves its bytes (null=cancel). */
+function pickFile(accept: string): Promise<Uint8Array | null> {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined') { resolve(null); return; }
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.onchange = () => {
+      const file = input.files !== null && input.files.length > 0 ? input.files[0] : null;
+      if (file == null) { resolve(null); return; }
+      void file.arrayBuffer().then((ab) => resolve(new Uint8Array(ab)));
+    };
+    input.click();
+  });
+}
+
+/** Java exportData (L579-612): settings.bin + maps/saves/mods/schematics dirs
+ * (+ previews — the port's regenerable map-preview cache, Java's
+ * mapPreviewDirectory which importData clears). */
+async function collectDataEntries(): Promise<ZipEntry[]> {
+  const entries: ZipEntry[] = [{ name: 'settings.bin', data: settingsBinWrite() }];
+  const dirs = ['maps/', 'saves/', 'mods/', 'schematics/', 'previews/'];
+  for (const dir of dirs) {
+    let children: Fi[];
+    try {
+      const root = Vars.dataDirectory.child(dir);
+      if (!(await root.exists())) continue;
+      children = await root.list();
+    } catch {
+      continue;
+    }
+    for (const fi of children) {
+      try {
+        entries.push({ name: dir + fi.name(), data: await fi.readBytes() });
+      } catch { /* unreadable */ }
+    }
+  }
+  return entries;
+}
+
+/** Java importData (L614-640): validate, wipe saves/tmp, copy entries back
+ * into the data directory, replace the settings store. Throws on invalid. */
+async function importDataEntries(entries: ZipEntry[]): Promise<void> {
+  const byName = new Map(entries.map((e) => [e.name, e] as const));
+  if (!byName.has('settings.bin')) {
+    throw new Error('Not valid save data.');
+  }
+  // delete old saves so they don't interfere (L625)
+  await Vars.saveDirectory.deleteDirectory().catch(() => undefined);
+  // purge existing tmp data (L631)
+  await Vars.tmpDirectory.deleteDirectory().catch(() => undefined);
+  // clear old map previews (L263)
+  await Vars.mapPreviewDirectory.deleteDirectory().catch(() => undefined);
+  for (const entry of entries) {
+    if (entry.name === 'settings.bin') continue;
+    if (entry.name.includes('..')) continue; // path safety
+    const target = Vars.dataDirectory.child(entry.name);
+    await target.writeBytes(entry.data);
+  }
+  // settings.clear() + settings.load() (L637-639): replace the whole store
+  const values = settingsBinRead(byName.get('settings.bin')!.data);
+  if (values !== null) {
+    const s = appSettings();
+    s.clearAll();
+    for (const [key, value] of Object.entries(values)) s.put(key, value);
+  }
+}
+
+/** Java planetDataDialog (L94-171). */
+function planetDataDialog(): BaseDialog {
+  const dialog = new BaseDialog(bundleGet('settings.data'), javaDialogStyle());
+  dialog.addCloseButton();
+  dialog.shown(() => {
+    dialog.title.setText(bundleGet('settings.data'));
+    dialog.cont.clearChildren();
+    dialog.cont.table(Styles.button, (t) => {
+      t.defaults().size(280, 60).left();
+      const style = Styles.flatt as TextButtonStyle;
+
+      // Java L101-123: planet selector button ("Planet: [color]<name>", the
+      // label a Supplier that re-renders when the selection changes)
+      const selectBtn = buttonOf('', Icon.planet ?? null, style, 30, () => {
+        const picker = new BaseDialog('', javaDialogStyle());
+        picker.cont.pane((p) => {
+          p.background(Styles.button);
+          let i = 0;
+          for (const plan of planetDataCandidates()) {
+            const candidate = plan;
+            // Java L110-113: planet = plan; dialog.hide();
+            p.button(plan.localizedName, Styles.flatTogglet as TextButtonStyle, () => {
+              dataPlanet = candidate;
+              picker.hide();
+            }).size(110, 45).checked(dataPlanet === plan);
+            if (++i % 4 === 0) p.row();
+          }
+        });
+        picker.setFillParent(false);
+        picker.addCloseButton();
+        picker.show();
+      });
+      selectBtn.getLabel().setText(() =>
+        bundleFormat('settings.planetselect', [`[#${dataPlanet.iconColor.toString().slice(1)}]${dataPlanet.localizedName}`]));
+      t.add(selectBtn).marginLeft(4).row();
+
+      // Java L127-142: clear planet research
+      t.add(buttonOf(bundleGet('settings.clearplanetresearch'), Icon.trash, style, 30, () => {
+        showConfirmDialog(bundleGet('confirm'),
+          bundleFormat('settings.clearplanetresearch.confirm', [dataPlanet.localizedName]), () => {
+            // Java: universe.clearLoadoutInfo() — the port persists no launch
+            // loadout (launch-resources-seq/lastloadout-* keys absent) — no-op.
+            const root = TechTree.rootForPlanet(dataPlanet.name);
+            for (const node of TechTree.all) {
+              if (node.rootNode === root) node.reset();
+            }
+            content.each((c) => {
+              if (c instanceof UnlockableContent && contentOnPlanet(c, dataPlanet)) {
+                clearUnlockContent(c);
+              }
+            });
+            // Java settings.remove("unlocks") — no such key on this backend
+          });
+      })).marginLeft(4).row();
+
+      // Java L146-168: clear planet campaign saves
+      t.add(buttonOf(bundleGet('settings.clearplanetcampaignsaves'), Icon.trash, style, 30, () => {
+        showConfirmDialog(bundleGet('confirm'),
+          bundleFormat('settings.clearplanetcampaignsaves.confirm', [dataPlanet.localizedName]), () => {
+            // Java planet.clearStats() — no CampaignStats subsystem on the port
+            clearSectorInfo(dataPlanet.name);
+            void deleteSectorSaveSlots(dataPlanet);
+          });
+      })).marginLeft(4).row();
+    });
+  });
+  return dialog;
+}
+
+/** Java SettingsMenuDialog dataDialog (L173-293) — all rows 1:1 in order. */
 function dataDialog(): BaseDialog {
   const dialog = new BaseDialog(bundleGet('settings.data'), javaDialogStyle());
   dialog.addCloseButton();
@@ -587,7 +976,8 @@ function dataDialog(): BaseDialog {
 
       t.add(buttonOf(bundleGet('settings.cleardata'), Icon.trash, style, 30, () => {
         showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearall.confirm'), () => {
-          // Java: keep usid/uuid keys, clear settings, wipe the data directory, exit
+          // Java L181-194: keep usid/uuid keys, clear settings, wipe the data
+          // directory, exit
           const s = appSettings();
           const keep = new Map<string, unknown>();
           for (const key of s.keys()) {
@@ -601,11 +991,104 @@ function dataDialog(): BaseDialog {
         });
       })).marginLeft(4).row();
 
+      // Java L199: clear planet data → the per-planet sub-dialog
+      t.add(buttonOf(bundleGet('settings.clearplanetdata'), Icon.trash, style, 30, () => {
+        planetDataDialog().show();
+      })).marginLeft(4).row();
+
       t.add(buttonOf(bundleGet('settings.clearsaves'), Icon.trash, style, 30, () => {
         showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearsaves.confirm'), () => {
           // Java control.saves.deleteAll()
           void Vars.saveDirectory.deleteDirectory().catch(() => { /* nothing to delete */ });
         });
+      })).marginLeft(4).row();
+
+      // Java L209-222: clear research
+      t.add(buttonOf(bundleGet('settings.clearresearch'), Icon.trash, style, 30, () => {
+        showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearresearch.confirm'), () => {
+          // Java: universe.clearLoadoutInfo() — no loadout persistence on the
+          // port (launch-resources-seq / lastloadout-* keys absent) — no-op.
+          for (const node of TechTree.all) node.reset();
+          content.each((c) => {
+            if (c instanceof UnlockableContent) clearUnlockContent(c);
+          });
+          // Java settings.remove("unlocks") — no such key on this backend
+        });
+      })).marginLeft(4).row();
+
+      // Java L226-250: clear campaign saves
+      t.add(buttonOf(bundleGet('settings.clearcampaignsaves'), Icon.trash, style, 30, () => {
+        showConfirmDialog(bundleGet('confirm'), bundleGet('settings.clearcampaignsaves.confirm'), () => {
+          for (const planet of content.byType(ContentType.planet) as Planet[]) {
+            // Java planet.clearStats() — no CampaignStats subsystem on the port
+            clearSectorInfo(planet.name);
+          }
+          // Java L244-248: delete every sector save slot (any planet)
+          void deleteSectorSaveSlots(null);
+        });
+      })).marginLeft(4).row();
+
+      // Java L254-256: export data (FileChooser.export → browser download)
+      t.add(buttonOf(bundleGet('data.export'), Icon.upload, style, 30, () => {
+        void collectDataEntries().then((entries) => {
+          downloadFile('mindustry-data-export.zip', 'application/zip', zipCreate(entries));
+          UI.showInfoFade(bundleGet('data.exported'));
+        }).catch(() => UI.showInfo(bundleGet('data.invalid')));
+      })).marginLeft(4).row();
+
+      // Java L260-277: import data (FileChooser.open → browser file picker)
+      t.add(buttonOf(bundleGet('data.import'), Icon.download, style, 30, () => {
+        showConfirmDialog(bundleGet('confirm'), bundleGet('data.import.confirm'), () => {
+          void pickFile('.zip').then((bytes) => {
+            if (bytes === null) return;
+            try {
+              const entries = zipParse(bytes);
+              void importDataEntries(entries).then(() => {
+                // Java L263-266: previews cleared, save reset, new GameState,
+                // Core.app.exit() — the reload reboots with the imported data
+                if (typeof location !== 'undefined') location.reload();
+              }).catch(() => UI.showInfo(bundleGet('data.invalid')));
+            } catch {
+              UI.showInfo(bundleGet('data.invalid'));
+            }
+          });
+        });
+      })).marginLeft(4).row();
+
+      // Java L279-282 "@data.openfolder" — HIDDEN: desktop-only (`if(!mobile)`)
+      // and v159.7 has no html/GWT module whose hiding rule could be mirrored.
+
+      // Java L286-292: export crash logs (no crashes/last_log.txt → @crash.none)
+      t.add(buttonOf(bundleGet('crash.export'), Icon.upload, style, 30, () => {
+        void (async () => {
+          const crashes = Vars.dataDirectory.child('crashes');
+          const lastLog = Vars.dataDirectory.child('last_log.txt');
+          let crashFiles: Fi[] = [];
+          let hasLog = false;
+          try {
+            if (await crashes.exists()) crashFiles = await crashes.list();
+          } catch { /* no crash dir */ }
+          try {
+            hasLog = await lastLog.exists();
+          } catch { /* no log */ }
+          if (crashFiles.length === 0 && !hasLog) {
+            UI.showInfo(bundleGet('crash.none'));
+            return;
+          }
+          // Java getLogs (L303-316): crashes/* then "last log:" + last_log.txt
+          const parts: string[] = [];
+          for (const fi of crashFiles) {
+            try {
+              parts.push(`${fi.name()}\n\n${new TextDecoder().decode(await fi.readBytes())}\n`);
+            } catch { /* unreadable */ }
+          }
+          if (hasLog) {
+            try {
+              parts.push(`\nlast log:\n${new TextDecoder().decode(await lastLog.readBytes())}`);
+            } catch { /* unreadable */ }
+          }
+          downloadFile('logs.txt', 'text/plain', new TextEncoder().encode(parts.join('')));
+        })();
       })).marginLeft(4).row();
     });
   });
@@ -1269,7 +1752,7 @@ class CustomGameDialogImpl extends BaseDialog {
       // (game.ts's only call site never passes planet; the cast documents
       // the generator's accepted planets).
       bindWorldGenerator((opts) => generateWorld({ ...opts, planet: opts.planet as GenOptions['planet'] }));
-      void startGame(null, { mode: this.selectedGamemode });
+      startGame(null, { mode: this.selectedGamemode }).catch(recoverFromMapLoadError);
     }).tooltip(bundleGet('map.random', 'Random Map'));
 
     // Java: search.button(Icon.filter, Styles.emptyi, this::showMapFilters)
@@ -1473,6 +1956,68 @@ export function customGameDialog(): BaseDialog {
 }
 
 /**
+ * The custom-game Play/random-map failure path. Java Control.playMap
+ * (Control.java L400-425) has no catch — a broken map crashes to the platform
+ * exception handler; the port's `void startGame(...)` used to strand the
+ * player instead: stage 3 of the load already ran UI.hideAll, so the
+ * rejection left a menu-less, HUD-less screen ("cannot enter custom game").
+ *
+ * Recovery mirrors the Java flows that DO guard map/save loads:
+ * - LoadDialog.java L256-260 (catch SaveException): `Log.err(e);
+ *   logic.reset(); ui.showErrorMessage("@save.corrupted");`
+ * - Maps.java L295-311 tryCatchMapError (the editor's map-open guard):
+ *   "Outdated legacy map format" → "@editor.errornot", "Incorrect header!"
+ *   → "@editor.errorheader", else ui.showException("@editor.errorload", e).
+ *
+ * The menu return is the port's paused-quit triple (see PausedDialogImpl
+ * runExit): logic.reset() (clears entities/world, state → menu) +
+ * quitToMenu() (hideAll/hideHUD/menu music) + UI.showMenu().
+ */
+function recoverFromMapLoadError(e: unknown): void {
+  console.error('[custom] map load failed', e);
+  void (async () => {
+    const { logic } = await import('@/game/mindustry/game/logic');
+    logic.reset();
+    await quitToMenu();
+    UI.showMenu();
+    // W15-P1 (R2 HIGH#1): game.ts's load/contentcreate stages throw
+    // InvalidMapError with the already-localized Java message
+    // ("@map.invalid"/"@map.nospawn"[.pvp/.attack], World.java L350-392) —
+    // show it verbatim; it already includes the colored team name.
+    if (e instanceof InvalidMapError) {
+      showMapLoadErrorMessage(e.message);
+      return;
+    }
+    const message = e instanceof Error ? e.message : String(e);
+    // Java Maps.tryCatchMapError L303-309 message special cases
+    if (message === 'Outdated legacy map format') {
+      showMapLoadErrorMessage(bundleGet('editor.errornot', 'Map is too old to load.'));
+    } else if (message != null && message.includes('Incorrect header!')) {
+      showMapLoadErrorMessage(bundleGet('editor.errorheader', 'Incorrect file header.'));
+    } else {
+      showMapLoadErrorMessage(bundleGet('editor.errorload', 'Error loading file.'));
+    }
+  })();
+}
+
+/** Local UI.showErrorMessage (UI.java L495-508 chrome, as in dialogs-about.ts). */
+function showMapLoadErrorMessage(text: string): void {
+  const dialog = new Dialog('');
+  dialog.setFillParent(true);
+  dialog.cont.margin(15);
+  dialog.cont.add(bundleGet('error.title', 'Error'));
+  dialog.cont.row();
+  dialog.cont.image(Styles.whiteui, Color.scarlet).width(300).pad(2).height(4);
+  dialog.cont.row();
+  const cell = dialog.cont.add(text).pad(2).growX().wrap();
+  (cell.get() as Label).setAlignment(Align.center, Align.center);
+  dialog.cont.row();
+  dialog.cont.button(bundleGet('ok', 'OK'), () => dialog.hide()).size(120, 50).pad(4);
+  dialog.closeOnBack();
+  dialog.show();
+}
+
+/**
  * MapPlayDialog — single instance (Java pattern: one dialog, `show(map)`
  * replaces the title text and rebuilds every content table, so no stale
  * labels from a previously shown map can remain). Layout is the Java 1:1
@@ -1561,9 +2106,10 @@ class MapPlayDialogImpl extends BaseDialog {
     }).height(50).width(230);
     this.cont.row();
 
-    // ---- map preview (Java: new BorderImage(map.safeTexture(), 3f), Scaling.fit) ----
+    // ---- map preview (Java: new BorderImage(map.safeTexture(), 3f), Scaling.fit;
+    // size L72 = mobile && !isPortrait() ? 150 : 250) ----
     const preview = new BorderImage(Core.atlas?.opt('nomap') ?? null, 3);
-    this.cont.add(preview).size(250).get().setScaling('fit');
+    this.cont.add(preview).size(Vars.mobile && !isPortrait() ? 150 : 250).get().setScaling('fit');
     void maps.getPreview(map).then((pixmap) => {
       try {
         preview.setDrawable(new TextureRegionDrawable(pixmapRegion(pixmap)));
@@ -1577,13 +2123,23 @@ class MapPlayDialogImpl extends BaseDialog {
     }
 
     // ---- buttons (Java: addCloseButton() then Play) ----
-    this.buttons.defaults().size(210, 64).pad(3);
+    // W15-P1: dropped the port-only `.pad(3)` on the defaults (Java
+    // BaseDialog.addCloseButton L73-75 is `buttons.defaults().size(width, 64)`
+    // with NO pad) — the row was 12px wider than vanilla (B1: dialog 446px on
+    // a 412px screen, Back 7px offscreen). Vanilla itself is ~426+margins wide
+    // here and clips symmetrically on narrow logical screens — parity.
+    this.buttons.defaults().size(210, 64);
     javaTextIconButton(this.buttons, bundleGet('back'), Icon.left, Styles.defaultt as TextButtonStyle, () => this.hide())
       .size(210, 64);
     javaTextIconButton(this.buttons, bundleGet('play'), Icon.play, Styles.defaultt as TextButtonStyle, () => {
       this.hide();
       UI.custom.hide();
-      void startGame(map, { rules: this.rules, mode: this.selectedGamemode });
+      // Java MapPlayDialog L87-92 → control.playMap(map, rules, playtesting).
+      // The catch keeps a failed load from stranding the player (see
+      // recoverFromMapLoadError header — LoadDialog.java L256-260 +
+      // Maps.java L295-311).
+      startGame(map, { rules: this.rules, mode: this.selectedGamemode })
+        .catch(recoverFromMapLoadError);
     }).size(210, 64);
   }
 
@@ -2257,142 +2813,877 @@ export function togglePauseMenu(): void {
 export { gameOverDialog, showGameOver } from './dialogs-gameover';
 
 // ---------------------------------------------------------------------------
-// JoinDialog (proxy configuration)
+// JoinDialog — 1:1 port of mindustry.ui.dialogs.JoinDialog (v159.7)
 // ---------------------------------------------------------------------------
+// Java: mindustry/core/src/mindustry/ui/dialogs/JoinDialog.java.
+//
+// Browser reality (W15-D1, documented): raw TCP/UDP sockets do not exist in
+// browsers. The connect attempt runs through the WebSocket↔TCP bridge
+// (mini-services/proxy, reached as /?XTransformPort=3001) and sends a genuine
+// vanilla ConnectPacket (net-client.ts); every failure surfaces exactly like
+// Net.showError (vanilla net/Net.java L96-142 → bundle `connectfail` dialog).
+// LAN discovery (UDP multicast 227.2.7.7) and server-info pings (UDP {-2,1}
+// probe — servers answer ONLY via the UDP discovery handler, arc Server.java
+// L311-317) are impossible in a browser, so those sections show the vanilla
+// "no hosts" / unpingable card states instead of pretending.
 
-const TRANSPORTS: { id: ProxyTransport; label: string }[] = [
-  { id: 'websocket', label: 'WebSocket' },
-  { id: 'webtransport', label: 'WebTransport' },
-  { id: 'http-poll', label: 'HTTP Poll' },
-];
+interface JoinServerData {
+  ip: string;
+  port: number;
+}
 
-class JoinDialogImpl extends BaseDialog {
-  private readonly status = new Label('', Styles.outlineLabel);
+function countChar(s: string, c: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s[i] === c) n++;
+  return n;
+}
+
+/** Java JoinDialog.Server (JoinDialog.java L757-795). */
+class JoinServer {
+  ip = '';
+  port = Vars.port;
+  /** transient card content table (Java `transient Table content`). */
+  content: Table | null = null;
+  /** Java `transient Host lastHost` — never set in-browser (no UDP info ping). */
+  lastHost: Host | null = null;
+
+  /** Java Server.setIP (L764-783): "[ipv6]:port" / "host:port" / bare host. */
+  setIP(ip: string): void {
+    try {
+      const isIpv6 = countChar(ip, ':') > 1;
+      const lastBracket = ip.lastIndexOf(']:');
+      if (isIpv6 && lastBracket !== -1 && lastBracket !== ip.length - 1) {
+        const idx = ip.indexOf(']:');
+        this.ip = ip.substring(1, idx);
+        this.port = parseInt(ip.substring(idx + 2), 10);
+      } else if (!isIpv6 && ip.lastIndexOf(':') !== -1 && ip.lastIndexOf(':') !== ip.length - 1) {
+        const idx = ip.lastIndexOf(':');
+        this.ip = ip.substring(0, idx);
+        this.port = parseInt(ip.substring(idx + 1), 10);
+      } else {
+        this.ip = ip;
+        this.port = Vars.port;
+      }
+      if (!Number.isFinite(this.port)) throw new Error('nan');
+    } catch {
+      this.ip = ip;
+      this.port = Vars.port;
+    }
+  }
+
+  /** Java Server.displayIP (L785-791). */
+  displayIP(): string {
+    if (countChar(this.ip, ':') > 1) {
+      return this.port !== Vars.port ? `[${this.ip}]:${this.port}` : this.ip;
+    }
+    return this.ip + (this.port !== Vars.port ? `:${this.port}` : '');
+  }
+
+  static fromData(d: JoinServerData): JoinServer {
+    const s = new JoinServer();
+    s.ip = d.ip;
+    s.port = d.port;
+    return s;
+  }
+
+  toData(): JoinServerData {
+    return { ip: this.ip, port: this.port };
+  }
+}
+
+/** Java Vars.playerColors (Vars.java L145-160) — palette + default player color. */
+const PLAYER_COLORS = [
+  '82759a', 'c0c1c5', 'ffffff', '7d2953', 'ff074e', 'ff072a', 'ff76a6', 'a95238',
+  'ffa108', 'feeb2c', 'ffcaa8', '008551', '00e339', '423c7b', '4b5ef1', '2cabfe',
+].map((hex) => new Color().setHex(`#${hex}`));
+
+/** arc Strings.animated (Strings.java L406-408) — cycling dots. */
+function stringsAnimated(length: number, scale: number, replacement: string): string {
+  const n = Math.abs(Math.trunc(Time.time / scale) % length);
+  return replacement.repeat(n);
+}
+
+function colorEquals(a: Color, b: Color): boolean {
+  return Math.abs(a.r - b.r) < 0.01 && Math.abs(a.g - b.g) < 0.01 && Math.abs(a.b - b.b) < 0.01;
+}
+
+/** rgba8888 pack (arc Color.rgba() = rgba8888(), Color.java L365-368). */
+function packRgba(c: Color): number {
+  return ((c.r * 255) << 24) | ((c.g * 255) << 16) | ((c.b * 255) << 8) | (c.a * 255);
+}
+
+/**
+ * Java PaletteDialog (PaletteDialog.java, 44 lines): 4-column grid of the 16
+ * player colors as 48px square toggles; picking fires the cons and hides.
+ */
+class PaletteDialog extends Dialog {
+  private cons: ((color: Color) => void) | null = null;
 
   constructor() {
-    super(bundleGet('joingame'), javaDialogStyle());
-    // Java JoinDialog ctor: makeButtonOverlay() — the content scrolls under
-    // the bottom buttons row.
-    this.makeButtonOverlay();
-    this.addCloseButton();
-    this.shown(() => this.setup());
+    super('');
+    this.cont.table((table) => {
+      for (let i = 0; i < PLAYER_COLORS.length; i++) {
+        const color = PLAYER_COLORS[i];
+        // Java: table.button(Tex.whiteui, Styles.squareTogglei, 34, () -> {cons.get(color); hide();}).size(48)
+        const button = table.button(Styles.whiteui, Styles.squareTogglei as ImageButtonStyle, 34, () => {
+          this.cons?.(color);
+          this.hide();
+        }).size(48).get() as ImageButton;
+        button.setChecked(colorEquals(Vars.player.color, color));
+        if (button.style != null) button.style.imageUpColor = color.cpy();
+        if (i % 4 === 3) table.row();
+      }
+    });
+    this.closeOnBack();
   }
+
+  /** Java PaletteDialog.show(Cons<Color>) — renamed to avoid the arc Dialog.show(Stage) override. */
+  showPalette(cons: (color: Color) => void): void {
+    this.cons = cons;
+    super.show();
+  }
+}
+
+/**
+ * Java ui.loadfrag (LoadingFragment.java) — the full-screen connect overlay:
+ * black8 backdrop, 133 spacer, WarningBar, status label, WarningBar, invisible
+ * progress-bar cell, cancel button (visible only via setButton — JoinDialog's
+ * connect() uses it). Built here because the port's world-load fragment is
+ * private to loadrenderer.ts (cross-file patch noted in W15-D1.md).
+ */
+class ConnectingOverlay extends Table {
+  private readonly nameLabel: Label;
+  private readonly cancelButton: TextButton;
+  private cancelListener: (() => void) | null = null;
+  private fading = false;
+
+  constructor() {
+    super();
+    this.setFillParent(true);
+    this.touchable = 'enabled';
+    this.visible = false;
+    this.add().height(133).row();
+    this.add(new WarningBar()).growX().height(24).row();
+    this.nameLabel = new Label('', Styles.outlineLabel);
+    this.add(this.nameLabel).pad(10).row();
+    this.add(new WarningBar()).growX().height(24).row();
+    // Java: Bar().pad(3).padTop(6).size(500, 40).visible(false) — cell keeps space
+    this.add().pad(3).padTop(6).size(500, 40).row();
+    this.cancelButton = new TextButton(bundleGet('cancel'), Styles.defaultt as TextButtonStyle);
+    this.cancelButton.clicked(() => {
+      this.cancelListener?.();
+    });
+    this.cancelButton.visible = false;
+    this.add(this.cancelButton).pad(20).size(250, 70).row();
+  }
+
+  draw(batch: SpriteBatch): void {
+    // Java: Styles.black8 full-screen rect faded by the table's alpha
+    const g = Core.graphics;
+    if (g != null) {
+      const prev = Draw.getColor();
+      Draw.color(0, 0, 0, 0.8 * this.color.a * this.parentAlpha);
+      Fill.crect(0, 0, g.width, g.height);
+      Draw.color(prev);
+    }
+    super.draw(batch);
+  }
+
+  act(delta: number): void {
+    super.act(delta);
+    if (!this.fading) return;
+    // Java hide(): actions(fadeOut(0.5f), visible(false))
+    this.color.a = Math.max(0, this.color.a - delta / 0.5);
+    if (this.color.a <= 0) {
+      this.fading = false;
+      this.visible = false;
+      this.remove();
+    }
+  }
+
+  /** Java LoadingFragment.show(text) (L110-121). */
+  show(text: string): void {
+    this.cancelButton.visible = false;
+    this.cancelListener = null;
+    this.fading = false;
+    this.color.a = 1;
+    this.nameLabel.setText(text);
+    this.visible = true;
+    const scene = Core.scene;
+    if (scene != null) scene.add(this);
+    this.toFront();
+  }
+
+  /** Java setText(String). */
+  setText(text: string): void {
+    this.nameLabel.setText(text);
+  }
+
+  /** Java setButton(Runnable) (L100-106). */
+  setButton(listener: () => void): void {
+    this.cancelButton.visible = true;
+    this.cancelListener = listener;
+  }
+
+  /** Java hide(): fadeOut(0.5f). */
+  hide(): void {
+    this.fading = true;
+  }
+}
+
+/**
+ * arc Collapser-lite: wraps a table and collapses it out of layout (the port's
+ * layout keeps space for invisible elements exactly like arc, so the wrapper
+ * cell height is zeroed instead — Java Collapser animates to height 0 over
+ * 0.1s; the end state is identical).
+ */
+class CollapserLite extends Table {
+  private collapsed = false;
+  private readonly cellRef: Cell<Table>;
+
+  constructor(child: Table, collapsed: boolean) {
+    super();
+    this.collapsed = collapsed;
+    this.cellRef = this.add(child).grow();
+    this.applyCollapse();
+  }
+
+  private applyCollapse(): void {
+    if (this.collapsed) this.cellRef.height(0).growX();
+    else {
+      this.cellRef.grow();
+      // undo the collapsed height(0) constraint (arc: unset = pref-sized;
+      // Cell.unset === Number.NEGATIVE_INFINITY, Cell is a type-only import)
+      this.cellRef.minHeightV = Number.NEGATIVE_INFINITY;
+      this.cellRef.maxHeightV = Number.NEGATIVE_INFINITY;
+    }
+    this.invalidate();
+  }
+
+  toggle(): void {
+    this.collapsed = !this.collapsed;
+    this.applyCollapse();
+  }
+
+  isCollapsed(): boolean {
+    return this.collapsed;
+  }
+}
+
+class JoinDialogImpl extends BaseDialog {
+  private readonly local = new Table();
+  private readonly remote = new Table();
+  private readonly global = new Table();
+  private readonly hosts = new Table();
+  private servers: JoinServer[] = [];
+  private addDialog!: BaseDialog;
+  private addField!: TextField;
+  private renaming: JoinServer | null = null;
+  private showHidden = false;
+  private refreshes = 0;
+  private serverSearch = '';
+  private totalHosts = 0;
+  private discoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectController: JoinConnectController | null = null;
+  private readonly overlay = new ConnectingOverlay();
+  private cardStyle!: TextButtonStyle;
+
+  constructor() {
+    // Java: super("@joingame")
+    super(bundleGet('joingame'), javaDialogStyle());
+    this.makeButtonOverlay();
+
+    // Java L53-60: server-card TextButtonStyle (flatOver/black5, Fonts.def)
+    this.cardStyle = new TextButtonStyle(Styles.black5, Styles.flatOver, null, defFont());
+    this.cardStyle.fontColor = Color.white.cpy();
+    this.cardStyle.disabledFontColor = Color.gray.cpy();
+
+    this.loadServers();
+
+    // Java L64-78: button row [60 spacer][growX][Back][@server.add][growX]["?"]
+    const infoButton = !Vars.steam && !Vars.mobile;
+    if (infoButton) this.buttons.add().width(60);
+    this.buttons.add().growX();
+    this.addCloseButton(Vars.mobile ? 190 : 210);
+    javaTextIconButton(this.buttons, bundleGet('server.add'), Icon.add, Styles.defaultt as TextButtonStyle, () => {
+      this.renaming = null;
+      this.addDialog.show();
+    });
+    this.buttons.add().growX();
+    if (infoButton) {
+      this.buttons.button('?', Styles.defaultt as TextButtonStyle, () => {
+        UI.showInfo(bundleGet('join.info'));
+      }).size(60, 64);
+    }
+
+    // Java L80-109: the add/edit server dialog
+    this.addDialog = new BaseDialog(bundleGet('joingame.title'), javaDialogStyle());
+    this.addDialog.cont.add(bundleGet('joingame.ip')).padRight(5).left();
+    this.addField = this.addDialog.cont.field(appSettings().getString('ip', ''), (text) => {
+      appSettings().putString('ip', text);
+    }).size(320, 54).maxTextLength(100).get();
+    this.addDialog.cont.row();
+    this.addDialog.buttons.defaults().size(140, 60).pad(4);
+    this.addDialog.buttons.button(bundleGet('cancel'), () => this.addDialog.hide());
+    this.addDialog.buttons.button(bundleGet('ok'), () => {
+      // Java L91-101: add new / rename, persist, rebuild cards
+      if (this.renaming == null) {
+        const server = new JoinServer();
+        server.setIP(appSettings().getString('ip', ''));
+        this.servers.push(server);
+      } else {
+        this.renaming.setIP(appSettings().getString('ip', ''));
+      }
+      this.saveServers();
+      this.setupRemote();
+      this.refreshRemote();
+      this.addDialog.hide();
+    }).disabled(() => appSettings().getString('ip', '').length === 0);
+    this.addDialog.shown(() => {
+      // Java L104-109: title + field swap when renaming
+      this.addDialog.title.setText(this.renaming != null ? bundleGet('server.edit') : bundleGet('server.add'));
+      if (this.renaming != null) {
+        this.addField.setText(this.renaming.displayIP());
+      }
+    });
+
+    // Java L111: keyDown(f5, this::refreshAll)
+    this.keyDown(KeyCode.f5, () => this.refreshAll());
+
+    this.shown(() => {
+      this.setup();
+      this.refreshAll();
+      // Java L117-119: settings.getBoolOnce("joininfo") → ui.showInfo("@join.info")
+      if (!Vars.steam) {
+        appSettings().getBoolOnce('joininfo', () => UI.showInfo(bundleGet('join.info')));
+      }
+    });
+  }
+
+  // -- persistence (Java loadServers/saveServers L650-661, L734-736) --------
+
+  private loadServers(): void {
+    // Java: Core.settings.getJson("servers", Seq.class, Server.class, Seq::new)
+    const data = appSettings().getJson<JoinServerData[]>('servers', []);
+    this.servers = data.map((d) => JoinServer.fromData(d));
+  }
+
+  private saveServers(): void {
+    appSettings().putJson('servers', this.servers.map((s) => s.toData()));
+  }
+
+  // -- layout helpers (Java columns L503-505, targetWidth L646-648) ----------
+
+  /** Java columns(): clamp((int)((width / Scl.scl * 0.9) / targetWidth()), 1, 4).
+   *  (renamed — `columns` clashes with the arc Table field) */
+  private columnsCount(): number {
+    const w = Core.graphics?.width ?? 800;
+    return Math.max(1, Math.min(4, Math.trunc((w / Scl.scl * 0.9) / this.targetWidth())));
+  }
+
+  /** Java targetWidth(): min(width / Scl.scl * 0.9, 550). */
+  private targetWidth(): number {
+    const w = Core.graphics?.width ?? 800;
+    return Math.min(w / Scl.scl * 0.9, 550);
+  }
+
+  // -- setup (Java L309-350) --------------------------------------------------
 
   private setup(): void {
-    this.cont.clearChildren();
-    this.buttons.clearChildren();
+    this.local.clearChildren();
+    this.remote.clearChildren();
+    this.global.clearChildren();
+    this.hosts.clearChildren();
+    const w = this.targetWidth();
 
-    const settings = appSettings();
-    // player name (Java JoinDialog: "@name" field persisted to settings 'name')
-    const name = new TextField(settings.getString('name', ''));
-    name.setMaxLength(Vars.maxNameLength);
-    name.changed(() => {
-      Vars.name = name.getText();
-      settings.putString('name', name.getText()); // Java JoinDialog: Core.settings.put("name", text)
-    });
+    // Java L317: hosts.marginBottom(70f) — the button overlay needs room
+    this.hosts.marginBottom(70);
 
-    const proxyUrl = new TextField(settings.getString('proxyUrl', DEFAULT_PROXY_URL));
-    const host = new TextField(settings.getString('ip', ''));
-    const portField = new TextField(String(settings.getInt('port', Vars.defaultServerPort)));
-    portField.setFilter({
-      acceptChar(_f: TextField, c: string): boolean { return c >= '0' && c <= '9'; },
-    });
-    proxyUrl.setMaxLength(200);
-    host.setMaxLength(100);
-    portField.setMaxLength(5);
-
-    let transport: ProxyTransport = 'websocket';
-    const transportGroup = new ButtonGroup<TextButton>();
-
-    this.cont.add(bundleGet('name')).padRight(5).left();
-    this.cont.add(name).size(320, 54);
-    this.cont.row();
-    this.cont.add(bundleGet('joingame.ip')).padRight(5).left();
-    this.cont.add(host).size(320, 54);
-    this.cont.row();
-    this.cont.add(bundleGet('server.port')).padRight(5).left();
-    this.cont.add(portField).size(320, 54);
-    this.cont.row();
-    this.cont.add('[lightgray]Proxy URL[]').padRight(5).left();
-    this.cont.add(proxyUrl).size(320, 54);
-    this.cont.row();
-
-    const transportTable = new Table();
-    transportTable.add('[lightgray]Transport[]').padRight(8);
-    for (const t of TRANSPORTS) {
-      const button = new TextButton(t.label, Styles.flatTogglet as TextButtonStyle);
-      button.clicked(() => {
-        transport = t.id;
-      });
-      button.setChecked(t.id === 'websocket');
-      // size to the label (fixed 110 clipped 'WebSocket'/'WebTransport' and
-      // the overflowing text overlapped the neighboring button); Java has no
-      // equivalent row — this is the web-proxy adaptation
-      const labelW = Math.ceil(defFont().getWidth(t.label));
-      transportTable.add(button).size(Math.max(110, labelW + 30), 46).pad(2);
-      transportGroup.add(button);
+    this.section(bundleGet('servers.local'), this.local, false);
+    this.section(bundleGet('servers.remote'), this.remote, false);
+    if (appSettings().getBool('communityservers', true)) {
+      this.section(bundleGet('servers.global'), this.global, true);
     }
-    this.cont.add(transportTable).colspan(2).padTop(6);
-    this.cont.row();
 
-    this.cont.add(this.status).colspan(2).padTop(8);
+    const pane = new ScrollPane(this.hosts);
+    pane.setFadeScrollBars(false);
+    pane.setScrollingDisabled(true, false);
 
-    const readConfig = (): { proxyUrl: string; host: string; port: number; transport: ProxyTransport; timeoutMs: number } => ({
-      proxyUrl: proxyUrl.getText().trim() || DEFAULT_PROXY_URL,
-      host: host.getText().trim(),
-      port: parseInt(portField.getText(), 10) || Vars.defaultServerPort,
-      transport,
-      timeoutMs: 5000,
-    });
+    this.setupRemote();
 
-    // Java button row: [60 spacer][growX][Back 210x64][action][growX]["?" 60x64]
-    // (proxy adaptation: "Connect" replaces "@server.add"; the "?" shows
-    // "@join.info"; no left 60 spacer — no steam info button column)
-    this.buttons.add().growX();
-    javaTextIconButton(this.buttons, bundleGet('back'), Icon.left, Styles.defaultt as TextButtonStyle, () => this.hide())
-      .size(210, 64);
-    javaTextIconButton(this.buttons, bundleGet('connect', 'Connect'), Icon.play, Styles.defaultt as TextButtonStyle, () => {
-      const cfg = readConfig();
-      if (cfg.host.length === 0) {
-        // in-dialog error label (never alert())
-        this.status.setText(`[scarlet]${bundleGet('joingame.ip')}[]`);
-        return;
-      }
-      if (name.getText().trim().length === 0) {
-        this.status.setText(`[scarlet]${bundleGet('noname')}[]`);
-        return;
-      }
-      settings.putString('ip', cfg.host);
-      settings.putInt('port', cfg.port);
-      settings.putString('proxyUrl', cfg.proxyUrl);
-      this.status.setText('[accent]' + bundleGet('connecting', 'Connecting...'));
-      // real connect attempt through the net proxy (net-client.ts)
-      connectProxy(cfg, (conn) => {
-        this.status.setText(`[accent]${bundleGet('ok')}[] [lightgray]${cfg.host}:${cfg.port} (${conn.sessionId})[]`);
-        // NOTE: switching the whole game into net-client mode is a later
-        // wave; the session is established but not yet consumed.
-      }, (error) => {
-        this.status.setText(`[scarlet]${error}[]`);
+    this.cont.clearChildren();
+    this.cont.table((t) => {
+      // Java L333-346: name field + palette color button
+      t.add(bundleGet('name')).padRight(10);
+      t.field(appSettings().getString('name', ''), (text) => {
+        Vars.player.name = text;
+        appSettings().putString('name', text);
+      }).grow().pad(8).maxTextLength(Vars.maxNameLength);
+      const button = t.button(Styles.whiteui, Styles.squarei as ImageButtonStyle, 40, () => {
+        new PaletteDialog().showPalette((color) => {
+          Vars.player.color.setc(color); // Java player.color().set(color)
+          appSettings().putInt('color-0', packRgba(color));
+        });
+      }).size(54).get() as ImageButton;
+      button.update(() => {
+        if (button.style != null) button.style.imageUpColor = Vars.player.color;
       });
-    }).name('connect');
+    }).width(w).height(70).pad(4);
+    this.cont.row();
+    this.cont.add(pane).width((w + 5) * this.columnsCount() + 33).pad(0);
+    this.cont.row();
+  }
 
-    javaTextIconButton(this.buttons, 'Test', Icon.refresh ?? null, Styles.defaultt as TextButtonStyle, () => {
-      const cfg = readConfig();
-      this.status.setText('[lightgray]...[]');
-      void testProxyConnection(cfg).then((result) => {
-        if (result.ok) {
-          this.status.setText(`[accent]OK[] [lightgray](${Math.round(result.elapsedMs)}ms)[]`);
-        } else {
-          this.status.setText(`[scarlet]${result.error ?? 'failed'}[]`);
+  /** Java section() (L352-377): accent label + collapse toggle + 3px divider. */
+  private section(label: string, servers: Table, eye: boolean): void {
+    const coll = new CollapserLite(servers, appSettings().getBool(`collapsed-${label}`, false));
+
+    this.hosts.table((name) => {
+      name.add(label).pad(10).growX().left().color(Pal.accent);
+
+      if (eye) {
+        // Java L360-364: show/hide hidden community servers
+        const eyeBtn = name.button(Icon.eyeSmall, Styles.emptyi as ImageButtonStyle, () => {
+          this.showHidden = !this.showHidden;
+          this.refreshCommunity();
+        }).size(40).right().padRight(3).get() as ImageButton;
+        eyeBtn.update(() => {
+          if (eyeBtn.style != null) {
+            eyeBtn.style.imageUp = this.showHidden ? Icon.eyeSmall : Icon.eyeOffSmall;
+          }
+        });
+        eyeBtn.tooltip(bundleGet('servers.showhidden'));
+      }
+
+      // Java L367-370: collapse toggle arrow
+      const downBtn = name.button(Icon.downOpen, Styles.emptyi as ImageButtonStyle, () => {
+        coll.toggle();
+        appSettings().putBool(`collapsed-${label}`, coll.isCollapsed());
+      }).size(40).right().padRight(10).get() as ImageButton;
+      downBtn.update(() => {
+        if (downBtn.style != null) {
+          downBtn.style.imageUp = !coll.isCollapsed() ? Icon.upOpen : Icon.downOpen;
         }
       });
+    }).growX();
+    this.hosts.row();
+    this.hosts.image(Styles.whiteui).growX().pad(5).padLeft(10).padRight(10).height(3).color(Pal.accent);
+    this.hosts.row();
+    this.hosts.add(coll).width((this.targetWidth() + 5) * this.columnsCount());
+    this.hosts.row();
+  }
+
+  // -- remote server cards (Java setupRemote L145-207) ------------------------
+
+  private setupRemote(): void {
+    this.remote.clearChildren();
+
+    for (const server of this.servers) {
+      const button = this.remote.button(() => { /* card content */ }, this.cardStyle, () => {
+        // Java L153-160: whole-card click connects (children guard)
+        if (!childrenPressed(button)) {
+          if (server.lastHost != null) {
+            this.safeConnect(server.lastHost.address, server.lastHost.port, server.lastHost.version);
+          } else {
+            this.connect(server.ip, server.port);
+          }
+        }
+      }).width(this.targetWidth()).growY().top().left().pad(4).get();
+
+      if (this.remote.getChildren().length % this.columnsCount() === 0) {
+        this.remote.row();
+      }
+
+      const inner = new Table(Styles.whiteui);
+      inner.setColor(Pal.gray);
+      button.clearChildren();
+      button.add(inner).growX();
+
+      // Java L173: "[accent]" + displayIP, outline style, wrap
+      labelStyle(inner.add(`[accent]${server.displayIP()}`).left().padLeft(10).wrap().growX(), Styles.outlineLabel);
+
+      // Java L175-201: reorder / refresh / edit / delete icon buttons
+      inner.button(Icon.upOpen, Styles.emptyi as ImageButtonStyle, () => {
+        this.moveRemote(server, -1);
+      }).margin(3).padTop(6).top().right();
+      inner.button(Icon.downOpen, Styles.emptyi as ImageButtonStyle, () => {
+        this.moveRemote(server, 1);
+      }).margin(3).pad(2).padTop(6).top().right();
+      inner.button(Icon.refresh, Styles.emptyi as ImageButtonStyle, () => {
+        this.refreshServer(server);
+      }).margin(3).pad(2).padTop(6).top().right();
+      inner.button(Icon.pencil, Styles.emptyi as ImageButtonStyle, () => {
+        this.renaming = server;
+        this.addDialog.show();
+      }).margin(3).pad(2).padTop(6).top().right();
+      inner.button(Icon.trash, Styles.emptyi as ImageButtonStyle, () => {
+        // Java L195-200: ui.showConfirm("@confirm", "@server.delete", ...)
+        showConfirmDialog(bundleGet('confirm'), bundleGet('server.delete'), () => {
+          this.servers.splice(this.servers.indexOf(server), 1);
+          this.saveServers();
+          this.setupRemote();
+          this.refreshRemote();
+        });
+      }).margin(3).pad(2).pad(6).top().right();
+
+      button.row();
+      // Java L205: server.content = button.table(t -> {}).grow().get()
+      server.content = button.table(() => { /* filled by refreshServer */ }).grow().get();
+    }
+  }
+
+  /** Java moveRemote (L209-227). */
+  private moveRemote(server: JoinServer, sign: number): void {
+    const index = this.servers.indexOf(server);
+    if (index + sign < 0) return;
+    if (index + sign > this.servers.length - 1) return;
+    this.servers.splice(index, 1);
+    this.servers.splice(index + sign, 0, server);
+    this.saveServers();
+    this.setupRemote();
+    for (const other of this.servers) {
+      if (other.lastHost != null) {
+        this.setupServerCard(other);
+      } else {
+        this.refreshServer(other);
+      }
+    }
+  }
+
+  private refreshAll(): void {
+    this.refreshes++;
+    this.refreshLocal();
+    this.refreshRemote();
+    if (appSettings().getBool('communityservers', true)) {
+      this.refreshCommunity();
+    }
+  }
+
+  // -- local/LAN section (Java refreshLocal L379-386, finishLocalHosts L558-568)
+  // Browsers cannot UDP-broadcast (Java ArcNetProvider.discoverServers L298-314),
+  // so after the vanilla 3s discovery window the section settles on the exact
+  // vanilla no-hosts state: "@hosts.none" + a refresh button.
+
+  private refreshLocal(): void {
+    this.totalHosts = 0;
+    this.local.clearChildren();
+    this.local.background(null);
+    // Java L384: "[accent]@hosts.discovering.any" + animated dots
+    this.local.table(Styles.button, (t) => {
+      t.label(() => `[accent]${bundleGet('hosts.discovering.any')}${stringsAnimated(4, 10, '.')}`).pad(10);
+    }).growX();
+    if (this.discoverTimer != null) clearTimeout(this.discoverTimer);
+    // Java discoverHosts(..., 3000, ...) — 3s UDP window with no responses
+    this.discoverTimer = setTimeout(() => this.finishLocalHosts(), 3000);
+  }
+
+  /** Java finishLocalHosts (L558-568). */
+  private finishLocalHosts(): void {
+    this.discoverTimer = null;
+    if (this.totalHosts === 0) {
+      this.local.clearChildren();
+      this.local.background(Styles.button);
+      this.local.add(bundleGet('hosts.none')).pad(10);
+      this.local.add().growX();
+      this.local.button(Icon.refresh, Styles.emptyi as ImageButtonStyle, () => this.refreshLocal())
+        .pad(-12).padLeft(0).size(70);
+    } else {
+      this.local.background(null);
+    }
+  }
+
+  // -- remote refresh (Java refreshRemote/refreshServer L229-254) -------------
+  // No UDP info ping exists in a browser; the honest card shows the probe's
+  // real TCP round-trip (vanilla chartBar "Nms" line, L303-305) when the
+  // bridge can reach the server, and the vanilla "@host.invalid" state when
+  // it cannot (L246).
+
+  private refreshRemote(): void {
+    for (const server of this.servers) {
+      this.refreshServer(server);
+    }
+  }
+
+  private refreshServer(server: JoinServer): void {
+    if (server.content == null) return;
+    server.content.clearChildren();
+    server.content.background(whitePaneDrawable()).setColor(Pal.gray);
+    // Java L240: "@server.refreshing" + animated dots
+    labelStyle(
+      server.content.label(() => `${bundleGet('server.refreshing')}${stringsAnimated(4, 11, '.')}`)
+        .grow().center().padBottom(4),
+      Styles.outlineLabel,
+    );
+
+    // real reachability probe through the bridge (WS → TCP dial)
+    void testProxyConnection({
+      proxyUrl: DEFAULT_PROXY_URL,
+      host: server.ip,
+      port: server.port,
+      transport: 'websocket',
+      timeoutMs: 4000,
+    }).then((result) => {
+      if (server.content == null) return;
+      server.content.clearChildren();
+      server.content.background(whitePaneDrawable()).setColor(Pal.gray);
+      if (result.ok) {
+        // reachable, but no info ping — show the genuine RTT (vanilla L303-305:
+        // Iconc.chartBar + " " + host.ping + "ms")
+        server.content.add(`${Iconc.chartBar} ${Math.max(1, Math.round(result.elapsedMs))}ms`).left();
+      } else {
+        // Java L246: "@host.invalid"
+        server.content.add(bundleGet('host.invalid')).grow().center();
+      }
+    });
+  }
+
+  /** Java setupServer (L250-254) — needs a Host (never obtainable in-browser). */
+  private setupServerCard(_server: JoinServer): void {
+    // kept for parity with moveRemote (Java L222); no UDP ping ⇒ no Host data
+  }
+
+  // -- community section (Java refreshCommunity L388-460) ---------------------
+
+  private refreshCommunity(): void {
+    this.global.clearChildren();
+    this.global.background(null);
+
+    // Java L394-396: kick off the fetch if needed; the async result re-renders
+    if (!communityServersFetched()) {
+      const cur = this.refreshes;
+      void fetchCommunityServers().then(() => {
+        if (this.refreshes === cur) this.refreshCommunity();
+      });
+    }
+
+    // Java L398-404: search row
+    this.global.table((t) => {
+      t.add(bundleGet('search')).padRight(10);
+      const field = t.field(this.serverSearch, (text) => {
+        // Java: text.trim().replaceAll(" +", " ").toLowerCase()
+        this.serverSearch = text.trim().replace(/ +/g, ' ').toLowerCase();
+      }).grow().pad(8).get();
+      field.keyDown(KeyCode.enter, () => this.refreshCommunity());
+      t.button(Icon.zoom, Styles.emptyi as ImageButtonStyle, () => this.refreshCommunity()).size(54);
+    }).width((this.targetWidth() + 5) * this.columnsCount()).height(70).pad(4).row();
+
+    const groups = cachedCommunityGroups();
+    // Java L410-411: rotate the list so it doesn't always start identically
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[(i + Math.trunc(groups.length / 2)) % groups.length];
+      const hidden = group.hidden();
+      if (hidden && !this.showHidden) continue;
+
+      // Java L447-451: groupTable header (created lazily on ping in Java;
+      // created eagerly here — every listed address renders a card)
+      const headerHolder = new Table();
+      this.global.add(headerHolder).fillX().left().row();
+      this.addHeader(headerHolder, group, hidden);
+
+      const container = headerHolder.table(() => undefined).top().left().grow().get();
+      for (const address of group.addresses) {
+        this.addCommunityHost(group, address, container);
+      }
+    }
+  }
+
+  /** Java addHeader (L462-501): group name + line + favorite star + hide eye. */
+  private addHeader(header: Table, group: ServerGroup, hidden: boolean): void {
+    header.table((head) => {
+      // Java L472: prioritized groups get the accent color
+      const col = group.prioritized ? Pal.accent : Color.lightGray;
+      if (group.name.length > 0) {
+        head.add(group.name).color(col).padRight(4);
+      }
+      head.image(Styles.whiteui).height(3).growX().color(col);
+
+      // Java L480-487: favorite star toggle
+      const favorite = group.favorite();
+      const starBtn = head.button(Icon.star, Styles.emptyi as ImageButtonStyle, () => {
+        group.setFavorite(!group.favorite());
+        if (starBtn.style != null) {
+          starBtn.style.imageUpColor = group.favorite() ? Pal.accent : LIGHTISH_GRAY;
+        }
+      }).size(40).get() as ImageButton;
+      if (starBtn.style != null) starBtn.style.imageUpColor = favorite ? Pal.accent : LIGHTISH_GRAY;
+
+      // Java L490-497: hide-group eye toggle with tooltip
+      const eyeBtn = head.button(hidden ? Icon.eyeOffSmall : Icon.eyeSmall, Styles.grayi as ImageButtonStyle, () => {
+        group.setHidden(!group.hidden());
+        if (eyeBtn.style != null) {
+          eyeBtn.style.imageUp = group.hidden() ? Icon.eyeOffSmall : Icon.eyeSmall;
+        }
+        if (group.hidden() && !this.showHidden) {
+          this.refreshCommunity();
+        }
+      }).size(40).get() as ImageButton;
+      // Java: Tooltip(label(() -> !group.hidden() ? "@server.shown" : "@server.hidden"))
+      eyeBtn.tooltipText = bundleGet(hidden ? 'server.hidden' : 'server.shown');
+      eyeBtn.update(() => {
+        eyeBtn.tooltipText = bundleGet(group.hidden() ? 'server.hidden' : 'server.shown');
+      });
+    }).width(this.targetWidth() * this.columnsCount()).padBottom(-2).row();
+  }
+
+  /**
+   * Java addCommunityHost (L507-556). Without a UDP info ping the card shows
+   * the server address as its title (the only identity the browser has) and
+   * connects through the bridge on click; the [+] button still adds the
+   * server to the remote list (Java L540-547).
+   */
+  private addCommunityHost(group: ServerGroup, address: string, container: Table): void {
+    this.global.background(null);
+    const w = this.targetWidth();
+    container.left().top();
+
+    // Java L427-428: "host:port" split with the default port fallback
+    const parts = address.split(':');
+    const isIpv6 = countChar(address, ':') > 1;
+    let host = address;
+    let port = Vars.port;
+    if (!isIpv6 && parts.length === 2) {
+      host = parts[0];
+      const parsed = parseInt(parts[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) port = parsed;
+    }
+
+    // Java search filter (L441-445) on name/description/map/mode — the
+    // browser only has the group name + address
+    if (this.serverSearch.length > 0) {
+      const hay = `${group.name.toLowerCase()} ${address.toLowerCase()}`;
+      if (!hay.includes(this.serverSearch)) return;
+    }
+
+    const button = container.button(() => { /* card body */ }, this.cardStyle, () => {
+      // Java L516-529: disclaimer flow then safeConnect
+      if (childrenPressed(button)) return;
+      if (!appSettings().getBool('server-disclaimer', false)) {
+        showConfirmDialog(bundleGet('warning'), bundleGet('servers.disclaimer'), () => {
+          appSettings().putBool('server-disclaimer', true);
+          this.safeConnect(host, port, -1);
+        });
+      } else {
+        this.safeConnect(host, port, -1);
+      }
+    }).width(w).padBottom(7).padRight(4).top().left().growY().uniformY().get();
+
+    const inner = new Table(Styles.whiteui);
+    inner.setColor(Pal.gray);
+    button.clearChildren();
+    button.add(inner).height(45).growX();
+
+    // Java L538: host.name + "   " + versionString — no ping ⇒ address only
+    labelStyle(inner.add(address.replace(/\n/g, ' ')).left().padLeft(10).wrap().growX(), Styles.outlineLabel);
+
+    // Java L540-547: [+] add to remote servers
+    inner.button(Icon.add, Styles.emptyi as ImageButtonStyle, () => {
+      const server = new JoinServer();
+      server.setIP(`${host}:${port}`);
+      this.servers.push(server);
+      this.saveServers();
+      this.setupRemote();
+      this.refreshRemote();
+    }).margin(3).pad(8).padRight(4).top().right();
+
+    button.row();
+
+    if (container.getChildren().length % this.columnsCount() === 0) {
+      container.row();
+    }
+  }
+
+  // -- connect (Java connect L588-614 / safeConnect L637-644 / NetClient) -----
+
+  /** Java JoinDialog.connect (L588-614). */
+  private connect(ip: string, port: number): void {
+    // Java L589-592: name check
+    if (Vars.player.name.trim().length === 0) {
+      UI.showInfo(bundleGet('noname'));
+      return;
+    }
+
+    // Java L594-599: ui.loadfrag.show("@connecting") + cancel → disconnectQuietly
+    this.overlay.show(bundleGet('connecting'));
+    this.overlay.setButton(() => {
+      this.overlay.hide();
+      this.connectController?.cancel(); // netClient.disconnectQuietly()
     });
 
-    this.buttons.add().growX();
-    this.buttons.button('?', Styles.defaultt as TextButtonStyle, () => {
-      UI.showInfo(bundleGet('join.info'));
-    }).size(60, 64);
+    // Java L601: ui.editor.hide()
+    UI.editor?.hide();
+
+    // Java L603: Time.runTask(2f, ...) — 2 ticks
+    setTimeout(() => {
+      // Java L604-605: logic.reset(); net.reset() — nothing to reset from the
+      // menu; net-client world loading is W4-N.
+      // netClient.beginConnecting() + net.connect(...) → the WS bridge:
+      this.connectController = joinConnect(ip, port, {
+        onEstablish: () => {
+          // Java NetClient L93: ui.loadfrag.show("@connecting.establish")
+          this.overlay.setText(bundleGet('connecting.establish'));
+        },
+        onServerData: () => {
+          // world stream / kick invoke began — opaque until W4-N
+        },
+        onDisconnected: () => {
+          // Java NetClient Disconnect handler (L128-149): reason dialog + hide
+          this.overlay.hide();
+          UI.showText(bundleGet('disconnect'), bundleGet('disconnect.closed'));
+        },
+        onFail: (raw) => {
+          // Java Net.showError (net/Net.java L96-142): map the raw error to a
+          // bundle message and show "[scarlet]connectfail\n\n[accent]{error}"
+          const kind = classifyNetError(raw);
+          console.warn('[join] connect failed:', raw);
+          this.overlay.hide();
+          UI.showText('', bundleFormat('connectfail', [bundleGet(kind)]));
+        },
+      }, {
+        // Java NetClient ConnectPacket build (core/NetClient.java L105-118)
+        version: Version.build,
+        versionType: Version.type,
+        name: Vars.player.name,
+        locale: localeString(),
+        usid: getUsid(ip),
+        uuid: platform.getUUID(),
+        mobile: Vars.mobile,
+        color: packRgba(Vars.player.color),
+      });
+    }, (2 / 60) * 1000);
   }
+
+  /** Java safeConnect (L637-644). */
+  private safeConnect(ip: string, port: number, version: number): void {
+    if (version !== Version.build && Version.build !== -1 && version !== -1) {
+      // Java L639-640: KickReason.clientOutdated/serverOutdated + server.versions
+      const reason = version > Version.build ? 'server.kicked.clientOutdated' : 'server.kicked.serverOutdated';
+      UI.showInfo(`[scarlet]${bundleGet(reason)}[]\n${bundleFormat('server.versions', [Version.build, version])}`);
+    } else {
+      this.connect(ip, port);
+    }
+  }
+}
+
+/** Java Pal.lightishGray (Pal.java L58). */
+const LIGHTISH_GRAY = new Color().setHex('#a2a2a2');
+
+let whitePane: Drawable | null = null;
+/** Java Tex.whitePane — atlas region "white-pane". */
+function whitePaneDrawable(): Drawable {
+  if (whitePane == null) {
+    const region = Core.atlas?.find('white-pane');
+    whitePane = region != null ? new TextureRegionDrawable(region) : Styles.whiteui;
+  }
+  return whitePane;
+}
+
+/** Java NetClient locale resolution (core/NetClient.java L100-103). */
+function localeString(): string {
+  const loc = appSettings().getString('locale', 'default');
+  if (loc === 'default' || loc.length === 0) {
+    return typeof navigator !== 'undefined' ? navigator.language : 'en';
+  }
+  return loc;
 }
 
 let joinInstance: JoinDialogImpl | null = null;

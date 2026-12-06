@@ -180,7 +180,13 @@ export function flushZ(): void {
   zEntries.sort((a, b) => a.z - b.z || a.seq - b.seq);
   // iterate by index: runnables may queue more draws (executed next flush, like Java)
   for (let i = 0; i < zEntries.length; i++) {
-    zEntries[i].fn();
+    try {
+      zEntries[i].fn();
+    } catch (e) {
+      // W15-P2 (W15-F1 Remaining #1): a throwing queued draw must not wedge
+      // the queue — the clear below stays unconditional either way.
+      console.error('flushZ', e);
+    }
   }
   zEntries.length = 0;
 }
@@ -199,7 +205,13 @@ export function flushZUpTo(upTo: number): void {
   let run = 0;
   // iterate by index: runnables may queue more draws (executed next flush, like Java)
   while (run < zEntries.length && zEntries[run]!.z < upTo) {
-    zEntries[run]!.fn();
+    try {
+      zEntries[run]!.fn();
+    } catch (e) {
+      // W15-P2 (W15-F1 Remaining #1): log + continue so the splice below
+      // still removes the entry (a throw would re-run it every frame).
+      console.error('flushZ', e);
+    }
     run++;
   }
   if (run === 0) return;

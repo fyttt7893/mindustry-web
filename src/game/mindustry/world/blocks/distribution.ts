@@ -313,9 +313,19 @@ export class ConveyorBuild extends BehaviorBuild {
     if (this.len >= conveyorCapacity) return false;
     const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
     const direction = Math.abs(this.facingRel(facing.x, facing.y) - this.rotation);
-    return (
+    // Java ConveyorBuild.acceptItem (Conveyor.java L353-359)
+    const base =
       ((direction === 0 && this.minitem >= itemSpace) || (direction % 2 === 1 && this.minitem > 0.7)) &&
-      !(source.block!.rotate && this.next === source)
+      !(source.block!.rotate && this.next === source);
+    if (!base) return false;
+    if (this.block.name !== 'armored-conveyor') return true;
+    // Java ArmoredConveyorBuild.acceptItem (ArmoredConveyor.java L30-33):
+    // super.acceptItem(...) && (source.block instanceof Conveyor ||
+    //   Edges.getFacingEdge(source.tile, tile).relativeTo(tile) == rotation)
+    // — armored conveyors take side input only from other Conveyor-family blocks.
+    return (
+      conveyorFamilyNames.has(source.block!.name) ||
+      Tile.relativeToCoords(facing.x, facing.y, this.tile!.x, this.tile!.y) === this.rotation
     );
   }
 
@@ -372,11 +382,14 @@ export class ConveyorBuild extends BehaviorBuild {
   onProximityUpdate(): void {
     super.onProximityUpdate();
 
+    // Java ConveyorBuild.onProximityUpdate (Conveyor.java L212-224) —
+    // buildBlending(tile, rotation, null, true); blending = bits[4]
+    // (non-square-sprite blend mask), NOT bits[3].
     const bits = this.buildBlending(this.rotation);
     this.blendbits = bits[0];
     this.blendsclx = bits[1];
     this.blendscly = bits[2];
-    this.blending = bits[3];
+    this.blending = bits[4];
 
     this.next = this.front();
     this.nextc = this.next instanceof ConveyorBuild && this.next.team === this.team ? this.next : null;
@@ -384,54 +397,64 @@ export class ConveyorBuild extends BehaviorBuild {
   }
 
   /**
-   * Autotiler-ish blend calc (simplified buildBlending): 0 = straight, 1 = corner,
-   * 2/3 = sides used only for scale. Renderer wave refines with true autotiling.
+   * Autotiler.buildBlending (Autotiler.java L101-138), world form
+   * (directional = null, checkWorld = true) with the Conveyor/ArmoredConveyor
+   * blends predicate — [0] connection type, [1] X scale, [2] Y scale,
+   * [3] 4-bit blend mask, [4] non-square-sprite blend mask.
    */
   protected buildBlending(rotation: number): number[] {
-    let blendbits = 0;
-    const blending = 0;
-    let sclx = 1;
-    let scly = 1;
-
-    const facing = (rot: number): Building | null => this.nearbyRot(rot);
-    const front = facing(rotation);
-    const back = facing(rotation + 2);
-
-    const outputs = (b: Building | null): boolean => b !== null && b.block!.outputsItems();
-    const looks = (b: Building | null): boolean => b !== null && b.block!.hasItems && (b.block!.rotate ? b.relativeTo(this) === ((rotation + 2) % 4) : true);
-
-    if (outputs(front) || (looks(front) && front !== null && this.relativeTo(front) === ((rotation + 2) % 4))) {
-      // forward is connected: straight
-      blendbits = 0;
-    }
-    if (back !== null && this.relativeTo(back) === rotation && (outputs(back) || back.block!.hasItems)) {
-      blendbits = blendbits === 0 ? 1 : 2; // corner or cross
-    }
-    // side input makes it a side-blend (scale flip)
-    const left = facing(rotation + 1);
-    const right = facing(rotation + 3);
-    const side = (b: Building | null, dir: number): boolean => b !== null && (outputs(b) || b.block!.hasItems) && this.relativeTo(b) === dir;
-    if (side(left, rotation + 1) || side(right, rotation + 3)) {
-      if (blendbits === 0) {
-        blendbits = 3;
-        sclx = -1;
-      }
-    }
-    return [blendbits, sclx, scly, blending];
+    const armored = this.block.name === 'armored-conveyor';
+    return buildBlending(this.tile!, rotation, (tile, rot, ox, oy, orot, oblock) =>
+      conveyorBlends(tile, rot, ox, oy, orot, oblock, armored));
   }
 
   draw(): void {
     if (!canDraw()) return;
-    const frame = this.enabled && this.clogHeat <= 0.5 ? Math.trunc(((Time.time * this.speed * 8 * this.timeScaleValue() * this.efficiency) % 4 + 4) % 4) : 0;
+    // Java ConveyorBuild.draw (Conveyor.java L144-178):
+    // frame = enabled && clogHeat <= 0.5f ? (int)((Time.time * speed * 8f *
+    // timeScale * efficiency) % 4) : 0
+    const frame = this.enabled && this.clogHeat <= 0.5
+      ? Math.trunc((Time.time * this.speed * 8 * this.timeScaleValue() * this.efficiency) % 4)
+      : 0;
 
+    // draw extra conveyors facing this one for non-square tiling purposes
+    // (Conveyor.java L147-156) — the `blending` mask bits (Autotiler bits[4]).
+    Draw.z(Layer.blockUnder);
+    for (let i = 0; i < 4; i++) {
+      if ((this.blending & (1 << i)) !== 0) {
+        const dir = this.rotation - i;
+        const rot = i === 0 ? this.rotation * 90 : dir * 90;
+        // sliced(regions[0][frame], i != 0 ? SliceMode.bottom : SliceMode.top)
+        const region = sliced(
+          cachedRegion(`${this.block.name}-0-${frame}`),
+          i !== 0 ? SliceMode.bottom : SliceMode.top,
+        );
+        if (region !== null) {
+          Draw.rect(
+            region,
+            this.x + Geometry.d4xi(dir) * tilesize * 0.75,
+            this.y + Geometry.d4yi(dir) * tilesize * 0.75,
+            rot,
+          );
+        }
+      }
+    }
+
+    // Conveyor.java L158-160 — Draw.z(Layer.block - 0.2f) + the blend-scaled
+    // belt body (negative scale flips the sprite, arc Draw.rect semantics).
+    Draw.z(Layer.block - 0.2);
     const region = cachedRegion(`${this.block.name}-${this.blendbits}-${frame}`);
     if (region !== null) {
       Draw.rect(region, this.x, this.y, tilesize * this.blendsclx, tilesize * this.blendscly, this.rotation * 90);
     }
 
-    // draw the items on top (Java ConveyorBuild.draw: Tmp.v1.trns(rot*90, tilesize, 0),
-    // Tmp.v2.trns(rot*90, -tilesize/2, xs[i]*tilesize/2) — Vec2.trns rotates the
-    // (x, y) vector: v = (x·cos − y·sin, x·sin + y·cos))
+    // items (Conveyor.java L162-177) — Draw.z(Layer.block - 0.1f);
+    // Tmp.v1.trns(rot*90, tilesize, 0) and Tmp.v2.trns(rot*90, -tilesize/2,
+    // xs[i]*tilesize/2): Vec2.trns rotates (x,y) → (x·cos−y·sin, x·sin+y·cos).
+    // Java draws item.fullIcon; in this port's atlas the item world sprite is
+    // the 'item-<name>' region (Item.icon()) — the bare '<name>' regions are
+    // not shipped in sprites.aatls.
+    Draw.z(Layer.block - 0.1);
     for (let i = 0; i < this.len; i++) {
       const item = this.ids[i];
       if (item === null) continue;
@@ -444,7 +467,7 @@ export class ConveyorBuild extends BehaviorBuild {
       const v2y = (-tilesize / 2) * sa + (this.xs[i] * (tilesize / 2)) * ca;
       const ix = this.x + v1x * this.ys[i] + v2x;
       const iy = this.y + v1y * this.ys[i] + v2y;
-      const itemRegion = cachedRegion(item.name);
+      const itemRegion = cachedRegion(item.icon());
       if (itemRegion !== null) Draw.rect(itemRegion, ix, iy, itemSize, itemSize);
     }
   }
@@ -587,12 +610,11 @@ export class RouterBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
+    // Java Router has NO draw override (Router.java) — the base
+    // BuildingComp.draw draws only block.region; routers never display the
+    // item inside them.
     const region = cachedRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
-    if (this.lastItem !== null) {
-      const r = cachedRegion(this.lastItem.name);
-      if (r !== null) Draw.rect(r, this.x, this.y, itemSize, itemSize);
-    }
   }
 }
 
@@ -818,15 +840,17 @@ export class SorterBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
+    // Java SorterBuild.draw (Sorter.java L105-114): the @Load("@-cross",
+    // fallback "cross-full") cross when unconfigured, else the sort item's
+    // color as a full-tile square; then super.draw() = the base region.
+    // (No item sprite is drawn on top — vanilla sorters show only the tint.)
     if (this.sortItem === null) {
-      const cross = cachedRegion('cross-full');
+      const cross = cachedRegion(`${this.block.name}-cross`) ?? cachedRegion('cross-full');
       if (cross !== null) Draw.rect(cross, this.x, this.y);
     } else {
       Draw.color(this.sortItem.color);
       Fill.square(this.x, this.y, tilesize / 2 - 0.00001);
       Draw.color();
-      const r = cachedRegion(this.sortItem.name);
-      if (r !== null) Draw.rect(r, this.x, this.y, itemSize, itemSize);
     }
     const base = cachedRegion(this.block.name);
     if (base !== null) Draw.rect(base, this.x, this.y);
@@ -942,6 +966,72 @@ type BlendFn = (
 /** Autotiler.blendresult scratch (Autotiler.java L20). */
 const blendresult = [0, 1, 1, 0, 0];
 
+// ---------------------------------------------------------------------------
+// squareSprite — ContentLoader.loadColors (ContentLoader.java L141-155)
+// ---------------------------------------------------------------------------
+
+/**
+ * Java computes `block.squareSprite` at startup from
+ * sprites/block_colors.png: every non-0/255 pixel applies
+ * `block.mapColor.rgba8888(color); block.squareSprite = block.mapColor.a > 0.5f`
+ * (partial-alpha pixels flag a NON-square sprite; DuctJunction.load() then
+ * forces itself back to true, and it is never registered in v159.7 anyway).
+ * block.ts defaults squareSprite=true and nothing assigns it, so this is the
+ * decoded alpha<=127 name list (block_colors.png pixel index == Java
+ * registration order, mirrored 1:1 by content/blocks.ts load()).
+ * Consumers: Autotiler.buildBlending bits[4] (non-square blend mask → the
+ * 0.75-tile duct/conveyor slices toward big output buildings) and
+ * StackConveyor.draw input stubs (StackConveyor.java L138/L144).
+ */
+const NON_SQUARE_SPRITES = new Set([
+  'spawn', 'remove-wall', 'remove-ore', 'cliff', 'rhyolite-vent', 'carbon-vent', 'arkyic-vent',
+  'yellow-stone-vent', 'red-stone-vent', 'crystalline-vent', 'stone-vent', 'basalt-vent',
+  'red-diamond-wall', 'spore-pine', 'snow-pine', 'pine', 'white-tree-dead', 'white-tree',
+  'spore-cluster', 'redweed', 'pur-bush', 'yellowcoral', 'boulder', 'snow-boulder',
+  'shale-boulder', 'sand-boulder', 'dacite-boulder', 'basalt-boulder', 'carbon-boulder',
+  'ferric-boulder', 'beryllic-boulder', 'yellow-stone-boulder', 'arkyic-boulder',
+  'crystal-cluster', 'vibrant-crystal-cluster', 'crystal-blocks', 'crystal-orbs',
+  'crystalline-boulder', 'red-ice-boulder', 'rhyolite-boulder', 'red-stone-boulder',
+  'character-overlay', 'character-overlay-white', 'rune-overlay', 'rune-overlay-crux',
+  'pebbles', 'tendrils', 'silicon-arc-furnace', 'electrolyzer', 'slag-centrifuge',
+  'scrap-wall', 'scrap-wall-large', 'shock-mine', 'radar', 'build-tower', 'regen-projector',
+  'shockwave-tower', 'shield-projector', 'large-shield-projector', 'overflow-duct',
+  'underflow-duct', 'duct-unloader', 'unit-cargo-loader', 'unit-cargo-unload-point',
+  'mechanical-pump', 'rotary-pump', 'impulse-pump', 'reinforced-pump',
+  'reinforced-bridge-conduit', 'reinforced-liquid-router', 'reinforced-liquid-container',
+  'reinforced-liquid-tank', 'power-node', 'power-node-large', 'beam-node', 'beam-tower',
+  'beam-link', 'turbine-condenser', 'chemical-combustion-chamber', 'pyrolysis-generator',
+  'neoplasia-reactor', 'vent-condenser', 'impact-drill', 'eruption-drill', 'core-bastion',
+  'core-citadel', 'core-acropolis', 'reinforced-container', 'reinforced-vault', 'breach',
+  'diffuse', 'sublimate', 'titan', 'disperse', 'afflict', 'lustre', 'scathe', 'smite',
+  'malign', 'unit-repair-tower', 'power-source', 'power-void', 'illuminator',
+  'advanced-launch-pad', 'landing-pad', 'interplanetary-accelerator', 'micro-processor',
+  'logic-processor', 'hyper-processor', 'world-processor',
+]);
+
+/**
+ * Java `block.squareSprite` as of ContentLoader.loadColors — used by
+ * Autotiler.buildBlending bits[4] and StackConveyor stub checks.
+ */
+export function blockSquareSprite(block: Block): boolean {
+  return block.squareSprite && !NON_SQUARE_SPRITES.has(block.name);
+}
+
+/**
+ * Java Block.rotatedOutput(fromX, fromY, destination) (Block.java L619-621)
+ * delegates to rotatedOutput(x, y) (= `rotate`); StackConveyor OVERRIDES the
+ * 2-arg form with build state (StackConveyor.java L106-112:
+ * `s.state != stateUnload`), which the port's StackConveyorBuild exposes as
+ * rotatedOutputNow() (transport2.ts L517-520). Duck-typed to avoid a
+ * distribution↔transport2 import cycle.
+ */
+function blockRotatedOutputAt(oblock: Block, ox: number, oy: number): boolean {
+  const build = world.build(ox, oy);
+  const now = build === null ? undefined : (build as Building & { rotatedOutputNow?: () => boolean }).rotatedOutputNow;
+  if (typeof now === 'function') return now.call(build);
+  return oblock.rotatedOutput(ox, oy);
+}
+
 /** Java Tmp.tr1 — shared scratch region (Autotiler.java L61/L67). */
 const tmpTr1 = new TextureRegion();
 /** Java Tmp.c1. */
@@ -972,14 +1062,15 @@ function lookingAt(tile: Tile, rotation: number, otherx: number, othery: number,
   return facing !== null && atFacing(tile.x, tile.y, rotation, facing.x, facing.y);
 }
 
-/** Autotiler.lookingAtEither (Autotiler.java L211-219). */
+/** Autotiler.lookingAtEither (Autotiler.java L211-219) — rotatedOutput is
+ * the 3-arg Block form (→ StackConveyor build state via blockRotatedOutputAt). */
 function lookingAtEither(
   tile: Tile, rotation: number,
   otherx: number, othery: number, otherrot: number, otherblock: Block,
 ): boolean {
   return (
     atFacing(tile.x, tile.y, rotation, otherx, othery) ||
-    !otherblock.rotatedOutput(otherx, othery) ||
+    !blockRotatedOutputAt(otherblock, otherx, othery) ||
     atFacing(otherx, othery, otherrot, tile.x, tile.y)
   );
 }
@@ -990,12 +1081,13 @@ function blendsArmoredBase(
   otherx: number, othery: number, otherrot: number, otherblock: Block,
 ): boolean {
   const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  const rotated = blockRotatedOutputAt(otherblock, otherx, othery);
   return (
     atFacing(tile.x, tile.y, rotation, otherx, othery) ||
-    ((!otherblock.rotatedOutput(otherx, othery) && facing !== null &&
+    ((!rotated && facing !== null &&
       // Java: facing.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
       Tile.relativeToCoords(facing.x, facing.y, tile.x, tile.y) === rotation) ||
-      (otherblock.rotatedOutput(otherx, othery) &&
+      (rotated &&
         atFacing(otherx, othery, otherrot, tile.x, tile.y)))
   );
 }
@@ -1006,13 +1098,58 @@ function blendsArmoredDuct(
   otherx: number, othery: number, otherrot: number, otherblock: Block,
 ): boolean {
   const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  const rotated = blockRotatedOutputAt(otherblock, otherx, othery);
   return (
     atFacing(tile.x, tile.y, rotation, otherx, othery) ||
-    ((!otherblock.rotatedOutput(otherx, othery) && facing !== null &&
+    ((!rotated && facing !== null &&
       // Java: facing.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
       Tile.relativeToCoords(facing.x, facing.y, tile.x, tile.y) === rotation) ||
-      ((otherblock.rotatedOutput(otherx, othery)) && (otherblock.isDuct) &&
+      (rotated && otherblock.isDuct &&
         atFacing(otherx, othery, otherrot, tile.x, tile.y)))
+  );
+}
+
+/** Java `otherblock instanceof Conveyor` (Conveyor family only — StackConveyor
+ * is a separate class; Junction/Duct are not Conveyors). */
+const conveyorFamilyNames = new Set(['conveyor', 'titanium-conveyor', 'armored-conveyor']);
+
+/** ArmoredConveyor.blendsArmored (ArmoredConveyor.java L22-27) — Autotiler base
+ * with the rotated clause gated on `otherblock instanceof Conveyor`. */
+function blendsArmoredConveyor(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  const rotated = blockRotatedOutputAt(otherblock, otherx, othery);
+  return (
+    atFacing(tile.x, tile.y, rotation, otherx, othery) ||
+    ((!rotated && facing !== null &&
+      // Java: facing.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
+      Tile.relativeToCoords(facing.x, facing.y, tile.x, tile.y) === rotation) ||
+      (conveyorFamilyNames.has(otherblock.name) && rotated &&
+        atFacing(otherx, othery, otherrot, tile.x, tile.y)))
+  );
+}
+
+/**
+ * Conveyor.blends (Conveyor.java L82-85) / ArmoredConveyor.blends
+ * (ArmoredConveyor.java L16-19) — `armored` selects the ArmoredConveyor form
+ * (the port reuses ConveyorBuild for all three conveyor blocks).
+ */
+function conveyorBlends(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+  armored: boolean,
+): boolean {
+  if (!armored) {
+    return (
+      (otherblock.outputsItems() || (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasItems)) &&
+      lookingAtEither(tile, rotation, otherx, othery, otherrot, otherblock)
+    );
+  }
+  return (
+    (otherblock.outputsItems() && blendsArmoredConveyor(tile, rotation, otherx, othery, otherrot, otherblock)) ||
+    (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasItems)
   );
 }
 
@@ -1116,11 +1253,12 @@ function buildBlending(tile: Tile, rotation: number, blendsFn: BlendFn): number[
   }
 
   // Calculate direction for non-square sprites. (Autotiler.java L128-135)
+  // squareSprite is loadColors-derived — see blockSquareSprite above.
   blendresult[4] = 0;
   for (let i = 0; i < 4; i++) {
     const realDir = Mathf.mod(rotation - i, 4);
     const nb = tile.nearbyBuild(realDir);
-    if (blendsDir(tile, rotation, i, blendsFn) && nb !== null && !nb.block!.squareSprite) {
+    if (blendsDir(tile, rotation, i, blendsFn) && nb !== null && !blockSquareSprite(nb.block!)) {
       blendresult[4] |= 1 << i;
     }
   }

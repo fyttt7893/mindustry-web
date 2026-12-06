@@ -2683,6 +2683,9 @@ export const Blocks = {
 
     this.ductBridge = def(H(new DuctBridgeBlock('duct-bridge')), (b) => {
       b.setupRequirements(Category.distribution, withStacks(Items.beryllium, 15));
+      // Java: DirectionBridge.java L31 `public int range = 4;` (DuctBridge
+      // inherits it). Without this, findLink() scans i <= 0 and never links.
+      b.range = 4;
       b.health = 90;
       b.speed = 4;
       b.buildCostMultiplier = 2;

@@ -781,8 +781,12 @@ export class TurretBuild extends BehaviorBuild {
   }
 
   status(): BlockStatus {
+    // Java TurretBuild.status (Turret.java L369-371)...
     if (this.enabled && !this.hasAmmo()) return BlockStatus.noInput;
-    return super.status();
+    // ...whose super is BaseTurretBuild.status (BaseTurret.java L143-144):
+    // `(activationTimer <= 0) ? super.status() : BlockStatus.inactive` — a
+    // turret disabled by logic/activation shows the light-gray square.
+    return this.activationTimer <= 0 ? super.status() : BlockStatus.inactive;
   }
 
   // ------------------------------------------------------------- update
@@ -2323,6 +2327,17 @@ export class TractorBeamTurretBuild extends TurretBuild {
   private lastY = 0;
   /** Java TractorBeamBuild.strength — beam width ramp (0..1, lerp 0.1). */
   private strength = 0;
+
+  status(): BlockStatus {
+    // Java: TractorBeamTurret extends BaseTurret — NOT Turret
+    // (TractorBeamTurret.java L19) — so its status is BaseTurretBuild.status
+    // only (BaseTurret.java L143-144): `(activationTimer <= 0) ?
+    // super.status() : BlockStatus.inactive`; the Turret hasAmmo branch
+    // (Turret.java L369-371) does NOT apply. The port's TurretBuild folds
+    // both branches, so Building.status (BuildingComp.java L638-652) is
+    // reached directly (TS has no super.super).
+    return this.activationTimer <= 0 ? Building.prototype.status.call(this) : BlockStatus.inactive;
+  }
 
   /** Java TractorBeamBuild.write — super (f reload, f rotation) + f(rotation). */
   write(write: Writes): void {

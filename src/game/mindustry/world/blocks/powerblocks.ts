@@ -35,6 +35,7 @@ import { Vars } from '@/game/mindustry/core/vars';
 import { Team } from '@/game/mindustry/core/teams';
 import { Building } from '../building';
 import type { Block, Consume } from '../block';
+import { BlockStatus } from '../block';
 import { PowerGraph } from '../power';
 import { Geometry, Point2, Tile } from '../tile';
 import { world } from '../world';
@@ -1084,6 +1085,15 @@ export class BeamNodeBuild extends BehaviorBuild {
     return out;
   }
 
+  /** Java BeamNodeBuild.status (BeamNode.java L199-203). */
+  status(): BlockStatus {
+    if (this.power === null) return super.status();
+    const balance = this.power.graph.getPowerBalance();
+    if (balance > 0) return BlockStatus.active;
+    if (balance < 0 && this.power.graph.getLastPowerStored() > 0) return BlockStatus.noOutput;
+    return BlockStatus.noInput;
+  }
+
   /**
    * Java BeamNode.drawLaser (L141-153) — used by placement previews
    * (Block.drawPotentialLinks → BeamNode.getNodeLinks). x1/y1 are the
@@ -1179,6 +1189,15 @@ export class BeamNodeBuild extends BehaviorBuild {
 export class BatteryBuild extends BehaviorBuild {
   warmupValue(): number {
     return this.power!.status;
+  }
+
+  /** Java BatteryBuild.status (Battery.java L99-103): empty → noInput, full
+   *  → active, partially charged → noOutput (not the generic blink). */
+  status(): BlockStatus {
+    if (this.power === null) return super.status();
+    if (Mathf.equal(this.power.status, 0, 0.001)) return BlockStatus.noInput;
+    if (Mathf.equal(this.power.status, 1, 0.001)) return BlockStatus.active;
+    return BlockStatus.noOutput;
   }
 
   overwrote(previous: Building[]): void {

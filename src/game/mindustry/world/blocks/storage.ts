@@ -16,7 +16,9 @@ import { state } from '@/game/mindustry/core/state';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Draw, Fill } from '@/game/arc/graphics/batch';
 import { Building } from '../building';
-import type { Block } from '../block';
+import { Block, BlockFlag } from '../block';
+import type { Tile } from '../tile';
+import type { Team } from '../../core/teams';
 import { ItemModule } from '../../type/types';
 import type { Item } from '../../type/types';
 import { Damage } from '../../entities/damage';
@@ -224,6 +226,57 @@ export class CoreBuild extends BehaviorBuild {
       this.commandPos = Number.isNaN(x) || Number.isNaN(y) ? null : { x, y };
     }
   }
+}
+
+// ===========================================================================
+// CoreBlock placement rules (Java CoreBlock.java L178-199)
+// ===========================================================================
+
+/**
+ * Java CoreBlock.canReplace (CoreBlock.java L178-181): core blocks can
+ * upgrade smaller cores, in addition to the base Block.canReplace rules.
+ */
+export function coreCanReplace(this: Block, other: Block): boolean {
+  return (
+    Block.prototype.canReplace.call(this, other) ||
+    (other.flags.has(BlockFlag.core) && this.size >= other.size && other !== this)
+  );
+}
+
+/**
+ * Java CoreBlock.canPlaceOn (CoreBlock.java L184-199). Verbatim:
+ * - in the editor, cores can be placed anywhere for convenience;
+ * - if NO footprint tile has restricted floor (allowCorePlacement=false) and
+ *   no tile holds a core → the site is plain ground, placement allowed;
+ * - otherwise the team must have a core carrying ALL build requirements
+ *   (unless infiniteResources), and the target tile must hold a SMALLER core
+ *   being upgraded; requiresCoreZone cores (erekir bastion/citadel/acropolis,
+ *   Blocks.java L3179/3199/3217) additionally require every footprint tile
+ *   to be allowCorePlacement floor (core-zone).
+ * (The Java `tile == null` guard is satisfied by every port caller —
+ * inputhandler.validPlaceIgnoreUnits checks the tile before canPlaceOn.)
+ */
+export function coreCanPlaceOn(this: Block, tile: Tile, team: Team, _rotation: number): boolean {
+  // in the editor, you can place them anywhere for convenience
+  if (state.isEditor) return true;
+
+  const core = team.core() as Building | null;
+
+  // special floor upon which cores can be placed
+  const tempTiles: Tile[] = [];
+  tile.getLinkedTilesAs(this, tempTiles);
+  if (!tempTiles.some((o) => (o.floor as unknown as { allowCorePlacement?: boolean }).allowCorePlacement !== true || o.block.flags.has(BlockFlag.core))) {
+    return true;
+  }
+
+  // must have all requirements
+  if (core === null || (!state.rules.infiniteResources && !core.items!.hasStacksScaled(this.requirements, state.rules.buildCostMultiplier))) return false;
+
+  return (
+    tile.block.flags.has(BlockFlag.core) &&
+    this.size > tile.block.size &&
+    (st<{ requiresCoreZone?: boolean }>(this).requiresCoreZone !== true || tempTiles.every((o) => (o.floor as unknown as { allowCorePlacement?: boolean }).allowCorePlacement === true))
+  );
 }
 
 // ===========================================================================

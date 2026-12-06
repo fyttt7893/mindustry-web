@@ -71,6 +71,7 @@ import { minimap } from './minimap';
 import { Layer, flushZ, flushZUpTo, clearZ, drawZ } from './layer';
 import type { LaunchAnimator } from '../game/launchanim';
 import { flushStaticZ } from './blockrenderer';
+import { Lod } from './drawf'; // status pass gate (drawf↔renderer is runtime-only — no top-level access)
 import { flushHeatGlowsBelow } from './drawparts';
 import { fogRenderer } from './fogrenderer';
 import { fogControl, FogRenderHooks } from '../game/fogcontrol';
@@ -695,6 +696,18 @@ class RendererImpl {
         this.units.drawGround();       // ground units (Layer.groundUnit)
         flushStaticZ(Layer.darkness);  // queued tall-block draws (z<80: crystal/tree
                                        // shadows 69 + sprites 71) — over ground units
+        // Java BlockRenderer.draw status pass (BlockRenderer.java L825-833):
+        // `if(renderer.drawStatus && Lod.l2) for(build : tileWithConsumerView)
+        // if(build.wasVisible) build.drawStatus();` — the small status square
+        // on visible own-team consumer buildings ("blockstatus" setting,
+        // default off — F6/Settings→Graphics). Building.drawStatus draws at
+        // Draw.z(Layer.power+1 = 71): over ground units (60) and the
+        // tall-block sprites (69/71, flushed above), under ventSteam (79) and
+        // the darkness overlay (80) — the exact Java sorted-batch layer.
+        if (this.drawStatus) {
+          Lod.update();
+          if (Lod.l2) this.blocks.drawStatusPass();
+        }
         // FX 60..80 — ventSteam (Layer.darkness-1=79, Fx.java
         // `.layer(Layer.darkness - 1)`): UNDER the darkness overlay — the
         // mapArea/border black-out — and under the fog layer (Layer.fogOfWar

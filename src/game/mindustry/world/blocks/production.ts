@@ -12,7 +12,7 @@
  * run with the GenericCrafterBuild behavior — heat input is treated as
  * satisfied (documented deviation; heat wave can refine).
  */
-import { Mathf } from '@/game/arc/util/math';
+import { Mathf, Rect } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { Reads, Writes } from '@/game/arc/util/io';
 import { content, ContentType } from '@/game/mindustry/core/content';
@@ -22,7 +22,7 @@ import { Align, GlyphLayout } from '@/game/arc/graphics/font';
 import { Core } from '@/game/core';
 import { bundle } from '../../core/bundles';
 import { Effect, Interp, Pal } from '../../entities/effects';
-import { AttributeCrafter, BaseTurretBlock, BeamDrillBlock, BurstDrillBlock, DirectionBridgeBlock, ForceProjectorBlock, FrackerBlock, GenericDrill, ItemBridgeBlock, MendProjectorBlock, OverdriveProjectorBlock, PumpBlock, RadarBlock, RegenProjectorBlock, RepairTowerBlock, RepairTurretBlock, ShockwaveTowerBlock, SolidPumpBlock, ThermalGeneratorBlock, WallCrafterBlock } from '../../content/blocks-def';
+import { AttributeCrafter, BaseTurretBlock, BeamDrillBlock, BurstDrillBlock, DirectionBridgeBlock, ForceProjectorBlock, FrackerBlock, GenericDrill, ItemBridgeBlock, MendProjectorBlock, OverdriveProjectorBlock, PumpBlock, RadarBlock, RegenProjectorBlock, RepairTowerBlock, RepairTurretBlock, ShockwaveTowerBlock, SolidPumpBlock, ThermalGeneratorBlock, UnitAssemblerBlock, WallCrafterBlock } from '../../content/blocks-def';
 import { Vars } from '@/game/mindustry/core/vars';
 import { state } from '@/game/mindustry/core/state';
 import type { Team } from '@/game/mindustry/core/teams';
@@ -31,14 +31,14 @@ import { blockrenderer, crackRegions, maxCrackSize } from '../../graphics/blockr
 import { Building } from '../building';
 import type { Block } from '../block';
 import { world } from '../world';
-import { Geometry } from '../tile';
+import { Geometry, Tile } from '../tile';
 import { Drawf } from '../../graphics/drawf'; // W12-A3c P6: canonical dashLine
 import { drawPowerBlockPlace } from './powerblocks'; // W12-A3c P1
 import { DirectionBridgeBuild, lastPlacedItemBridge } from './distribution'; // W13-F1 D11 + P1 (DirectionBridge.drawPlace instanceof checks; ItemBridge lastBuild accessor — no import cycle: distribution.ts does not import production.ts)
-import type { Tile } from '../tile';
 import type { Item, Liquid } from '../../type/types';
 import { ItemStack } from '../../type/types';
-import { Attribute, ConsumeItems, ConsumeLiquidBase } from '../block';
+import { Attribute, BlockFlag, ConsumeItems, ConsumeLiquidBase } from '../block';
+import { ConstructBuild, getConstructBlock } from './buildblock';
 import {
   Timers,
   approachDelta,
@@ -826,6 +826,118 @@ export function attributeCrafterCanPlaceOn(this: Block, tile: Tile): boolean {
   let sum = ac.baseEfficiency;
   for (const other of tiles) sum += other.floor.attributes.get(ac.attribute);
   return sum >= ac.minEfficiency;
+}
+
+/**
+ * Java ThermalGenerator.canPlaceOn (ThermalGenerator.java L69-72): the RAW
+ * floor-attribute sum over the footprint (NOT Block.sumAttribute — no
+ * deep-floor skip, no floating branch) must EXCEED minEfficiency — a
+ * turbine condenser (attribute=steam, minEfficiency=9-0.0001, Blocks.java
+ * L2685-2690) requires 9 steam-vent tiles beneath it, a thermal generator
+ * (minEfficiency=0) needs any heat floor.
+ */
+export function thermalGeneratorCanPlaceOn(this: Block, tile: Tile): boolean {
+  const tg = this as unknown as ThermalGeneratorBlock;
+  const tiles: Tile[] = [];
+  tile.getLinkedTilesAs(this, tiles);
+  let sum = 0;
+  for (const other of tiles) sum += other.floor.attributes.get(tg.attribute);
+  return sum > tg.minEfficiency;
+}
+
+/** Java UnitAssembler.getRect (UnitAssembler.java L76-82). */
+function unitAssemblerGetRect(block: UnitAssemblerBlock, rect: Rect, x: number, y: number, rotation: number): Rect {
+  const s = block.areaSize * tilesize;
+  rect.set(x - s / 2, y - s / 2, s, s);
+  const len = (tilesize * (block.areaSize + block.size)) / 2;
+  rect.x += Geometry.d4xi(rotation) * len;
+  rect.y += Geometry.d4yi(rotation) * len;
+  return rect;
+}
+
+/**
+ * Java UnitAssembler.canPlaceOn (UnitAssembler.java L101-107): overlapping
+ * construction areas are not allowed (unless being replaced); the rect is
+ * grown by a tiny amount so edges can't overlap either.
+ */
+export function unitAssemblerCanPlaceOn(this: Block, tile: Tile, team: Team, rotation: number): boolean {
+  const ab = this as unknown as UnitAssemblerBlock;
+  const rect = unitAssemblerGetRect(ab, new Rect(), tile.worldx() + this.offset, tile.worldy() + this.offset, rotation);
+  rect.x -= 0.1; rect.y -= 0.1; rect.width += 0.2; rect.height += 0.2; // Rect.grow(0.1f)
+  const other = new Rect();
+
+  // indexer.getFlagged(team, BlockFlag.unitAssembler) (BlockIndexer.java
+  // L315-317 → port: team buildings filtered by flag)
+  for (const b of state.teams.get(team).buildings as unknown as Building[]) {
+    if (b === (tile.build as unknown as Building) || !(b.block instanceof UnitAssemblerBlock)) continue;
+    if (unitAssemblerGetRect(b.block, other, b.x, b.y, b.rotation).overlaps(rect)) return false;
+  }
+  // team.data().getBuildings(ConstructBlock.get(size)) — construct sites of
+  // this size whose current recipe is an assembler (the port's buildingTypes
+  // map is never populated, so scan the team's buildings directly).
+  const site = getConstructBlock(this.size);
+  for (const b of state.teams.get(team).buildings as unknown as Building[]) {
+    if (b === (tile.build as unknown as Building) || b.block !== site) continue;
+    const cur = (b as unknown as ConstructBuild).current;
+    if (cur instanceof UnitAssemblerBlock && unitAssemblerGetRect(cur, other, b.x, b.y, b.rotation).overlaps(rect)) return false;
+  }
+  return true;
+}
+
+/** Java UnitAssemblerBuild.moduleFits (UnitAssembler.java L338-349) — pure math. */
+function unitAssemblerModuleFits(
+  assembler: UnitAssemblerBlock, buildX: number, buildY: number, buildRotation: number,
+  other: Block, ox: number, oy: number, rotation: number
+): boolean {
+  const dx = ox + Geometry.d4xi(rotation) * (other.size / 2 + 0.5) * tilesize;
+  const dy = oy + Geometry.d4yi(rotation) * (other.size / 2 + 0.5) * tilesize;
+
+  // Java getUnitSpawn (L332-336): center + d4(rotation) * tilesize*(areaSize+size)/2
+  const len = (tilesize * (assembler.areaSize + assembler.size)) / 2;
+  const spawnX = buildX + Geometry.d4xi(buildRotation) * len;
+  const spawnY = buildY + Geometry.d4yi(buildRotation) * len;
+
+  // Tile.relativeTo(float,float,float,float) — the FLOAT variant
+  if (Tile.relativeToFloat(ox, oy, spawnX, spawnY) !== rotation) return false;
+
+  const dst = Math.max(Math.abs(dx - spawnX), Math.abs(dy - spawnY));
+  return Mathf.equal(dst, (tilesize * assembler.areaSize) / 2 - tilesize / 2);
+}
+
+/**
+ * Java UnitAssemblerModule.canPlaceOn (UnitAssemblerModule.java L49-51):
+ * there must be a team assembler whose construction area this module fits
+ * into (getLink, L66-69).
+ */
+export function unitAssemblerModuleCanPlaceOn(this: Block, tile: Tile, team: Team, rotation: number): boolean {
+  const ox = tile.x * tilesize + this.offset;
+  const oy = tile.y * tilesize + this.offset;
+  for (const b of state.teams.get(team).buildings as unknown as Building[]) {
+    if (b.block instanceof UnitAssemblerBlock && unitAssemblerModuleFits(b.block, b.x, b.y, b.rotation, this, ox, oy, rotation)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Java UnitCargoLoader.canPlaceOn (UnitCargoLoader.java L65-67):
+ * super.canPlaceOn (Block base = true) && Units.canCreate(team, unitType)
+ * (Units.java L115-117 + getCap L119-125).
+ */
+export function unitCargoLoaderCanPlaceOn(this: Block, _tile: Tile, team: Team): boolean {
+  const ul = st<{ unitType?: string }>(this);
+  const type = ul.unitType != null ? content.getByName(ContentType.unit, ul.unitType) : null;
+  if (type === null) return false;
+  const t = type as unknown as { useUnitCap: boolean; name: string };
+  if (!t.useUnitCap) return true;
+  if (state.rules.isBannedUnit(t.name)) return false;
+  const wave = team === state.rules.waveTeam && !state.rules.pvp;
+  if (wave || state.rules.disableUnitCap || team.ignoreUnitCap) return true;
+  const cap = Math.max(0, state.rules.unitCapVariable
+    ? state.rules.unitCap + team.data().unitCap
+    : state.rules.unitCap);
+  return team.data().countType(type as never) < cap;
 }
 
 /**

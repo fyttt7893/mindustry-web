@@ -2610,6 +2610,12 @@ export class UnitFactoryBlock extends UnitBlockDef {
   createSound = 'unitCreate';
   createSoundVolume = 1;
 
+  // Java: UnitFactory.java L136-139 — factories never output items back onto
+  // belts (payloads only); unloaders/junctions must not drain them.
+  outputsItems(): boolean {
+    return false;
+  }
+
   constructor(name: string) {
     super(name);
     this.update = true;

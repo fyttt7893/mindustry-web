@@ -47,7 +47,7 @@ import { content, ContentType } from '@/game/mindustry/core/content';
 import { control } from '@/game/mindustry/input/inputhandler';
 import { Building } from '../building';
 import type { Block } from '../block';
-import { ConsumeItems, ConsumeLiquidBase } from '../block';
+import { ConsumeItems, ConsumeLiquidBase, BlockStatus } from '../block';
 import { world } from '../world';
 import type { Tile } from '../tile';
 import { Point2 } from '../tile';
@@ -652,6 +652,15 @@ export class RepairPointBuild extends BehaviorBuild {
 
   shouldConsume(): boolean {
     return this.target != null;
+  }
+
+  /** Java RepairTurretBuild.status (RepairTurret.java L226-227):
+   *  `Mathf.equal(potentialEfficiency, 0f, 0.01f) ? BlockStatus.noInput :
+   *  super.status()` — a repair point with no power shows noInput instead of
+   *  the generic blink. */
+  status(): BlockStatus {
+    if (Mathf.equal(this.potentialEfficiency, 0, 0.01)) return BlockStatus.noInput;
+    return super.status();
   }
 
   shouldAmbientSound(): boolean {
@@ -1539,6 +1548,17 @@ export class PointDefenseTurretBuild extends TurretBuild {
     return st<PointDefenseTurretStats>(this.block);
   }
 
+  status(): BlockStatus {
+    // Java: PointDefenseTurret extends ReloadTurret extends BaseTurret — NOT
+    // Turret — so its status is BaseTurretBuild.status only (BaseTurret.java
+    // L143-144): `(activationTimer <= 0) ? super.status() :
+    // BlockStatus.inactive`; the Turret hasAmmo branch (Turret.java L369-371)
+    // does NOT apply. The port's TurretBuild folds both branches, so
+    // Building.status (BuildingComp.java L638-652) is reached directly
+    // (TS has no super.super).
+    return this.activationTimer <= 0 ? Building.prototype.status.call(this) : BlockStatus.inactive;
+  }
+
   updateTile(): void {
     // Java PointDefenseBuild.updateTile (L62-102)
     const s = this.pdStats;
@@ -1737,6 +1757,17 @@ export class BuildTurretBuild extends TurretBuild {
 
   private get btStats(): BuildTurretStats {
     return st<BuildTurretStats>(this.block);
+  }
+
+  status(): BlockStatus {
+    // Java: BuildTurret extends BaseTurret — NOT Turret (BuildTurret.java
+    // L27) — so its status is BaseTurretBuild.status only (BaseTurret.java
+    // L143-144): `(activationTimer <= 0) ? super.status() :
+    // BlockStatus.inactive`; the Turret hasAmmo branch (Turret.java L369-371)
+    // does NOT apply. The port's TurretBuild folds both branches, so
+    // Building.status (BuildingComp.java L638-652) is reached directly
+    // (TS has no super.super).
+    return this.activationTimer <= 0 ? Building.prototype.status.call(this) : BlockStatus.inactive;
   }
 
   updateTile(): void {

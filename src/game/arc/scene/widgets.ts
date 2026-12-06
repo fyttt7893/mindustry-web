@@ -355,7 +355,12 @@ export class Label extends Element {
   getMinWidth(): number { return this.wrap ? 0 : super.getMinWidth(); }
 
   getPrefWidth(): number {
-    if (this.style == null || (this.wrap && this.wrapFit)) return 0;
+    // Java: arc Label.java L231-233 — `if(style == null) return 0; if(wrap) return 0;`
+    // Arc has NO wrapFit: a wrap label's pref width is always 0; the cell/parent
+    // supplies the width (via minWidth/growX/width). This keeps PlacementFragment
+    // requirement amounts single-line: width 0 → font.ts GlyphLayout.java L80-81
+    // wrap guard fires (wrap disabled when targetWidth <= spaceXadvance*3).
+    if (this.style == null || this.wrap) return 0;
     if (this.prefSizeInvalid) this.computePrefSize();
     let width = this.prefW;
     if (this.style.background != null) width += this.style.background.getLeftWidth() + this.style.background.getRightWidth();
@@ -3059,6 +3064,132 @@ export class ButtonGroup<T extends Button = Button> {
   }
 
   setUncheckLast(uncheckLast: boolean): void { this.uncheckLastFlag = uncheckLast; }
+}
+
+// ---------------------------------------------------------------------------
+// OS text input bridge (mobile) — arc Core.input.getTextInput(TextInput)
+// ---------------------------------------------------------------------------
+// Java mobile never types into the canvas TextField: focused fields open the
+// OS input dialog instead (arc TextField.addInputDialog, TextField.java
+// L172-198 → Core.input.getTextInput, Input.java L33-45 — TextInput carries
+// text/maxLength/multiline + accepted/canceled callbacks). Browsers have no
+// modal OS input, so the web equivalent is a DOM bottom bar with a REAL
+// <input>/<textarea>: focusing a genuine DOM element from within the tap's
+// transient-activation window is the only way to summon the software
+// keyboard. Same platform-dialog spirit as the DOM <input type=file>
+// chooser (mindustry/core/vars.ts showFileChooser).
+
+export interface OsTextInput {
+  /** arc TextInput.title (unused by the dark bar — the OS dialog shows it). */
+  title?: string;
+  /** arc TextInput.text — initial contents. */
+  text?: string;
+  /** arc TextInput.maxLength (0 = unlimited). */
+  maxLength?: number;
+  /** arc TextInput.multiline — textarea + newlines instead of a single line. */
+  multiline?: boolean;
+  /** arc TextInput.accepted — fires once with the final text (OK / Enter). */
+  accepted: (text: string) => void;
+  /** arc TextInput.canceled — dismiss without applying. */
+  canceled?: () => void;
+}
+
+/**
+ * Opens the mobile OS-keyboard input bar (arc Core.input.getTextInput).
+ * Returns true when the bar was opened (DOM available), false otherwise —
+ * callers fall back to the desktop branch in that case.
+ *
+ * Java's OS input dialog is MODAL — no game input reaches MobileInput while
+ * it is open. The DOM bar only covers the bottom strip, so the canvas below
+ * would keep receiving gestures; osInputOpen() lets the input layer drop
+ * them (gesturedetector onPointerDown — W15-P2, W15-R3b MED #5).
+ */
+let osInputOpenCount = 0;
+
+/** True while at least one OS text-input bar is open (modal in Java). */
+export function osInputOpen(): boolean {
+  return osInputOpenCount > 0;
+}
+
+export function openOsTextInput(opts: OsTextInput): boolean {
+  if (typeof document === 'undefined' || document.body == null) return false;
+
+  const bar = document.createElement('div');
+  Object.assign(bar.style, {
+    position: 'fixed', left: '0', right: '0', bottom: '0', zIndex: '2147483647',
+    background: '#000000d9', padding: '8px', boxSizing: 'border-box',
+    display: 'flex', gap: '8px', alignItems: 'flex-end',
+    fontFamily: 'sans-serif', direction: 'ltr',
+  } satisfies Partial<CSSStyleDeclaration>);
+
+  const field = opts.multiline === true
+    ? document.createElement('textarea')
+    : document.createElement('input');
+  field.value = opts.text ?? '';
+  if (opts.maxLength != null && opts.maxLength > 0) field.maxLength = opts.maxLength;
+  Object.assign(field.style, {
+    flex: '1', background: '#1b1b1b', color: '#ffffff',
+    border: '1px solid #5a5a5a', borderRadius: '4px',
+    font: '16px sans-serif', padding: '8px', outline: 'none',
+    boxSizing: 'border-box', minWidth: '0',
+  } satisfies Partial<CSSStyleDeclaration>);
+  if (opts.multiline === true) {
+    (field as HTMLTextAreaElement).rows = 4;
+    (field as HTMLTextAreaElement).style.resize = 'none';
+  }
+  bar.appendChild(field);
+
+  let closed = false;
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    osInputOpenCount = Math.max(0, osInputOpenCount - 1);
+    bar.remove();
+  };
+  const accept = (): void => {
+    if (closed) return;
+    const text = field.value;
+    close();
+    opts.accepted(text);
+  };
+  const cancel = (): void => {
+    if (closed) return;
+    close();
+    opts.canceled?.();
+  };
+
+  const mkButton = (label: string, onClick: () => void): HTMLButtonElement => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.addEventListener('click', onClick);
+    Object.assign(b.style, {
+      background: '#3a3a3a', color: '#ffffff', border: '1px solid #666666',
+      borderRadius: '4px', font: '16px sans-serif', padding: '10px 16px',
+    } satisfies Partial<CSSStyleDeclaration>);
+    return b;
+  };
+  bar.appendChild(mkButton('OK', accept));
+  bar.appendChild(mkButton('✕', cancel));
+
+  // single-line Enter = accept (arc: the OS dialog's Done button); Escape =
+  // cancel. Multiline keeps Enter as a newline.
+  (field as HTMLElement).addEventListener('keydown', (ev: KeyboardEvent) => {
+    if (opts.multiline !== true && ev.key === 'Enter') {
+      ev.preventDefault();
+      accept();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      cancel();
+    }
+  });
+  // focus within the tap's user-activation window so the software keyboard opens
+  bar.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+
+  document.body.appendChild(bar);
+  osInputOpenCount++;
+  field.focus({ preventScroll: true });
+  field.setSelectionRange(field.value.length, field.value.length);
+  return true;
 }
 
 // ---------------------------------------------------------------------------

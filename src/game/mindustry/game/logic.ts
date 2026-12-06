@@ -433,7 +433,26 @@ class LogicImpl {
     control.begin();
 
     // music switch (SoundControl-lite; soundctl owns the full manager)
-    Events.fireTrigger(Trigger.newGame);
+    //
+    // W15-F1 re-entry gate: Java fires Trigger.newGame ONLY on the fresh-sector
+    // / new-map paths — Control.playMap (L414: every custom game + editor
+    // playtest) and Control.playNewSector (L586: first arrival at a sector —
+    // L584 saves.saveSector creates the sector save right there). The sector
+    // RE-ENTRY path (Control.playSector L452-551, `slot != null` save-load
+    // branch) NEVER fires it — no landing cutscene, no prebuildBase fly-in, no
+    // respawn delay, game music starts immediately. The port has no sector
+    // saves; the research bank is the save-existence equivalent (bankOnRunEnd
+    // writes it at every run end, removes it on a LOST run so a lost sector
+    // re-enters fresh-with-cutscene — the same proxy logic.play's loadout
+    // gate uses, W13-A1), so a banked campaign sector = Java's save-load
+    // re-entry = do not fire newGame (launchanim's landing listener stays
+    // silent; prebuildBase blocks stand as-placed like a loaded save).
+    {
+      const sectorKey = parseSectorKey(state.rules.sector);
+      if (!(sectorKey !== null && hasSectorItems(sectorKey.planet, sectorKey.id))) {
+        Events.fireTrigger(Trigger.newGame);
+      }
+    }
   }
 
   /** Logic.runWave (state.runWave already routes to the WaveSpawner). */

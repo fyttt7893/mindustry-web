@@ -57,6 +57,7 @@ import { Texture } from './texture';
 import { TextureRegion } from './region';
 import { PixmapPacker, type PackerContext2D } from './pixmap';
 import { Draw, packColor } from './batch';
+import { Scl } from '../util/math';
 import type { GL } from './gl';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -264,6 +265,15 @@ export interface FontOptions {
    * Default true.
    */
   integer?: boolean;
+  /**
+   * W15-M2b: Mindustry's FreetypeFontLoader scales the raster size of every
+   * font by Scl.scl at load time — `size = (int)(Scl.scl(size))` (Fonts.java
+   * L253-256) — EXCEPT the "unscaled" set {iconLarge, logic} (Fonts.java L31).
+   * The outline font's borderWidth is likewise Scl-scaled (`borderWidth =
+   * Scl.scl(2f)`, Fonts.java L248-251) while iconLarge's fixed 5f is not.
+   * Scl.scl === 1 on desktop, so this is a no-op there (bit-identical).
+   */
+  unscaled?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -586,15 +596,22 @@ export class Font {
 
   constructor(faceName: string, size: number, opts?: FontOptions) {
     this.faceName = faceName;
-    this.size = size;
-    this.outline = opts?.outline ?? 0;
+    // W15-M2b (Fonts.java L253-256, FreetypeFontLoader.loadSync): the raster
+    // size is Scl-scaled for every font except the unscaled set {iconLarge,
+    // logic} (L31); the outline font's borderWidth is Scl-scaled too
+    // (L248-251: Scl.scl(2f) — iconLarge's fixed 5f never is). Scl.scl === 1
+    // on desktop/web, so this constructor is a NO-OP there (verified
+    // pixel-identity by inspection: 18*1=18, 2*1=2, same exact-metrics hits).
+    const scl = opts?.unscaled === true ? 1 : Scl.scl;
+    this.size = Math.trunc(size * scl);
+    this.outline = (opts?.outline ?? 0) * scl;
     this.outlineColor = opts?.outlineColor ?? '#3f3f3f';
     this.shadowOffset = opts?.shadowOffset ?? 0;
     this.shadowColor = opts?.shadowColor ?? '#3f3f3f';
     this.fallbackFaces = opts?.fallbackFaces ?? [];
     this.integer = opts?.integer ?? true;
     this.hasOutline = this.outline > 0;
-    this.exact = getExactMetrics(faceName, size);
+    this.exact = getExactMetrics(faceName, this.size);
     this.data = new FontData();
     this.buildCssFont();
     this.measureMetrics();

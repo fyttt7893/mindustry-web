@@ -1796,6 +1796,13 @@ class WorldLoad {
   renderFrame(): void { /* LoadingFragment is a scene element (Java: ui.loadfrag) */ }
 
   /**
+   * Java: ui.loadfrag.toFront() — called by the launch fade image's update
+   * lambda (CoreBlock.java L335/L349) so the "Loading..." fragment stays ABOVE
+   * the fade-to-white during sector launches. No-op when no load is running.
+   */
+  toFront(): void { this.fragment?.toFront(); }
+
+  /**
    * UI.loadAnd(): fragment up → (Time.runTask(7f) ≈ 117ms) → body → hide().
    */
   async run(stages: WorldLoadStage[]): Promise<void> {

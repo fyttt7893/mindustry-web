@@ -458,8 +458,14 @@ export const Vars = {
 // reads Scl (targetscale), before ui/mobileui.ts's applyMobileScl() runs.
 // arc Scl.java L20-34 mobile branch (addition=0, product=1 per Vars.java L516):
 // max(round((density/1.5)/0.5)*0.5, 1). Desktop keeps Scl=1 (byte-identical).
+// W15-P2 (W15-R3b CRITICAL #1): Java's density multiplies LOGICAL sizes in the
+// PHYSICAL-pixel space (AndroidGraphics.getWidth() = surface px); this port's
+// UI/scene space is CSS px (= physical/dpr, webapp.ts graphics.setSize), so the
+// Java formula must be divided by dpr to land on the same on-screen fractions
+// (dpr 1 → Scl 1, desktop unchanged; dpr 2.625 → 0.762; dpr 3 → 0.667).
 if (Vars.mobile && typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number') {
-  Scl.set(Math.max(Math.round((window.devicePixelRatio / 1.5) / 0.5) * 0.5, 1));
+  const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  Scl.set(Math.max(Math.round((dpr / 1.5) / 0.5) * 0.5, 1) / dpr); // /dpr: CSS-px space ≡ Java physical/dpr
 }
 
 // Boot global for arc-layer consumers (arc/scene tooltip offset) that must not

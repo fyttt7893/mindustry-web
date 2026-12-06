@@ -69,6 +69,9 @@ import { Element, InputListener } from '@/game/arc/scene/element';
 import type { InputEvent } from '@/game/arc/scene/element';
 import { BaseDialog, Dialog, defaultDialogStyle } from '@/game/arc/scene/dialog';
 import type { DialogStyle } from '@/game/arc/scene/dialog';
+import type { Scene } from '@/game/arc/scene/scene';
+import { settings as sharedSettings } from '@/game/arc/settings';
+import type { Settings } from '@/game/arc/settings';
 import { Label, TextButton, Button, ImageButton, ScrollPane, ButtonGroup, Image, CheckBox, TextField } from '@/game/arc/scene/widgets';
 import type { TextButtonStyle, ButtonStyle, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
@@ -78,11 +81,11 @@ import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
 import { Pixmap } from '@/game/arc/graphics/pixmap';
-import { KeyCode } from '@/game/arc/input/input';
+import { KeyCode, KeyCodeNumbers } from '@/game/arc/input/input';
 import { Mathf } from '@/game/arc/util/math';
 import { Vec2 } from '@/game/arc/util/math';
 import { Align } from '@/game/arc/graphics/font';
-import { state, GameRules, SpawnGroup, parseArcJson } from '@/game/mindustry/core/state';
+import { state, GameRules, SpawnGroup, parseArcJson, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden } from '@/game/mindustry/core/state';
 import type { JsonValue } from '@/game/mindustry/core/state';
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { Team } from '@/game/mindustry/core/teams';
@@ -98,10 +101,11 @@ import { logic } from '@/game/mindustry/game/logic';
 import { defaultSpawns, generateSpawns } from '@/game/mindustry/game/waves';
 import { Rand } from '@/game/arc/util/math';
 import { Vars, platform } from '@/game/mindustry/core/vars';
+import { Events, MapMakeEvent } from '@/game/mindustry/core/events';
 import type { UnlockableContent } from '@/game/mindustry/core/content';
 import { LogicBuild } from '@/game/mindustry/world/blocks/logicblocks';
 import { FloorBlock, OverlayFloorBlock } from '@/game/mindustry/content/blocks-def';
-import { mapPlayDialog, pixmapRegion } from './dialogs';
+import { mapPlayDialog, pixmapRegion, showConfirmDialog } from './dialogs';
 import { campaignPlanets } from './dialogs-campaign';
 import { Styles, Pal } from './styles';
 import { Icon } from './icons';
@@ -139,19 +143,13 @@ function showErrorMessage(message: string): void {
   showInfo(message);
 }
 
-/** Local UI.showConfirm (UI.java). */
+/** Local UI.showConfirm (UI.java L578-606) — delegates to the shared 1:1
+ *  port in dialogs.ts (BaseDialog chrome, mobile?400:500-wide centered wrap
+ *  text, 200x54 Cancel/OK buttons with icons, enter=confirm). The previous
+ *  local copy (plain Dialog, 420 text, 130x54 icon-less buttons) was the
+ *  broken exit-confirm UI (round-8 item 17). */
 function showConfirm(title: string, text: string, onConfirmed: () => void): void {
-  const dialog = new Dialog(title, dialogStyle());
-  const cell = dialog.cont.margin(15).add(text).width(420).wrap();
-  (cell.get() as Label).setAlignment(Align.center, Align.center);
-  dialog.buttons.defaults().size(130, 54).pad(4);
-  dialog.buttons.button(bundleGet('cancel', 'Cancel'), () => dialog.hide());
-  dialog.buttons.button(bundleGet('ok', 'OK'), () => {
-    dialog.hide();
-    onConfirmed();
-  });
-  dialog.closeOnBack();
-  dialog.show();
+  showConfirmDialog(title, text, onConfirmed);
 }
 
 /** Local UI.showInfoFade (UI.java) — top fading label. */
@@ -606,19 +604,34 @@ class MapEditor {
     const stone = blockByName('stone') ?? airBlock();
     const air = airBlock();
 
+    // Java MapEditor.resize L304-360 REUSES the previous Tile objects, so
+    // buildings/teams survive the resize (only x/y + relative configs are
+    // re-anchored). The port's fresh-Tile loop dropped them → placed cores
+    // became teamless → unplayable maps after resize. W15-P1 (R2 MED#3):
+    // two passes — pass 1 bare tiles, pass 2 re-creates CENTER buildings
+    // with team+rotation via the same setBlock path drawBlocks uses (a
+    // single pass would let later iterations clobber multiblock parts that
+    // setBlock had just linked; Java has no such hazard). Direct setBlock,
+    // NOT mutate(): Java resize does no undo bookkeeping (clearOp only).
+    const reanchor: { x: number; y: number; old: Tile }[] = [];
     for (let x = 0; x < width; x++) {
       for (let y = 0; y < height; y++) {
         const px = offsetX + x, py = offsetY + y;
         if (previous.in(px, py)) {
           const old = previous.getn(px, py);
-          // web-port note: buildings/teams are dropped on resize (Java keeps
-          // them; recreating Building graphs here is out of functional-basic
-          // scope)
           tiles.set(x, y, new Tile(x, y, old.floorID, old.overlayID, old.blockID));
+          const build = old.build;
+          if (build !== null && build.tile === old && old.block.hasBuilding()) {
+            reanchor.push({ x, y, old });
+          }
         } else {
           tiles.set(x, y, new Tile(x, y, stone, air, air));
         }
       }
+    }
+    for (const r of reanchor) {
+      const build = r.old.build!;
+      tiles.getn(r.x, r.y).setBlock(r.old.block, build.team, build.rotation);
     }
     world.endMapLoad();
 
@@ -1045,6 +1058,9 @@ class MapView extends Element {
   private tool: EditorToolDef = toolDefs.zoom;
   private gridOn = false;
 
+  /** Java MapView.lastTool — restored when shift/alt is released (L186/L193). */
+  private lastTool: EditorToolDef | null = null;
+
   /** pixels per tile. */
   private scale = 8;
   /** tile coordinates at the view center. */
@@ -1079,7 +1095,20 @@ class MapView extends Element {
     super();
     this.touchable = 'enabled';
     this.addListener(new MapViewInput(this));
-    this.update(() => this.flushDirty());
+    this.update(() => {
+      this.flushDirty();
+      // Java MapView.act L187-195: hold shift/alt → temporary pick tool,
+      // release → restore (W15-P2, R2 MED#5).
+      const input = Core.input;
+      if (input !== null && (input.keyTap(KeyCode.shiftLeft) || input.keyTap(KeyCode.altLeft))) {
+        this.lastTool = this.tool;
+        this.tool = toolDefs.pick;
+      }
+      if (input !== null && (input.keyRelease(KeyCode.shiftLeft) || input.keyRelease(KeyCode.altLeft)) && this.lastTool !== null) {
+        this.tool = this.lastTool;
+        this.lastTool = null;
+      }
+    });
     editor.view = this;
   }
 
@@ -1335,7 +1364,11 @@ class MapView extends Element {
   }
 
   private eraseAt(x: number, y: number): void {
-    editor.drawCircle(x, y, (tile) => editor.mutate(tile, (t) => t.remove()));
+    // Java MapView.java L75-77: right-click temporarily swaps the tool to the
+    // ERASER (mode included) — so the eraser's current alt mode applies:
+    // eraseores mode right-click clears overlay, default removes the block
+    // (EditorTool.java L87-95). W15-P2, W15-R2 LOW #8.
+    toolDefs.eraser.touched(x, y);
     this.lastX = x;
     this.lastY = y;
   }
@@ -2013,21 +2046,43 @@ class MapLocalesDialogImpl extends BaseDialog {
   data(): MapLocalesData { return this.locales; }
 }
 
-/** Local UI.showTextInput (desktop branch) for the locales dialog. */
-function showTextInputLocal(titleText: string, text: string, textLength: number, def: string, confirmed: (text: string) => void): void {
+/** Local UI.showTextInput (UI.java L328-357, desktop branch) — margin(30)
+ *  dialog with the message + 330x50 field, 120x54 Cancel/OK buttons (OK
+ *  disabled while empty unless allowEmpty), enter confirms, keyboard focus
+ *  on the field. Used by EditorMapsDialog's "New Map" (EditorMapsDialog.java
+ *  L28) and the locales rename. */
+function showTextInputLocal(
+  titleText: string, text: string, textLength: number, def: string,
+  confirmed: (text: string) => void, allowEmpty = false, closed: () => void = () => {},
+): void {
   const dialog = new Dialog(titleText, dialogStyle());
   dialog.cont.margin(30).add(text).padRight(6);
   const field = new TextField(def);
   field.setMaxLength(textLength);
-  dialog.cont.add(field).size(330, 50).padTop(8);
-  dialog.cont.row();
-  dialog.cont.button(bundleGet('cancel', 'Cancel'), () => dialog.hide()).size(120, 54).pad(4);
-  dialog.cont.button(bundleGet('ok', 'OK'), () => {
+  dialog.cont.add(field).size(330, 50);
+  dialog.buttons.defaults().size(120, 54).pad(4);
+  dialog.buttons.button(bundleGet('cancel', 'Cancel'), () => {
+    closed();
     dialog.hide();
+  });
+  dialog.buttons.button(bundleGet('ok', 'OK'), () => {
     confirmed(field.getText());
-  }).size(120, 54).pad(4);
-  dialog.closeOnBack();
+    dialog.hide();
+  }).disabled(() => !allowEmpty && field.getText().length === 0);
+
+  dialog.keyDown(KeyCode.enter, () => {
+    const t = field.getText();
+    if (allowEmpty || t.length > 0) {
+      confirmed(t);
+      dialog.hide();
+    }
+  });
+
+  dialog.closeOnBack(() => closed());
   dialog.show();
+
+  Core.scene?.setKeyboardFocus(field);
+  field.setCursorPosition(def.length);
 }
 
 // ---------------------------------------------------------------------------
@@ -2673,12 +2728,19 @@ class MapEditorDialogImpl extends BaseDialog {
   private readonly sectorGenDialog: SectorGenerateDialogImpl;
   private blockSelection: Table | null = null;
   private lastModeTable: Table | null = null;
+  /** Java MapEditorDialog.shownWithMap (L51) — true when show() follows a
+   *  beginEditMap, so the shown() listener keeps the loaded map instead of
+   *  resetting to a fresh 200x200 (MapEditorDialog.java L296-302). */
+  private shownWithMap = false;
 
   constructor() {
     super(''); // Java: super("")
     this.setFillParent(true);
 
-    this.setBackground(Styles.black6); // Java: background(Styles.black)
+    // Java MapEditorDialog ctor L57: background(Styles.black) — OPAQUE black
+    // (Styles.black = whiteui tinted rgba(0,0,0,1)). black6 (60% alpha) let
+    // the main menu render through the editor body; vanilla fully hides it.
+    this.setBackground(Styles.black);
     this.margin(0);
 
     this.infoDialog = new MapInfoDialogImpl(() => {
@@ -2710,15 +2772,25 @@ class MapEditorDialogImpl extends BaseDialog {
     });
 
     this.shown(() => {
-      // Java: clear units, rules and other unnecessary stuff
-      logic.reset();
-      state.rules = new GameRules();
-      // web-port addition: keeps editor-placed buildings inert (Java uses
-      // EditorTiles that never create buildings)
-      state.rules.editor = true;
-      editor.beginEdit(200, 200);
+      // Java MapEditorDialog.java L290-305: clear the undo stack + focus the
+      // view for scrolling; a show WITHOUT a preloaded map (a fresh open —
+      // vanilla only reaches here via EditorMapsDialog's New Map) resets
+      // logic/rules and begins a blank 200x200 map. beginEditMap sets
+      // shownWithMap so the loaded map survives.
+      editor.ops.clear();
+      Core.scene?.setScrollFocus(this.view);
+      if (!this.shownWithMap) {
+        // clear units, rules and other unnecessary stuff
+        logic.reset();
+        state.rules = new GameRules();
+        // web-port addition: keeps editor-placed buildings inert (Java uses
+        // EditorTiles that never create buildings)
+        state.rules.editor = true;
+        editor.beginEdit(200, 200);
+      }
+      this.shownWithMap = false;
 
-      this.build();
+      this.build(); // Java: shown(this::build) (L313)
     });
 
     this.hidden(() => {
@@ -3252,8 +3324,35 @@ class MapEditorDialogImpl extends BaseDialog {
     }
   }
 
+  /** Java MapEditorDialog.beginEditMap (L508-519): shownWithMap = true →
+   *  editor.beginEdit(map) → show(). The shown() listener then keeps the
+   *  loaded map (no fresh-200x200 reset). Java wraps this in ui.loadAnd; the
+   *  port loads inline like the in-editor Import Map path. On failure the
+   *  error dialog is shown here (Java ui.showException "@editor.errorload")
+   *  and the rejection propagates so callers can skip their hide() — matching
+   *  Java, where a failed load never reaches show(). */
+  async beginEditMap(map: GameMap): Promise<void> {
+    let failed = false;
+    try {
+      this.shownWithMap = true;
+      await editor.beginEditMap(map);
+    } catch (e) {
+      failed = true;
+      // Java: Log.err(e); ui.showException("@editor.errorload", e)
+      console.error('[editor] beginEditMap failed', e);
+      showErrorMessage(bundleGet('editor.errorload', 'Failed to load map.'));
+    }
+    if (!failed) this.show();
+    else throw new Error('beginEditMap failed');
+  }
+
+  /** Java MapView access — MapEditorDialog.getView() (L521-523). */
+  getView(): MapView { return this.view; }
+
   private tryExit(): void {
+    // Java MapEditorDialog.tryExit (L789-795)
     showConfirm(bundleGet('confirm', 'Confirm'), bundleGet('editor.unsaved', 'Are you sure you want to exit? Unsaved changes will be lost.'), () => {
+      // clears data patches
       logic.reset();
       this.hide();
     });
@@ -3295,11 +3394,23 @@ class MapEditorDialogImpl extends BaseDialog {
     const input = Core.input;
     if (input == null) return;
 
-    // tool hotkeys
-    for (const tool of EditorToolAll) {
-      if (input.keyTap(tool.key)) {
-        this.view.setTool(tool);
-        break;
+    // Java MapEditorDialog.doInput L737-749 (W15-P1, R2 MED#4): ctrl+1..9
+    // selects the current tool's ALT MODE; tool hotkeys only fire when ctrl
+    // is NOT held (else ctrl+G switches to fill while toggling the grid,
+    // ctrl+R to spray).
+    if (input.ctrl()) {
+      // alt mode select
+      for (let i = 0; i < this.view.getTool().altModes.length; i++) {
+        if (i + 1 < KeyCodeNumbers.length && input.keyTap(KeyCodeNumbers[i + 1]!)) {
+          this.view.getTool().mode = i;
+        }
+      }
+    } else {
+      for (const tool of EditorToolAll) {
+        if (input.keyTap(tool.key)) {
+          this.view.setTool(tool);
+          break;
+        }
       }
     }
 
@@ -3339,8 +3450,472 @@ class MapEditorDialogImpl extends BaseDialog {
 
 let editorInstance: MapEditorDialogImpl | null = null;
 
-/** The MapEditorDialog factory (ui.editor — MapEditorDialog.java). */
-export function editorDialog(): BaseDialog {
+/** The MapEditorDialog factory (ui.editor — MapEditorDialog.java). Typed as
+ *  the impl so in-module callers can use beginEditMap (Java callers use the
+ *  concrete MapEditorDialog type the same way). */
+export function editorDialog(): MapEditorDialogImpl {
   if (editorInstance == null) editorInstance = new MapEditorDialogImpl();
   return editorInstance;
+}
+
+// ---------------------------------------------------------------------------
+// EditorMapsDialog — port of mindustry/ui/dialogs/EditorMapsDialog.java.
+// This is ui.maps: the MAIN-MENU "Editor" entry point. Java never opens
+// MapEditorDialog directly from the menu — MenuFragment.java L147 (mobile) and
+// L222 (desktop) both run `checkPlay(ui.maps::show)`, and UI.java L58 declares
+// `public EditorMapsDialog maps`. The dialog is a MapListDialog with
+// displayType=true ("@maps" title, per-card custom/builtin type label) whose
+// buildButtons() adds "New Map" + "Import Map" and whose showMap() opens the
+// map info dialog with "Open In Editor" / "Delete".
+// ---------------------------------------------------------------------------
+
+/** Java Maps.defaultMapNames (Maps.java) — the only built-in maps Java lists
+ *  in maps.all() (campaign sector maps load via loadInternalMap instead).
+ *  Same list as dialogs.ts DEFAULT_MAP_NAMES (not exported there). */
+const EDITOR_DEFAULT_MAP_NAMES = new Set([
+  'maze', 'fortress', 'labyrinth', 'islands', 'tendrils', 'caldera', 'wasteland', 'shattered',
+  'fork', 'triad', 'mudFlats', 'moltenLake', 'archipelago', 'debrisField', 'domain', 'veins',
+  'glacier', 'passage',
+]);
+
+/** Java Maps.defaultMaps() over the port's map list. */
+function editorDefaultMaps(): GameMap[] {
+  return maps.all.filter((m) => !m.custom && m.fi !== null
+    && EDITOR_DEFAULT_MAP_NAMES.has(m.fi.nameWithoutExtension()));
+}
+
+/** Strings.capitalize (arc) — same helper dialogs.ts keeps private. */
+function capitalizeFirst(s: string): string {
+  return s.length === 0 ? s : s[0].toUpperCase() + s.substring(1);
+}
+
+/** Java Core.graphics.isPortrait() — height > width. Local copy of
+ *  mobileui.ts's isPortrait (importing it here would cycle
+ *  dialogs-editor → mobileui → ui → dialogs-editor). */
+function editorIsPortrait(): boolean {
+  const g = Core.graphics;
+  return g != null && g.height > g.width;
+}
+
+/** Core.bundle.format — same helper shape as dialogs.ts bundleFormat. */
+function editorBundleFormat(key: string, args: (string | number)[], def: string): string {
+  const b = Core.bundle;
+  if (b == null || !b.has(key)) return def;
+  return b.get(key, args);
+}
+
+/** mindustry.ui.BorderImage 1:1 (same port as dialogs.ts keeps private) —
+ *  an Image that strokes a border around the drawn image. */
+class EditorBorderImage extends Image {
+  thickness = 4;
+  pad = 0;
+  borderColor: Color = Pal.gray.cpy();
+
+  constructor(drawable?: import('@/game/arc/scene/drawable').Drawable | TextureRegion | string | null, thickness = 4) {
+    super(drawable ?? null);
+    this.thickness = thickness;
+  }
+
+  draw(batch: SpriteBatch): void {
+    super.draw(batch);
+    const t = this.thickness;
+    if (t <= 0 || this.getDrawable() == null) return;
+    const x = this.x + this.imageX - this.pad;
+    const y = this.y + this.imageY - this.pad;
+    const w = this.imageW * this.scaleX + this.pad * 2;
+    const h = this.imageH * this.scaleY + this.pad * 2;
+    const prev = Draw.getColor();
+    Draw.color(this.borderColor.r, this.borderColor.g, this.borderColor.b, this.parentAlpha);
+    Fill.crect(x - t / 2, y - t / 2, w + t, t); // top edge
+    Fill.crect(x - t / 2, y + h - t / 2, w + t, t); // bottom edge
+    Fill.crect(x - t / 2, y + t / 2, t, h - t); // left edge
+    Fill.crect(x + w - t / 2, y + t / 2, t, h - t); // right edge
+    Draw.color(prev);
+    void batch;
+  }
+}
+
+/** EditorMapsDialog (extends the MapListDialog web subset, displayType=true). */
+class EditorMapsDialogImpl extends BaseDialog {
+  private searchString: string | null = null;
+  private readonly mapTable = new Table();
+  private searchField: TextField | null = null;
+  /** Java MapListDialog.activeDialog (the open info/filter dialog, hidden on resize). */
+  private activeDialog: BaseDialog | null = null;
+
+  /** Java MapListDialog filter state (persisted settings keys). */
+  private readonly modes = new Set<Gamemode>();
+  private showBuiltIn = true;
+  private showCustom = true;
+  private searchAuthor = false;
+  private searchDescription = false;
+  private prioritizeCustom = false;
+
+  constructor() {
+    super(bundleGet('maps', 'Maps'), dialogStyle()); // Java: super("@maps", true)
+
+    // Java MapListDialog ctor (L47-64)
+    this.buttons.remove();
+    this.addCloseListener();
+    this.shown(() => this.setup());
+    this.resized(() => {
+      if (this.activeDialog != null) this.activeDialog.hide();
+      this.setup();
+    });
+  }
+
+  /** Java MapListDialog.show() (L373-382): focus the search field on desktop. */
+  show(stage?: Scene): Dialog {
+    super.show(stage);
+    if (!Vars.mobile && this.searchField != null) Core.scene?.setKeyboardFocus(this.searchField);
+    return this;
+  }
+
+  /** EditorMapsDialog.buildButtons (Java L26-53): New Map + Import Map. */
+  private buildButtons(): void {
+    this.buttons.button(bundleGet('editor.newmap', 'New Map'), Icon.add, () => {
+      // Java L28: ui.showTextInput("@editor.newmap", "@editor.mapname", "", text -> ...)
+      showTextInputLocal(bundleGet('editor.newmap', 'New Map'), bundleGet('editor.mapname', 'Map Name:'), 32, '', (text) => {
+        const show = (): void => {
+          this.hide();
+          editorDialog().show();
+          editor.tags.set('name', text);
+          Events.fire(new MapMakeEvent());
+        };
+
+        if (maps.byName(text) != null) {
+          showErrorMessage(bundleGet('editor.exists', 'A map with this name already exists.'));
+        } else {
+          show();
+        }
+      });
+    }).size(210, 64);
+
+    // Java L44-52: FileChooser.open(mapExtension) → tryImportMap (web subset:
+    // one file per pick; the name-conflict overwrite confirm is a gap)
+    this.buttons.button(bundleGet('editor.importmap', 'Import Map'), Icon.upload, () => {
+      platform.showFileChooser({
+        filters: [`.${Vars.mapExtension}`],
+        onSelect: (file) => {
+          void maps.importMap(file).then(() => {
+            this.setup();
+          }).catch((e) => {
+            console.error('[editor-maps] import failed', e);
+            showErrorMessage(bundleGet('editor.errorload', 'Failed to load map.'));
+          });
+        },
+      });
+    }).size(210, 64);
+  }
+
+  /** MapListDialog.setup() (Java L70-109) with the EditorMapsDialog buttons. */
+  private setup(): void {
+    this.makeButtonOverlay();
+    this.buttons.clearChildren();
+
+    this.searchString = null;
+
+    // Java L80-85: portrait + displayType → double-width back button
+    if (editorIsPortrait()) {
+      this.buttons.button(bundleGet('back', 'Back'), Icon.left, () => this.hide()).size(210 * 2, 64).colspan(2);
+      this.buttons.row();
+    } else {
+      this.buttons.button(bundleGet('back', 'Back'), Icon.left, () => this.hide()).size(210, 64);
+    }
+
+    this.buildButtons();
+
+    this.cont.clearChildren();
+
+    this.rebuildMaps();
+
+    const pane = new ScrollPane(this.mapTable);
+    pane.setFadeScrollBars(false);
+    pane.setScrollingDisabledX(true);
+
+    const search = new Table();
+    search.add(new Image(Icon.zoom ?? null));
+    this.searchField = search.field('', (t) => {
+      this.searchString = t.length > 0 ? t.toLowerCase() : null;
+      this.rebuildMaps();
+    }).maxTextLength(50).growX().get();
+    this.searchField.setMessageText(bundleGet('editor.search', 'Search maps...'));
+
+    search.button(Icon.filter ?? null, Styles.emptyi, () => this.showMapFilters())
+      .tooltip(bundleGet('editor.filters', 'Filter Maps'));
+
+    this.cont.add(search).growX();
+    this.cont.row();
+    this.cont.add(pane).padLeft(28).uniformX().grow().padBottom(64);
+  }
+
+  /** MapListDialog.rebuildMaps() (Java L111-209) — displayType=true cards. */
+  private rebuildMaps(): void {
+    this.mapTable.clearChildren();
+    this.mapTable.marginRight(12);
+
+    const graphics = Core.graphics;
+    const maxwidth = graphics != null ? Math.max(Math.floor(graphics.width / 230), 1) : 4;
+    const mapsize = 200;
+    let noMapsShown = true;
+
+    // Java L122-143: custom maps first toggle, then plainName sort
+    let mapList: GameMap[] = [];
+    if (this.showCustom) mapList = mapList.concat(maps.customMaps());
+    if (this.showBuiltIn) mapList = mapList.concat(editorDefaultMaps());
+    mapList = [...new Set(mapList)];
+    if (this.prioritizeCustom) {
+      mapList = [
+        ...mapList.filter((m) => m.custom).sort((a, b) => a.plainName().localeCompare(b.plainName())),
+        ...mapList.filter((m) => !m.custom).sort((a, b) => a.plainName().localeCompare(b.plainName())),
+      ];
+    } else {
+      mapList.sort((a, b) => a.plainName().localeCompare(b.plainName()));
+    }
+
+    let i = 0;
+    for (const map of mapList) {
+      let invalid = false;
+      for (const mode of this.modes) {
+        invalid = invalid || !gamemodeValid(mode, { spawns: map.spawns, teams: map.teams.size });
+      }
+      if (invalid || (this.searchString != null
+        && !map.plainName().toLowerCase().includes(this.searchString)
+        && (!this.searchAuthor || !map.plainAuthor().toLowerCase().includes(this.searchString))
+        && (!this.searchDescription || !map.plainDescription().toLowerCase().includes(this.searchString)))) {
+        continue;
+      }
+
+      noMapsShown = false;
+
+      if (i % maxwidth === 0) this.mapTable.row();
+
+      const button = this.mapTable.button('', Styles.grayt as TextButtonStyle, () => this.showMap(map))
+        .width(mapsize).bottom().pad(8).get();
+      button.clearChildren();
+      button.margin(9);
+      button.bottom();
+
+      // gamemode icons row (Java L179-190: mode<Name>Small icons, 16px, pad 4)
+      button.table((t) => {
+        t.left();
+        for (const mode of GamemodeAll) {
+          if (gamemodeHidden(mode)) continue;
+          const icon = Icon.icons.get(`mode${capitalizeFirst(Gamemode[mode])}Small`);
+          if (icon != null && gamemodeValid(mode, { spawns: map.spawns, teams: map.teams.size })) {
+            t.add(new Image(icon)).size(16).pad(4);
+          }
+        }
+        if (t.getChildren().length === 0) t.add().size(16).pad(4);
+      }).left().row();
+
+      const nameCell = button.add(map.name()).width(mapsize - 18).center();
+      (nameCell.get() as Label).setEllipsis(true);
+      button.row();
+      button.add(new Image(Styles.whiteui)).growX().pad(4).color(Pal.gray);
+      button.row();
+      // preview + 4px gray border (Java L196: stack(Image, BorderImage), fit)
+      const preview = new Image(Core.atlas?.opt('nomap') ?? null, 'fit');
+      const border = new EditorBorderImage(null, 4);
+      border.setScaling('fit');
+      button.stack(preview, border).size(mapsize - 20);
+      void maps.getPreview(map).then((pixmap) => {
+        try {
+          const drawable = new TextureRegionDrawable(pixmapRegion(pixmap));
+          preview.setDrawable(drawable);
+          border.setDrawable(drawable);
+        } catch { /* GL not ready */ }
+      }).catch(() => undefined); // virtual/broken map — keep the placeholder
+
+      // Java L198-201 (displayType=true): the custom/builtin type label row
+      button.row();
+      button.add(map.custom ? bundleGet('custom', 'Custom')
+        : map.workshop ? bundleGet('workshop', 'Workshop')
+          : bundleGet('builtin', 'Built-In')).color(Color.gray).padTop(3);
+
+      i++;
+    }
+
+    if (noMapsShown) {
+      this.mapTable.add(bundleGet('maps.none', 'No maps found.'));
+    }
+  }
+
+  /** MapListDialog.showMapFilters() (Java L211-371) — web subset (no mods /
+   *  planet filters), same shape as the CustomGameDialog filters. */
+  private showMapFilters(): void {
+    const settings = (Core.settings as Settings | null) ?? sharedSettings;
+    this.showBuiltIn = settings.getBool('editorshowbuiltinmaps', true);
+    this.showCustom = settings.getBool('editorshowcustommaps', true);
+    this.searchAuthor = settings.getBool('editorsearchauthor', false);
+    this.searchDescription = settings.getBool('editorsearchdescription', false);
+    this.prioritizeCustom = settings.getBool('editorprioritizecustom', false);
+
+    const dialog = this.activeDialog = new BaseDialog(bundleGet('editor.filters', 'Filter Maps'), dialogStyle());
+    dialog.addCloseButton();
+
+    dialog.cont.table((menu) => {
+      menu.table((tab) => {
+        // Gamemodes (Java L216-234)
+        tab.table((t) => {
+          t.add(bundleGet('editor.filters.mode')).padBottom(6).row();
+          t.table(Styles.button, (left) => {
+            for (const mode of GamemodeAll) {
+              if (gamemodeHidden(mode)) continue;
+              const icon = Icon.icons.get(`mode${capitalizeFirst(Gamemode[mode])}`);
+              if (icon == null) continue;
+              left.button(icon, Styles.emptyTogglei, () => {
+                if (this.modes.has(mode)) this.modes.delete(mode);
+                else this.modes.add(mode);
+                this.rebuildMaps();
+              }).left().size(60).checked(this.modes.has(mode))
+                .tooltip(bundleGet(`mode.${Gamemode[mode]}.name`));
+            }
+          });
+        }).expandX().pad(5);
+        // Priorities (Java L235-258, web subset: custom only — no modded maps)
+        tab.table((t) => {
+          t.add(bundleGet('editor.filters.priorities')).padBottom(6).row();
+          t.table(Styles.button, (right) => {
+            right.button(Icon.players ?? null, Styles.emptyTogglei, () => {
+              this.prioritizeCustom = !this.prioritizeCustom;
+              settings.putBool('editorprioritizecustom', this.prioritizeCustom);
+              this.rebuildMaps();
+            }).size(60).checked(this.showCustom && this.prioritizeCustom)
+              .tooltip(bundleGet('editor.filters.prioritizecustom'))
+              .disabled(!this.showCustom);
+          });
+        }).expandX().pad(5);
+      }).padBottom(10);
+      menu.row();
+
+      menu.add(bundleGet('editor.filters.type')).width(120).left().row();
+      menu.table(Styles.button, (t) => {
+        t.button(bundleGet('custom', 'Custom'), Styles.flatTogglet as TextButtonStyle, () => {
+          this.showCustom = !this.showCustom;
+          settings.putBool('editorshowcustommaps', this.showCustom);
+          if (!this.showCustom) {
+            this.prioritizeCustom = false;
+            settings.putBool('editorprioritizecustom', false);
+          }
+          this.rebuildMaps();
+        }).size(150, 60).checked(this.showCustom);
+        t.button(bundleGet('builtin', 'Built-In'), Styles.flatTogglet as TextButtonStyle, () => {
+          this.showBuiltIn = !this.showBuiltIn;
+          settings.putBool('editorshowbuiltinmaps', this.showBuiltIn);
+          this.rebuildMaps();
+        }).size(150, 60).checked(this.showBuiltIn);
+      }).padBottom(10);
+      menu.row();
+
+      menu.add(bundleGet('editor.filters.search')).width(120).left().row();
+      menu.table(Styles.button, (t) => {
+        t.button(bundleGet('editor.filters.author'), Styles.flatTogglet as TextButtonStyle, () => {
+          this.searchAuthor = !this.searchAuthor;
+          settings.putBool('editorsearchauthor', this.searchAuthor);
+          this.rebuildMaps();
+        }).size(150, 60).checked(this.searchAuthor);
+        t.button(bundleGet('editor.filters.description'), Styles.flatTogglet as TextButtonStyle, () => {
+          this.searchDescription = !this.searchDescription;
+          settings.putBool('editorsearchdescription', this.searchDescription);
+          this.rebuildMaps();
+        }).size(150, 60).checked(this.searchDescription);
+      });
+    });
+
+    dialog.hidden(() => {
+      if (this.activeDialog === dialog) this.activeDialog = null;
+    });
+    dialog.show();
+  }
+
+  /** EditorMapsDialog.showMap (Java L100-163): the map info dialog with
+   *  "Open In Editor" + "Delete". */
+  private showMap(map: GameMap): void {
+    const dialog = this.activeDialog = new BaseDialog(bundleGet('editor.mapinfo', 'Map Info'), dialogStyle());
+    dialog.addCloseButton();
+
+    // Java L105: float mapsize = Core.graphics.isPortrait() ? 160f : 300f;
+    const mapsize = editorIsPortrait() ? 160 : 300;
+    const table = dialog.cont;
+
+    // Java L108: stack(Image(safeTexture, fit), BorderImage(safeTexture, fit))
+    const preview = new Image(Core.atlas?.opt('nomap') ?? null, 'fit');
+    const border = new EditorBorderImage(null, 4);
+    border.setScaling('fit');
+    table.stack(preview, border).size(mapsize);
+    void maps.getPreview(map).then((pixmap) => {
+      try {
+        const drawable = new TextureRegionDrawable(pixmapRegion(pixmap));
+        preview.setDrawable(drawable);
+        border.setDrawable(drawable);
+      } catch { /* GL not ready */ }
+    }).catch(() => undefined);
+
+    // Java L110-135: the black description pane (mapname/author/description)
+    table.table(Styles.black, (desc) => {
+      desc.top();
+      const t = new Table();
+      t.margin(6);
+
+      const pane = new ScrollPane(t);
+      desc.add(pane).grow();
+
+      t.top();
+      t.defaults().padTop(10).left();
+
+      t.add(bundleGet('editor.mapname', 'Map Name:')).padRight(10).color(Color.gray).padTop(0);
+      t.row();
+      t.add(map.name()).growX().wrap().padTop(2);
+      t.row();
+      t.add(bundleGet('editor.author', 'Author:')).padRight(10).color(Color.gray);
+      t.row();
+      t.add(!map.custom && (map.tags.get('author') ?? '').length === 0 ? 'Anuke' : map.author())
+        .growX().wrap().padTop(2);
+      t.row();
+
+      if ((map.tags.get('description') ?? '').length > 0) {
+        t.add(bundleGet('editor.description', 'Description:')).padRight(10).color(Color.gray).top();
+        t.row();
+        t.add(map.description()).growX().wrap().padTop(2);
+      }
+    }).height(mapsize).width(mapsize);
+
+    table.row();
+
+    // Java L139-148: "@editor.openin" → ui.editor.beginEditMap(map.file)
+    table.button(bundleGet('editor.openin', 'Open In Editor'), Icon.export, () => {
+      void editorDialog().beginEditMap(map).then(() => {
+        dialog.hide();
+        this.hide();
+      }).catch((e) => {
+        // Java: Log.err + showErrorMessage("@error.mapnotfound") — the load
+        // error dialog was already shown inside beginEditMap
+        console.error('[editor-maps] open failed', e);
+      });
+    }).fillX().height(54).marginLeft(10);
+
+    // Java L150-160: "@delete" (workshop never applies on web) with confirm
+    table.button(bundleGet('delete', 'Delete'), Icon.trash, () => {
+      showConfirm(bundleGet('confirm', 'Confirm'), editorBundleFormat('map.delete', [map.name()],
+        `Are you sure you want to delete the map "${map.name()}"?`), () => {
+        void maps.removeMap(map).then(() => {
+          dialog.hide();
+          this.setup();
+        });
+      });
+    }).fillX().height(54).marginLeft(10).disabled(!map.custom);
+
+    dialog.show();
+  }
+}
+
+let editorMapsInstance: EditorMapsDialogImpl | null = null;
+
+/** The EditorMapsDialog factory (ui.maps — EditorMapsDialog.java). The
+ *  main-menu Editor button must call this (Java MenuFragment.java
+ *  L147/L222 `checkPlay(ui.maps::show)`), NOT editorDialog().show(). */
+export function editorMapsDialog(): BaseDialog {
+  if (editorMapsInstance == null) editorMapsInstance = new EditorMapsDialogImpl();
+  return editorMapsInstance;
 }

@@ -1,0 +1,561 @@
+/**
+ * GestureDetector — EXACT port of arc-core/src/arc/input/GestureDetector.java
+ * (Arc @208a754044), extracted from mobileinput.ts (W14-M1) and completed to
+ * full parity: VelocityTracker mean-window + fling, the pinch() listener
+ * callback, isLongPressed/invalidateTapSquare/setters.
+ *
+ * Construction constants are Mindustry's (InputHandler.add(),
+ * InputHandler.java L2240-2245):
+ *   Core.input.addProcessor(detector = new GestureDetector(20, 0.5f, 0.3f, 0.15f, this));
+ *   Core.input.addProcessor(this);
+ * i.e. halfTapSquareSize 20, tapCountInterval 0.5s, longPressDuration 0.3s
+ * (NOT the arc default 1.1s), maxFlingDelay 0.15s.
+ *
+ * InputMultiplexer semantics (InputMultiplexer.java L61-155, stop-on-true,
+ * index 0→n): Java multiplexes every event over [Scene, GestureDetector,
+ * InputHandler] — the Scene was added FIRST at boot, so a touch that lands on
+ * a UI element is consumed there and never reaches the detector. The web port
+ * has a single processor (the Scene, fed by arc/input/input.ts WebInput), so
+ * this detector attaches its OWN DOM pointer listeners and drops pointers
+ * that START over a scene element (scene.hasMouseAt) up-front — the same
+ * multiplexer order (documented web deviation, unchanged from W14-M1).
+ *
+ * Time base: Java timestamps are nanoseconds (Core.input.getCurrentEventTime /
+ * Time.nanos); this port uses performance.now() milliseconds (monotonic).
+ * VelocityTracker.getVelocityX/Y therefore divide the mean sample time by
+ * 1000 (ms→s), not Java's 1e9 — identical px/second results.
+ *
+ * Long-press task: arc Timer.schedule/cancel → setTimeout with explicit
+ * cancel (no arc Timer in the port).
+ */
+import { Core } from '@/game/core';
+import { KeyCode } from '@/game/arc/input/input';
+import { Vec2 } from '@/game/arc/util/math';
+import { osInputOpen } from '@/game/arc/scene/widgets';
+// (widgets.ts pulls no input-layer module — no cycle; mobileinput.ts already
+// imports both.)
+
+/** Monotonic event clock (ms) — Time.nanos()/getCurrentEventTime equivalent. */
+function now(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+/**
+ * arc GestureDetector.GestureListener (GestureDetector.java L297-361).
+ * Every method returns "handled" (arc convention: true = stop propagation).
+ * Java gives every method a default no-op/false body; the port makes them
+ * required — implement no-ops where Java relied on the defaults
+ * (MobileInput overrides touchDown/tap/longPress/pan/panStop/zoom only).
+ */
+export interface GestureListener {
+  /** L298-300. */
+  touchDown(x: number, y: number, pointer: number, button: KeyCode): boolean;
+  /** L308-310. @param count the number of taps. */
+  tap(x: number, y: number, count: number, button: KeyCode): boolean;
+  /** L312-314. */
+  longPress(x: number, y: number): boolean;
+  /** L322-324 — velocity in pixels per second. */
+  fling(velocityX: number, velocityY: number, button: KeyCode): boolean;
+  /** L331-333 — delta in pixels to the last drag event. */
+  pan(x: number, y: number, deltaX: number, deltaY: number): boolean;
+  /** L336-338. */
+  panStop(x: number, y: number, pointer: number, button: KeyCode): boolean;
+  /** L346-348 — pinch zoom. */
+  zoom(initialDistance: number, distance: number): boolean;
+  /** L354-356. */
+  pinch(initialPointer1: Vec2, initialPointer2: Vec2, pointer1: Vec2, pointer2: Vec2): boolean;
+  /** L359-360. */
+  pinchStop(): void;
+}
+
+/**
+ * VelocityTracker (GestureDetector.java L363-443). sampleSize 10; keeps a
+ * rolling window of mean deltas and sample times; velocity = meanDelta /
+ * (meanTime in seconds). Timestamps are ms here (Java ns — see header).
+ */
+export class VelocityTracker {
+  private readonly sampleSize = 10;
+  private lastX = 0;
+  private lastY = 0;
+  deltaX = 0;
+  deltaY = 0;
+  lastTime = 0;
+  private numSamples = 0;
+  private readonly meanX = new Float64Array(this.sampleSize);
+  private readonly meanY = new Float64Array(this.sampleSize);
+  private readonly meanTime = new Float64Array(this.sampleSize);
+
+  /** L373-385. */
+  start(x: number, y: number, timeStamp: number): void {
+    this.lastX = x;
+    this.lastY = y;
+    this.deltaX = 0;
+    this.deltaY = 0;
+    this.numSamples = 0;
+    for (let i = 0; i < this.sampleSize; i++) {
+      this.meanX[i] = 0;
+      this.meanY[i] = 0;
+      this.meanTime[i] = 0;
+    }
+    this.lastTime = timeStamp;
+  }
+
+  /** L387-399. */
+  update(x: number, y: number, currTime: number): void {
+    this.deltaX = x - this.lastX;
+    this.deltaY = y - this.lastY;
+    this.lastX = x;
+    this.lastY = y;
+    const deltaTime = currTime - this.lastTime;
+    this.lastTime = currTime;
+    const index = this.numSamples % this.sampleSize;
+    this.meanX[index] = this.deltaX;
+    this.meanY[index] = this.deltaY;
+    this.meanTime[index] = deltaTime;
+    this.numSamples++;
+  }
+
+  /** L401-406. */
+  getVelocityX(): number {
+    const meanX = getAverage(this.meanX, this.numSamples);
+    const meanTime = getAverage(this.meanTime, this.numSamples) / 1000; // ms → s
+    if (meanTime === 0) return 0;
+    return meanX / meanTime;
+  }
+
+  /** L408-413. */
+  getVelocityY(): number {
+    const meanY = getAverage(this.meanY, this.numSamples);
+    const meanTime = getAverage(this.meanTime, this.numSamples) / 1000; // ms → s
+    if (meanTime === 0) return 0;
+    return meanY / meanTime;
+  }
+}
+
+/** L415-422 / L424-432 getAverage (float + long overloads; both mean here —
+ *  Java's long variant truncates on division, immaterial for the mean). */
+function getAverage(values: Float64Array, numSamples: number): number {
+  const n = Math.min(values.length, numSamples);
+  if (n === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += values[i];
+  }
+  return sum / n;
+}
+
+/**
+ * GestureDetector (GestureDetector.java L13-262). Constructed with
+ * Mindustry's constants — see the file header (InputHandler.java L2242).
+ */
+export class GestureDetector {
+  private readonly listener: GestureListener;
+  private readonly tracker = new VelocityTracker();
+  private readonly pointer2 = new Vec2();
+  private readonly initialPointer1 = new Vec2();
+  private readonly initialPointer2 = new Vec2();
+  /** L19. */
+  longPressFired = false;
+  /** L20. */
+  pointer1 = new Vec2();
+
+  // L27-31: parameters (time params stored in ms — Java ns, see header)
+  private tapRectangleWidth: number;
+  private tapRectangleHeight: number;
+  private tapCountInterval: number;
+  private longPressSeconds: number;
+  private maxFlingDelay: number;
+  // L32-41: gesture state
+  private inTapRectangle = false;
+  private tapCount = 0;
+  private lastTapTime = 0;
+  private lastTapX = 0;
+  private lastTapY = 0;
+  private lastTapPointer = -1;
+  private lastTapButton: KeyCode | null = null;
+  private pinching = false;
+  panning = false;
+  private tapRectangleCenterX = 0;
+  private tapRectangleCenterY = 0;
+  private gestureStartTime = 0;
+
+  // long-press task (Java L21-26 Timer Task → setTimeout)
+  private longPressTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // -- web event source (InputMultiplexer scene-first equivalent) -------------
+
+  private canvas: HTMLCanvasElement | null = null;
+  private attached = false;
+  /** DOM pointerId → this detector's pointer index (lowest free, SDL-style). */
+  private readonly pointerIds = new Map<number, number>();
+  /** detector index → last position (touched pointers only). */
+  private readonly touched = new Map<number, Vec2>();
+  /** pointers that started over a scene element — never fed to the detector
+   *  (Java multiplexer order: the Scene consumes them first). */
+  private readonly uiPointers = new Set<number>();
+
+  /** L59-62 (square overload — the one InputHandler.add uses; the rectangle
+   *  height L73-81 defaults to the width). */
+  constructor(
+    halfTapRectangleWidth: number,
+    tapCountInterval: number,
+    longPressDuration: number,
+    maxFlingDelay: number,
+    listener: GestureListener,
+    halfTapRectangleHeight: number = halfTapRectangleWidth,
+  ) {
+    this.tapRectangleWidth = halfTapRectangleWidth;
+    this.tapRectangleHeight = halfTapRectangleHeight;
+    this.tapCountInterval = tapCountInterval * 1000; // s → ms (Java ×1e9 ns)
+    this.longPressSeconds = longPressDuration;
+    this.maxFlingDelay = maxFlingDelay * 1000; // s → ms
+    this.listener = listener;
+  }
+
+  /** L83-85. */
+  getListener(): GestureListener {
+    return this.listener;
+  }
+
+  // ── gesture state machine (GestureDetector.java L88-228, verbatim) ────────
+
+  /** touchDown (L92-125). `time` = the event timestamp (Java
+   *  Core.input.getCurrentEventTime()); defaults to now(). */
+  touchDown(x: number, y: number, pointer: number, button: KeyCode, time = now()): boolean {
+    if (pointer > 1) return false;
+
+    if (pointer === 0) {
+      this.pointer1.set(x, y);
+      this.gestureStartTime = time;
+      this.tracker.start(x, y, this.gestureStartTime);
+      if (this.isTouched(1)) {
+        // Start pinch. (L99-105)
+        this.inTapRectangle = false;
+        this.pinching = true;
+        this.initialPointer1.setv(this.pointer1);
+        this.initialPointer2.setv(this.pointer2);
+        this.cancelLongPress();
+      } else {
+        // Normal touch down. (L106-114)
+        this.inTapRectangle = true;
+        this.pinching = false;
+        this.longPressFired = false;
+        this.tapRectangleCenterX = x;
+        this.tapRectangleCenterY = y;
+        // L113: `if(!longPressTask.isScheduled()) Timer.schedule(...)`
+        if (this.longPressTimer === null) this.scheduleLongPress();
+      }
+    } else {
+      // Start pinch. (L115-123)
+      this.pointer2.set(x, y);
+      this.inTapRectangle = false;
+      this.pinching = true;
+      this.initialPointer1.setv(this.pointer1);
+      this.initialPointer2.setv(this.pointer2);
+      this.cancelLongPress();
+    }
+    return this.listener.touchDown(x, y, pointer, button);
+  }
+
+  /** touchDragged (L132-166). */
+  touchDragged(x: number, y: number, pointer: number, time = now()): boolean {
+    if (pointer > 1) return false;
+    if (this.longPressFired) return false;
+
+    if (pointer === 0) this.pointer1.set(x, y);
+    else this.pointer2.set(x, y);
+
+    // handle pinch zoom (L141-148)
+    if (this.pinching) {
+      const result = this.listener.pinch(this.initialPointer1, this.initialPointer2, this.pointer1, this.pointer2);
+      return this.listener.zoom(this.initialPointer1.dst(this.initialPointer2), this.pointer1.dst(this.pointer2)) || result;
+    }
+
+    // update tracker (L151)
+    this.tracker.update(x, y, time);
+
+    // check if we are still tapping. (L153-157)
+    if (this.inTapRectangle && !this.isWithinTapRectangle(x, y, this.tapRectangleCenterX, this.tapRectangleCenterY)) {
+      this.cancelLongPress();
+      this.inTapRectangle = false;
+    }
+
+    // if we have left the tap square, we are panning (L159-163)
+    if (!this.inTapRectangle) {
+      this.panning = true;
+      return this.listener.pan(x, y, this.tracker.deltaX, this.tracker.deltaY);
+    }
+
+    return false;
+  }
+
+  /** touchUp (L173-228). */
+  touchUp(x: number, y: number, pointer: number, button: KeyCode, time = now()): boolean {
+    if (pointer > 1) return false;
+
+    // check if we are still tapping. (L176-178)
+    if (this.inTapRectangle && !this.isWithinTapRectangle(x, y, this.tapRectangleCenterX, this.tapRectangleCenterY)) {
+      this.inTapRectangle = false;
+    }
+
+    const wasPanning = this.panning;
+    this.panning = false;
+
+    this.cancelLongPress();
+    if (this.longPressFired) return false;
+
+    if (this.inTapRectangle) {
+      // handle taps (L186-198)
+      if (
+        this.lastTapButton !== button || this.lastTapPointer !== pointer ||
+        time - this.lastTapTime > this.tapCountInterval ||
+        !this.isWithinTapRectangle(x, y, this.lastTapX, this.lastTapY)
+      ) {
+        this.tapCount = 0;
+      }
+      this.tapCount++;
+      this.lastTapTime = time;
+      this.lastTapX = x;
+      this.lastTapY = y;
+      this.lastTapButton = button;
+      this.lastTapPointer = pointer;
+      this.gestureStartTime = 0;
+      return this.listener.tap(x, y, this.tapCount, button);
+    }
+
+    if (this.pinching) {
+      // handle pinch end (L200-213) — back to panning with the other finger
+      this.pinching = false;
+      this.listener.pinchStop();
+      this.panning = true;
+      // we are in pan mode again, reset velocity tracker
+      if (pointer === 0) {
+        // first pointer has lifted off, set up panning to use the second pointer...
+        this.tracker.start(this.pointer2.x, this.pointer2.y, time);
+      } else {
+        // second pointer has lifted off, set up panning to use the first pointer...
+        this.tracker.start(this.pointer1.x, this.pointer1.y, time);
+      }
+      return false;
+    }
+
+    // handle no longer panning (L216-218)
+    let handled = false;
+    if (wasPanning && !this.panning) handled = this.listener.panStop(x, y, pointer, button);
+
+    // handle fling (L220-226)
+    this.gestureStartTime = 0;
+    if (time - this.tracker.lastTime < this.maxFlingDelay) {
+      this.tracker.update(x, y, time);
+      handled = this.listener.fling(this.tracker.getVelocityX(), this.tracker.getVelocityY(), button) || handled;
+    }
+    return handled;
+  }
+
+  /** No further gesture events will be triggered for the current touch, if
+   *  any. (L231-234). */
+  cancel(): void {
+    this.cancelLongPress();
+    this.longPressFired = true;
+  }
+
+  /** @return whether the user touched the screen long enough to trigger a
+   *  long press event. (L237-239). */
+  isLongPressed(): boolean {
+    return this.isLongPressedFor(this.longPressSeconds);
+  }
+
+  /** @return whether the user touched the screen for as much or more than the
+   *  given duration. (L244-247). */
+  isLongPressedFor(duration: number): boolean {
+    if (this.gestureStartTime === 0) return false;
+    return now() - this.gestureStartTime > duration * 1000;
+  }
+
+  /** L249-251. */
+  isPanning(): boolean {
+    return this.panning;
+  }
+
+  /** L253-258 (+ web bookkeeping clears). */
+  reset(): void {
+    this.gestureStartTime = 0;
+    this.panning = false;
+    this.inTapRectangle = false;
+    this.tracker.lastTime = 0;
+    this.cancelLongPress();
+    this.longPressFired = false;
+    this.pinching = false;
+    this.tapCount = 0;
+    this.pointerIds.clear();
+    this.touched.clear();
+    this.uiPointers.clear();
+  }
+
+  /** L260-262. */
+  private isWithinTapRectangle(x: number, y: number, centerX: number, centerY: number): boolean {
+    return Math.abs(x - centerX) < this.tapRectangleWidth && Math.abs(y - centerY) < this.tapRectangleHeight;
+  }
+
+  /** The tap square will no longer be used for the current touch. (L265-267). */
+  invalidateTapSquare(): void {
+    this.inTapRectangle = false;
+  }
+
+  /** L269-271. */
+  setTapSquareSize(halfTapSquareSize: number): void {
+    this.setTapRectangleSize(halfTapSquareSize, halfTapSquareSize);
+  }
+
+  /** L273-276. */
+  setTapRectangleSize(halfTapRectangleWidth: number, halfTapRectangleHeight: number): void {
+    this.tapRectangleWidth = halfTapRectangleWidth;
+    this.tapRectangleHeight = halfTapRectangleHeight;
+  }
+
+  /** @param tapCountInterval time in seconds that must pass for two touch
+   *  down/up sequences to be detected as consecutive taps. (L278-281). */
+  setTapCountInterval(tapCountInterval: number): void {
+    this.tapCountInterval = tapCountInterval * 1000;
+  }
+
+  /** L283-285. */
+  setLongPressSeconds(longPressSeconds: number): void {
+    this.longPressSeconds = longPressSeconds;
+  }
+
+  /** L287-289 (seconds, like the constructor). */
+  setMaxFlingDelay(maxFlingDelay: number): void {
+    this.maxFlingDelay = maxFlingDelay * 1000;
+  }
+
+  // ── long-press task (arc Timer.schedule/cancel) ───────────────────────────
+
+  /** Timer.schedule(longPressTask, longPressSeconds) (L21-26, L113). */
+  private scheduleLongPress(): void {
+    this.cancelLongPress();
+    this.longPressTimer = setTimeout(() => {
+      this.longPressTimer = null;
+      if (!this.longPressFired) {
+        this.longPressFired = this.listener.longPress(this.pointer1.x, this.pointer1.y);
+      }
+    }, this.longPressSeconds * 1000);
+  }
+
+  private cancelLongPress(): void {
+    if (this.longPressTimer !== null) {
+      clearTimeout(this.longPressTimer);
+      this.longPressTimer = null;
+    }
+  }
+
+  // ── web plumbing (the InputMultiplexer scene-first equivalent) ────────────
+
+  /** Whether the DOM listeners are installed. */
+  isAttached(): boolean {
+    return this.attached;
+  }
+
+  /** Whether the given detector pointer index is currently down (arc
+   *  Core.input.isTouched(pointer) equivalent for this gesture stream). */
+  isTouched(pointer: number): boolean {
+    return this.touched.has(pointer);
+  }
+
+  /** Installs the DOM listeners (boot event wiring). */
+  attach(canvas: HTMLCanvasElement): void {
+    if (this.attached) this.detach();
+    this.attached = true;
+    this.canvas = canvas;
+    canvas.addEventListener('pointerdown', this.onPointerDown);
+    canvas.addEventListener('pointermove', this.onPointerMove);
+    canvas.addEventListener('pointerup', this.onPointerUp);
+    canvas.addEventListener('pointercancel', this.onPointerCancel);
+    window.addEventListener('blur', this.onBlur);
+  }
+
+  detach(): void {
+    if (!this.attached) return;
+    this.attached = false;
+    const canvas = this.canvas;
+    if (canvas !== null) {
+      canvas.removeEventListener('pointerdown', this.onPointerDown);
+      canvas.removeEventListener('pointermove', this.onPointerMove);
+      canvas.removeEventListener('pointerup', this.onPointerUp);
+      canvas.removeEventListener('pointercancel', this.onPointerCancel);
+    }
+    window.removeEventListener('blur', this.onBlur);
+    this.reset();
+  }
+
+  private localCoords(e: { clientX: number; clientY: number }): [number, number] {
+    const canvas = this.canvas;
+    if (canvas === null) return [0, 0];
+    const rect = canvas.getBoundingClientRect();
+    return [e.clientX - rect.left, e.clientY - rect.top];
+  }
+
+  private readonly onPointerDown = (e: PointerEvent): void => {
+    // Java's OS text-input dialog is MODAL — no game input reaches
+    // MobileInput while it is open (W15-P2, W15-R3b MED #5). The DOM bar
+    // only covers the bottom strip, so drop canvas gestures explicitly.
+    if (osInputOpen()) return;
+    const [x, y] = this.localCoords(e);
+    const scene = Core.scene;
+    // Java multiplexer: the Scene is the FIRST processor — a touch that starts
+    // on a UI element is consumed there and never reaches the GestureDetector
+    // (InputHandler.add() order, L2240-2245). Same gate via hasMouseAt.
+    if (scene !== null && scene.hasMouseAt(x, y)) {
+      this.uiPointers.add(e.pointerId);
+      return;
+    }
+    if (this.uiPointers.has(e.pointerId)) return;
+
+    const index = this.acquireIndex(e.pointerId);
+    this.touched.set(index, new Vec2(x, y));
+    this.touchDown(x, y, index, KeyCode.mouseLeft);
+  };
+
+  private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.uiPointers.has(e.pointerId)) return;
+    const index = this.pointerIds.get(e.pointerId);
+    if (index === undefined) return;
+    const [x, y] = this.localCoords(e);
+    this.touched.get(index)?.set(x, y);
+    this.touchDragged(x, y, index);
+  };
+
+  private readonly onPointerUp = (e: PointerEvent): void => {
+    if (this.uiPointers.delete(e.pointerId)) return;
+    const index = this.pointerIds.get(e.pointerId);
+    if (index === undefined) return;
+    const [x, y] = this.localCoords(e);
+    this.touched.delete(index);
+    this.pointerIds.delete(e.pointerId);
+    this.touchUp(x, y, index, KeyCode.mouseLeft);
+  };
+
+  private readonly onPointerCancel = (e: PointerEvent): void => {
+    // a cancelled pointer releases like touchUp (arc: touchUp on cancel)
+    this.onPointerUp(e);
+  };
+
+  private readonly onBlur = (): void => {
+    this.reset();
+  };
+
+  /** DOM pointerId → the LOWEST free detector index (SDL reuses freed touch
+   *  indices; a finger swap after a lift must re-enter at 0/1 or the
+   *  two-pointer gesture machine would never see it again — pointer > 1 is
+   *  ignored, GestureDetector.java L93/L133/L174). */
+  private acquireIndex(pointerId: number): number {
+    let index = this.pointerIds.get(pointerId);
+    if (index === undefined) {
+      index = 0;
+      const used = new Set(this.pointerIds.values());
+      while (used.has(index)) index++;
+      this.pointerIds.set(pointerId, index);
+    }
+    return index;
+  }
+}

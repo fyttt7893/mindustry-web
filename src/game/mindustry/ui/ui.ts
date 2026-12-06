@@ -51,7 +51,7 @@ import { researchDialog } from './dialogs-techtree';
 import { schematicsDialog } from './dialogs-schematics';
 import { aboutDialog } from './dialogs-about';
 import { modsDialog } from './dialogs-mods';
-import { editorDialog } from './dialogs-editor';
+import { editorDialog, editorMapsDialog } from './dialogs-editor';
 import { fullTextDialog } from './dialogs-fulltext';
 
 // ---------------------------------------------------------------------------
@@ -138,7 +138,10 @@ export async function loadFonts(): Promise<void> {
 
   await loadFace('icon');
   const icon = new Font(FONT_ASSETS.icon.family, 30, {});
-  const iconLarge = new Font(FONT_ASSETS.icon.family, 48, { outline: 5, outlineColor: '#3f3f3f' });
+  // W15-M2b: unscaled — Java Fonts.java L31 `unscaled = {"iconLarge", "logic"}`
+  // (the loader's Scl size scaling L253-256 skips it; its borderWidth 5f is
+  // fixed too, L84-90).
+  const iconLarge = new Font(FONT_ASSETS.icon.family, 48, { outline: 5, outlineColor: '#3f3f3f', unscaled: true });
 
   let tech: Font;
   let monospace: Font;
@@ -268,6 +271,9 @@ class UIImpl {
   about!: BaseDialog;
   /** Java ui.editor (MapEditorDialog). Placeholder until dialogs-editor lands. */
   editor!: BaseDialog;
+  /** Java ui.maps (EditorMapsDialog — UI.java L58) — the main-menu Editor
+   * entry opens the maps list, not the editor body (W15-F9 + W15-M2). */
+  maps!: BaseDialog;
   /** Java ui.mods (ModsDialog). Placeholder until dialogs-mods lands. */
   mods!: BaseDialog;
   /** Java ui.fullText (FullTextDialog — dialogs-fulltext, W14-A5). */
@@ -358,6 +364,8 @@ class UIImpl {
     this.about = aboutDialog();
     // Java ui.editor (MapEditorDialog) — dialogs-editor wave (W7-12).
     this.editor = editorDialog();
+    // Java UI.java L222: maps = new EditorMapsDialog() (W15-F9 patch).
+    this.maps = editorMapsDialog();
     this.mods = modsDialog();
     // Java ui.fullText — sole in-game caller is PausedDialog's @objective
     // (PausedDialog.java L75; dialogs.ts already works via showFullText(),

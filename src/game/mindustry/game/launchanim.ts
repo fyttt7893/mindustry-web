@@ -19,10 +19,25 @@
  * L407-414, L539-572).
  *
  * Deviations (documented):
- * - No sector saves: the landing fires on EVERY campaign beginRun (Java fires
- *   Trigger.newGame only from Control.playNewSector — which is every fresh
- *   sector launch; the port's beginRun is exactly that path). Java's
- *   launch-from-menu replays the ORIGIN sector first (PlanetDialog L1434-1437)
+ * - W15-F1: the renderer hook registration (landedThrusterDraw, bottom of this
+ *   file) is deferred to a microtask — the eager module-level assignment was a
+ *   TDZ boot-crash hazard (see the comment there). Registration timing is
+ *   behavior-neutral (the hook is read only inside RendererImpl.draw).
+ * - No sector saves: the landing fires on the FIRST arrival at each campaign
+ *   sector and on every custom game / playtest beginRun. Java fires
+ *   Trigger.newGame from BOTH Control.playMap (L414 — every custom game AND
+ *   editor playtest) and Control.playNewSector (L586 — every fresh sector
+ *   arrival; L584 creates the sector save right there), and the listener
+ *   (L198-222) shows the landing whenever bestCore() != null && !pvp &&
+ *   !settings skipcoreanimation (default FALSE, SettingsMenuDialog.java L559
+ *   — so vanilla plays the landing on every new game too; the port exposes
+ *   the same toggle, ui/dialogs.ts L1493). Vanilla's sector RE-ENTRY path
+ *   (Control.java L452-551, save-load branch) never fires newGame — W15-F1
+ *   reproduces that with the research bank as the save-existence proxy
+ *   (logic.ts beginRun gates the event; a lost run removes the bank so lost
+ *   sectors re-enter fresh, like Java's SectorDamage/hadNoCore path).
+ *   Java's launch-from-menu replays the ORIGIN sector first
+ *   (PlanetDialog L1434-1437)
  *   — the port has no live core in the menu, so it free-launches (core==null
  *   branch, same as Java's own no-core path).
  * - Java plays the land music through the raw Music handle on top of
@@ -46,6 +61,7 @@ import { Texture } from '@/game/arc/graphics/texture';
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
 import { Core } from '@/game/core';
 import { state } from '@/game/mindustry/core/state';
+import { worldLoad } from '@/game/mindustry/core/loadrenderer';
 import { Events, Trigger, ResetEvent } from '@/game/mindustry/core/events';
 import { Vars } from '@/game/mindustry/core/vars';
 import { content, ContentType } from '@/game/mindustry/core/content';
@@ -554,6 +570,11 @@ class FadeOverlay extends Element {
     // Java image.update(): toFront() every frame; removed when the state
     // leaves the game (state.isMenu()).
     this.toFront();
+    // Java: ui.loadfrag.toFront() — the loading banner stays ABOVE the launch
+    // fade (CoreBlock.java L335/L349, both fade branches). Runtime-only
+    // reference (method body), so the launchanim→loadrenderer import cannot
+    // hit a module-evaluation TDZ even if a cycle existed.
+    worldLoad.toFront();
     if (state.isMenu) {
       this.remove();
       return;
@@ -893,8 +914,28 @@ function drawLandedThrusters(): void {
   }
 }
 
-// install the post-landing thruster hook (renderer queues it at Layer.block)
-renderer.landedThrusterDraw = drawLandedThrusters;
+// install the post-landing thruster hook (renderer queues it at Layer.block).
+//
+// W15-F1: the eager `renderer.landedThrusterDraw = drawLandedThrusters` ran
+// during THIS module's evaluation — a temporal-dead-zone hazard: launchanim.ts
+// sits in logic.ts's import graph and imports renderer.ts itself, so whenever
+// the module graph evaluates launchanim while graphics/renderer.ts is still
+// mid-initialization, `renderer` (its `export const renderer = new
+// RendererImpl()` at renderer.ts L970) is not yet assigned and this line
+// throws `ReferenceError: Cannot access 'renderer' before initialization`,
+// killing the whole boot (reproduced headlessly by importing
+// graphics/renderer first). Next's current module order happens to evaluate
+// launchanim after renderer, but any import-order change (a new static import
+// of game/logic or game/launchanim from an early module) bricks the app.
+// The hook point itself is port-only (Java draws this inside CoreBuild.draw,
+// CoreBlock.java L283-300 — no global hook), so deferring the REGISTRATION to
+// a microtask is behavior-neutral: microtasks run after the entire module
+// graph settles and long before the first rendered frame, and the hook is
+// only ever read by RendererImpl.draw (renderer.ts L668) — which cannot run
+// before boot completes anyway.
+queueMicrotask(() => {
+  renderer.landedThrusterDraw = drawLandedThrusters;
+});
 
 // ===========================================================================
 // LAUNCH trigger — Java PlanetDialog.playSelected L1390-1436

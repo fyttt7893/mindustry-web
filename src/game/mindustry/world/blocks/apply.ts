@@ -41,7 +41,7 @@ import { ItemStack } from '../../type/types';
 import type { Item } from '../../type/types';
 import { world } from '../world';
 import { PowerGraph } from '../power';
-import { ConsumeLiquidAmmoDef } from '../../content/blocks-def';
+import { ConsumeLiquidAmmoDef, OverlayFloorBlock, RemoveOreBlock, RemoveWallBlock } from '../../content/blocks-def';
 import { onBulletEffect } from '../../entities/bullets';
 import { onWeaponEffect, onWeaponSound, onWeaponShake } from '../../content/units';
 import { Effect, Fx } from '../../entities/effects';
@@ -106,6 +106,10 @@ import {
   drillCanPlaceOn,
   pumpCanPlaceOn,
   solidPumpCanPlaceOn,
+  thermalGeneratorCanPlaceOn,
+  unitAssemblerCanPlaceOn,
+  unitAssemblerModuleCanPlaceOn,
+  unitCargoLoaderCanPlaceOn,
   wallCrafterCanPlaceOn,
 } from './production';
 import {
@@ -119,7 +123,7 @@ import {
   normalizeLiquidAmmoTypes,
 } from './turrets';
 import { DoorBuild, MendProjectorBuild, OverdriveProjectorBuild, RepairTowerBuild, RepairPointBuild, doorConfig } from './defense';
-import { CoreBuild, StorageBuild, UnloaderBuild } from './storage';
+import { CoreBuild, StorageBuild, UnloaderBuild, coreCanPlaceOn, coreCanReplace } from './storage';
 import { UnitFactoryBuild, ReconstructorBuild, ConsumeItemPlans, unitFactoryConfig } from './units';
 import {
   LogicBuild,
@@ -494,7 +498,11 @@ export function applyBlockBehaviors(): void {
     attach('consume-generator', name, () => new ConsumeGeneratorBuild(), { update: true, hasPower: true, hasItems: true });
   }
   for (const name of ['thermal-generator', 'turbine-condenser']) {
-    attach('thermal-generator', name, () => new ThermalGeneratorBuild(), { update: true, hasPower: true });
+    const b = attach('thermal-generator', name, () => new ThermalGeneratorBuild(), { update: true, hasPower: true });
+    // Java ThermalGenerator.canPlaceOn (ThermalGenerator.java L69-72): raw
+    // floor-attribute sum must exceed minEfficiency — the turbine condenser
+    // (attribute=steam, minEfficiency=9-0.0001) requires steam vents beneath.
+    if (b !== null) b.canPlaceOn = thermalGeneratorCanPlaceOn;
   }
   for (const name of ['solar-panel', 'solar-panel-large']) {
     attach('solar-generator', name, () => new SolarGeneratorBuild(), { update: true, hasPower: true });
@@ -598,7 +606,15 @@ export function applyBlockBehaviors(): void {
   // storage
   // ---------------------------------------------------------------------
   for (const name of ['core-shard', 'core-foundation', 'core-nucleus', 'core-bastion', 'core-citadel', 'core-acropolis']) {
-    attach('core', name, () => new CoreBuild(), { update: true, hasItems: true });
+    const b = attach('core', name, () => new CoreBuild(), { update: true, hasItems: true });
+    if (b === null) continue;
+    // Java CoreBlock.canPlaceOn (CoreBlock.java L184-199): plain ground OK;
+    // otherwise need a stocked core + a smaller core on the tile (upgrade),
+    // requiresCoreZone cores need core-zone floor under the whole footprint.
+    b.canPlaceOn = coreCanPlaceOn;
+    // Java CoreBlock.canReplace (CoreBlock.java L178-181): cores can upgrade
+    // smaller cores.
+    b.canReplace = coreCanReplace;
   }
   for (const name of ['container', 'vault', 'reinforced-container', 'reinforced-vault']) {
     attach('storage', name, () => new StorageBuild(), { hasItems: true });
@@ -726,14 +742,35 @@ export function applyBlockBehaviors(): void {
   for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler', 'basic-assembler-module']) {
     gap(name, 'UnitAssembler (payload system) not ported');
   }
-  for (const name of ['payload-conveyor', 'reinforced-payload-conveyor', 'payload-router', 'reinforced-payload-router', 'small-deconstructor', 'deconstructor', 'payload-loader', 'payload-unloader', 'payload-mass-driver', 'large-payload-mass-driver']) {
+  // Placement gates are vanilla regardless (payload production is the gap):
+  // Java UnitAssembler.canPlaceOn (UnitAssembler.java L101-107) — no
+  // overlapping construction areas (incl. sites under construction).
+  for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler']) {
+    const b = blk(name);
+    if (b !== null) b.canPlaceOn = unitAssemblerCanPlaceOn;
+  }
+  // Java UnitAssemblerModule.canPlaceOn (UnitAssemblerModule.java L49-51) —
+  // must link to a team assembler's construction area (getLink L66-69).
+  {
+    const b = blk('basic-assembler-module');
+    if (b !== null) b.canPlaceOn = unitAssemblerModuleCanPlaceOn;
+  }
+  // payload-conveyor/-router (+reinforced variants), small-deconstructor/
+  // deconstructor, payload-source and payload-void ARE ported (blocks.ts
+  // W10-B2 buildType wiring) — their former gap() rows removed (W15-P1,
+  // F5 Remaining #4; gap() only recorded, no behavior impact).
+  for (const name of ['payload-loader', 'payload-unloader', 'payload-mass-driver', 'large-payload-mass-driver']) {
     gap(name, 'PayloadBlock family not ported');
   }
-  gap('payload-source', 'PayloadSource not ported (payload system)');
-  gap('payload-void', 'PayloadVoid not ported (payload system)');
   gap('constructor', 'Constructor (block payloads) not ported');
   gap('large-constructor', 'Constructor (block payloads) not ported');
   gap('unit-cargo-loader', 'UnitCargoLoader not ported');
+  // Java UnitCargoLoader.canPlaceOn (UnitCargoLoader.java L65-67): the team
+  // must be able to create the cargo drone (Units.canCreate).
+  {
+    const b = blk('unit-cargo-loader');
+    if (b !== null) b.canPlaceOn = unitCargoLoaderCanPlaceOn;
+  }
   gap('unit-cargo-unload-point', 'UnitCargoUnloadPoint not ported');
   gap('canvas', 'CanvasBlock not ported');
   gap('large-canvas', 'CanvasBlock not ported');
@@ -750,6 +787,27 @@ export function applyBlockBehaviors(): void {
   gap('parallax', 'TractorBeamTurret pull force simplified');
   gap('duct-unloader', 'DirectionalUnloader forward-only unload behavior simplified (save IO exact: s(item), s(offset))');
   gap('regen-projector', 'RegenProjector continuous heal approximated by MendProjectorBuild behavior');
+
+  // ---------------------------------------------------------------------
+  // environment — floor/overlay placement rules (W15-F8b)
+  // ---------------------------------------------------------------------
+  // Java OverlayFloor.canPlaceOn (OverlayFloor.java L17-19) is inherited by
+  // every OverlayFloor subclass (ores, pebbles, tendrils, spawn markers...):
+  // a wall-ore overlay may only be placed on a solid (wall) block. Java
+  // RemoveOre.canPlaceOn (RemoveOre.java L37-39) overrides it for the
+  // remove-ore brush (an overlay must already exist), and RemoveWall extends
+  // Block — NOT OverlayFloor — requiring an existing block (RemoveWall.java
+  // L36-38). Plain floors keep the Block base (true) — Java Floor has no
+  // override (SteamVent too — Floor, not OverlayFloor).
+  for (const b of content.byType(ContentType.block) as Block[]) {
+    if (b instanceof RemoveWallBlock) {
+      b.canPlaceOn = removeWallCanPlaceOn;
+    } else if (b instanceof RemoveOreBlock) {
+      b.canPlaceOn = removeOreCanPlaceOn;
+    } else if (b instanceof OverlayFloorBlock) {
+      b.canPlaceOn = overlayFloorCanPlaceOn;
+    }
+  }
 
   // ---------------------------------------------------------------------
   // content-init phase for blocks (Java ContentLoader init): consumers,
@@ -1019,6 +1077,33 @@ function beamDrillCanPlaceOn(this: Block, tile: Tile, _team: Team, rotation: num
   }
 
   return false;
+}
+
+/**
+ * Java OverlayFloor.canPlaceOn (OverlayFloor.java L17-19):
+ * `return !wallOre || tile.block().solid;` — a wall-ore overlay (OreBlock with
+ * wallOre=true) may only be placed when the tile holds a solid (wall) block.
+ */
+function overlayFloorCanPlaceOn(this: Block, tile: Tile): boolean {
+  return !(this as OverlayFloorBlock).wallOre || tile.block.solid;
+}
+
+/**
+ * Java RemoveWall.canPlaceOn (RemoveWall.java L36-38):
+ * `return tile.block() != Blocks.air;` — the remove-wall brush only applies
+ * where a block already exists (air is the id-0 block).
+ */
+function removeWallCanPlaceOn(this: Block, tile: Tile): boolean {
+  return !tile.block.isAir();
+}
+
+/**
+ * Java RemoveOre.canPlaceOn (RemoveOre.java L37-39):
+ * `return tile.overlay() != Blocks.air;` — the remove-ore brush only applies
+ * where an overlay already exists.
+ */
+function removeOreCanPlaceOn(this: Block, tile: Tile): boolean {
+  return !tile.overlay.isAir();
 }
 
 // reused scratch (Java Tmp.c1/c3, Tmp.v1)

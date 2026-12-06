@@ -913,14 +913,16 @@ class ResearchView extends Group {
     const view = this;
 
     // Java L644-654: exit closes the table when the pointer leaves both the
-    // table and the hovered button.
+    // table and the hovered button (Java L649 additionally gates on
+    // `Core.app.isDesktop() || pointer == 0`; the port's platform flag is
+    // Vars.mobile, so desktop ≡ !Vars.mobile).
     this.infoTable.addListener(new class extends InputListener {
-      override exit(_event: InputEvent, _x: number, _y: number, _pointer: number, _from: SceneElement | null): void {
+      override exit(_event: InputEvent, _x: number, _y: number, pointer: number, _from: SceneElement | null): void {
         const hit = Core.scene?.hit(Core.input?.mouseX ?? 0, Core.input?.mouseY ?? 0, true) ?? null;
         const inside = hit !== null
           && (hit === view.infoTable || hit.isDescendantOf(view.infoTable)
             || hit === button || hit.isDescendantOf(button));
-        if (view.hoverNode === button && !inside) {
+        if (view.hoverNode === button && !inside && (!Vars.mobile || pointer === 0)) {
           view.hoverNode = null;
           view.rebuild();
         }
@@ -1045,12 +1047,18 @@ class ResearchView extends Group {
     if (description !== null && selectable) {
       this.infoTable.table((t) => {
         t.margin(3).left();
+        // Java L773: labelWrap(displayDescription()).color(lightGray)
+        //   .minWidth(len > 20 ? 270f : 0f).growX() — a WRAPPED arc Label has
+        // prefWidth 0 (arc Label.java L233 `if(wrap) return 0`), so the cell
+        // width comes from minWidth + growX and the description fills the
+        // panel width (wraps at it). The port now matches arc for ALL wrapped
+        // labels (W15-P1); setWrap(true, true)'s wrapFit arg is redundant but
+        // harmless (the old fixed .width(270) pin left a dead gap whenever the
+        // name/cost rows were wider than 270 — Java L772-775).
         const cell = t.add(description).color(Color.lightGray.cpy());
-        // Java: labelWrap(...).minWidth(len > 20 ? 270f : 0f).growX() — the
-        // wrap needs an explicit width in the port's Label implementation.
-        if (description.length > 20) cell.minWidth(270).width(270);
+        if (description.length > 20) cell.minWidth(270);
         cell.growX();
-        (cell.get() as Label).setWrap(true);
+        (cell.get() as Label).setWrap(true, true);
       }).fillX();
     }
 
@@ -1059,6 +1067,11 @@ class ResearchView extends Group {
     this.dialog.checkMargin();
     Core.app?.post(() => this.dialog.checkMargin());
     this.infoTable.pack();
+    // Java L783: infoTable.act(Core.graphics.getDeltaTime()) — runs the
+    // just-registered update listener (top-right anchor position) in the SAME
+    // frame the table is built, so it never renders a frame at its
+    // unpositioned origin.
+    this.infoTable.act(Core.graphics?.delta ?? 0);
   }
 }
 

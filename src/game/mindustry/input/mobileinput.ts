@@ -16,10 +16,11 @@
  *       selectedUnit/selectedControlBuild (L2045-2065), flushSelectPlans
  *       (L1798-1812), tapCommandUnit (L1127-1151).
  *   arc/arc-core/src/arc/input/GestureDetector.java (@208a754044)
- *     — tap square (half-size 20), tapCountInterval 0.5s, longPress 0.3s
- *       (custom values — NOT the 1.1s default), pinch/pan state machine
- *       (L88-228), VelocityTracker (only the deltaX/deltaY part is needed —
- *       MobileInput implements no fling).
+ *     — the FULL detector now lives in ./gesturedetector.ts (W15-M1b EXACT
+ *       port: tap square 20, tapCountInterval 0.5s, longPress 0.3s — custom
+ *       values, NOT the 1.1s default — maxFlingDelay 0.15s, complete
+ *       VelocityTracker + fling/pinch callbacks, InputMultiplexer scene-first
+ *       DOM plumbing).
  *   mindustry/core/src/mindustry/core/Control.java
  *     — L371-375: `if(mobile) input = new MobileInput(); else input = new
  *       DesktopInput();` — the mode branch lives in inputhandler.ts.
@@ -53,6 +54,7 @@
 import { Core } from '@/game/core';
 import { KeyCode } from '@/game/arc/input/input';
 import { Mathf, Vec2, Scl, Rect } from '@/game/arc/util/math';
+import { GestureDetector, type GestureListener } from '@/game/mindustry/input/gesturedetector';
 import { Time } from '@/game/arc/util/time';
 import { Draw, Lines } from '@/game/arc/graphics/batch';
 import { state } from '@/game/mindustry/core/state';
@@ -68,7 +70,7 @@ import type { Building } from '@/game/mindustry/world/building';
 import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
 import type { Unit } from '@/game/mindustry/entities/unit';
 import { Fx, Pal } from '@/game/mindustry/entities/effects';
-import { invalidateTarget, findDamagedTile } from '@/game/mindustry/ai/aicontroller';
+import { invalidateTarget, findDamagedTile, targetHitSize } from '@/game/mindustry/ai/aicontroller';
 import type { Teamc } from '@/game/mindustry/ai/aicontroller';
 import { activelyBuilding } from '@/game/mindustry/ai/plans';
 import { Predict } from '@/game/mindustry/entities/predict';
@@ -80,364 +82,6 @@ import { Icon } from '@/game/mindustry/ui/icons';
 import { createSchematicFromWorld } from '@/game/mindustry/ui/dialogs-schematics';
 
 const tilesize = Vars.tilesize;
-
-// ===========================================================================
-// GestureDetector — port of arc GestureDetector.java (@208a754044)
-// ===========================================================================
-
-/** arc GestureDetector.GestureListener (GestureDetector.java L297-361);
- *  every method returns "handled" (arc convention: true = stop propagation). */
-export interface GestureListener {
-  touchDown(x: number, y: number, pointer: number, button: KeyCode): boolean;
-  tap(x: number, y: number, count: number, button: KeyCode): boolean;
-  longPress(x: number, y: number): boolean;
-  pan(x: number, y: number, deltaX: number, deltaY: number): boolean;
-  panStop(x: number, y: number, pointer: number, button: KeyCode): boolean;
-  zoom(initialDistance: number, distance: number): boolean;
-  pinchStop(): void;
-}
-
-/**
- * GestureDetector (GestureDetector.java L13-262). Parameter values are the
- * Mindustry-custom ones from InputHandler.add() L2249:
- *   halfTapSquareSize = 20, tapCountInterval = 0.5s, longPress = 0.3s,
- *   maxFlingDelay = 0.15s (fling unused — MobileInput implements no fling).
- */
-export class GestureDetector {
-  private readonly listener: GestureListener;
-
-  // gesture state (Java fields L19-41)
-  private longPressFired = false;
-  private readonly pointer1 = new Vec2();
-  private readonly pointer2 = new Vec2();
-  private readonly initialPointer1 = new Vec2();
-  private readonly initialPointer2 = new Vec2();
-  private readonly tapRectangleSize = 20;
-  private readonly tapCountIntervalMs = 500;
-  private readonly longPressMs = 300;
-  private inTapRectangle = false;
-  private tapCount = 0;
-  private lastTapTime = 0;
-  private lastTapX = 0;
-  private lastTapY = 0;
-  private lastTapPointer = -1;
-  private lastTapButton: KeyCode | null = null;
-  private pinching = false;
-  private panning = false;
-  private tapCenterX = 0;
-  private tapCenterY = 0;
-
-  // long-press task (arc Timer.schedule/cancel → setTimeout, documented above)
-  private longPressTimer: ReturnType<typeof setTimeout> | null = null;
-
-  // minimal VelocityTracker (Java L363-422 — only deltaX/deltaY are consumed;
-  // the mean-window velocity is fling-only, not ported)
-  private trackerLastX = 0;
-  private trackerLastY = 0;
-  private trackerDeltaX = 0;
-  private trackerDeltaY = 0;
-
-  // DOM pointer bookkeeping (the web "event queue" — see header)
-  /** DOM pointerId → this detector's pointer index (lowest free, SDL-style). */
-  private readonly pointerIds = new Map<number, number>();
-  /** detector index → last position (touched pointers only). */
-  private readonly touched = new Map<number, Vec2>();
-  /** pointers that started over a scene element — never fed to the detector
-   *  (Java multiplexer order: the Scene consumes them first, L2249 comment). */
-  private readonly uiPointers = new Set<number>();
-
-  private canvas: HTMLCanvasElement | null = null;
-  private attached = false;
-
-  constructor(listener: GestureListener) {
-    this.listener = listener;
-  }
-
-  /** Whether the DOM listeners are installed. */
-  isAttached(): boolean {
-    return this.attached;
-  }
-
-  /** Whether the given detector pointer index is currently down (arc
-   *  Core.input.isTouched(pointer) equivalent for this gesture stream). */
-  isTouched(pointer: number): boolean {
-    return this.touched.has(pointer);
-  }
-
-  /** Installs the DOM listeners (boot event wiring — see header). */
-  attach(canvas: HTMLCanvasElement): void {
-    if (this.attached) this.detach();
-    this.attached = true;
-    this.canvas = canvas;
-    canvas.addEventListener('pointerdown', this.onPointerDown);
-    canvas.addEventListener('pointermove', this.onPointerMove);
-    canvas.addEventListener('pointerup', this.onPointerUp);
-    canvas.addEventListener('pointercancel', this.onPointerCancel);
-    window.addEventListener('blur', this.onBlur);
-  }
-
-  detach(): void {
-    if (!this.attached) return;
-    this.attached = false;
-    const canvas = this.canvas;
-    if (canvas !== null) {
-      canvas.removeEventListener('pointerdown', this.onPointerDown);
-      canvas.removeEventListener('pointermove', this.onPointerMove);
-      canvas.removeEventListener('pointerup', this.onPointerUp);
-      canvas.removeEventListener('pointercancel', this.onPointerCancel);
-    }
-    window.removeEventListener('blur', this.onBlur);
-    this.reset();
-  }
-
-  /** GestureDetector.cancel (L231-234): no further gestures this touch. */
-  cancel(): void {
-    this.cancelLongPress();
-    this.longPressFired = true;
-  }
-
-  /** GestureDetector.reset (L253-258). */
-  reset(): void {
-    this.cancelLongPress();
-    this.longPressFired = false;
-    this.pinching = false;
-    this.panning = false;
-    this.inTapRectangle = false;
-    this.tapCount = 0;
-    this.pointerIds.clear();
-    this.touched.clear();
-    this.uiPointers.clear();
-  }
-
-  // -- DOM plumbing -----------------------------------------------------------
-
-  private localCoords(e: { clientX: number; clientY: number }): [number, number] {
-    const canvas = this.canvas;
-    if (canvas === null) return [0, 0];
-    const rect = canvas.getBoundingClientRect();
-    return [e.clientX - rect.left, e.clientY - rect.top];
-  }
-
-  private readonly onPointerDown = (e: PointerEvent): void => {
-    const [x, y] = this.localCoords(e);
-    const scene = Core.scene;
-    // Java multiplexer: the Scene is the FIRST processor — a touch that starts
-    // on a UI element is consumed there and never reaches the GestureDetector
-    // (InputHandler.add() L2249 order). Same gate via hasMouseAt.
-    if (scene !== null && scene.hasMouseAt(x, y)) {
-      this.uiPointers.add(e.pointerId);
-      return;
-    }
-    if (this.uiPointers.has(e.pointerId)) return;
-
-    const index = this.acquireIndex(e.pointerId);
-    this.touched.set(index, new Vec2(x, y));
-    this.touchDown(x, y, index, KeyCode.mouseLeft);
-  };
-
-  private readonly onPointerMove = (e: PointerEvent): void => {
-    if (this.uiPointers.has(e.pointerId)) return;
-    const index = this.pointerIds.get(e.pointerId);
-    if (index === undefined) return;
-    const [x, y] = this.localCoords(e);
-    this.touched.get(index)?.set(x, y);
-    this.touchDragged(x, y, index);
-  };
-
-  private readonly onPointerUp = (e: PointerEvent): void => {
-    if (this.uiPointers.delete(e.pointerId)) return;
-    const index = this.pointerIds.get(e.pointerId);
-    if (index === undefined) return;
-    const [x, y] = this.localCoords(e);
-    this.touched.delete(index);
-    this.pointerIds.delete(e.pointerId);
-    this.touchUp(x, y, index, KeyCode.mouseLeft);
-  };
-
-  private readonly onPointerCancel = (e: PointerEvent): void => {
-    // a cancelled pointer releases like touchUp (arc: touchUp on cancel)
-    this.onPointerUp(e);
-  };
-
-  private readonly onBlur = (): void => {
-    this.reset();
-  };
-
-  /** DOM pointerId → the LOWEST free detector index (SDL reuses freed touch
-   *  indices; a finger swap after a lift must re-enter at 0/1 or the
-   *  two-pointer gesture machine would never see it again — pointer > 1 is
-   *  ignored, GestureDetector.java L93/L133/L174). */
-  private acquireIndex(pointerId: number): number {
-    let index = this.pointerIds.get(pointerId);
-    if (index === undefined) {
-      index = 0;
-      const used = new Set(this.pointerIds.values());
-      while (used.has(index)) index++;
-      this.pointerIds.set(pointerId, index);
-    }
-    return index;
-  }
-
-  // -- gesture state machine (GestureDetector.java L88-228, verbatim) ---------
-
-  /** touchDown (L92-125). */
-  private touchDown(x: number, y: number, pointer: number, button: KeyCode): boolean {
-    if (pointer > 1) return false;
-
-    if (pointer === 0) {
-      this.pointer1.set(x, y);
-      this.trackerStart(x, y);
-      if (this.isTouched(1)) {
-        // Start pinch. (L99-105)
-        this.inTapRectangle = false;
-        this.pinching = true;
-        this.initialPointer1.setv(this.pointer1);
-        this.initialPointer2.setv(this.pointer2);
-        this.cancelLongPress();
-      } else {
-        // Normal touch down. (L106-114)
-        this.inTapRectangle = true;
-        this.pinching = false;
-        this.longPressFired = false;
-        this.tapCenterX = x;
-        this.tapCenterY = y;
-        this.scheduleLongPress();
-      }
-    } else {
-      // Start pinch. (L115-123)
-      this.pointer2.set(x, y);
-      this.inTapRectangle = false;
-      this.pinching = true;
-      this.initialPointer1.setv(this.pointer1);
-      this.initialPointer2.setv(this.pointer2);
-      this.cancelLongPress();
-    }
-    return this.listener.touchDown(x, y, pointer, button);
-  }
-
-  /** touchDragged (L132-166). */
-  private touchDragged(x: number, y: number, pointer: number): boolean {
-    if (pointer > 1) return false;
-    if (this.longPressFired) return false;
-
-    if (pointer === 0) this.pointer1.set(x, y);
-    else this.pointer2.set(x, y);
-
-    // handle pinch zoom (L141-148)
-    if (this.pinching) {
-      // pinch() is not implemented by MobileInput (GestureListener default
-      // false); only zoom() matters.
-      return this.listener.zoom(this.initialPointer1.dst(this.initialPointer2), this.pointer1.dst(this.pointer2));
-    }
-
-    // update tracker (L151)
-    this.trackerUpdate(x, y);
-
-    // check if we are still tapping. (L153-157)
-    if (this.inTapRectangle && !this.isWithinTapRectangle(x, y, this.tapCenterX, this.tapCenterY)) {
-      this.cancelLongPress();
-      this.inTapRectangle = false;
-    }
-
-    // if we have left the tap square, we are panning (L159-163)
-    if (!this.inTapRectangle) {
-      this.panning = true;
-      return this.listener.pan(x, y, this.trackerDeltaX, this.trackerDeltaY);
-    }
-
-    return false;
-  }
-
-  /** touchUp (L173-228). */
-  private touchUp(x: number, y: number, pointer: number, button: KeyCode): boolean {
-    if (pointer > 1) return false;
-
-    // check if we are still tapping. (L176-178)
-    if (this.inTapRectangle && !this.isWithinTapRectangle(x, y, this.tapCenterX, this.tapCenterY)) {
-      this.inTapRectangle = false;
-    }
-
-    const wasPanning = this.panning;
-    this.panning = false;
-
-    this.cancelLongPress();
-    if (this.longPressFired) return false;
-
-    if (this.inTapRectangle) {
-      // handle taps (L186-198)
-      if (
-        this.lastTapButton !== button || this.lastTapPointer !== pointer ||
-        Date.now() - this.lastTapTime > this.tapCountIntervalMs ||
-        !this.isWithinTapRectangle(x, y, this.lastTapX, this.lastTapY)
-      ) {
-        this.tapCount = 0;
-      }
-      this.tapCount++;
-      this.lastTapTime = Date.now();
-      this.lastTapX = x;
-      this.lastTapY = y;
-      this.lastTapButton = button;
-      this.lastTapPointer = pointer;
-      return this.listener.tap(x, y, this.tapCount, button);
-    }
-
-    if (this.pinching) {
-      // handle pinch end (L200-213) — back to panning with the other finger
-      this.pinching = false;
-      this.listener.pinchStop();
-      this.panning = true;
-      if (pointer === 0) this.trackerStart(this.pointer2.x, this.pointer2.y);
-      else this.trackerStart(this.pointer1.x, this.pointer1.y);
-      return false;
-    }
-
-    // handle no longer panning (L216-218)
-    let handled = false;
-    if (wasPanning && !this.panning) handled = this.listener.panStop(x, y, pointer, button);
-
-    // fling (L220-226) — not ported (MobileInput implements none)
-    return handled;
-  }
-
-  // -- helpers ------------------------------------------------------------------
-
-  /** isWithinTapRectangle (L260-262). */
-  private isWithinTapRectangle(x: number, y: number, centerX: number, centerY: number): boolean {
-    return Math.abs(x - centerX) < this.tapRectangleSize && Math.abs(y - centerY) < this.tapRectangleSize;
-  }
-
-  /** arc Timer.schedule(longPressTask, longPressSeconds) (L21-26, L113). */
-  private scheduleLongPress(): void {
-    this.cancelLongPress();
-    this.longPressTimer = setTimeout(() => {
-      this.longPressTimer = null;
-      if (!this.longPressFired) {
-        this.longPressFired = this.listener.longPress(this.pointer1.x, this.pointer1.y);
-      }
-    }, this.longPressMs);
-  }
-
-  private cancelLongPress(): void {
-    if (this.longPressTimer !== null) {
-      clearTimeout(this.longPressTimer);
-      this.longPressTimer = null;
-    }
-  }
-
-  private trackerStart(x: number, y: number): void {
-    this.trackerLastX = x;
-    this.trackerLastY = y;
-    this.trackerDeltaX = 0;
-    this.trackerDeltaY = 0;
-  }
-
-  private trackerUpdate(x: number, y: number): void {
-    this.trackerDeltaX = x - this.trackerLastX;
-    this.trackerDeltaY = y - this.trackerLastY;
-    this.trackerLastX = x;
-    this.trackerLastY = y;
-  }
-}
 
 // ===========================================================================
 // MobileInput — port of MobileInput.java
@@ -552,8 +196,9 @@ export class MobileInput implements GestureListener {
   /** removals fade alpha (Java BuildPlan.animScale — port plans have none). */
   private readonly removalAlpha = new Map<BuildPlan, number>();
 
-  /** The gesture engine (arc GestureDetector; params from InputHandler.add). */
-  private readonly detector = new GestureDetector(this);
+  /** The gesture engine — InputHandler.add() L2242: `new GestureDetector(20,
+   *  0.5f, 0.3f, 0.15f, this)` (Mindustry-custom constants). */
+  private readonly detector = new GestureDetector(20, 0.5, 0.3, 0.15, this);
 
   // minimal placement UI (Java buildPlacementUI L192-268 + buildUI L279-353)
   private uiRoot: Table | null = null;
@@ -668,7 +313,11 @@ export class MobileInput implements GestureListener {
     }
 
     if (!impl.commandMode) {
-      impl.commandRect = false; // L802-805 (commandBuildings n/a)
+      // L802-805: Java clears commandBuildings AND selectedUnits when command
+      // mode exits — stale selection would re-arm the commandMode tap branch
+      // after re-entering (W15-P2, W15-R3b HIGH #3; commandBuildings n/a).
+      impl.commandRect = false;
+      impl.selectedUnits.length = 0;
     }
 
     // L808-810 zoom axis + L812-820 camera move axis: keyboard/gamepad only
@@ -909,8 +558,11 @@ export class MobileInput implements GestureListener {
     const unit = impl.playerUnit();
     if (unit === null || unit.dead) return false;
 
-    // get tile on cursor (L526)
-    const cursor = impl.cursorTile();
+    // get tile on cursor (L526) — EVENT coords (W15-P2, W15-R3b MED #7):
+    // Java passes screenX/screenY through, so a second finger acts at its own
+    // position (WebInput only tracks the primary pointer).
+    const cursor = impl.cursorTileAt(x, y);
+    const worldPos = impl.mouseWorldAt(x, y); // L527: mouseWorld(screenX, screenY)
     if (cursor === null || (scene !== null && scene.hasMouseAt(x, y))) return false;
 
     // only begin selecting if the tapped block is a plan (L534)
@@ -920,13 +572,13 @@ export class MobileInput implements GestureListener {
       if (this.schematicMode && impl.block === null) {
         // engage schematic selection mode (L538-547)
         impl.mode = PlaceMode.schematicSelect;
-        const tileX = impl.cursorTileX();
-        const tileY = impl.cursorTileY();
+        const tileX = impl.tileXAt(x);
+        const tileY = impl.tileYAt(y);
         this.lineStartX = tileX;
         this.lineStartY = tileY;
         impl.lastLineX = tileX;
         impl.lastLineY = tileY;
-      } else if (!impl.tryTapPlayer(impl.mouseWorld().x, impl.mouseWorld().y) && appSettings().getBool('keyboard', false)) {
+      } else if (!impl.tryTapPlayer(worldPos.x, worldPos.y) && appSettings().getBool('keyboard', false)) {
         // shoot on touch down when in keyboard mode (L548-551)
         impl.playerShooting = !state.isEditor;
       }
@@ -936,7 +588,7 @@ export class MobileInput implements GestureListener {
   }
 
   /** touchUp (L558-603). */
-  touchUp(_x: number, _y: number, _pointer: number, _button: KeyCode): boolean {
+  touchUp(x: number, y: number, _pointer: number, _button: KeyCode): boolean {
     const impl = this.impl;
     this.lastZoom = renderer.getScale();
 
@@ -946,8 +598,9 @@ export class MobileInput implements GestureListener {
     this.selecting = false; // L566
 
     if (this.lineMode) {
-      const tileX = impl.cursorTileX();
-      const tileY = impl.cursorTileY();
+      // L569-570: EVENT coords (W15-P2, R3b MED #7) — tileX(screenX)/tileY(screenY).
+      const tileX = impl.tileXAt(x);
+      const tileY = impl.tileYAt(y);
 
       if (impl.mode === PlaceMode.placing && impl.isPlacing()) {
         // place down a line if in line mode (L573-575)
@@ -977,8 +630,10 @@ export class MobileInput implements GestureListener {
     } else {
       const unit = impl.playerUnit();
       if (unit !== null && !unit.dead) {
-        const tile = impl.cursorTile();
-        const mouse = impl.mouseWorld();
+        // L593-597: EVENT coords (W15-P2, R3b MED #7) — tileAt(screenX, screenY)
+        // + mouseWorld(screenX, screenY).
+        const tile = impl.cursorTileAt(x, y);
+        const mouse = impl.mouseWorldAt(x, y);
         impl.tryDropItems(tile !== null ? tile.build : null, mouse.x, mouse.y); // L593-597
       }
     }
@@ -1002,18 +657,22 @@ export class MobileInput implements GestureListener {
     const unit = impl.playerUnit();
     if (unit === null || unit.dead) return false;
 
-    // get tile on cursor (L610)
-    const cursor = impl.cursorTile();
+    // get tile on cursor (L610) — EVENT coords (W15-P2, R3b MED #7): Java
+    // longPress passes the detector x/y into tileAt/mouseWorld.
+    const cursor = impl.cursorTileAt(x, y);
     if (cursor === null || (scene !== null && scene.hasMouseAt(x, y)) || this.schematicMode) return false;
 
     if (impl.mode === PlaceMode.none) {
-      const pos = impl.mouseWorld();
+      const pos = impl.mouseWorldAt(x, y); // L613: mouseWorld(x, y)
 
       if (impl.commandMode) {
-        // long press begins rect selection (L620-624)
+        // long press begins rect selection (L620-624) — commandRectX/Y read
+        // the TRACKED mouse (Java L623-625 input.mouseWorldX/Y, not the event
+        // coords — vanilla quirk, kept 1:1).
+        const tracked = impl.mouseWorld();
         impl.commandRect = true;
-        impl.commandRectX = pos.x;
-        impl.commandRectY = pos.y;
+        impl.commandRectX = tracked.x;
+        impl.commandRectY = tracked.y;
       } else {
         // L627-647: payload pickup branches are not ported (no payload
         // system); plain manual shooting (L644-647)
@@ -1055,8 +714,11 @@ export class MobileInput implements GestureListener {
     const scene = Core.scene;
     if (state.isMenu || this.lineMode || impl.locked()) return false;
 
-    const mouse = impl.mouseWorld(); // tap coords = primary pointer pos
-    const cursor = impl.cursorTile();
+    // L681-682: EVENT coords (W15-P2, W15-R3b MED #7) — mouseWorld(x, y) +
+    // tileAt(x, y); selectedUnit/selectedControlBuild below keep the tracked
+    // mouse (Java L2148-2172 reads Core.input.mouseWorld() there).
+    const mouse = impl.mouseWorldAt(x, y);
+    const cursor = impl.cursorTileAt(x, y);
 
     // ignore off-screen taps (L684-685)
     if (cursor === null || (scene !== null && scene.hasMouseAt(x, y))) return false;
@@ -1191,8 +853,16 @@ export class MobileInput implements GestureListener {
 
     if (screenX <= this.edgePan) panX = -(this.edgePan - screenX);
     if (screenX >= width - this.edgePan) panX = screenX - width + this.edgePan;
-    if (screenY <= this.edgePan) panY = -(this.edgePan - screenY);
-    if (screenY >= height - this.edgePan) panY = screenY - height + this.edgePan;
+    // Y-axis flip (W15-P2, W15-R3b HIGH #2): Java input is y-UP (arc
+    // SdlInput.java L51 `y = getHeight() - input[3]`), so its formulas
+    // (MobileInput.java L928-936) yield panY>0 at the PHYSICAL top edge →
+    // `position.y += panY` scrolls the camera UP (the line/rubber band
+    // extends toward the edge). This port's mouseY is y-DOWN CSS (input.ts),
+    // and camMove() adds straight to the y-UP camera position — so the edge
+    // formulas must be sign-flipped: top edge → positive panY (camera up),
+    // bottom edge → negative (camera down). X is not flipped.
+    if (screenY <= this.edgePan) panY = this.edgePan - screenY; // top edge → camera up
+    if (screenY >= height - this.edgePan) panY = (height - screenY) - this.edgePan; // bottom → down
 
     this.vector.set(panX, panY).scl(renderer.camera.width / Math.max(width, 1));
     limitVec(this.vector, MobileInput.maxPanSpeed);
@@ -1242,13 +912,26 @@ export class MobileInput implements GestureListener {
         this.shiftDeltaY %= tilesize;
       }
     } else {
-      // pan camera (L977-980) — camMove flips y to world-up, so the
-      // screen-space delta maps as (-dx, +dy), identical to Java's
-      // `camera.position.x -= deltaX; camera.position.y -= deltaY`.
-      renderer.camMove(-deltaX, deltaY);
+      // pan camera (L977-980): Java `camera.position.x -= deltaX;
+      // camera.position.y -= deltaY` (y-UP delta) ≡ (-dx, +dy) with the
+      // port's y-DOWN CSS delta. Direct position update, NOT camMove() —
+      // camMove's internal renderer.clamp() is the hard edge stop
+      // (W15-P2, W15-R3b MED #6).
+      const cam = renderer.camera;
+      cam.position.x -= deltaX;
+      cam.position.y += deltaY;
     }
 
-    renderer.clamp(); // L983
+    // L983: camera.position.clamp(-camera.width/4f, -camera.height/4f,
+    // world.unitWidth()+camera.width/4f, world.unitHeight()+camera.height/4f)
+    // — vanilla lets you pan ¼ viewport PAST the map edge; the port's
+    // renderer.clamp() stops dead at the border (W15-P2, R3b MED #6).
+    {
+      const cam = renderer.camera;
+      cam.position.x = Mathf.clamp(cam.position.x, -cam.width / 4, world.unitWidth() + cam.width / 4);
+      cam.position.y = Mathf.clamp(cam.position.y, -cam.height / 4, world.unitHeight() + cam.height / 4);
+      cam.update();
+    }
     return false;
   }
 
@@ -1275,6 +958,18 @@ export class MobileInput implements GestureListener {
     // no-op (Java GestureListener default)
   }
 
+  /** GestureDetector.GestureListener.fling (default false) — required by the
+   *  interface; MobileInput does not override it. */
+  fling(_velocityX: number, _velocityY: number, _button: KeyCode): boolean {
+    return false; // no-op (Java GestureListener default)
+  }
+
+  /** GestureDetector.GestureListener.pinch (default false) — required by the
+   *  interface; MobileInput does not override it. */
+  pinch(_initialPointer1: Vec2, _initialPointer2: Vec2, _pointer1: Vec2, _pointer2: Vec2): boolean {
+    return false; // no-op (Java GestureListener default)
+  }
+
   // -- movement (L1006-1118) --------------------------------------------------------
 
   /** updateMovement (L1008-1118): the mobile unit scheme — the unit walks
@@ -1283,6 +978,7 @@ export class MobileInput implements GestureListener {
   private updateMovement(unit: Unit): void {
     const impl = this.impl;
     const type = unit.type;
+    if (type == null) return; // L1011-1012
 
     const omni = type.omniMovement;
     const allowHealing = type.canHeal;
@@ -1340,12 +1036,20 @@ export class MobileInput implements GestureListener {
         unit.aim(mouse.x, mouse.y);
       } else if (this.target === null) {
         impl.playerShooting = false;
-        // L1090-1100: autotarget
+        // L1090-1100: autotarget. Java gates on !(player.unit() instanceof
+        // BlockUnitUnit && ...ControlBlock && !shouldAutoTarget()) — the port
+        // has no block-unit possession, so the pref + canAttack gate is the
+        // whole condition. Units.closestTarget's building half (Java L1092's
+        // `u -> type.targetGround && type.targetBuildingsMobile`) follows the
+        // unit scan — same shape as AIController.closestTarget's
+        // indexer.findEnemyTile stand-in.
         if (appSettings().getBool('autotarget', true) && type.canAttack) {
           this.target = Groups.unit.closestTarget(
             unit.team, unit.x, unit.y, range,
             (u) => u.checkTarget(type.targetAir, type.targetGround),
-          );
+          ) ?? (type.targetGround && type.targetBuildingsMobile
+            ? this.closestEnemyBuilding(unit.team, unit.x, unit.y, range)
+            : null);
         }
         if (allowHealing && this.target === null) {
           const damaged = findDamagedTile(unit.team, unit.x, unit.y);
@@ -1356,11 +1060,19 @@ export class MobileInput implements GestureListener {
         // aim at cursor (L1105)
         unit.aim(mouse.x, mouse.y);
       } else {
-        // L1107-1113: aim at the intercept position
+        // L1107-1113: aim at the intercept position. Java:
+        //   intercept = weapons.contains(w -> w.predictTarget)
+        //     ? Predict.intercept(unit, target, weapons.first().bullet)
+        //     : Tmp.v1.set(target)
+        // (the predicate scans ALL weapons; the BULLET is always the first
+        // weapon's). Java also stores the aim point in player.mouseX/Y
+        // (PlayerComp @SyncLocal) — the port's Player has no such fields;
+        // impl.mouseWorld() covers every consumer.
         const weapon = type.weapons[0];
+        const predict = type.weapons.some((w) => w.predictTarget);
         let interceptX = this.target.x;
         let interceptY = this.target.y;
-        if (weapon != null && weapon.predictTarget) {
+        if (predict && weapon != null) {
           const targetVel = (this.target as Unit).vel;
           const predicted = Predict.intercept(unit.x, unit.y, this.target.x, this.target.y,
             targetVel?.x ?? 0, targetVel?.y ?? 0, weapon.bullet.speed);
@@ -1373,6 +1085,33 @@ export class MobileInput implements GestureListener {
     }
 
     unit.controlWeapons(true, impl.playerShooting && !boosted); // L1117
+  }
+
+  /** Java Units.closestTarget building half — indexer.findEnemyTile
+   *  (Units.java L272-281): nearest enemy building within range (+ hitSize/2
+   *  padding). Stand-in scan over present teams' building lists, identical to
+   *  AIController.closestTarget (aicontroller.ts). */
+  private closestEnemyBuilding(team: Team, x: number, y: number, range: number): Building | null {
+    if (team === Team.derelict) return null;
+    let best: Building | null = null;
+    let bestDst = Infinity;
+    const consider = (enemy: Team): void => {
+      if (enemy === team || (enemy === Team.derelict && !state.rules.coreCapture)) return;
+      for (const b of state.teams.get(enemy).buildings as Building[]) {
+        if (b == null || !b.isValid()) continue;
+        const d = Angles2.dist2(x, y, b.x, b.y);
+        if (d < bestDst && d <= (range + targetHitSize(b) / 2) ** 2) {
+          bestDst = d;
+          best = b;
+        }
+      }
+    };
+    if (state.teams.present.length === 0) {
+      for (const enemy of Team.all) consider(enemy);
+    } else {
+      for (const data of state.teams.present) consider(data.team);
+    }
+    return best;
   }
 
   // -- mobile drawing (drawBottom/drawOverSelect subset) -----------------------------
