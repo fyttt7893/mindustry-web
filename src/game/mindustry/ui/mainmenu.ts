@@ -24,8 +24,9 @@
  *                @joingame, @customgame, @loadgame
  *   @database.button → submenu: @schematics (ui.schematics), @database,
  *                @about.button (ui.about)
- *   @editor    → ui.editor (Java opens the editor maps dialog via ui.maps;
- *                W7 contract: the editor dialog field is ui.editor)
+ *   @editor    → ui.maps (EditorMapsDialog — the map list; the editor body
+ *                opens from there via "Open In Editor", MenuFragment.java
+ *                L222/L147, W15-F9)
  *   @mods      → ui.mods
  *   @settings  → ui.settings
  *   @quit      → Core.app.exit (web: window close attempt / info)
@@ -63,20 +64,22 @@
 import { Core } from '@/game/core';
 import { Group } from '@/game/arc/scene/element';
 import { Table, WidgetGroup } from '@/game/arc/scene/table';
-import { ScrollPane, Button, TextButton, Image, ImageButton, ImageButtonStyle } from '@/game/arc/scene/widgets';
+import { ScrollPane, Button, TextButton, Label, Image, ImageButton, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import { Draw } from '@/game/arc/graphics/batch';
 import { Align } from '@/game/arc/graphics/font';
+import { Color } from '@/game/arc/graphics/color';
 import { Scl } from '@/game/arc/util/math';
 import { state } from '@/game/mindustry/core/state';
 import { Events, ResizeEvent } from '@/game/mindustry/core/events';
-import { Version } from '@/game/mindustry/core/vars';
+import { Version, Vars } from '@/game/mindustry/core/vars';
 import { showDatabase } from './dialogs-info';
 import { UI } from './ui';
 import { Styles } from './styles';
 import { Icon } from './icons';
 import { MenuRenderer } from './menubg';
+import { isPortrait } from './mobileui';
 
 /**
  * Uniform menu icon-cell size (W6-c). 30px = the icon-font glyph box that
@@ -109,6 +112,23 @@ class MenuButton {
   }
 }
 
+/**
+ * MenuFragment's MobileButton (mindustry/ui/MobileButton.java, verbatim):
+ * an ImageButton with the icon on top and a centered wrapped label below.
+ * Java: `super(icon); clicked(listener); row();
+ * add(text).growX().wrap().center().get().setAlignment(center, center);`
+ */
+class MobileButton extends ImageButton {
+  constructor(icon: Drawable | null, text: string, listener: () => void) {
+    super(icon);
+    this.clicked(listener);
+    this.row();
+    const cell = this.add(text).growX().wrap().center();
+    const label = cell.get();
+    if (label instanceof Label) label.setAlignment(Align.center, Align.center);
+  }
+}
+
 /** Port of the MenuFragment state machine. */
 class MenuFragment {
   private container!: Table;
@@ -119,12 +139,14 @@ class MenuFragment {
   /** Java `renderer` — constructed once (content + atlas are loaded by then). */
   private renderer: MenuRenderer | null = null;
   /**
-   * Java Actions.alpha target for the submenu (1 in / 0 out). Starts at 0 —
-   * Java's submenu sits at alpha 0 with NO action until the first click runs
-   * fadeInMenu() (a target of 1 here would pre-fade the alpha to 1 and make
-   * the FIRST submenu open appear instantly instead of fading in 0.15s).
+   * Java submenu fade state (MenuFragment.java L252-265): fadeInMenu =
+   * Actions.alpha(1, 0.15s, Interp.fade), fadeOutMenu = Actions.alpha(1)
+   * [instant] then alpha(0, 0.2s, Interp.fade) + clearChildren on completion.
+   * arc Interp.fade is smoothstep x²(3-2x); each action eases from the alpha
+   * captured when it starts (clearActions on every click). Starts null =
+   * alpha 0 with no action, so the FIRST submenu open visibly fades in.
    */
-  private submenuAlphaTarget = 0;
+  private submenuFade: { from: number; to: number; t: number; duration: number } | null = null;
 
   build(parent: Group): void {
     // Java: renderer = new MenuRenderer() (L34) — the background is drawn by
@@ -133,7 +155,10 @@ class MenuFragment {
 
     const group = new WidgetGroup();
     group.setFillParent(true);
-    // Java: group.visible(() -> !ui.editor.isShown()) — no editor dialog yet
+    // Java MenuFragment.java L35: group.visible(() -> !ui.editor.isShown()) —
+    // the opaque MapEditorDialog covers the whole screen, so the menu (and its
+    // renderer) must not draw under it (W15-F9 follow-up).
+    group.setVisible(() => !UI.editor.isShown());
     parent.addChild(group);
 
     parent = group;
@@ -149,9 +174,18 @@ class MenuFragment {
         return this.container;
       })(), Styles.noBarPane);
       pane.setOverscroll(false, false);
-      c.left();
-      this.buildDesktop();
-      Events.on(ResizeEvent, () => this.buildDesktop());
+      // Java MenuFragment.java L48-58: `if(!mobile){ c.left(); buildDesktop();
+      // Events.on(ResizeEvent, buildDesktop) } else { buildMobile();
+      // Events.on(ResizeEvent, buildMobile) }` — the mobile menu is a centered
+      // 120f MobileButton grid, not the left desktop column.
+      if (!Vars.mobile) {
+        c.left();
+        this.buildDesktop();
+        Events.on(ResizeEvent, () => this.buildDesktop());
+      } else {
+        this.buildMobile();
+        Events.on(ResizeEvent, () => this.buildMobile());
+      }
       c.add(pane).grow();
     });
 
@@ -193,15 +227,106 @@ class MenuFragment {
         Draw.color(1, 1, 1, 1);
         Draw.rect(logo, fx, fy, logow, logoh);
 
-        // Java: Fonts.outline.draw(versionText, fx, fy - logoh/2 - Scl.scl(2), Align.center)
-        // — 2px below the logo's bottom edge (cap-line y, y-down here).
+        // Java: Fonts.outline.setColor(Color.white); Fonts.outline.draw(versionText,
+        // fx, fy - logoh/2 - Scl.scl(2), Align.center) (MenuFragment.java
+        // L129-130) — the explicit white tint matters: the outline font keeps
+        // the last color set on it, so without this the version text could
+        // inherit a stale tint from whatever drew with that font before.
         const outline = Core.fonts?.get('outline');
         if (outline != null) {
-          outline.draw(versionText, fx, 6 + logoh + Scl.sclx(2), undefined, Align.center);
+          outline.draw(versionText, fx, 6 + logoh + Scl.sclx(2), Color.white, Align.center);
         }
       },
     });
     logoFill.touchable = 'disabled';
+  }
+
+  /** Java buildMobile() (MenuFragment.java L134-193). */
+  private buildMobile(): void {
+    if (this.container == null) return;
+    this.container.clearChildren();
+    // Java L138: container.name = "buttons" (replaces "menu container")
+    this.container.name = 'buttons';
+    const graphics = Core.graphics;
+    if (graphics == null || Core.scene == null) return;
+    this.container.setSize(graphics.width, graphics.height);
+
+    // Java L140-141: float size = 120f;
+    // container.defaults().size(size).pad(5).padTop(4f)
+    this.container.defaults().size(120).pad(5).padTop(4);
+
+    // Java L143-153: the mobile button set — direct buttons, no submenus.
+    // (Port notes: Java play → ui.planet = the campaign/planet dialog, which
+    // is UI.campaign here — same as the desktop submenu's @campaign entry;
+    // Java editor → ui.maps, the EditorMapsDialog map list — the editor body
+    // opens from a map's "Open In Editor", MenuFragment.java L147.)
+    const play = new MobileButton(Icon.play ?? null, UI.get('campaign'),
+      () => this.checkPlay(() => UI.campaign.show()));
+    const custom = new MobileButton(Icon.rightOpenOut ?? null, UI.get('customgame'),
+      () => this.checkPlay(() => UI.custom.show()));
+    const maps = new MobileButton(Icon.download ?? null, UI.get('loadgame'),
+      () => this.checkPlay(() => UI.loadGame.show()));
+    const join = new MobileButton(Icon.add ?? null, UI.get('joingame'),
+      () => this.checkPlay(() => UI.join.show()));
+    const editor = new MobileButton(Icon.terrain ?? null, UI.get('editor'),
+      () => this.checkPlay(() => UI.maps.show()));
+    const tools = new MobileButton(Icon.settings ?? null, UI.get('settings'),
+      () => UI.settings.show());
+    const mods = new MobileButton(Icon.book ?? null, UI.get('mods'),
+      () => UI.mods.show());
+    const exit = new MobileButton(Icon.exit ?? null, UI.get('quit'),
+      () => this.quit());
+    // Java builds `about` for the ios swap — web is never ios, so it stays
+    // unused (built verbatim to keep the Java shape).
+    const about = new MobileButton(Icon.info ?? null, UI.get('about.button'),
+      () => UI.about.show());
+    void about;
+
+    // Java L155: custom menu buttons map 1:1 (none registered in this port).
+    const customs = this.customButtons.map(
+      (b) => new MobileButton(b.icon, b.text, b.runnable));
+
+    if (!isPortrait()) {
+      // landscape (Java L159-177): two rows of four
+      this.container.marginTop(60);
+      this.container.add(play);
+      this.container.add(join);
+      this.container.add(custom);
+      this.container.add(maps);
+      // add odd custom buttons
+      for (let i = 1; i < customs.length; i += 2) {
+        this.container.add(customs[i]);
+      }
+      this.container.row();
+
+      this.container.add(editor);
+      this.container.add(tools);
+      this.container.add(mods);
+      // add even custom buttons (before the exit button)
+      for (let i = 0; i < customs.length; i += 2) {
+        this.container.add(customs[i]);
+      }
+      this.container.add(exit); // Java: ios ? about : exit — web = non-ios
+    } else {
+      // portrait (Java L178-193): two columns
+      this.container.marginTop(0);
+      this.container.add(play);
+      this.container.add(maps);
+      this.container.row();
+      this.container.add(custom);
+      this.container.add(join);
+      this.container.row();
+      this.container.add(editor);
+      this.container.add(tools);
+      this.container.row();
+      this.container.add(mods);
+      // add custom buttons
+      for (let i = 0; i < customs.length; i++) {
+        this.container.add(customs[i]);
+        if (i % 2 === 0) this.container.row();
+      }
+      this.container.add(exit); // Java: ios ? about : exit — web = non-ios
+    }
   }
 
   /** Java buildDesktop() (L196-242). */
@@ -240,7 +365,7 @@ class MenuFragment {
             new MenuButton(UI.get('database'), Icon.book, () => { showDatabase(); }),
             new MenuButton(UI.get('about.button'), Icon.info, () => UI.about.show()),
           ]),
-        new MenuButton(UI.get('editor'), Icon.terrain, () => this.checkPlay(() => UI.editor.show())),
+        new MenuButton(UI.get('editor'), Icon.terrain, () => this.checkPlay(() => UI.maps.show())),
         new MenuButton(UI.get('mods'), Icon.book, () => UI.mods.show()),
         new MenuButton(UI.get('settings'), Icon.settings, () => UI.settings.show()),
       ];
@@ -258,16 +383,18 @@ class MenuFragment {
     submenu.defaults().width(width).height(70);
     submenu.setVisible(() => submenu.getChildren().length > 0);
     submenu.update(() => {
-      // Java: fadeInMenu = Actions.alpha(1, 0.15s, Interp.fade);
-      //       fadeOutMenu = Actions.alpha(1) then alpha(0, 0.2s) + clearChildren.
-      // Core.graphics.delta is in seconds.
-      const speed = this.submenuAlphaTarget > submenu.color.a ? 1 / 0.15 : 1 / 0.2;
-      const step = (Core.graphics?.delta ?? 0) * speed;
-      if (submenu.color.a < this.submenuAlphaTarget) {
-        submenu.color.a = Math.min(this.submenuAlphaTarget, submenu.color.a + step);
-      } else if (submenu.color.a > this.submenuAlphaTarget) {
-        submenu.color.a = Math.max(this.submenuAlphaTarget, submenu.color.a - step);
-        if (submenu.color.a <= 0.001) submenu.clearChildren();
+      // Java fadeInMenu = Actions.alpha(1, 0.15s, Interp.fade) / fadeOutMenu
+      // = alpha(1) then alpha(0, 0.2s, Interp.fade) + clearChildren at the
+      // end (MenuFragment.java L252-265). Core.graphics.delta is in seconds;
+      // Interp.fade = x·x·(3 - 2x) smoothstep easing.
+      const fade = this.submenuFade;
+      if (fade == null) return;
+      fade.t = Math.min(1, fade.t + (Core.graphics?.delta ?? 0) / fade.duration);
+      const eased = fade.t * fade.t * (3 - 2 * fade.t);
+      submenu.color.a = fade.from + (fade.to - fade.from) * eased;
+      if (fade.t >= 1) {
+        this.submenuFade = null;
+        if (fade.to === 0) submenu.clearChildren();
       }
     });
     this.container.add(submenu).width(width).growY();
@@ -291,17 +418,18 @@ class MenuFragment {
     run();
   }
 
-  /** Java fadeInMenu() (L252-255). */
+  /** Java fadeInMenu() (L252-255): alpha(current → 1, 0.15s, Interp.fade). */
   private fadeInMenu(): void {
-    this.submenuAlphaTarget = 1;
+    this.submenuFade = { from: this.submenu.color.a, to: 1, t: 0, duration: 0.15 };
   }
 
-  /** Java fadeOutMenu() (L257-265): alpha jumps to 1, then fades out. */
+  /** Java fadeOutMenu() (L257-265): jump to alpha 1, then alpha(→ 0, 0.2s,
+   *  Interp.fade), clearing children when the action completes. */
   private fadeOutMenu(): void {
     // nothing to fade out
     if (this.submenu.getChildren().length === 0) return;
     this.submenu.color.a = 1;
-    this.submenuAlphaTarget = 0;
+    this.submenuFade = { from: 1, to: 0, t: 0, duration: 0.2 };
   }
 
   /** Java buttons() (L267-294). */

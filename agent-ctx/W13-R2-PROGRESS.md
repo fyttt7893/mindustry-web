@@ -1,0 +1,17 @@
+# W13-R2 Progress — regression hunt on newest W12-landed subsystems (REPORT ONLY)
+
+Task: fresh-eyes regression review in CURRENT tree vs Java of:
+1. F4 water-shader system (graphics/blockrenderer.ts): 7 surface frag GLSLs, EffectBuffer vs CacheLayer.java L97-112, SurfaceShaderFx uniforms vs Shaders.java, animateWater gate, fallback direct-draw, state leaks
+2. F7b toast slide (ui/hud.ts): timeline vs HudFragment.java L771-777, scheduleToast 3.5s queue, actor cleanup
+3. F2 break-preview (input/inputhandler.ts): drawBreakSelection vs InputHandler.java L1675-1722, drawBreaking, normalizeDrawArea
+4. F5 splan system (~110 LOC): 6 DesktopInput branch sites + R12 rotate-on-scroll + stacking order, finalizeSplan
+5. F7 formatAmount vs UI.java L791-809: tiers + gray markup + 3 old copies migrated
+6. F6 destroy-FX 3-way leaf split: TDZ incident note respected, ClientLoadEvent lazy wiring, sound routing
+
+Rules: REPORT ONLY, no source edits, no browser. Citations `// Java: <File>.java L<line>`.
+
+## Milestones
+- [t0] Progress file created. Reading brief + W12-SUMMARY done. Starting file survey.
+- [t1] Read W12-F2/F4/F5/F6/F7/R12 reports + F4-PROGRESS (water-shader implementation notes). Starting Area 1 (water shaders) now: blockrenderer.ts vs CacheLayer.java/Shaders.java/frag assets.
+- [t2] AREA 1 DONE (water shaders). Token-diff script: all 7 frags IDENTICAL vs Java assets (299/219/190/283/357/269/121 tokens); SS_VERT identical mod no-op `precision highp float;` prefix (arc Shader.java L150 injects exactly that for #define HIGHP under GL_ES). SurfaceShaderFx uniforms = SurfaceShader.apply L356-371 / SpaceShader.apply L317-328 (space center+pixels ✓, others bottom-left+world-units ✓, Time.time in TICKS both ✓, noise/stars unit 1 gated on hasUniform ✓). EffectBuffer = FrameBuffer begin(Color.clear)/end semantics ✓ (LINEAR+CLAMP, no depth, per-frame resize). animateWater gate per-frame + checkPref default true (dialogs.ts L998 = SettingsMenuDialog L530) ✓. State-leak hunt: batch flush + meshRenderer.drawSegments + fx.apply ALL re-bind program/blend/texture → no leaks; blend factors = arc Blending.normal ✓; FBO unbind before blit ✓; 7 separate programs+VAOs (no cross-layer reuse) ✓. 2 INFO notes: space u_resolution CSS-px vs Java backbuffer-px (DPR≠1 star-scale only); Drawf.underwater runnables (BulletComp L320/UnderwaterMoveComp) unported — pre-existing gap, not F4.
+- [t3] AREA 2 DONE (toast slide). hud.ts L1550-1603: timeline 1s smoother-slide-down/2.5s hold/1s slide-up/remove = HudFragment L768-777 exact (toastFade = smoother a³(6a−15)+10 = Interp.java L26; y-DOWN negation −prefH; continuity at 1s/3.5s/4.5s verified). Clock: Time.delta/60 sec = scene.act(Time.delta/60) = Java graphics.getDeltaTime() ✓. Queue dialogs-messages.ts L119-129 = scheduleToast L728-738 VERBATIM (3500ms, since>duration→now+lastToast=millis, else runTask((dur−since)/1000·60)+lastToast+=duration; port runTask ticks→ms ✓); sound+build inside the scheduled run = Java (uiNotify at appearance) ✓. Cleanup: inner table.update isMenu/!shown→remove ✓; container removed at 4.5s + ResetEvent clears lastToast ✓. 2 findings: (LOW) techtree toastContainer still fade+padTop(10) approximation, not the slide (F7-P6 known remainder); (INFO) showToastIcon default size=40 vs Java 2-arg natural size — cell padding only, GlyphDrawable draws at natural glyph size regardless. Moving to Area 3 (break preview).

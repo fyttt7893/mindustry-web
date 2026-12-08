@@ -24,6 +24,16 @@
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { state } from '@/game/mindustry/core/state';
 import { Color } from '@/game/arc/graphics/color';
+import { Vars } from '@/game/mindustry/core/vars';
+import type { Team } from '@/game/mindustry/core/teams';
+import { Draw, Lines } from '@/game/arc/graphics/batch';
+import type { TextureRegion } from '@/game/arc/graphics/region';
+import { Mathf, Vec2 } from '@/game/arc/util/math';
+import { Time } from '@/game/arc/util/time';
+import type { Reads, Writes } from '@/game/arc/util/io';
+import { Layer } from '../../graphics/layer';
+import { Point2, Geometry } from '../tile';
+import type { Tile } from '../tile';
 import type { Block } from '../block';
 import { ConsumeLiquidBase, ConsumeItems } from '../block';
 import type { Building } from '../building';
@@ -31,22 +41,29 @@ import { ItemStack } from '../../type/types';
 import type { Item } from '../../type/types';
 import { world } from '../world';
 import { PowerGraph } from '../power';
-import { ConsumeLiquidFilterDef } from '../../content/blocks-def';
+import { ConsumeLiquidAmmoDef, OverlayFloorBlock, RemoveOreBlock, RemoveWallBlock } from '../../content/blocks-def';
 import { onBulletEffect } from '../../entities/bullets';
 import { onWeaponEffect, onWeaponSound, onWeaponShake } from '../../content/units';
 import { Effect, Fx } from '../../entities/effects';
-import { playSound } from './behavior-bridge';
+import { Drawf } from '../../graphics/drawf'; // canonical Drawf.laser for the bore beams (W12-F1 R7 — replaced the deleted local drawfLaser copy)
+import {
+  Timers,
+  approachDelta,
+  canDraw,
+  consumeBuilderOf,
+  ensureTimers,
+  findRegion,
+  lerpDelta,
+  playSound,
+  registerUnitQuery,
+  registerUnitUpgrader,
+  st,
+  BehaviorBuild,
+} from './behavior-bridge';
 import type { LiquidTurretStats } from './turrets';
 import { Groups } from '../../entities/groups';
 import type { Unit } from '../../entities/unit';
 import type { UnitType } from '../../content/units';
-import {
-  consumeBuilderOf,
-  ensureTimers,
-  registerUnitQuery,
-  registerUnitUpgrader,
-  st,
-} from './behavior-bridge';
 import type { UnitRef } from './behavior-bridge';
 import { registerPowerNodeNames, PowerNodeBuild, PowerNodeStats, BeamNodeBuild, BatteryBuild, GeneratorBuild, ConsumeGeneratorBuild, ThermalGeneratorBuild, SolarGeneratorBuild, PowerSourceBuild, NuclearReactorBuild } from './powerblocks';
 
@@ -56,6 +73,7 @@ import {
   JunctionBuild,
   SorterBuild,
   OverflowGateBuild,
+  OverflowDuctBuild,
   ItemBridgeBuild,
   BufferedItemBridgeBuild,
   DirectionBridgeBuild,
@@ -64,6 +82,8 @@ import {
   DirectionalUnloaderBuild,
   ConduitBuild,
   LiquidRouterBuild,
+  LiquidBridgeBuild,
+  DirectionLiquidBridgeBuild,
   LiquidJunctionBuild,
   ItemSourceBuild,
   LiquidSourceBuild,
@@ -75,12 +95,22 @@ import {
   sorterConfig,
 } from './distribution';
 import {
+  BurstDrillBuild,
   DrillBuild,
   GenericCrafterBuild,
   SeparatorBuild,
   PumpBuild,
   SolidPumpBuild,
   WallCrafterBuild,
+  attributeCrafterCanPlaceOn,
+  drillCanPlaceOn,
+  pumpCanPlaceOn,
+  solidPumpCanPlaceOn,
+  thermalGeneratorCanPlaceOn,
+  unitAssemblerCanPlaceOn,
+  unitAssemblerModuleCanPlaceOn,
+  unitCargoLoaderCanPlaceOn,
+  wallCrafterCanPlaceOn,
 } from './production';
 import {
   ContinuousLiquidTurretBuild,
@@ -93,7 +123,7 @@ import {
   normalizeLiquidAmmoTypes,
 } from './turrets';
 import { DoorBuild, MendProjectorBuild, OverdriveProjectorBuild, RepairTowerBuild, RepairPointBuild, doorConfig } from './defense';
-import { CoreBuild, StorageBuild, UnloaderBuild } from './storage';
+import { CoreBuild, StorageBuild, UnloaderBuild, coreCanBreak, coreCanPlaceOn, coreCanReplace } from './storage';
 import { UnitFactoryBuild, ReconstructorBuild, ConsumeItemPlans, unitFactoryConfig } from './units';
 import {
   LogicBuild,
@@ -101,6 +131,8 @@ import {
   MemoryBuild,
   MessageBuild,
   SwitchBuild,
+  logicAccessibleCanBreak,
+  logicCanBreak,
   logicConfig,
   logicIconConfig,
   logicLinkConfig,
@@ -283,7 +315,14 @@ export function applyBlockBehaviors(): void {
   for (const name of ['duct', 'armored-duct']) {
     attach('duct', name, () => new DuctBuild(), { update: true, hasItems: true });
   }
-  attach('router', 'duct-router', () => new DuctRouterBuild(), { update: true, hasItems: true });
+  {
+    const b = attach('router', 'duct-router', () => new DuctRouterBuild(), { update: true, hasItems: true });
+    // Java DuctRouter ctor (DuctRouter.java L43-44): config(Item) + configClear.
+    if (b !== null) {
+      b.config('Item', sorterConfig);
+      b.configClear((build) => sorterConfig(build, null));
+    }
+  }
   // NOTE: Java v159.7 has NO "duct-junction" block (the DuctJunction class
   // exists but is never registered — see Blocks.java; duct.junctionReplacement
   // is commented out), so no behavior is attached for it.
@@ -300,8 +339,13 @@ export function applyBlockBehaviors(): void {
       b.copyConfig = true;
     }
   }
-  for (const name of ['overflow-gate', 'underflow-gate', 'overflow-duct', 'underflow-duct']) {
+  for (const name of ['overflow-gate', 'underflow-gate']) {
     attach('overflow-gate', name, () => new OverflowGateBuild(), { hasItems: true });
+  }
+  // Java: overflow/underflow-duct are OverflowDuct, not OverflowGate
+  // (Blocks.java L2201/L2209 → OverflowDuct.java; underflow sets invert=true).
+  for (const name of ['overflow-duct', 'underflow-duct']) {
+    attach('overflow-duct', name, () => new OverflowDuctBuild(), { update: true, hasItems: true });
   }
   // bridge-conveyor is a BufferedItemBridge (ItemBridge + ItemBuffer);
   // phase-conveyor is a plain ItemBridge; duct-bridge is a DirectionBridge
@@ -334,30 +378,74 @@ export function applyBlockBehaviors(): void {
   for (const name of ['conduit', 'pulse-conduit', 'plated-conduit', 'reinforced-conduit']) {
     attach('conduit', name, () => new ConduitBuild(), { update: true, hasLiquids: true });
   }
-  for (const name of ['liquid-router', 'liquid-container', 'liquid-tank', 'reinforced-liquid-router', 'reinforced-liquid-container', 'reinforced-liquid-tank', 'bridge-conduit', 'phase-conduit', 'reinforced-bridge-conduit']) {
+  for (const name of ['liquid-router', 'liquid-container', 'liquid-tank', 'reinforced-liquid-router', 'reinforced-liquid-container', 'reinforced-liquid-tank']) {
     attach('liquid-router', name, () => new LiquidRouterBuild(), { update: true, hasLiquids: true });
+  }
+  // Java: bridge-conduit/phase-conduit are LiquidBridge (Blocks.java L2373/L2384)
+  // and reinforced-bridge-conduit is DirectionLiquidBridge (L2431) — NOT
+  // LiquidRouter. The port's LiquidBridgeBuild/DirectionLiquidBridgeBuild were
+  // implemented in W11-A2 but never wired.
+  for (const name of ['bridge-conduit', 'phase-conduit']) {
+    const b = attach('liquid-bridge', name, () => new LiquidBridgeBuild(), { update: true, hasLiquids: true });
+    if (b !== null) {
+      b.config('Point2', bridgeConfigPoint);
+      b.config('Integer', bridgeConfigInt);
+    }
+  }
+  {
+    attach('liquid-bridge', 'reinforced-bridge-conduit', () => new DirectionLiquidBridgeBuild(), { update: true, hasLiquids: true });
   }
   for (const name of ['liquid-junction', 'reinforced-liquid-junction']) {
     attach('liquid-junction', name, () => new LiquidJunctionBuild(), { hasLiquids: true });
   }
   for (const name of ['mechanical-pump', 'rotary-pump', 'impulse-pump', 'reinforced-pump']) {
-    attach('pump', name, () => new PumpBuild(), { update: true, hasLiquids: true });
+    // Java Pump.canPlaceOn (Pump.java L83-96 — W13-R3 D4): pumps need a liquid
+    // floor under the footprint (multiblocks: a single liquid type).
+    const b = attach('pump', name, () => new PumpBuild(), { update: true, hasLiquids: true });
+    if (b !== null) b.canPlaceOn = pumpCanPlaceOn;
   }
-  attach('pump', 'water-extractor', () => new SolidPumpBuild(), { update: true, hasLiquids: true, hasPower: true });
-  attach('pump', 'oil-extractor', () => new SolidPumpBuild(), { update: true, hasLiquids: true, hasItems: true, hasPower: true });
+  {
+    // Java SolidPump.canPlaceOn (SolidPump.java L68-72 — W13-R3 D4).
+    const b = attach('pump', 'water-extractor', () => new SolidPumpBuild(), { update: true, hasLiquids: true, hasPower: true });
+    if (b !== null) b.canPlaceOn = solidPumpCanPlaceOn;
+  }
+  {
+    // Java Fracker (oil-extractor) inherits SolidPump.canPlaceOn.
+    const b = attach('pump', 'oil-extractor', () => new SolidPumpBuild(), { update: true, hasLiquids: true, hasItems: true, hasPower: true });
+    if (b !== null) b.canPlaceOn = solidPumpCanPlaceOn;
+  }
 
   // ---------------------------------------------------------------------
   // production — drills
   // ---------------------------------------------------------------------
-  for (const name of ['mechanical-drill', 'pneumatic-drill', 'laser-drill', 'blast-drill', 'impact-drill', 'eruption-drill']) {
-    attach('drill', name, () => new DrillBuild(), { update: true, hasItems: true, hasLiquids: true });
+  for (const name of ['mechanical-drill', 'pneumatic-drill', 'laser-drill', 'blast-drill']) {
+    // Java Drill.canPlaceOn (Drill.java L125-137 — W13-R3 D4): vanilla refuses
+    // a drill on bare ground (needs minable ore under the footprint).
+    const b = attach('drill', name, () => new DrillBuild(), { update: true, hasItems: true, hasLiquids: true });
+    if (b !== null) b.canPlaceOn = drillCanPlaceOn;
   }
-  // beam drills (plasma bores) mine facing walls — approximated by the wall crafter
+  // Java BurstDrill.BurstDrillBuild — charge-up arrows, no rotator (W12-F1 D4e).
+  // impact-drill/eruption-drill are BurstDrill in Blocks.java L3071/L3094;
+  // blast-drill (L2900) is a plain Drill and stays above.
+  for (const name of ['impact-drill', 'eruption-drill']) {
+    // BurstDrill inherits Drill.canPlaceOn.
+    const b = attach('drill', name, () => new BurstDrillBuild(), { update: true, hasItems: true, hasLiquids: true });
+    if (b !== null) b.canPlaceOn = drillCanPlaceOn;
+  }
+  // beam drills (plasma bores) — full BeamDrill port (W11-A4, see BeamDrillBuild below)
   for (const name of ['plasma-bore', 'large-plasma-bore']) {
-    attach('drill', name, () => new WallCrafterBuild(), { update: true, hasItems: true });
+    const b = attach('beam-drill', name, () => new BeamDrillBuild(), { update: true, hasItems: true });
+    if (b !== null) {
+      // Java BeamDrill.canPlaceOn (BeamDrill.java L198-214): a bore may only be
+      // placed when at least one side scan finds a minable wall in range.
+      b.canPlaceOn = beamDrillCanPlaceOn;
+    }
   }
   for (const name of ['cliff-crusher', 'large-cliff-crusher']) {
-    attach('wall-crafter', name, () => new WallCrafterBuild(), { update: true, hasItems: true });
+    // Java WallCrafter.canPlaceOn (WallCrafter.java L136-139 — W13-R3 D4):
+    // facing-wall efficiency must be positive.
+    const b = attach('wall-crafter', name, () => new WallCrafterBuild(), { update: true, hasItems: true });
+    if (b !== null) b.canPlaceOn = wallCrafterCanPlaceOn;
   }
 
   // ---------------------------------------------------------------------
@@ -375,6 +463,13 @@ export function applyBlockBehaviors(): void {
   ];
   for (const name of crafters) {
     attach('crafter', name, () => new GenericCrafterBuild(), { update: true, hasItems: true });
+  }
+  // Java AttributeCrafter.canPlaceOn (AttributeCrafter.java L48-52 — W13-R3
+  // D4): the AttributeCrafter rows of `crafters` (HeatCrafter extends
+  // GenericCrafter, NOT AttributeCrafter — no gate for those).
+  for (const name of ['silicon-crucible', 'cultivator', 'vent-condenser']) {
+    const b = blk(name);
+    if (b !== null) b.canPlaceOn = attributeCrafterCanPlaceOn;
   }
   for (const name of ['separator', 'disassembler']) {
     attach('separator', name, () => new SeparatorBuild(), { update: true, hasItems: true, hasLiquids: true });
@@ -405,7 +500,11 @@ export function applyBlockBehaviors(): void {
     attach('consume-generator', name, () => new ConsumeGeneratorBuild(), { update: true, hasPower: true, hasItems: true });
   }
   for (const name of ['thermal-generator', 'turbine-condenser']) {
-    attach('thermal-generator', name, () => new ThermalGeneratorBuild(), { update: true, hasPower: true });
+    const b = attach('thermal-generator', name, () => new ThermalGeneratorBuild(), { update: true, hasPower: true });
+    // Java ThermalGenerator.canPlaceOn (ThermalGenerator.java L69-72): raw
+    // floor-attribute sum must exceed minEfficiency — the turbine condenser
+    // (attribute=steam, minEfficiency=9-0.0001) requires steam vents beneath.
+    if (b !== null) b.canPlaceOn = thermalGeneratorCanPlaceOn;
   }
   for (const name of ['solar-panel', 'solar-panel-large']) {
     attach('solar-generator', name, () => new SolarGeneratorBuild(), { update: true, hasPower: true });
@@ -437,16 +536,38 @@ export function applyBlockBehaviors(): void {
   for (const name of ['wave', 'tsunami']) {
     const b = attach('liquid-turret', name, () => new LiquidTurretBuild(), { update: true, hasLiquids: true });
     optionalizeTurretCoolant(b);
-    // Java LiquidTurret.init(): consume any ammo liquid (update disabled)
+    // Java LiquidTurret.init (LiquidTurret.java L44-56): consume any ammo
+    // liquid — update() EMPTY (ammo is spent by useAmmo on shoot, NOT
+    // per-tick) and display() EMPTY (Stat.ammo lists the liquids).
+    // setUpdate(false) ≡ the empty update() override (Consume.update only
+    // gates the updateConsumers walk); noStatDisplay covers display().
     if (b !== null) {
       const ammo = normalizeLiquidAmmoTypes(st<LiquidTurretStats>(b).ammoTypes);
       const keys = new Set(ammo.map(([l]) => l));
-      b.consume(new ConsumeLiquidFilterDef((l) => keys.has(l), 1));
+      b.consume(new ConsumeLiquidAmmoDef((l) => keys.has(l), 1)).setUpdate(false);
     }
   }
   {
     const b = attach('liquid-turret', 'sublimate', () => new ContinuousLiquidTurretBuild(), { update: true, hasLiquids: true });
     optionalizeTurretCoolant(b);
+    // Java ContinuousLiquidTurret.init (ContinuousLiquidTurret.java L38-53):
+    // ConsumeLiquidFilter(ammo liquids, liquidConsumed=18/60) with
+    // multiplier 1/ammoMultiplier of the current liquid — a REAL per-tick
+    // drain while consuming (unlike wave/tsunami), display() EMPTY. Was
+    // unported: sublimate fired without draining ozone (W14-F4 Remaining 1).
+    if (b !== null) {
+      const ammo = normalizeLiquidAmmoTypes(st<LiquidTurretStats>(b).ammoTypes);
+      const keys = new Set(ammo.map(([l]) => l));
+      const consumed = st<{ liquidConsumed?: number }>(b).liquidConsumed ?? 1 / 60;
+      b.consume(new ConsumeLiquidAmmoDef(
+        (l) => keys.has(l),
+        consumed,
+        (l) => {
+          const data = ammo.find(([liq]) => liq === l);
+          return data != null && data[1].ammoMultiplier !== undefined ? data[1].ammoMultiplier : null;
+        },
+      ));
+    }
   }
   {
     const b = attach('continuous-turret', 'lustre', () => new ContinuousTurretBuild(), { update: true });
@@ -474,14 +595,31 @@ export function applyBlockBehaviors(): void {
   }
   attach('repair-tower', 'unit-repair-tower', () => new RepairTowerBuild(), { update: true, hasPower: true });
   for (const name of ['repair-point', 'repair-turret']) {
-    attach('repair-point', name, () => new RepairPointBuild(), { update: true, hasPower: true, hasLiquids: true });
+    // Java RepairTurret.init L85-87: hasLiquids is set ONLY when acceptCoolant
+    // (repair-turret) — driven by its ConsumeCoolant consumer's apply() at
+    // Block.init, NOT forced here; forcing it gave repair-point a phantom
+    // liquids module + DB liquid-capacity row and short-circuited Block.init's
+    // liquidCapacity auto-compute (Java Block.java L1415-1424 → repair-turret
+    // 0.16×60×10 = 96, repair-point 10 with hasLiquids=false).
+    attach('repair-point', name, () => new RepairPointBuild(), { update: true, hasPower: true });
   }
 
   // ---------------------------------------------------------------------
   // storage
   // ---------------------------------------------------------------------
   for (const name of ['core-shard', 'core-foundation', 'core-nucleus', 'core-bastion', 'core-citadel', 'core-acropolis']) {
-    attach('core', name, () => new CoreBuild(), { update: true, hasItems: true });
+    const b = attach('core', name, () => new CoreBuild(), { update: true, hasItems: true });
+    if (b === null) continue;
+    // Java CoreBlock.canPlaceOn (CoreBlock.java L184-199): plain ground OK;
+    // otherwise need a stocked core + a smaller core on the tile (upgrade),
+    // requiresCoreZone cores need core-zone floor under the whole footprint.
+    b.canPlaceOn = coreCanPlaceOn;
+    // Java CoreBlock.canReplace (CoreBlock.java L178-181): cores can upgrade
+    // smaller cores.
+    b.canReplace = coreCanReplace;
+    // Java CoreBlock.canBreak (CoreBlock.java L172-175): cores are only
+    // breakable in the editor (R9-3, W16-A9).
+    b.canBreak = coreCanBreak;
   }
   for (const name of ['container', 'vault', 'reinforced-container', 'reinforced-vault']) {
     attach('storage', name, () => new StorageBuild(), { hasItems: true });
@@ -542,16 +680,24 @@ export function applyBlockBehaviors(): void {
       b.config('String', logicTagConfig);
       b.config('Character', logicIconConfig);
       b.config('Integer', logicLinkConfig);
+      // Java LogicBlock.canBreak (LogicBlock.java L118-121): privileged
+      // processors only breakable editor/playtest/allowEditWorldProcessors
+      // (R9-3, W16-A9).
+      b.canBreak = logicCanBreak;
     }
   }
   for (const name of ['memory-cell', 'memory-bank', 'world-cell']) {
-    attach('memory', name, () => new MemoryBuild(), {});
+    const b = attach('memory', name, () => new MemoryBuild(), {});
+    // Java MemoryBlock.canBreak (MemoryBlock.java L35-38).
+    if (b !== null) b.canBreak = logicAccessibleCanBreak;
   }
   for (const name of ['message', 'reinforced-message', 'world-message']) {
     const b = attach('message', name, () => new MessageBuild(), {});
     if (b !== null) {
       b.config('String', messageConfig);
       b.configClear((build) => messageConfig(build, ''));
+      // Java MessageBlock.canBreak (MessageBlock.java L68-71).
+      b.canBreak = logicAccessibleCanBreak;
     }
   }
   for (const name of ['switch', 'world-switch']) {
@@ -559,6 +705,8 @@ export function applyBlockBehaviors(): void {
     if (b !== null) {
       b.config('Boolean', switchConfig);
       b.saveConfig = true;
+      // Java SwitchBlock.canBreak (SwitchBlock.java L35-38).
+      b.canBreak = logicAccessibleCanBreak;
     }
   }
   for (const name of ['logic-display', 'large-logic-display', 'tile-logic-display']) {
@@ -609,14 +757,35 @@ export function applyBlockBehaviors(): void {
   for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler', 'basic-assembler-module']) {
     gap(name, 'UnitAssembler (payload system) not ported');
   }
-  for (const name of ['payload-conveyor', 'reinforced-payload-conveyor', 'payload-router', 'reinforced-payload-router', 'small-deconstructor', 'deconstructor', 'payload-loader', 'payload-unloader', 'payload-mass-driver', 'large-payload-mass-driver']) {
+  // Placement gates are vanilla regardless (payload production is the gap):
+  // Java UnitAssembler.canPlaceOn (UnitAssembler.java L101-107) — no
+  // overlapping construction areas (incl. sites under construction).
+  for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler']) {
+    const b = blk(name);
+    if (b !== null) b.canPlaceOn = unitAssemblerCanPlaceOn;
+  }
+  // Java UnitAssemblerModule.canPlaceOn (UnitAssemblerModule.java L49-51) —
+  // must link to a team assembler's construction area (getLink L66-69).
+  {
+    const b = blk('basic-assembler-module');
+    if (b !== null) b.canPlaceOn = unitAssemblerModuleCanPlaceOn;
+  }
+  // payload-conveyor/-router (+reinforced variants), small-deconstructor/
+  // deconstructor, payload-source and payload-void ARE ported (blocks.ts
+  // W10-B2 buildType wiring) — their former gap() rows removed (W15-P1,
+  // F5 Remaining #4; gap() only recorded, no behavior impact).
+  for (const name of ['payload-loader', 'payload-unloader', 'payload-mass-driver', 'large-payload-mass-driver']) {
     gap(name, 'PayloadBlock family not ported');
   }
-  gap('payload-source', 'PayloadSource not ported (payload system)');
-  gap('payload-void', 'PayloadVoid not ported (payload system)');
   gap('constructor', 'Constructor (block payloads) not ported');
   gap('large-constructor', 'Constructor (block payloads) not ported');
   gap('unit-cargo-loader', 'UnitCargoLoader not ported');
+  // Java UnitCargoLoader.canPlaceOn (UnitCargoLoader.java L65-67): the team
+  // must be able to create the cargo drone (Units.canCreate).
+  {
+    const b = blk('unit-cargo-loader');
+    if (b !== null) b.canPlaceOn = unitCargoLoaderCanPlaceOn;
+  }
   gap('unit-cargo-unload-point', 'UnitCargoUnloadPoint not ported');
   gap('canvas', 'CanvasBlock not ported');
   gap('large-canvas', 'CanvasBlock not ported');
@@ -628,14 +797,32 @@ export function applyBlockBehaviors(): void {
   gap('slag-incinerator', 'ItemIncinerator not ported');
   gap('illuminator', 'LightBlock visual only — default Building is sufficient');
   gap('blast-door', 'AutoDoor auto-open requires the units wave proximity check (manual DoorBuild attached as approximation)');
-  gap('duct-bridge', 'DirectionBridge link draw/heat visuals simplified (save IO exact: no persistence beyond base)');
-  gap('plasma-bore', 'BeamDrill range scan not ported (WallCrafterBuild approximation attached)');
-  gap('large-plasma-bore', 'BeamDrill range scan not ported (WallCrafterBuild approximation attached)');
   gap('sublimate', 'ContinuousLiquidTurret continuous beam bookkeeping simplified (LiquidTurret spray behavior)');
   gap('lustre', 'ContinuousTurret continuous beam bookkeeping simplified (burst behavior)');
   gap('parallax', 'TractorBeamTurret pull force simplified');
   gap('duct-unloader', 'DirectionalUnloader forward-only unload behavior simplified (save IO exact: s(item), s(offset))');
   gap('regen-projector', 'RegenProjector continuous heal approximated by MendProjectorBuild behavior');
+
+  // ---------------------------------------------------------------------
+  // environment — floor/overlay placement rules (W15-F8b)
+  // ---------------------------------------------------------------------
+  // Java OverlayFloor.canPlaceOn (OverlayFloor.java L17-19) is inherited by
+  // every OverlayFloor subclass (ores, pebbles, tendrils, spawn markers...):
+  // a wall-ore overlay may only be placed on a solid (wall) block. Java
+  // RemoveOre.canPlaceOn (RemoveOre.java L37-39) overrides it for the
+  // remove-ore brush (an overlay must already exist), and RemoveWall extends
+  // Block — NOT OverlayFloor — requiring an existing block (RemoveWall.java
+  // L36-38). Plain floors keep the Block base (true) — Java Floor has no
+  // override (SteamVent too — Floor, not OverlayFloor).
+  for (const b of content.byType(ContentType.block) as Block[]) {
+    if (b instanceof RemoveWallBlock) {
+      b.canPlaceOn = removeWallCanPlaceOn;
+    } else if (b instanceof RemoveOreBlock) {
+      b.canPlaceOn = removeOreCanPlaceOn;
+    } else if (b instanceof OverlayFloorBlock) {
+      b.canPlaceOn = overlayFloorCanPlaceOn;
+    }
+  }
 
   // ---------------------------------------------------------------------
   // content-init phase for blocks (Java ContentLoader init): consumers,
@@ -783,4 +970,448 @@ function reconItems(build: Building): ItemStack[] {
     }
   }
   return ItemStack.empty;
+}
+
+// ===========================================================================
+// BeamDrill — plasma bore / large plasma bore (W11-A4)
+//
+// Java: mindustry/world/blocks/production/BeamDrill.java (full class).
+// Blocks.java L3039 (plasma-bore) + L3053 (large-plasma-bore) — the rows in
+// content/blocks.ts already carry the exact Java params.
+// ===========================================================================
+
+/** Vars.tilesize (8). */
+const tilesize = Vars.tilesize;
+
+/** BeamDrill.java fields carried on BeamDrillBlock (content/blocks-def.ts L991). */
+interface BeamDrillStats {
+  drillTime?: number;
+  range?: number;
+  tier?: number;
+  laserWidth?: number;
+  optionalBoostIntensity?: number;
+  /** Not on the TS class — read structurally; no vanilla bore sets either. */
+  drillMultipliers?: Map<Item, number>;
+  blockedItems?: Item[] | Set<Item>;
+}
+
+// BeamDrill.java L53-61 — block-level visual knobs with their vanilla defaults.
+// No vanilla BeamDrill instance overrides any of them, so file-local constants
+// are exact for plasma-bore / large-plasma-bore (only laserWidth differs, read
+// from the stats).
+const BEAM_SPARK_COLOR = new Color().setHex('fd9e81'); // L53 sparkColor
+const BEAM_GLOW_COLOR = Color.white; // L53 glowColor
+const BEAM_GLOW_INTENSITY = 0.2; // L54
+const BEAM_PULSE_INTENSITY = 0.07; // L54
+const BEAM_GLOW_SCL = 3; // L55
+const BEAM_SPARKS = 7; // L56
+const BEAM_SPARK_RANGE = 10; // L57
+const BEAM_SPARK_LIFE = 27; // L57
+const BEAM_SPARK_RECURRENCE = 4; // L57
+const BEAM_SPARK_SPREAD = 45; // L57
+const BEAM_SPARK_SIZE = 3.5; // L57
+// L59 boostHeatColor = Color.sky.cpy().mul(0.87): sky = 0x87ceeb (arc Color.java
+// L32), mul(float) scales rgb only + clamps (arc Color.java L403-408).
+const BEAM_BOOST_HEAT_COLOR = new Color((0x87 / 255) * 0.87, (0xce / 255) * 0.87, (0xeb / 255) * 0.87, 1);
+const BEAM_HEAT_COLOR = new Color(1, 0.35, 0.35, 0.9); // L60
+const BEAM_HEAT_PULSE = 0.3; // L61
+const BEAM_HEAT_PULSE_SCL = 7; // L61
+
+/**
+ * arc.math.Rand — exact xorshift128+ port (Rand.java L71-80 nextLong,
+ * L190-192 range, L194-196 random, L221-224 setState). Needed for the seeded
+ * beam sparks (`rand.setState(i, id)`, BeamDrill.java L330). The shared
+ * arc/util/math.ts Rand is the save-IO LCG and layer.ts's exact ArcRand is
+ * private, so this stays file-local per the ground rules.
+ */
+class BeamRand {
+  private seed0 = 0n;
+  private seed1 = 0n;
+
+  setState(seed0: number, seed1: number): void {
+    this.seed0 = BigInt(Math.trunc(seed0) | 0);
+    this.seed1 = BigInt(Math.trunc(seed1) | 0);
+  }
+
+  nextLong(): bigint {
+    let s1 = this.seed0;
+    const s0 = this.seed1;
+    this.seed0 = s0;
+    s1 = BigInt.asIntN(64, s1 ^ BigInt.asIntN(64, s1 << 23n)); // s1 ^= s1 << 23
+    const next = BigInt.asIntN(64, s1 ^ s0 ^ (BigInt.asUintN(64, s1) >> 17n) ^ (BigInt.asUintN(64, s0) >> 26n));
+    this.seed1 = next;
+    return BigInt.asIntN(64, next + s0);
+  }
+
+  nextFloat(): number {
+    return Number(BigInt.asUintN(64, this.nextLong()) >> 40n) * (1 / (1 << 24));
+  }
+
+  /** Rand.range(amount) (Rand.java L190-192). */
+  range(amount: number): number { return this.nextFloat() * amount * 2 - amount; }
+
+  /** Rand.random(max) (Rand.java L194-196). */
+  random(max: number): number { return this.nextFloat() * max; }
+}
+
+/** BeamDrill's shared Rand instance (BeamDrill.java L26). */
+const beamRand = new BeamRand();
+
+/** Java @Load fallback: "<name>-beam" etc. falling back to the drill-laser* sprites (BeamDrill.java L28-34). */
+function boreRegion(name: string, fallback: string): TextureRegion | null {
+  return findRegion(name) ?? findRegion(fallback);
+}
+
+/** blockedItems membership (BeamDrill.java L391: null → mineable). */
+function beamBlockedHas(block: Block, item: Item): boolean {
+  const b = st<BeamDrillStats>(block).blockedItems;
+  if (b == null) return false;
+  if (b instanceof Set) return b.has(item);
+  return b.includes(item);
+}
+
+/** Java BeamDrill.canPlaceOn (BeamDrill.java L198-214). */
+function beamDrillCanPlaceOn(this: Block, tile: Tile, _team: Team, rotation: number): boolean {
+  const s = st<BeamDrillStats>(this);
+  const range = s.range ?? 5;
+  const tier = s.tier ?? 1;
+  const out = { x: 0, y: 0 };
+
+  for (let i = 0; i < this.size; i++) {
+    this.nearbySide(tile.x, tile.y, rotation, i, out);
+    for (let j = 0; j < range; j++) {
+      const other = world.tile(out.x + Geometry.d4x[rotation] * j, out.y + Geometry.d4y[rotation] * j);
+      if (other !== null && other.solid()) {
+        const drop = other.wallDrop();
+        if (drop !== null && drop.hardness <= tier && !beamBlockedHas(this, drop)) {
+          return true;
+        }
+        break;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Java OverlayFloor.canPlaceOn (OverlayFloor.java L17-19):
+ * `return !wallOre || tile.block().solid;` — a wall-ore overlay (OreBlock with
+ * wallOre=true) may only be placed when the tile holds a solid (wall) block.
+ */
+function overlayFloorCanPlaceOn(this: Block, tile: Tile): boolean {
+  return !(this as OverlayFloorBlock).wallOre || tile.block.solid;
+}
+
+/**
+ * Java RemoveWall.canPlaceOn (RemoveWall.java L36-38):
+ * `return tile.block() != Blocks.air;` — the remove-wall brush only applies
+ * where a block already exists (air is the id-0 block).
+ */
+function removeWallCanPlaceOn(this: Block, tile: Tile): boolean {
+  return !tile.block.isAir();
+}
+
+/**
+ * Java RemoveOre.canPlaceOn (RemoveOre.java L37-39):
+ * `return tile.overlay() != Blocks.air;` — the remove-ore brush only applies
+ * where an overlay already exists.
+ */
+function removeOreCanPlaceOn(this: Block, tile: Tile): boolean {
+  return !tile.overlay.isAir();
+}
+
+// reused scratch (Java Tmp.c1/c3, Tmp.v1)
+const beamTmpC1 = new Color();
+const beamTmpC3 = new Color();
+const beamTmpV1 = new Vec2();
+
+/**
+ * BeamDrillBuild — Java BeamDrill.java L220-433 (BeamDrill.BeamDrillBuild).
+ * Java field `warmup` renamed `warmupv` (Building.warmup() is a method in the
+ * port — WallCrafterBuild convention).
+ */
+export class BeamDrillBuild extends BehaviorBuild {
+  /** L221: facing wall tile per side (null = nothing minable that side). */
+  facing: (Tile | null)[] = [];
+  /** L222: side laser origin point per side index. */
+  lasers: Point2[] = [];
+  /** L223. */
+  lastItem: Item | null = null;
+
+  /** L225. */
+  time = 0;
+  /** L226 (warmup). */
+  warmupv = 0;
+  /** L226. */
+  boostWarmup = 0;
+  /** L227. */
+  lastDrillSpeed = 0;
+  /** L228. */
+  facingAmount = 0;
+
+  /** Java getDrillTime (L216-218). */
+  getDrillTime(item: Item | null): number {
+    const s = st<BeamDrillStats>(this.block);
+    const m = item !== null && s.drillMultipliers != null ? (s.drillMultipliers.get(item) ?? 1) : 1;
+    return (s.drillTime ?? 200) / m;
+  }
+
+  /** Java drawSelect (L230-234) → BuildingComp.drawItemSelection (BuildingComp.java L1255-1263). */
+  drawSelect(): void {
+    if (this.lastItem === null) return;
+    const dx = this.x - (this.block.size * tilesize) / 2;
+    const dy = this.y + (this.block.size * tilesize) / 2;
+    const h = 24 / 4; // iconSmall / 4 — Vars.java L139: iconSmall = 8*3
+    const region = findRegion(this.lastItem.icon());
+    if (region === null) return;
+    const s = h * (region.width / region.height); // fullIcon.ratio()
+    Draw.mixcol(Color.darkGray, 1);
+    Draw.rect(region, dx, dy - 1, s, h);
+    Draw.reset();
+    Draw.rect(region, dx, dy, s, h);
+  }
+
+  /** Java updateTile (L237-267). */
+  updateTile(): void {
+    if (this.lasers[0] === undefined) this.updateLasers();
+
+    // warmup approach: 1/60 per tick toward efficiency>0 (L242)
+    this.warmupv = approachDelta(this.warmupv, this.efficiency > 0 ? 1 : 0, 1 / 60);
+
+    this.updateFacing();
+
+    const s = st<BeamDrillStats>(this.block);
+    const multiplier = Mathf.lerp(1, s.optionalBoostIntensity ?? 2.5, this.optionalEfficiency); // L246
+    const drillTime = this.getDrillTime(this.lastItem); // L247
+    this.boostWarmup = lerpDelta(this.boostWarmup, this.optionalEfficiency, 0.1); // L248
+    this.lastDrillSpeed = (this.facingAmount * multiplier * this.timeScaleValue()) / drillTime * this.efficiency; // L249
+
+    this.time += this.edelta() * multiplier; // L251
+
+    if (this.time >= drillTime) {
+      // L253-262: one item per facing tile per cycle
+      for (const tile of this.facing) {
+        const drop = tile === null ? null : tile.wallDrop();
+        if (this.items !== null && this.items.total < this.block.itemCapacity && drop !== null) {
+          this.items.add(drop, 1);
+          this.produced(drop);
+        }
+      }
+      this.time %= drillTime;
+    }
+
+    // L264-266
+    if (this.timer(Timers.dump, 5 / this.timeScaleValue())) {
+      this.dump();
+    }
+  }
+
+  /** Java shouldConsume (L270-272). */
+  shouldConsume(): boolean {
+    return this.items !== null && this.items.total < this.block.itemCapacity && this.facingAmount > 0 && this.enabled;
+  }
+
+  /** Java draw (L275-359). */
+  draw(): void {
+    if (!canDraw()) return;
+    const s = st<BeamDrillStats>(this.block);
+
+    const baseRegion = findRegion(this.block.name);
+    if (baseRegion !== null) Draw.rect(baseRegion, this.x, this.y); // L276 (block.region)
+    const top = findRegion(`${this.block.name}-top`);
+    if (top !== null) Draw.rect(top, this.x, this.y, this.rotdeg()); // L277
+
+    if (this.isPayload()) return; // L279
+
+    const name = this.block.name;
+    // @Load sprite resolution (L28-34): "<name>-beam*" with drill-laser* fallbacks
+    const laser = boreRegion(`${name}-beam`, 'drill-laser');
+    const laserEnd = boreRegion(`${name}-beam-end`, 'drill-laser-end');
+    const laserCenter = boreRegion(`${name}-beam-center`, 'drill-laser-center');
+    const laserBoost = boreRegion(`${name}-beam-boost`, 'drill-laser-boost');
+    const laserEndBoost = boreRegion(`${name}-beam-boost-end`, 'drill-laser-boost-end');
+    const laserCenterBoost = boreRegion(`${name}-beam-boost-center`, 'drill-laser-boost-center');
+
+    const dir = Geometry.d4[this.rotation]; // L281
+    const ddx = Geometry.d4xi(this.rotation + 1); // L282
+    const ddy = Geometry.d4yi(this.rotation + 1);
+
+    for (let i = 0; i < this.block.size; i++) {
+      const face = this.facing[i] ?? null;
+      if (face !== null) {
+        const drop = face.wallDrop();
+
+        if (drop === null) continue; // L289
+        const p = this.lasers[i]!;
+        const lx = face.worldx() - (dir.x / 2) * tilesize; // L291
+        const ly = face.worldy() - (dir.y / 2) * tilesize;
+
+        const laserWidth = s.laserWidth ?? 0.65;
+        const width = (laserWidth + Mathf.absin(Time.time + i * 5 + (this.id % 9) * 9, BEAM_GLOW_SCL, BEAM_PULSE_INTENSITY)) * this.warmupv; // L293
+
+        Draw.z(Layer.power - 1); // L295
+        Draw.mixcol(BEAM_GLOW_COLOR, Mathf.absin(Time.time + i * 5 + this.id * 9, BEAM_GLOW_SCL, BEAM_GLOW_INTENSITY)); // L296
+        if (Math.abs(p.x - face.x) + Math.abs(p.y - face.y) === 0) {
+          // adjacent wall: single center sprite scaled by the beam width (L297-310)
+          Draw.xscl = width; // arc Draw.scl(width) (arc Draw.java L107-109)
+          Draw.yscl = width;
+
+          if (this.boostWarmup < 0.99) {
+            Draw.alpha(1 - this.boostWarmup);
+            if (laserCenter !== null) Draw.rect(laserCenter, lx, ly);
+          }
+
+          if (this.boostWarmup > 0.01) {
+            Draw.alpha(this.boostWarmup);
+            if (laserCenterBoost !== null) Draw.rect(laserCenterBoost, lx, ly);
+          }
+
+          Draw.xscl = 1; // arc Draw.scl() reset (arc Draw.java L116-119)
+          Draw.yscl = 1;
+        } else {
+          // distant wall: full laser beam from the block edge to the wall face (L311-323)
+          const lsx = (p.x - dir.x / 2) * tilesize; // L312
+          const lsy = (p.y - dir.y / 2) * tilesize;
+
+          if (this.boostWarmup < 0.99) {
+            Draw.alpha(1 - this.boostWarmup);
+            if (laser !== null && laserEnd !== null) Drawf.laser(laser, laserEnd, laserEnd, lsx, lsy, lx, ly, width);
+          }
+
+          if (this.boostWarmup > 0.001) {
+            Draw.alpha(this.boostWarmup);
+            if (laserBoost !== null && laserEndBoost !== null) {
+              Drawf.laser(laserBoost, laserEndBoost, laserEndBoost, lsx, lsy, lx, ly, width);
+            }
+          }
+        }
+        Draw.color();
+        Draw.mixcol(null);
+
+        // sparks at the impact point (L327-344) — Lod.l2 is true at full detail
+        Draw.z(Layer.effect); // L328
+        Lines.stroke(this.warmupv); // L329
+        beamRand.setState(i, this.id); // L330
+        const col = drop.color;
+        const spark = beamTmpC3.setc(BEAM_SPARK_COLOR).lerp(BEAM_BOOST_HEAT_COLOR, this.boostWarmup); // L332
+        for (let j = 0; j < BEAM_SPARKS; j++) {
+          const fin = (Time.time / BEAM_SPARK_LIFE + beamRand.random(BEAM_SPARK_RECURRENCE + 1)) % BEAM_SPARK_RECURRENCE; // L334
+          const or = beamRand.range(2); // L335
+          beamTmpV1.set(BEAM_SPARK_RANGE * fin, 0).rotate(this.rotdeg() + beamRand.range(BEAM_SPARK_SPREAD)); // L336
+
+          const result = beamTmpC1.setc(spark).lerp(col, fin); // L338
+          Draw.color(result.r, result.g, result.b, result.a); // L339 (Lod.alpha2 = 1)
+          const px = beamTmpV1.x, py = beamTmpV1.y;
+          if (fin <= 1) {
+            Lines.lineAngle(lx + px + or * ddx, ly + py + or * ddy, Mathf.angleDeg(px, py), Mathf.slope(fin) * BEAM_SPARK_SIZE); // L341
+          }
+        }
+        Draw.reset();
+      }
+    }
+
+    // additive glow overlay (L348-355)
+    const glow = findRegion(`${this.block.name}-glow`);
+    if (glow !== null) {
+      Draw.z(Layer.blockAdditive); // L349
+      // Java: Draw.blend(Blending.additive) = (srcAlpha, one, one,
+      // oneMinusSrcAlpha) — the 4-arg form, matching the port's additive
+      // convention (arc Blending.additive; W13-R3 D10 — the 2-arg form left
+      // destination-alpha accumulating on opaque canvases).
+      Draw.batch?.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
+      const c = beamTmpC1.setc(BEAM_HEAT_COLOR).lerp(BEAM_BOOST_HEAT_COLOR, this.boostWarmup);
+      Draw.color(c, this.warmupv * (BEAM_HEAT_COLOR.a * (1 - BEAM_HEAT_PULSE + Mathf.absin(BEAM_HEAT_PULSE_SCL, BEAM_HEAT_PULSE))));
+      Draw.rect(glow, this.x, this.y, this.rotdeg()); // L352
+      Draw.batch?.blend(); // Draw.blend()
+      Draw.color();
+    }
+
+    Draw.batch?.blend(); // L357
+    Draw.reset(); // L358
+  }
+
+  /** Java onProximityUpdate (L361-366) — no super call, exactly like Java. */
+  onProximityUpdate(): void {
+    // when rotated.
+    this.updateLasers();
+    this.updateFacing();
+  }
+
+  /** Java updateLasers (L368-373). */
+  protected updateLasers(): void {
+    const n = this.block.size;
+    while (this.lasers.length < n) this.lasers.push(new Point2());
+    for (let i = 0; i < n; i++) {
+      this.block.nearbySide(this.tileX, this.tileY, this.rotation, i, this.lasers[i]!);
+    }
+  }
+
+  /** Java updateFacing (L375-411). */
+  protected updateFacing(): void {
+    const s = st<BeamDrillStats>(this.block);
+    const range = s.range ?? 5;
+    const tier = s.tier ?? 1;
+
+    this.lastItem = null;
+    let multiple = false;
+    const dx = Geometry.d4x[this.rotation];
+    const dy = Geometry.d4y[this.rotation];
+    this.facingAmount = 0;
+    const n = this.block.size;
+    while (this.facing.length < n) this.facing.push(null);
+
+    // update facing tiles (L382-405)
+    for (let p = 0; p < n; p++) {
+      const l = this.lasers[p]!;
+      let dest: Tile | null = null;
+      for (let i = 0; i < range; i++) {
+        const rx = l.x + dx * i;
+        const ry = l.y + dy * i;
+        const other = world.tile(rx, ry);
+        if (other !== null) {
+          if (other.solid()) {
+            const drop = other.wallDrop();
+            if (drop !== null && drop.hardness <= tier && !beamBlockedHas(this.block, drop)) {
+              this.facingAmount++;
+              if (this.lastItem !== drop && this.lastItem !== null) {
+                multiple = true;
+              }
+              this.lastItem = drop;
+              dest = other;
+            }
+            break;
+          }
+        }
+      }
+
+      this.facing[p] = dest;
+    }
+
+    // when multiple items are present, count that as no item (L407-410)
+    if (multiple) {
+      this.lastItem = null;
+    }
+  }
+
+  /** Java version (L413-416). */
+  version(): number {
+    return 1;
+  }
+
+  /** Java write (L418-423). */
+  write(write: Writes): void {
+    super.write(write);
+    write.f(this.time);
+    write.f(this.warmupv);
+  }
+
+  /** Java read (L425-432). */
+  read(read: Reads, revision: number): void {
+    super.read(read, revision);
+    if (revision >= 1) {
+      this.time = read.f();
+      this.warmupv = read.f();
+    }
+  }
 }

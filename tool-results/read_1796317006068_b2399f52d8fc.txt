@@ -1,0 +1,1586 @@
+     1→/**
+     2→ * mapobjectives.ts — port of mindustry.game.MapObjectives + MapMarkers
+     3→ * (v159.7): the in-map objective state machine that drives the campaign
+     4→ * sector tutorials (The Onset's onboarding, Ground Zero's gz.* hints) and
+     5→ * pairs with world processors through `state.rules.objectiveFlags`
+     6→ * (getflag/setflag) and `setrule mapArea` progressions.
+     7→ *
+     8→ * SOURCES:
+     9→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/game/MapObjectives.java
+    10→ *     — MapObjectives executor (update/eachRunning/done), 13 objective types,
+    11→ *       7 marker types, fetchText (@key → bundle + UI.formatIcons),
+    12→ *       lookupRegion (L1392-1413), TextureHolder (L1431-1457).
+    13→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/game/MapMarkers.java
+    14→ *     — id→marker store for processor-created markers (Java state.markers).
+    15→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/io/JsonIO.java
+    16→ *     L289-347 — the MapObjectives JSON serializer this parser mirrors
+    17→ *     (class tags + `parents` index arrays + `editorPos` packing).
+    18→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/entities/comp/
+    19→ *     WorldLabelComp.java L88-135 — WorldLabel.drawAt (marker label text).
+    20→ *   /home/z/mindustry-ref/mindustry/core/src/mindustry/core/NetClient.java
+    21→ *     L452-462 — Call.setObjectives/clearObjectives/completeObjective.
+    22→ *
+    23→ * DESIGN (port):
+    24→ *   The rules JSON stays the single serialization source —
+    25→ *   `state.rules.objectives` keeps its raw JsonValue[] (byte-exact save
+    26→ *   round-trip), and `objectivesRuntime.sync()` (re)builds the runtime
+    27→ *   objects whenever that array reference changes (map load / save load /
+    28→ *   reset — GameRules.fromJson always produces a fresh array). Runtime
+    29→ *   state is written BACK into the raw JSON at save time
+    30→ *   (writebackObjectives, registered via state.setObjectivesWriteSync):
+    31→ *   arc Json.writeFields serializes every non-transient field — including
+    32→ *   the private `completed` and Timer's `countup` — but skips values equal
+    33→ *   to a fresh instance's defaults, so an untouched map round-trips
+    34→ *   byte-exact while a mid-tutorial save persists progress exactly like
+    35→ *   Java (keys re-inserted at their Java declaration-order positions).
+    36→ *
+    37→ *   Marker drawing is registered from ui/dialogs-messages.ts through
+    38→ *   renderer.drawOverlays (Layer.overlayUI), mirroring Java Renderer.java
+    39→ *   L385-400. `control.input.selectedUnits` (CommandModeObjective) is
+    40→ *   injected via setSelectedUnitsProvider to keep this module out of the
+    41→ *   inputhandler import cycle.
+    42→ */
+    43→import Core from '@/game/core';
+    44→import { Align, GlyphLayout } from '@/game/arc/graphics/font';
+    45→import type { Font } from '@/game/arc/graphics/font';
+    46→import { Color } from '@/game/arc/graphics/color';
+    47→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    48→import { Layer } from '@/game/mindustry/graphics/layer';
+    49→import { Scl } from '@/game/arc/util/math';
+    50→import { Time } from '@/game/arc/util/time';
+    51→import { state, setObjectivesWriteSync, type GameRules, type JsonValue } from '@/game/mindustry/core/state';
+    52→import { content, ContentType } from '@/game/mindustry/core/content';
+    53→import type { UnlockableContent } from '@/game/mindustry/core/content';
+    54→import { bundle } from '@/game/mindustry/core/bundles';
+    55→import { Team } from '@/game/mindustry/core/teams';
+    56→import { contentUnlocked } from '@/game/mindustry/game/research';
+    57→import { world } from '@/game/mindustry/world/world';
+    58→import { getUnicodeStr, formatIcons } from '@/game/mindustry/ui/icons';
+    59→import type { TextureRegion } from '@/game/arc/graphics/region';
+    60→import { Interp } from '@/game/mindustry/entities/effects';
+    61→import type { Item } from '@/game/mindustry/type/types';
+    62→import type { UnitType } from '@/game/mindustry/content/units';
+    63→import type { Block } from '@/game/mindustry/world/block';
+    64→import type { LMarkerControlE } from '@/game/mindustry/logic/logic';
+    65→import { LMarkerControl, colorFromDouble } from '@/game/mindustry/logic/logic';
+    66→import { Vars } from '@/game/mindustry/core/vars';
+    67→
+    68→/** Java Vars.mobile (desktop port — always false). */
+    69→const mobile = false;
+    70→/** Java Vars.tilesize (port: Vars.tilesize, read lazily). */
+    71→function tilesize(): number { return Vars.tilesize; }
+    72→
+    73→// ===========================================================================
+    74→// bundle / text helpers
+    75→// ===========================================================================
+    76→
+    77→/** UnlockableContent.emoji() = Fonts.getUnicodeStr(name) ('' when absent). */
+    78→function contentEmoji(c: UnlockableContent): string {
+    79→  return getUnicodeStr(c.name);
+    80→}
+    81→
+    82→/** Block emoji by name (blocks are emoji-registered content). */
+    83→function blockEmoji(name: string): string {
+    84→  return getUnicodeStr(name);
+    85→}
+    86→
+    87→// ===========================================================================
+    88→// WorldLabel (WorldLabelComp.java — flag constants + drawAt)
+    89→// ===========================================================================
+    90→
+    91→/** WorldLabel flag bits (WorldLabelComp.java L22-27). */
+    92→export const WorldLabelFlags = {
+    93→  background: 1 << 0,
+    94→  outline: 1 << 1,
+    95→  alignLeft: 1 << 2,
+    96→  alignRight: 1 << 3,
+    97→  autoscale: 1 << 4,
+    98→} as const;
+    99→
+   100→/**
+   101→ * WorldLabel.drawAt (WorldLabelComp.java L88-135): outlined/floating label
+   102→ * in world space. Font scale `0.25f * fontSize / Scl.scl(1f)` divided by
+   103→ * the camera autoscale factor; optional translucent black background;
+   104→ * white text.
+   105→ */
+   106→export function worldLabelDrawAt(
+   107→  text: string, x: number, y: number, layer: number, flags: number,
+   108→  fontSize: number, align: number, lineAlign: number,
+   109→): void {
+   110→  if (text == null || text.length === 0) return;
+   111→  Draw.z(layer);
+   112→  const z = Draw.z();
+   113→
+   114→  const font: Font | null = (flags & WorldLabelFlags.outline) !== 0
+   115→    ? (Core.fonts?.get('outline') ?? null)
+   116→    : (Core.fonts?.get('default') ?? null);
+   117→  if (font == null) return;
+   118→  const layout = new GlyphLayout();
+   119→
+   120→  const ints = font.usesIntegerPositions();
+   121→  font.setUseIntegerPositions(false);
+   122→  // Numbers below are obtained by the method of guessing and comparing
+   123→  // results to regular labels (WorldLabelComp.java L103-107).
+   124→  const autoscale = (flags & WorldLabelFlags.autoscale) !== 0;
+   125→  font.setScale(0.25 * fontSize / Scl.scl / (autoscale ? 0.2 * camerascale() + 0.05 : 1));
+   126→  layout.setText(font, text);
+   127→
+   128→  const border = (flags & WorldLabelFlags.background) !== 0 ? 1 : 0;
+   129→
+   130→  // Java Align.isBottom/isTop/isLeft/isRight checks (align defaults center).
+   131→  if ((align & Align.bottom) !== 0) {
+   132→    y += layout.height + border * 1.5;
+   133→  } else if ((align & Align.top) !== 0) {
+   134→    y -= border * 1.5;
+   135→  } else {
+   136→    y += layout.height / 2;
+   137→  }
+   138→
+   139→  if ((align & Align.left) !== 0) {
+   140→    x += layout.width / 2 + border;
+   141→  } else if ((align & Align.right) !== 0) {
+   142→    x -= layout.width / 2 + border;
+   143→  }
+   144→
+   145→  if ((flags & WorldLabelFlags.background) !== 0) {
+   146→    Draw.color(0, 0, 0, 0.3);
+   147→    Fill.rect(x, y - layout.height / 2, layout.width + 2, layout.height + 3);
+   148→    Draw.color();
+   149→  }
+   150→
+   151→  const tx = (lineAlign & Align.left) !== 0 ? -layout.width * 0.5
+   152→    : (lineAlign & Align.right) !== 0 ? layout.width * 0.5 : 0;
+   153→
+   154→  font.draw(text, x + tx, y, Color.white, lineAlign, 0);
+   155→
+   156→  Draw.reset();
+   157→  font.setScale(1);
+   158→  font.setUseIntegerPositions(ints);
+   159→
+   160→  Draw.z(z);
+   161→}
+   162→
+   163→/** Vars.renderer.camerascale — resolved through the global __game hook to
+   164→ *  avoid a static renderer import inside the logic module cycle. */
+   165→let camerascaleProvider: () => number = () => 4;
+   166→export function setCamerascaleProvider(fn: () => number): void { camerascaleProvider = fn; }
+   167→function camerascale(): number {
+   168→  try { return camerascaleProvider(); } catch { return 4; }
+   169→}
+   170→
+   171→// ===========================================================================
+   172→// Markers (MapObjectives.java ObjectiveMarker hierarchy)
+   173→// ===========================================================================
+   174→
+   175→/** Base marker (MapObjectives.java L741-814). */
+   176→export abstract class ObjectiveMarker {
+   177→  /** Internal use only (MapMarkers array index). */
+   178→  arrayIndex = 0;
+   179→  /** Whether to display marker in the world. */
+   180→  world = true;
+   181→  /** Whether to display marker on minimap. */
+   182→  minimap = false;
+   183→  /** Whether to scale marker corresponding to the player's zoom level. */
+   184→  autoscale = false;
+   185→  /** Z-sorting layer (Layer.overlayUI default). */
+   186→  drawLayer: number = Layer.overlayUI;
+   187→
+   188→  draw(_scaleFactor: number): void { /* no-op base */ }
+   189→
+   190→  /** Control marker with world processor code. Ignores NaN (null) values. */
+   191→  control(type: LMarkerControlE, p1: number, _p2: number, _p3: number): void {
+   192→    if (Number.isNaN(p1)) return;
+   193→    switch (type.name) {
+   194→      case 'world': this.world = !MathfEqual(p1, 0); break;
+   195→      case 'minimap': this.minimap = !MathfEqual(p1, 0); break;
+   196→      case 'autoscale': this.autoscale = !MathfEqual(p1, 0); break;
+   197→      case 'drawLayer': this.drawLayer = p1; break;
+   198→    }
+   199→  }
+   200→
+   201→  setText(_text: string, _fetch: boolean): void { /* text markers override */ }
+   202→
+   203→  setTexture(_texture: unknown): void { /* texture markers override */ }
+   204→
+   205→  /** Localized type name (marker.<class>.name). */
+   206→  typeName(): string {
+   207→    const className = this.constructor.name.replace('Marker', '');
+   208→    const key = `marker.${className.toLowerCase()}.name`;
+   209→    return bundle.has(key) ? bundle.get(key) : className;
+   210→  }
+   211→}
+   212→
+   213→/** Java Mathf.equal(a, b) — 0.001 epsilon. */
+   214→function MathfEqual(a: number, b: number): boolean {
+   215→  return Math.abs(a - b) <= 0.001;
+   216→}
+   217→
+   218→/** Java Pack.bitmask — set/clear a bit in a packed byte. */
+   219→function packBitmask(flags: number, bit: number, set: boolean): number {
+   220→  return set ? (flags | bit) : (flags & ~bit);
+   221→}
+   222→
+   223→/** Marker with a world position (MapObjectives.java L817-837). */
+   224→export abstract class PosMarker extends ObjectiveMarker {
+   225→  /** Position in world coordinates. */
+   226→  pos = { x: 0, y: 0 };
+   227→
+   228→  control(type: LMarkerControlE, p1: number, p2: number, p3: number): void {
+   229→    super.control(type, p1, p2, p3);
+   230→    // Java: independent NaN guards per parameter (L825-835).
+   231→    if (!Number.isNaN(p1) && type === LMarkerControl.pos) {
+   232→      this.pos.x = p1 * tilesize();
+   233→    }
+   234→    if (!Number.isNaN(p2) && type === LMarkerControl.pos) {
+   235→      this.pos.y = p2 * tilesize();
+   236→    }
+   237→  }
+   238→}
+   239→
+   240→/**
+   241→ * ObjectiveMarker.fetchText (MapObjectives.java L778-802): '@key' →
+   242→ * mapLocales / bundle lookup (+ '.mobile' variants), then UI.formatIcons.
+   243→ * Map locales are not ported (no vanilla map carries any) — Core.bundle only.
+   244→ */
+   245→export function fetchMarkerText(text: string | null): string {
+   246→  if (text == null) return '';
+   247→  if (text.startsWith('@')) {
+   248→    const key = text.substring(1);
+   249→    let out: string;
+   250→    if (mobile) {
+   251→      out = bundle.has(`${key}.mobile`) ? bundle.get(`${key}.mobile`) : bundle.get(key);
+   252→    } else {
+   253→      out = bundle.get(key);
+   254→    }
+   255→    return formatIcons(out);
+   256→  }
+   257→  return formatIcons(text);
+   258→}
+   259→
+   260→/** ShapeTextMarker (MapObjectives.java L840-948): polygon + label above it. */
+   261→export class ShapeTextMarker extends PosMarker {
+   262→  text = 'frog';
+   263→  fontSize = 1;
+   264→  textHeight = 7;
+   265→  flags: number = WorldLabelFlags.background | WorldLabelFlags.outline;
+   266→  textAlign: number = Align.center;
+   267→  lineAlign: number = Align.center;
+   268→  radius = 6;
+   269→  rotation = 0;
+   270→  sides = 4;
+   271→  color = new Color().setHex('#ffd37f');
+   272→
+   273→  private fetchedText: string | null = null;
+   274→
+   275→  draw(scaleFactor: number): void {
+   276→    // in case some idiot decides to make 9999999 sides and freeze the game
+   277→    const sides = Math.min(this.sides, 300);
+   278→
+   279→    Draw.z(this.drawLayer);
+   280→    Lines.stroke(3 * scaleFactor, PalGray);
+   281→    Lines.poly(this.pos.x, this.pos.y, sides, (this.radius + 1) * scaleFactor, this.rotation);
+   282→    Lines.stroke(scaleFactor, this.color);
+   283→    Lines.poly(this.pos.x, this.pos.y, sides, (this.radius + 1) * scaleFactor, this.rotation);
+   284→    Draw.reset();
+   285→
+   286→    if (this.fetchedText === null) {
+   287→      this.fetchedText = fetchMarkerText(this.text);
+   288→    }
+   289→
+   290→    // font size cannot be 0
+   291→    if (MathfEqual(this.fontSize, 0)) return;
+   292→
+   293→    worldLabelDrawAt(
+   294→      this.fetchedText, this.pos.x,
+   295→      this.pos.y + this.radius * scaleFactor + this.textHeight * scaleFactor,
+   296→      this.drawLayer, this.flags, this.fontSize * scaleFactor, this.textAlign, this.lineAlign,
+   297→    );
+   298→  }
+   299→
+   300→  control(type: LMarkerControlE, p1: number, p2: number, _p3: number): void {
+   301→    super.control(type, p1, p2, _p3);
+   302→    if (!Number.isNaN(p1)) {
+   303→      switch (type.name) {
+   304→        case 'fontSize': this.fontSize = p1; break;
+   305→        case 'textHeight': this.textHeight = p1; break;
+   306→        case 'textAlign': this.textAlign = p1 | 0; break;
+   307→        case 'lineAlign': this.lineAlign = p1 | 0; break;
+   308→        case 'outline': this.flags = packBitmask(this.flags, WorldLabelFlags.outline, !MathfEqual(p1, 0)); break;
+   309→        case 'labelFlags': this.flags = packBitmask(this.flags, WorldLabelFlags.background, !MathfEqual(p1, 0)); break;
+   310→        case 'radius': this.radius = p1; break;
+   311→        case 'rotation': this.rotation = p1; break;
+   312→        case 'color': this.color = colorFromDoubleToColor(p1); break;
+   313→        case 'shape': this.sides = p1 | 0; break;
+   314→      }
+   315→    }
+   316→    if (!Number.isNaN(p2) && type.name === 'labelFlags') {
+   317→      this.flags = packBitmask(this.flags, WorldLabelFlags.outline, !MathfEqual(p2, 0));
+   318→    }
+   319→  }
+   320→
+   321→  setText(text: string, fetch: boolean): void {
+   322→    this.text = text;
+   323→    this.fetchedText = fetch ? fetchMarkerText(this.text) : this.text;
+   324→  }
+   325→}
+   326→
+   327→/** Java Pal.gray (mindustry.graphics.Pal — '454545'). */
+   328→const PalGray = new Color().setHex('#454545');
+   329→
+   330→/** arc Color.fromDouble → port Color (packed rgba8888 in the low double bits). */
+   331→function colorFromDoubleToColor(d: number): Color {
+   332→  const c = colorFromDouble(d);
+   333→  return new Color(c.r, c.g, c.b, c.a);
+   334→}
+   335→
+   336→/** PointMarker (MapObjectives.java L951-997): pulsing circle. */
+   337→export class PointMarker extends PosMarker {
+   338→  radius = 5;
+   339→  stroke = 11;
+   340→  color = new Color().setHex('#f25555');
+   341→
+   342→  draw(scaleFactor: number): void {
+   343→    const rad = this.radius * tilesize() * scaleFactor;
+   344→    const fin = Interp.pow2Out((Time.globalTime / 100) % 1);
+   345→
+   346→    Draw.z(this.drawLayer);
+   347→    // Java: Scl.scl((1f - fin) * stroke + 0.1f) — scl applies to the
+   348→    // STROKE, not the radius (L979); arc Scl.scl(x) = scl * x.
+   349→    Lines.stroke(Scl.scl * ((1 - fin) * this.stroke + 0.1), this.color);
+   350→    Lines.circle(this.pos.x, this.pos.y, rad * fin);
+   351→    Draw.reset();
+   352→  }
+   353→
+   354→  control(type: LMarkerControlE, p1: number, _p2: number, _p3: number): void {
+   355→    super.control(type, p1, _p2, _p3);
+   356→    if (!Number.isNaN(p1)) {
+   357→      switch (type.name) {
+   358→        case 'radius': this.radius = p1; break;
+   359→        case 'stroke': this.stroke = p1; break;
+   360→        case 'color': this.color = colorFromDoubleToColor(p1); break;
+   361→      }
+   362→    }
+   363→  }
+   364→}
+   365→
+   366→/** ShapeMarker (MapObjectives.java L1000-1073): outlined/filled polygon arc. */
+   367→export class ShapeMarker extends PosMarker {
+   368→  radius = 8;
+   369→  rotation = 0;
+   370→  stroke = 1;
+   371→  startAngle = 0;
+   372→  endAngle = 360;
+   373→  fill = false;
+   374→  outline = true;
+   375→  sides = 4;
+   376→  color = new Color().setHex('#ffd37f');
+   377→
+   378→  draw(scaleFactor: number): void {
+   379→    // in case some idiot decides to make 9999999 sides and freeze the game
+   380→    const sides = Math.min(this.sides, 200);
+   381→
+   382→    Draw.z(this.drawLayer);
+   383→    if (!this.fill) {
+   384→      if (this.outline) {
+   385→        Lines.stroke((this.stroke + 2) * scaleFactor, PalGray);
+   386→        Lines.poly(this.pos.x, this.pos.y, sides, (this.radius + 1) * scaleFactor, this.rotation + this.startAngle, this.rotation + this.endAngle);
+   387→      }
+   388→      Lines.stroke(this.stroke * scaleFactor, this.color);
+   389→      Lines.poly(this.pos.x, this.pos.y, sides, (this.radius + 1) * scaleFactor, this.rotation + this.startAngle, this.rotation + this.endAngle);
+   390→    } else {
+   391→      Draw.color(this.color);
+   392→      // Java Fill.arc (L1034-1038) — both fraction branches 1:1.
+   393→      if (this.startAngle < this.endAngle) {
+   394→        Fill.arc(this.pos.x, this.pos.y, this.radius * scaleFactor, (this.endAngle - this.startAngle) / 360, this.rotation + this.startAngle, sides);
+   395→      } else {
+   396→        Fill.arc(this.pos.x, this.pos.y, this.radius * scaleFactor, (this.startAngle - this.endAngle) / 360, this.rotation + this.endAngle, sides);
+   397→      }
+   398→    }
+   399→    Draw.reset();
+   400→  }
+   401→
+   402→  control(type: LMarkerControlE, p1: number, p2: number, p3: number): void {
+   403→    super.control(type, p1, p2, p3);
+   404→    if (!Number.isNaN(p1)) {
+   405→      switch (type.name) {
+   406→        case 'radius': this.radius = p1; break;
+   407→        case 'stroke': this.stroke = p1; break;
+   408→        case 'outline': this.outline = !MathfEqual(p1, 0); break;
+   409→        case 'rotation': this.rotation = p1; break;
+   410→        case 'color': this.color = colorFromDoubleToColor(p1); break;
+   411→        case 'shape': this.sides = p1 | 0; break;
+   412→        case 'arc': this.startAngle = p1; break;
+   413→      }
+   414→    }
+   415→    if (!Number.isNaN(p2)) {
+   416→      switch (type.name) {
+   417→        case 'shape': this.fill = !MathfEqual(p2, 0); break;
+   418→        case 'arc': this.endAngle = p2; break;
+   419→      }
+   420→    }
+   421→    if (!Number.isNaN(p3) && type.name === 'shape') {
+   422→      this.outline = !MathfEqual(p3, 0);
+   423→    }
+   424→  }
+   425→}
+   426→
+   427→/** TextMarker (MapObjectives.java L1076-1142): floating label. */
+   428→export class TextMarker extends PosMarker {
+   429→  text = 'uwu';
+   430→  fontSize = 1;
+   431→  flags: number = WorldLabelFlags.background | WorldLabelFlags.outline;
+   432→  textAlign: number = Align.center;
+   433→  lineAlign: number = Align.center;
+   434→
+   435→  private fetchedText: string | null = null;
+   436→
+   437→  draw(scaleFactor: number): void {
+   438→    // font size cannot be 0
+   439→    if (MathfEqual(this.fontSize, 0)) return;
+   440→    if (this.fetchedText === null) {
+   441→      this.fetchedText = fetchMarkerText(this.text);
+   442→    }
+   443→    worldLabelDrawAt(this.fetchedText, this.pos.x, this.pos.y, this.drawLayer,
+   444→      this.flags, this.fontSize * scaleFactor, this.textAlign, this.lineAlign);
+   445→  }
+   446→
+   447→  control(type: LMarkerControlE, p1: number, p2: number, _p3: number): void {
+   448→    super.control(type, p1, p2, _p3);
+   449→    if (!Number.isNaN(p1)) {
+   450→      switch (type.name) {
+   451→        case 'fontSize': this.fontSize = p1; break;
+   452→        case 'textAlign': this.textAlign = p1 | 0; break;
+   453→        case 'lineAlign': this.lineAlign = p1 | 0; break;
+   454→        case 'outline': this.flags = packBitmask(this.flags, WorldLabelFlags.outline, !MathfEqual(p1, 0)); break;
+   455→        case 'labelFlags': this.flags = packBitmask(this.flags, WorldLabelFlags.background, !MathfEqual(p1, 0)); break;
+   456→      }
+   457→    }
+   458→    if (!Number.isNaN(p2) && type.name === 'labelFlags') {
+   459→      this.flags = packBitmask(this.flags, WorldLabelFlags.outline, !MathfEqual(p2, 0));
+   460→    }
+   461→  }
+   462→
+   463→  setText(text: string, fetch: boolean): void {
+   464→    this.text = text;
+   465→    this.fetchedText = fetch ? fetchMarkerText(this.text) : this.text;
+   466→  }
+   467→}
+   468→
+   469→/** LineMarker (MapObjectives.java L1145-1209): line with outline + gradient. */
+   470→export class LineMarker extends PosMarker {
+   471→  endPos = { x: 0, y: 0 };
+   472→  stroke = 1;
+   473→  outline = true;
+   474→  color1 = new Color().setHex('#ffd37f');
+   475→  color2 = new Color().setHex('#ffd37f');
+   476→
+   477→  draw(scaleFactor: number): void {
+   478→    Draw.z(this.drawLayer);
+   479→    if (this.outline) {
+   480→      Lines.stroke((this.stroke + 2) * scaleFactor, PalGray);
+   481→      Lines.line(this.pos.x, this.pos.y, this.endPos.x, this.endPos.y);
+   482→    }
+   483→    // Java: Lines.line(x1, y1, color1, x2, y2, color2) — gradient line.
+   484→    Lines.stroke(this.stroke * scaleFactor, Color.white);
+   485→    Lines.lineColors(this.pos.x, this.pos.y, this.color1, this.endPos.x, this.endPos.y, this.color2);
+   486→  }
+   487→
+   488→  control(type: LMarkerControlE, p1: number, p2: number, p3: number): void {
+   489→    super.control(type, p1, p2, p3);
+   490→    if (!Number.isNaN(p1)) {
+   491→      switch (type.name) {
+   492→        case 'endPos': this.endPos.x = p1 * tilesize(); break;
+   493→        case 'stroke': this.stroke = p1; break;
+   494→        case 'color': this.color1 = colorFromDoubleToColor(p1); this.color2 = colorFromDoubleToColor(p1); break;
+   495→        case 'outline': this.outline = !MathfEqual(p1, 0); break;
+   496→      }
+   497→    }
+   498→    if (!Number.isNaN(p2) && type.name === 'endPos') {
+   499→      this.endPos.y = p2 * tilesize();
+   500→    }
+   501→    // Java L1196-1207: posi/colori indexed control.
+   502→    if (!Number.isNaN(p1) && !Number.isNaN(p2)) {
+   503→      switch (type.name) {
+   504→        case 'posi': {
+   505→          const i = p1 | 0;
+   506→          const target = i === 0 ? this.pos : i === 1 ? this.endPos : null;
+   507→          if (target != null && !Number.isNaN(p2)) target.x = p2 * tilesize();
+   508→          break;
+   509→        }
+   510→        case 'colori': {
+   511→          const i = p1 | 0;
+   512→          if (i === 0) this.color1 = colorFromDoubleToColor(p2);
+   513→          else if (i === 1) this.color2 = colorFromDoubleToColor(p2);
+   514→          break;
+   515→        }
+   516→      }
+   517→    }
+   518→    if (!Number.isNaN(p1) && !Number.isNaN(p3) && type.name === 'posi') {
+   519→      const i = p1 | 0;
+   520→      const target = i === 0 ? this.pos : i === 1 ? this.endPos : null;
+   521→      if (target != null) target.y = p3 * tilesize();
+   522→    }
+   523→  }
+   524→}
+   525→
+   526→/** TextureMarker (MapObjectives.java L1212-1276): atlas region / content icon. */
+   527→export class TextureMarker extends PosMarker {
+   528→  rotation = 0;
+   529→  width = 0;
+   530→  height = 0;
+   531→  textureValue: unknown = 'white';
+   532→  color = new Color(1, 1, 1, 1);
+   533→
+   534→  private fetchedRegion: string | null = null;
+   535→
+   536→  draw(scaleFactor: number): void {
+   537→    if (this.fetchedRegion === null) this.setTexture(this.textureValue);
+   538→    const region = lookupMarkerRegion(this.fetchedRegion ?? this.textureValue);
+   539→    if (region == null) return;
+   540→
+   541→    let width = this.width;
+   542→    let height = this.height;
+   543→    // Zero width/height scales marker to original texture's size
+   544→    // (Java TextureRegion.scl() == scale * Draw.scl; atlas scale is 1).
+   545→    if (MathfEqual(width, 0)) width = region.width * Draw.scl * Draw.xscl;
+   546→    if (MathfEqual(height, 0)) height = region.height * Draw.scl * Draw.yscl;
+   547→
+   548→    Draw.z(this.drawLayer);
+   549→    Draw.color(this.color);
+   550→    Draw.rect(region, this.pos.x, this.pos.y, width * scaleFactor, height * scaleFactor, this.rotation);
+   551→  }
+   552→
+   553→  control(type: LMarkerControlE, p1: number, p2: number, _p3: number): void {
+   554→    super.control(type, p1, p2, _p3);
+   555→    if (!Number.isNaN(p1)) {
+   556→      switch (type.name) {
+   557→        case 'rotation': this.rotation = p1; break;
+   558→        case 'textureSize': this.width = p1 * tilesize(); break;
+   559→        case 'color': this.color = colorFromDoubleToColor(p1); break;
+   560→      }
+   561→    }
+   562→    if (!Number.isNaN(p2) && type.name === 'textureSize') {
+   563→      this.height = p2 * tilesize();
+   564→    }
+   565→  }
+   566→
+   567→  setTexture(texture: unknown): void {
+   568→    this.textureValue = texture;
+   569→    this.fetchedRegion = markerTextureName(texture);
+   570→  }
+   571→}
+   572→
+   573→/**
+   574→ * TextureMarker region name resolution (lookupRegion, MapObjectives.java
+   575→ * L1392-1413): String → atlas name; UnlockableContent → fullIcon;
+   576→ * LogicDisplay/Canvas live buffers are not ported (documented gap).
+   577→ */
+   578→function markerTextureName(texture: unknown): string {
+   579→  if (typeof texture === 'string') return texture;
+   580→  if (texture != null && typeof texture === 'object' && 'name' in texture) {
+   581→    const c = texture as { name: unknown; fullIcon?: string; icon?: () => string };
+   582→    if (c.fullIcon != null || typeof c.icon === 'function') {
+   583→      return c.fullIcon ?? c.icon!();
+   584→    }
+   585→    return String(c.name);
+   586→  }
+   587→  return 'error';
+   588→}
+   589→
+   590→/** Atlas region lookup for a resolved name (Java lookupRegion String branch). */
+   591→function lookupMarkerRegion(texture: unknown): TextureRegion | null {
+   592→  const name = typeof texture === 'string' ? texture : markerTextureName(texture);
+   593→  const region = Core.atlas?.opt(name) ?? null;
+   594→  if (region != null) return region;
+   595→  return Core.atlas?.error ?? null;
+   596→}
+   597→
+   598→/** QuadMarker (MapObjectives.java L1278-1390). draw() needs raw-batch vertex
+   599→ *  submission (Draw.vert — not ported): control() is 1:1 so world processors
+   600→ *  can still drive the vertices; rendering is a documented gap. */
+   601→export class QuadMarker extends ObjectiveMarker {
+   602→  textureValue: unknown = 'white';
+   603→  vertices: number[] = new Array(24).fill(0);
+   604→
+   605→  constructor() {
+   606→    super();
+   607→    // Java ctor L1285-1290: white color bits + clear alpha bits.
+   608→    for (let i = 0; i < 4; i++) {
+   609→      this.vertices[i * 6 + 2] = Color.white.abgrPacked();
+   610→      this.vertices[i * 6 + 5] = 0; // Color.clearFloatBits (a=0)
+   611→    }
+   612→  }
+   613→
+   614→  control(type: LMarkerControlE, p1: number, p2: number, p3: number): void {
+   615→    super.control(type, p1, p2, p3);
+   616→    if (!Number.isNaN(p1)) {
+   617→      switch (type.name) {
+   618→        case 'color': {
+   619→          // Java: Tmp.c1.fromDouble(p1).toFloatBits() into all 4 vertices.
+   620→          const c = colorFromDoubleToColor(p1);
+   621→          const bits = c.abgrPacked();
+   622→          for (let i = 0; i < 4; i++) this.vertices[i * 6 + 2] = bits;
+   623→          break;
+   624→        }
+   625→        case 'pos': this.vertices[0] = p1 * tilesize(); break;
+   626→        case 'posi': this.setPos(p1 | 0, p2, p3); break;
+   627→        // uvi: needs the fetched texture region UVs — no-op without a
+   628→        // renderer (Java setUv is headless-guarded too, L1374-1375).
+   629→      }
+   630→    }
+   631→    if (!Number.isNaN(p2)) {
+   632→      if (type.name === 'pos') {
+   633→        // NOTE: Java writes (float)p1 here — an upstream bug (should be p2);
+   634→        // preserved 1:1 (MapObjectives.java L1317-1321).
+   635→        this.vertices[1] = p1 * tilesize();
+   636→      }
+   637→    }
+   638→    if (!Number.isNaN(p1) && !Number.isNaN(p2) && type.name === 'colori') {
+   639→      this.setColor(p1 | 0, p2);
+   640→    }
+   641→  }
+   642→
+   643→  private setPos(i: number, x: number, y: number): void {
+   644→    if (i >= 0 && i < 4) {
+   645→      if (!Number.isNaN(x)) this.vertices[i * 6] = x * tilesize();
+   646→      if (!Number.isNaN(y)) this.vertices[i * 6 + 1] = y * tilesize();
+   647→    }
+   648→  }
+   649→
+   650→  private setColor(i: number, c: number): void {
+   651→    if (i >= 0 && i < 4) {
+   652→      this.vertices[i * 6 + 2] = colorFromDoubleToColor(c).abgrPacked();
+   653→    }
+   654→  }
+   655→
+   656→  setTexture(texture: unknown): void {
+   657→    this.textureValue = texture;
+   658→  }
+   659→}
+   660→
+   661→// ===========================================================================
+   662→// Objectives (MapObjectives.java MapObjective hierarchy)
+   663→// ===========================================================================
+   664→
+   665→/**
+   666→ * Base in-map objective (MapObjectives.java L180-294). NOTE: Java declares a
+   667→ * `text` FIELD on Timer/Flag objectives AND a `text()` METHOD on the base
+   668→ * class — TypeScript cannot hold both on one object, so the field is renamed
+   669→ * `timerText`/`flagText` (JSON parse maps it back; see parseMapObjectives).
+   670→ */
+   671→export abstract class MapObjective {
+   672→  hidden = false;
+   673→  details: string | null = null;
+   674→  completionLogicCode: string | null = null;
+   675→  flagsAdded: string[] = [];
+   676→  flagsRemoved: string[] = [];
+   677→  markers: ObjectiveMarker[] = [];
+   678→  /** All parents must be completed in order for this objective to update. */
+   679→  parents: MapObjective[] = [];
+   680→  /** For the objectives UI dialog. */
+   681→  editorX = -999;
+   682→  editorY = -999;
+   683→  private completed = false;
+   684→  private depFinished = false;
+   685→  /** Raw rules-JSON object this instance was parsed from (writeback only). */
+   686→  rawJson: Record<string, JsonValue> | null = null;
+   687→
+   688→  /** @return true if this objective is done. */
+   689→  abstract update(): boolean;
+   690→
+   691→  /** Reset internal state, if any. */
+   692→  reset(): void {}
+   693→
+   694→  /** Validate fields after reading to make sure none of them are null (L291-293). */
+   695→  validate(): void {}
+   696→
+   697→  /** Called once after update() returns true (MapObjectives.java L208-214). */
+   698→  done(): void {
+   699→    for (const f of this.flagsRemoved) state.rules.objectiveFlags.delete(f);
+   700→    for (const f of this.flagsAdded) state.rules.objectiveFlags.add(f);
+   701→    this.completed = true;
+   702→    // Java: LExecutor.runLogicScript(completionLogicCode) — no vanilla
+   703→    // campaign objective carries completion logic; the statement-level
+   704→    // executor is not re-entered here (documented gap).
+   705→  }
+   706→
+   707→  /** @return true if all parents are completed (L217-225). */
+   708→  dependencyFinished(): boolean {
+   709→    if (this.depFinished) return true;
+   710→    for (const parent of this.parents) {
+   711→      if (!parent.isCompleted()) return false;
+   712→    }
+   713→    return (this.depFinished = true);
+   714→  }
+   715→
+   716→  isCompleted(): boolean {
+   717→    return this.completed;
+   718→  }
+   719→
+   720→  /** JsonIO reflection revive of the private `completed` field. */
+   721→  setCompleted(v: boolean): void {
+   722→    this.completed = v;
+   723→  }
+   724→
+   725→  /** Whether this objective should run at all (L232-235). */
+   726→  qualified(): boolean {
+   727→    return !this.completed && this.dependencyFinished();
+   728→  }
+   729→
+   730→  /** Basic mission display text. If null, falls back to standard text. */
+   731→  text(): string | null {
+   732→    return null;
+   733→  }
+   734→
+   735→  /** Details that appear upon click. */
+   736→  detailsText(): string | null {
+   737→    return this.details;
+   738→  }
+   739→
+   740→  /** Localized type name (objective.<class>.name). */
+   741→  typeName(): string {
+   742→    const className = this.constructor.name.replace('Objective', '');
+   743→    const key = `objective.${className.toLowerCase()}.name`;
+   744→    return bundle.has(key) ? bundle.get(key) : className;
+   745→  }
+   746→}
+   747→
+   748→/** ResearchObjective (L297-325). */
+   749→export class ResearchObjective extends MapObjective {
+   750→  content: UnlockableContent | null = null;
+   751→
+   752→  validate(): void {
+   753→    if (this.content == null) this.content = content.getByName<UnlockableContent>(ContentType.item, 'copper');
+   754→  }
+   755→
+   756→  update(): boolean {
+   757→    return this.content != null && contentUnlocked(this.content);
+   758→  }
+   759→
+   760→  text(): string {
+   761→    const c = this.content;
+   762→    return bundle.format('objective.research', [c == null ? '' : contentEmoji(c), c == null ? '?' : c.localizedName]);
+   763→  }
+   764→}
+   765→
+   766→/** ProduceObjective (L328-356) — research with different text. */
+   767→export class ProduceObjective extends MapObjective {
+   768→  content: UnlockableContent | null = null;
+   769→
+   770→  validate(): void {
+   771→    if (this.content == null) this.content = content.getByName<UnlockableContent>(ContentType.item, 'copper');
+   772→  }
+   773→
+   774→  update(): boolean {
+   775→    return this.content != null && contentUnlocked(this.content);
+   776→  }
+   777→
+   778→  text(): string {
+   779→    const c = this.content;
+   780→    return bundle.format('objective.produce', [c == null ? '' : contentEmoji(c), c == null ? '?' : c.localizedName]);
+   781→  }
+   782→}
+   783→
+   784→/** ItemObjective (L359-389) — have amount of item in the team's core. */
+   785→export class ItemObjective extends MapObjective {
+   786→  item: Item | null = null;
+   787→  amount = 1;
+   788→
+   789→  validate(): void {
+   790→    if (this.item == null) this.item = content.getByName<Item>(ContentType.item, 'copper');
+   791→  }
+   792→
+   793→  update(): boolean {
+   794→    return defaultTeamItems().has(this.item as Item, this.amount);
+   795→  }
+   796→
+   797→  text(): string {
+   798→    const count = defaultTeamItems().get(this.item as Item);
+   799→    return bundle.format('objective.item', [count, this.amount,
+   800→      this.item == null ? '' : contentEmoji(this.item), this.item == null ? '?' : this.item.localizedName]);
+   801→  }
+   802→}
+   803→
+   804→/** CoreItemObjective (L392-422) — item entered core through a block. */
+   805→export class CoreItemObjective extends MapObjective {
+   806→  item: Item | null = null;
+   807→  amount = 2;
+   808→
+   809→  validate(): void {
+   810→    if (this.item == null) this.item = content.getByName<Item>(ContentType.item, 'copper');
+   811→  }
+   812→
+   813→  update(): boolean {
+   814→    return this.item != null && (state.stats.coreItemCount[this.item.name] ?? 0) >= this.amount;
+   815→  }
+   816→
+   817→  text(): string {
+   818→    const count = this.item == null ? 0 : (state.stats.coreItemCount[this.item.name] ?? 0);
+   819→    return bundle.format('objective.coreitem', [count, this.amount,
+   820→      this.item == null ? '' : contentEmoji(this.item), this.item == null ? '?' : this.item.localizedName]);
+   821→  }
+   822→}
+   823→
+   824→/** BuildCountObjective (L425-455). */
+   825→export class BuildCountObjective extends MapObjective {
+   826→  block: Block | string | null = null;
+   827→  count = 1;
+   828→
+   829→  private blockName(): string {
+   830→    return typeof this.block === 'string' ? this.block : this.block?.name ?? '';
+   831→  }
+   832→
+   833→  validate(): void {
+   834→    if (this.block == null) this.block = content.getByName<Block>(ContentType.block, 'conveyor') ?? 'conveyor';
+   835→  }
+   836→
+   837→  update(): boolean {
+   838→    return state.stats.getPlaced(this.blockName()) >= this.count;
+   839→  }
+   840→
+   841→  text(): string {
+   842→    const placed = state.stats.getPlaced(this.blockName());
+   843→    const name = this.blockName();
+   844→    return bundle.format('objective.build', [this.count - placed, blockEmoji(name), blockLocalizedName(name)]);
+   845→  }
+   846→}
+   847→
+   848→/** UnitCountObjective (L458-488). */
+   849→export class UnitCountObjective extends MapObjective {
+   850→  unit: UnitType | null = null;
+   851→  count = 1;
+   852→
+   853→  validate(): void {
+   854→    if (this.unit == null) this.unit = content.getByName<UnitType>(ContentType.unit, 'dagger');
+   855→  }
+   856→
+   857→  update(): boolean {
+   858→    return this.unit != null && state.rules.defaultTeam.data().countType(this.unit) >= this.count;
+   859→  }
+   860→
+   861→  text(): string {
+   862→    const have = this.unit == null ? 0 : state.rules.defaultTeam.data().countType(this.unit);
+   863→    return bundle.format('objective.buildunit', [this.count - have,
+   864→      this.unit == null ? '' : contentEmoji(this.unit as unknown as UnlockableContent),
+   865→      this.unit == null ? '?' : this.unit.localizedName]);
+   866→  }
+   867→}
+   868→
+   869→/** DestroyUnitsObjective (L491-514). */
+   870→export class DestroyUnitsObjective extends MapObjective {
+   871→  count = 1;
+   872→
+   873→  update(): boolean {
+   874→    return state.stats.enemyUnitsDestroyed >= this.count;
+   875→  }
+   876→
+   877→  text(): string {
+   878→    return bundle.format('objective.destroyunits', [this.count - state.stats.enemyUnitsDestroyed]);
+   879→  }
+   880→}
+   881→
+   882→/**
+   883→ * TimerObjective (L516-586) — countdown with m:ss text. `timerText` is the
+   884→ * Java `text` field (see the MapObjective note). `countup` accumulates in
+   885→ * Java float precision (Math.fround per step) so persisted saves match.
+   886→ */
+   887→export class TimerObjective extends MapObjective {
+   888→  timerText: string | null = null;
+   889→  duration = 60 * 30;
+   890→  countup = 0;
+   891→
+   892→  update(): boolean {
+   893→    this.countup = Math.fround(this.countup + Math.fround(Time.delta));
+   894→    return this.countup >= this.duration * state.rules.objectiveTimerMultiplier;
+   895→  }
+   896→
+   897→  reset(): void {
+   898→    this.countup = 0;
+   899→  }
+   900→
+   901→  text(): string | null {
+   902→    const text = this.timerText;
+   903→    if (text != null) {
+   904→      const i = Math.trunc((this.duration * state.rules.objectiveTimerMultiplier - this.countup) / 60);
+   905→      let timeString = '';
+   906→      const m = Math.trunc(i / 60);
+   907→      const s = i % 60;
+   908→      if (m > 0) {
+   909→        timeString += `${m}:`;
+   910→        if (s < 10) {
+   911→          timeString += '0';
+   912→        }
+   913→      }
+   914→      timeString += s;
+   915→
+   916→      if (text.startsWith('@')) {
+   917→        // state.mapLocales is not ported — Core.bundle only (L559-567).
+   918→        return bundle.format(text.substring(1), [timeString]);
+   919→      }
+   920→      return bundle.formatString(text, [timeString]);
+   921→    }
+   922→    return null;
+   923→  }
+   924→}
+   925→
+   926→/** DestroyBlockObjective (L588-621). */
+   927→export class DestroyBlockObjective extends MapObjective {
+   928→  pos = { x: 0, y: 0 };
+   929→  team: Team = Team.crux;
+   930→  block: Block | string | null = null;
+   931→
+   932→  validate(): void {
+   933→    if (this.block == null) this.block = content.getByName<Block>(ContentType.block, 'router') ?? 'router';
+   934→  }
+   935→
+   936→  update(): boolean {
+   937→    const build = world.build(this.pos.x, this.pos.y);
+   938→    const b = this.block;
+   939→    return build == null || build.team !== this.team ||
+   940→      (typeof b === 'string' ? build.block?.name !== b : build.block !== b);
+   941→  }
+   942→
+   943→  text(): string {
+   944→    const name = typeof this.block === 'string' ? this.block : this.block?.name ?? '';
+   945→    return bundle.format('objective.destroyblock', [blockEmoji(name), blockLocalizedName(name)]);
+   946→  }
+   947→}
+   948→
+   949→/** DestroyBlocksObjective (L623-666). */
+   950→export class DestroyBlocksObjective extends MapObjective {
+   951→  positions: { x: number; y: number }[] = [];
+   952→  team: Team = Team.crux;
+   953→  block: Block | string | null = null;
+   954→
+   955→  validate(): void {
+   956→    if (this.block == null) this.block = content.getByName<Block>(ContentType.block, 'router') ?? 'router';
+   957→  }
+   958→
+   959→  progress(): number {
+   960→    let count = 0;
+   961→    const b = this.block;
+   962→    for (const pos of this.positions) {
+   963→      const build = world.build(pos.x, pos.y);
+   964→      if (build == null || build.team !== this.team ||
+   965→        (typeof b === 'string' ? build.block?.name !== b : build.block !== b)) {
+   966→        count++;
+   967→      }
+   968→    }
+   969→    return count;
+   970→  }
+   971→
+   972→  update(): boolean {
+   973→    return this.progress() >= this.positions.length;
+   974→  }
+   975→
+   976→  text(): string {
+   977→    const name = typeof this.block === 'string' ? this.block : this.block?.name ?? '';
+   978→    return bundle.format('objective.destroyblocks', [this.progress(), this.positions.length,
+   979→      blockEmoji(name), blockLocalizedName(name)]);
+   980→  }
+   981→}
+   982→
+   983→/**
+   984→ * CommandModeObjective (L669-684) — any selected unit holds an order.
+   985→ * `control.input.selectedUnits` is injected (setSelectedUnitsProvider) to
+   986→ * keep this module out of the inputhandler import cycle.
+   987→ */
+   988→export class CommandModeObjective extends MapObjective {
+   989→  update(): boolean {
+   990→    // Java: headless || control.input.selectedUnits.contains(u -> u.isCommandable() && u.command().hasCommand())
+   991→    const sel = selectedUnitsProvider();
+   992→    for (let i = 0; i < sel.length; i++) {
+   993→      const u = sel[i] as unknown as {
+   994→        isValid?(): boolean;
+   995→        controller?: () => unknown;
+   996→      };
+   997→      if (u == null || (u.isValid != null && !u.isValid())) continue;
+   998→      const ctl = u.controller != null ? u.controller() : null;
+   999→      // UnitComp.isCommandable(): controller instanceof CommandAI;
+  1000→      // command().hasCommand() — duck-typed (CommandAI is the only
+  1001→      // controller exposing hasCommand()).
+  1002→      if (ctl != null && typeof ctl === 'object' && 'hasCommand' in ctl &&
+  1003→        (ctl as { hasCommand(): boolean }).hasCommand()) {
+  1004→        return true;
+  1005→      }
+  1006→    }
+  1007→    return false;
+  1008→  }
+  1009→
+  1010→  text(): string {
+  1011→    return bundle.get('objective.command');
+  1012→  }
+  1013→}
+  1014→
+  1015→/** FlagObjective (L687-720) — wait until a logic flag is set. */
+  1016→export class FlagObjective extends MapObjective {
+  1017→  flag = 'flag';
+  1018→  flagText: string | null = null;
+  1019→
+  1020→  update(): boolean {
+  1021→    return state.rules.objectiveFlags.has(this.flag);
+  1022→  }
+  1023→
+  1024→  text(): string | null {
+  1025→    const text = this.flagText;
+  1026→    if (text == null) return null;
+  1027→    if (text.startsWith('@')) {
+  1028→      // state.mapLocales is not ported — Core.bundle only (L708-710).
+  1029→      return bundle.get(text.substring(1));
+  1030→    }
+  1031→    return text;
+  1032→  }
+  1033→}
+  1034→
+  1035→/** DestroyCoreObjective (L723-738). */
+  1036→export class DestroyCoreObjective extends MapObjective {
+  1037→  update(): boolean {
+  1038→    return state.rules.waveTeam.cores().length === 0;
+  1039→  }
+  1040→
+  1041→  text(): string {
+  1042→    return bundle.get('objective.destroycore');
+  1043→  }
+  1044→}
+  1045→
+  1046→/** Java TeamData.items() — first core's items or the empty module. */
+  1047→function defaultTeamItems(): { has(item: Item, amount: number): boolean; get(item: Item): number } {
+  1048→  const core = state.rules.defaultTeam.data().core();
+  1049→  const items = (core as unknown as { items?: { has(i: Item, a: number): boolean; get(i: Item): number } | null } | null)?.items;
+  1050→  if (items != null) return items;
+  1051→  const none = { has: (): boolean => false, get: (): number => 0 };
+  1052→  return none;
+  1053→}
+  1054→
+  1055→/** Block localized name via the block bundle key (block.<name>.name). */
+  1056→function blockLocalizedName(name: string): string {
+  1057→  const b = content.getByName<Block>(ContentType.block, name);
+  1058→  if (b != null) return b.localizedName;
+  1059→  const key = `block.${name}.name`;
+  1060→  return bundle.has(key) ? bundle.get(key) : name;
+  1061→}
+  1062→
+  1063→// selectedUnits provider (Java control.input.selectedUnits).
+  1064→let selectedUnits: () => unknown[] = () => [];
+  1065→export function setSelectedUnitsProvider(fn: () => unknown[]): void { selectedUnits = fn; }
+  1066→function selectedUnitsProvider(): unknown[] {
+  1067→  try { return selectedUnits(); } catch { return []; }
+  1068→}
+  1069→
+  1070→// ===========================================================================
+  1071→// MapObjectives executor (L38-177) + MapMarkers (MapMarkers.java)
+  1072→// ===========================================================================
+  1073→
+  1074→/** MapMarkers (MapMarkers.java): id → marker store used by world processors. */
+  1075→export class MapMarkers {
+  1076→  private map = new Map<number, ObjectiveMarker>();
+  1077→  private all: ObjectiveMarker[] = [];
+  1078→
+  1079→  add(id: number, marker: ObjectiveMarker | null): void {
+  1080→    if (marker == null) return;
+  1081→    const prev = this.map.get(id) ?? null;
+  1082→    this.map.set(id, marker);
+  1083→    if (prev != null) {
+  1084→      this.all[prev.arrayIndex] = marker;
+  1085→      marker.arrayIndex = prev.arrayIndex;
+  1086→    } else {
+  1087→      this.all.push(marker);
+  1088→      marker.arrayIndex = this.all.length - 1;
+  1089→    }
+  1090→  }
+  1091→
+  1092→  remove(id: number): void {
+  1093→    const prev = this.map.get(id);
+  1094→    if (prev != null) {
+  1095→      this.map.delete(id);
+  1096→      this.all.splice(prev.arrayIndex, 1);
+  1097→      // Java MapMarkers.remove fixes up the following array indices.
+  1098→      for (let i = prev.arrayIndex; i < this.all.length; i++) {
+  1099→        this.all[i].arrayIndex = i;
+  1100→      }
+  1101→    }
+  1102→  }
+  1103→
+  1104→  get(id: number): ObjectiveMarker | null {
+  1105→    return this.map.get(id) ?? null;
+  1106→  }
+  1107→
+  1108→  has(id: number): boolean {
+  1109→    return this.map.has(id);
+  1110→  }
+  1111→
+  1112→  get size(): number {
+  1113→    return this.all.length;
+  1114→  }
+  1115→
+  1116→  /** Java Iterable<MapMarker> — iteration order is insertion order. */
+  1117→  each(cons: (marker: ObjectiveMarker) => void): void {
+  1118→    for (const m of this.all) cons(m);
+  1119→  }
+  1120→
+  1121→  clear(): void {
+  1122→    this.map.clear();
+  1123→    this.all.length = 0;
+  1124→  }
+  1125→}
+  1126→
+  1127→/** Handles and executes in-map objectives (MapObjectives.java L38-177). */
+  1128→export class MapObjectives {
+  1129→  /** All objectives the executor contains. */
+  1130→  all: MapObjective[] = [];
+  1131→
+  1132→  /** Adds all given objectives as root objectives. */
+  1133→  add(...objectives: MapObjective[]): void {
+  1134→    for (const objective of objectives) this.all.push(objective);
+  1135→  }
+  1136→
+  1137→  /**
+  1138→   * Updates all objectives (L137-144). Java guards Call.completeObjective
+  1139→   * with `!net.client()` — the port is singleplayer, so completion is local
+  1140→   * (NetClient.java L457-462).
+  1141→   */
+  1142→  update(): void {
+  1143→    this.eachRunning((obj) => {
+  1144→      if (obj.update()) {
+  1145→        this.completeObjective(this.all.indexOf(obj));
+  1146→      }
+  1147→    });
+  1148→  }
+  1149→
+  1150→  get(index: number): MapObjective | null {
+  1151→    return index < 0 || index >= this.all.length ? null : this.all[index];
+  1152→  }
+  1153→
+  1154→  /** Call.completeObjective (NetClient.java L457-462). */
+  1155→  completeObjective(index: number): void {
+  1156→    const obj = this.get(index);
+  1157→    if (obj != null) obj.done();
+  1158→  }
+  1159→
+  1160→  /** Whether there are any qualified objectives at all (L151-153). */
+  1161→  any(): boolean {
+  1162→    let count = 0;
+  1163→    for (const o of this.all) if (o.qualified()) count++;
+  1164→    return count > 0;
+  1165→  }
+  1166→
+  1167→  /** Call.clearObjectives (NetClient.java L452-455). */
+  1168→  clear(): void {
+  1169→    this.all.length = 0;
+  1170→  }
+  1171→
+  1172→  /** Iterates over all qualified in-map objectives (L160-162). */
+  1173→  eachRunning(cons: (obj: MapObjective) => void): void {
+  1174→    for (const obj of this.all) {
+  1175→      if (obj.qualified()) cons(obj);
+  1176→    }
+  1177→  }
+  1178→}
+  1179→
+  1180→// ===========================================================================
+  1181→// JSON parsing (mirrors the JsonIO.java MapObjectives serializer, L289-347)
+  1182→// ===========================================================================
+  1183→
+  1184→/** Objective class-tag table (Java registerObjective — name & camelCase). */
+  1185→const objectiveTypes: Record<string, () => MapObjective> = {
+  1186→  Research: () => new ResearchObjective(),
+  1187→  research: () => new ResearchObjective(),
+  1188→  Produce: () => new ProduceObjective(),
+  1189→  produce: () => new ProduceObjective(),
+  1190→  Item: () => new ItemObjective(),
+  1191→  item: () => new ItemObjective(),
+  1192→  CoreItem: () => new CoreItemObjective(),
+  1193→  coreItem: () => new CoreItemObjective(),
+  1194→  BuildCount: () => new BuildCountObjective(),
+  1195→  buildCount: () => new BuildCountObjective(),
+  1196→  UnitCount: () => new UnitCountObjective(),
+  1197→  unitCount: () => new UnitCountObjective(),
+  1198→  DestroyUnits: () => new DestroyUnitsObjective(),
+  1199→  destroyUnits: () => new DestroyUnitsObjective(),
+  1200→  Timer: () => new TimerObjective(),
+  1201→  timer: () => new TimerObjective(),
+  1202→  DestroyBlock: () => new DestroyBlockObjective(),
+  1203→  destroyBlock: () => new DestroyBlockObjective(),
+  1204→  DestroyBlocks: () => new DestroyBlocksObjective(),
+  1205→  destroyBlocks: () => new DestroyBlocksObjective(),
+  1206→  DestroyCore: () => new DestroyCoreObjective(),
+  1207→  destroyCore: () => new DestroyCoreObjective(),
+  1208→  CommandMode: () => new CommandModeObjective(),
+  1209→  commandMode: () => new CommandModeObjective(),
+  1210→  Flag: () => new FlagObjective(),
+  1211→  flag: () => new FlagObjective(),
+  1212→};
+  1213→
+  1214→/** Marker class-tag table (Java registerMarker + legacy "Minimap"→Point). */
+  1215→const markerTypes: Record<string, () => ObjectiveMarker> = {
+  1216→  ShapeText: () => new ShapeTextMarker(),
+  1217→  shapeText: () => new ShapeTextMarker(),
+  1218→  Point: () => new PointMarker(),
+  1219→  point: () => new PointMarker(),
+  1220→  Minimap: () => new PointMarker(),
+  1221→  minimap: () => new PointMarker(),
+  1222→  Shape: () => new ShapeMarker(),
+  1223→  shape: () => new ShapeMarker(),
+  1224→  Text: () => new TextMarker(),
+  1225→  text: () => new TextMarker(),
+  1226→  Line: () => new LineMarker(),
+  1227→  line: () => new LineMarker(),
+  1228→  Texture: () => new TextureMarker(),
+  1229→  texture: () => new TextureMarker(),
+  1230→  Quad: () => new QuadMarker(),
+  1231→  quad: () => new QuadMarker(),
+  1232→};
+  1233→
+  1234→function asObj(v: JsonValue): Record<string, JsonValue> | null {
+  1235→  if (v !== null && typeof v === 'object' && !Array.isArray(v)) return v;
+  1236→  return null;
+  1237→}
+  1238→
+  1239→/**
+  1240→ * Java MapObjectives.markerNameToType (registerMarker + registerLegacyMarker):
+  1241→ * makemarker's type-name → marker factory. Accepts both the simple name
+  1242→ * ("ShapeText") and the camelCase form ("shapeText"), plus legacy "Minimap".
+  1243→ */
+  1244→export function createMarkerByName(type: string): (() => ObjectiveMarker) | null {
+  1245→  return markerTypes[type] ?? null;
+  1246→}
+  1247→
+  1248→function asNum(v: JsonValue | undefined, def: number): number {
+  1249→  return typeof v === 'number' ? v : def;
+  1250→}
+  1251→
+  1252→function asStr(v: JsonValue | undefined, def: string | null = null): string | null {
+  1253→  return typeof v === 'string' ? v : def;
+  1254→}
+  1255→
+  1256→function asBool(v: JsonValue | undefined, def: boolean): boolean {
+  1257→  return typeof v === 'boolean' ? v : def;
+  1258→}
+  1259→
+  1260→function asStrArray(v: JsonValue | undefined): string[] {
+  1261→  if (v == null || !Array.isArray(v)) return [];
+  1262→  return v.filter((e): e is string => typeof e === 'string');
+  1263→}
+  1264→
+  1265→/** Parse one marker JSON object (arc Json.readFields equivalent). */
+  1266→function parseMarker(data: Record<string, JsonValue>): ObjectiveMarker | null {
+  1267→  const cls = asStr(data['class']);
+  1268→  if (cls == null) return null;
+  1269→  const make = markerTypes[cls];
+  1270→  if (make == null) return null;
+  1271→  const m = make();
+  1272→
+  1273→  const pos = asObj(data.pos);
+  1274→  if (pos != null && m instanceof PosMarker) {
+  1275→    m.pos.x = asNum(pos.x, 0);
+  1276→    m.pos.y = asNum(pos.y, 0);
+  1277→  }
+  1278→  const endPos = asObj(data.endPos);
+  1279→  if (endPos != null && m instanceof LineMarker) {
+  1280→    m.endPos.x = asNum(endPos.x, 0);
+  1281→    m.endPos.y = asNum(endPos.y, 0);
+  1282→  }
+  1283→  m.world = asBool(data.world, true);
+  1284→  m.minimap = asBool(data.minimap, false);
+  1285→  m.autoscale = asBool(data.autoscale, false);
+  1286→
+  1287→  if (m instanceof ShapeTextMarker || m instanceof TextMarker) {
+  1288→    const text = asStr(data.text);
+  1289→    if (text != null) m.text = text;
+  1290→    m.fontSize = asNum(data.fontSize, 1);
+  1291→    m.flags = asNum(data.flags, WorldLabelFlags.background | WorldLabelFlags.outline);
+  1292→    m.textAlign = asNum(data.textAlign, Align.center);
+  1293→    m.lineAlign = asNum(data.lineAlign, Align.center);
+  1294→  }
+  1295→  if (m instanceof ShapeTextMarker) {
+  1296→    m.textHeight = asNum(data.textHeight, 7);
+  1297→    m.radius = asNum(data.radius, 6);
+  1298→    m.rotation = asNum(data.rotation, 0);
+  1299→    m.sides = asNum(data.sides, 4);
+  1300→    const color = asStr(data.color);
+  1301→    if (color != null) m.color.setHex(color);
+  1302→  }
+  1303→  if (m instanceof PointMarker) {
+  1304→    m.radius = asNum(data.radius, 5);
+  1305→    m.stroke = asNum(data.stroke, 11);
+  1306→    const color = asStr(data.color);
+  1307→    if (color != null) m.color.setHex(color);
+  1308→  }
+  1309→  if (m instanceof ShapeMarker) {
+  1310→    m.radius = asNum(data.radius, 8);
+  1311→    m.rotation = asNum(data.rotation, 0);
+  1312→    m.stroke = asNum(data.stroke, 1);
+  1313→    m.startAngle = asNum(data.startAngle, 0);
+  1314→    m.endAngle = asNum(data.endAngle, 360);
+  1315→    m.fill = asBool(data.fill, false);
+  1316→    m.outline = asBool(data.outline, true);
+  1317→    m.sides = asNum(data.sides, 4);
+  1318→    const color = asStr(data.color);
+  1319→    if (color != null) m.color.setHex(color);
+  1320→  }
+  1321→  if (m instanceof LineMarker) {
+  1322→    m.stroke = asNum(data.stroke, 1);
+  1323→    m.outline = asBool(data.outline, true);
+  1324→    const c1 = asStr(data.color1);
+  1325→    if (c1 != null) m.color1.setHex(c1);
+  1326→    const c2 = asStr(data.color2);
+  1327→    if (c2 != null) m.color2.setHex(c2);
+  1328→  }
+  1329→  if (m instanceof TextureMarker || m instanceof QuadMarker) {
+  1330→    // TextureHolder.read (L1445-1456): {string} | {content} | {building}
+  1331→    // + the ObjectiveMarker.read textureName fallback (L812).
+  1332→    const tex = asObj(data.texture);
+  1333→    const texName = asStr(data.textureName);
+  1334→    if (tex != null) {
+  1335→      const s = asStr(tex.string);
+  1336→      const c = asStr(tex.content);
+  1337→      const b = asNum(tex.building, NaN);
+  1338→      if (s != null) m.textureValue = s;
+  1339→      else if (c != null) m.textureValue = c;
+  1340→      else if (!Number.isNaN(b)) m.textureValue = world.build(b) ?? b;
+  1341→      else m.textureValue = 'white';
+  1342→    } else if (texName != null) {
+  1343→      m.textureValue = texName;
+  1344→    }
+  1345→  }
+  1346→  if (m instanceof TextureMarker) {
+  1347→    m.rotation = asNum(data.rotation, 0);
+  1348→    m.width = asNum(data.width, 0);
+  1349→    m.height = asNum(data.height, 0);
+  1350→    const color = asStr(data.color);
+  1351→    if (color != null) m.color.setHex(color);
+  1352→  }
+  1353→  return m;
+  1354→}
+  1355→
+  1356→/** Parse the raw rules-JSON objectives array (JsonIO.java read L312-345). */
+  1357→export function parseMapObjectives(raw: JsonValue[]): MapObjectives {
+  1358→  const exec = new MapObjectives();
+  1359→  const parsed: Record<string, JsonValue>[] = [];
+  1360→
+  1361→  // First iteration to instantiate the objectives.
+  1362→  for (const value of raw) {
+  1363→    const o = asObj(value);
+  1364→    if (o == null) continue;
+  1365→    // "the old objectives had lowercase class tags, now they're uppercase
+  1366→    // and either way I can't deserialize them without errors" (L318-320)
+  1367→    const cls = asStr(o['class']);
+  1368→    if (cls == null || cls.length === 0 || cls[0] === cls[0].toLowerCase()) return new MapObjectives();
+  1369→
+  1370→    const make = objectiveTypes[cls];
+  1371→    if (make == null) continue;
+  1372→    const obj = make();
+  1373→    parsed.push(o);
+  1374→
+  1375→    obj.hidden = asBool(o.hidden, false);
+  1376→    obj.details = asStr(o.details);
+  1377→    obj.completionLogicCode = asStr(o.completionLogicCode);
+  1378→    obj.flagsAdded = asStrArray(o.flagsAdded);
+  1379→    obj.flagsRemoved = asStrArray(o.flagsRemoved);
+  1380→    if (Array.isArray(o.markers)) {
+  1381→      for (const mj of o.markers) {
+  1382→        const mo = asObj(mj);
+  1383→        if (mo == null) continue;
+  1384→        const marker = parseMarker(mo);
+  1385→        if (marker != null) obj.markers.push(marker);
+  1386→      }
+  1387→    }
+  1388→    // private `completed` (arc Json reads non-transient private fields)
+  1389→    if (o.completed === true) obj.setCompleted(true);
+  1390→    // editorPos is only applied when present (JsonIO.java L325-330).
+  1391→    if (o.editorPos !== undefined) {
+  1392→      const editorPos = asNum(o.editorPos, 0);
+  1393→      obj.editorX = editorPos & 0xffff;
+  1394→      obj.editorY = (editorPos >> 16) & 0xffff;
+  1395→    }
+  1396→    obj.rawJson = o;
+  1397→
+  1398→    // per-type fields (readFields order = Java declaration order)
+  1399→    if (obj instanceof ResearchObjective || obj instanceof ProduceObjective) {
+  1400→      const name = asStr(o.content, 'copper') ?? 'copper';
+  1401→      obj.content = content.getByName<UnlockableContent>(ContentType.item, name) ??
+  1402→        content.getByName<UnlockableContent>(ContentType.block, name) ??
+  1403→        content.getByName<UnlockableContent>(ContentType.unit, name);
+  1404→    } else if (obj instanceof ItemObjective || obj instanceof CoreItemObjective) {
+  1405→      obj.item = content.getByName<Item>(ContentType.item, asStr(o.item, 'copper') ?? 'copper');
+  1406→      obj.amount = asNum(o.amount, obj instanceof CoreItemObjective ? 2 : 1);
+  1407→    } else if (obj instanceof BuildCountObjective) {
+  1408→      const name = asStr(o.block, 'conveyor') ?? 'conveyor';
+  1409→      obj.block = content.getByName<Block>(ContentType.block, name) ?? name;
+  1410→      obj.count = asNum(o.count, 1);
+  1411→    } else if (obj instanceof UnitCountObjective) {
+  1412→      obj.unit = content.getByName<UnitType>(ContentType.unit, asStr(o.unit, 'dagger') ?? 'dagger');
+  1413→      obj.count = asNum(o.count, 1);
+  1414→    } else if (obj instanceof DestroyUnitsObjective) {
+  1415→      obj.count = asNum(o.count, 1);
+  1416→    } else if (obj instanceof TimerObjective) {
+  1417→      obj.timerText = asStr(o.text);
+  1418→      obj.duration = asNum(o.duration, 60 * 30);
+  1419→      obj.countup = asNum(o.countup, 0);
+  1420→    } else if (obj instanceof DestroyBlockObjective) {
+  1421→      const pos = asObj(o.pos);
+  1422→      if (pos != null) {
+  1423→        obj.pos.x = asNum(pos.x, 0);
+  1424→        obj.pos.y = asNum(pos.y, 0);
+  1425→      }
+  1426→      const team = asNum(o.team, Team.crux.id);
+  1427→      obj.team = Team.get(team);
+  1428→      const name = asStr(o.block, 'router') ?? 'router';
+  1429→      obj.block = content.getByName<Block>(ContentType.block, name) ?? name;
+  1430→    } else if (obj instanceof DestroyBlocksObjective) {
+  1431→      if (Array.isArray(o.positions)) {
+  1432→        for (const pj of o.positions) {
+  1433→          const p = asObj(pj);
+  1434→          if (p != null) obj.positions.push({ x: asNum(p.x, 0), y: asNum(p.y, 0) });
+  1435→        }
+  1436→      }
+  1437→      const team = asNum(o.team, Team.crux.id);
+  1438→      obj.team = Team.get(team);
+  1439→      const name = asStr(o.block, 'router') ?? 'router';
+  1440→      obj.block = content.getByName<Block>(ContentType.block, name) ?? name;
+  1441→    } else if (obj instanceof FlagObjective) {
+  1442→      obj.flag = asStr(o.flag, 'flag') ?? 'flag';
+  1443→      obj.flagText = asStr(o.text);
+  1444→    }
+  1445→
+  1446→    obj.validate();
+  1447→    exec.all.push(obj);
+  1448→  }
+  1449→
+  1450→  // Second iteration to map the parents (JsonIO.java L334-343).
+  1451→  for (let i = 0; i < parsed.length && i < exec.all.length; i++) {
+  1452→    const parents = parsed[i].parents;
+  1453→    if (Array.isArray(parents)) {
+  1454→      for (const pj of parents) {
+  1455→        const val = asNum(pj, -1);
+  1456→        if (val >= 0 && val < exec.all.length) {
+  1457→          exec.all[i].parents.push(exec.all[val]);
+  1458→        }
+  1459→      }
+  1460→    }
+  1461→  }
+  1462→
+  1463→  return exec;
+  1464→}
+  1465→
+  1466→// ===========================================================================
+  1467→// Runtime-state writeback (arc Json.writeFields private-field persistence)
+  1468→// ===========================================================================
+  1469→
+  1470→/**
+  1471→ * Inserts/updates `key` in `raw` at the position right after the last
+  1472→ * present key of `afterKeys` (Java field declaration order); falls back to
+  1473→ * just before `parents` (which the JsonIO serializer always writes last).
+  1474→ */
+  1475→function upsertJsonKey(
+  1476→  raw: Record<string, JsonValue>, key: string, value: JsonValue, afterKeys: string[],
+  1477→): void {
+  1478→  const keys = Object.keys(raw);
+  1479→  if (keys.includes(key)) {
+  1480→    if (raw[key] !== value) raw[key] = value;
+  1481→    return;
+  1482→  }
+  1483→  let anchor = -1;
+  1484→  for (const k of afterKeys) {
+  1485→    const i = keys.indexOf(k);
+  1486→    if (i > anchor) anchor = i;
+  1487→  }
+  1488→  if (anchor === -1) {
+  1489→    const p = keys.indexOf('parents');
+  1490→    anchor = p === -1 ? keys.length - 1 : p - 1;
+  1491→  }
+  1492→  const out: Record<string, JsonValue> = {};
+  1493→  for (let i = 0; i < keys.length; i++) {
+  1494→    out[keys[i]] = raw[keys[i]];
+  1495→    if (i === anchor) out[key] = value;
+  1496→  }
+  1497→  if (anchor < 0 || anchor >= keys.length) out[key] = value;
+  1498→  // rewrite in place: state.rules.objectives still holds this object
+  1499→  for (const k of keys) delete raw[k];
+  1500→  Object.assign(raw, out);
+  1501→}
+  1502→
+  1503→/** Java MapObjective field order before `completed` (L181-197). */
+  1504→const baseFieldOrder = ['hidden', 'details', 'completionLogicCode', 'flagsAdded', 'flagsRemoved', 'markers'];
+  1505→
+  1506→/**
+  1507→ * Writes runtime objective state (completed flags, Timer countups) back into
+  1508→ * the raw rules JSON so saves match Java's arc Json.writeFields output
+  1509→ * (private non-transient fields ARE serialized when != default). Called from
+  1510→ * GameRules.write via state.setObjectivesWriteSync.
+  1511→ */
+  1512→export function writebackObjectives(rules: GameRules): void {
+  1513→  const exec = objectivesRuntime.get();
+  1514→  if (exec.all.length === 0) return;
+  1515→  const raw = rules.objectives;
+  1516→  if (!Array.isArray(raw)) return;
+  1517→  for (const obj of exec.all) {
+  1518→    const o = obj.rawJson;
+  1519→    if (o == null) continue;
+  1520→    if (obj.isCompleted() && o.completed !== true) {
+  1521→      upsertJsonKey(o, 'completed', true, baseFieldOrder);
+  1522→    }
+  1523→    if (obj instanceof TimerObjective && obj.countup !== 0 && o.countup !== obj.countup) {
+  1524→      // TimerObjective field order: text, duration, countup (L517-520).
+  1525→      upsertJsonKey(o, 'countup', obj.countup, ['text', 'duration']);
+  1526→    }
+  1527→  }
+  1528→}
+  1529→
+  1530→// ===========================================================================
+  1531→// The runtime singleton
+  1532→// ===========================================================================
+  1533→
+  1534→/**
+  1535→ * Live objectives runtime over `state.rules.objectives`. `sync()` rebuilds
+  1536→ * when the raw JSON array reference changes (rules are re-parsed on every
+  1537→ * world load); `stateMarkers` holds processor-created markers
+  1538→ * (Java GameState.markers, MapMarkers.java) — env-binding exposes it to
+  1539→ * setmarker/makemarker.
+  1540→ */
+  1541→class ObjectivesRuntime {
+  1542→  private source: JsonValue[] | null = null;
+  1543→  private readonly empty = new MapObjectives();
+  1544→  /** Processor-driven markers (Java state.markers). */
+  1545→  readonly stateMarkers = new MapMarkers();
+  1546→
+  1547→  /** Rebuild from the raw rules JSON when it changed. Returns the executor. */
+  1548→  sync(rules: GameRules): MapObjectives {
+  1549→    if (this.source !== rules.objectives) {
+  1550→      this.source = rules.objectives;
+  1551→      this.executor = Array.isArray(rules.objectives)
+  1552→        ? parseMapObjectives(rules.objectives)
+  1553→        : this.empty;
+  1554→    }
+  1555→    return this.executor;
+  1556→  }
+  1557→
+  1558→  /** The current executor (empty when no objectives are loaded). */
+  1559→  get(): MapObjectives {
+  1560→    return this.source == null ? this.empty : this.executor;
+  1561→  }
+  1562→
+  1563→  /** Java MapObjectives.update() — run once per tick (Logic.java L581-583). */
+  1564→  update(): void {
+  1565→    this.sync(state.rules).update();
+  1566→  }
+  1567→
+  1568→  /** Call.clearObjectives (NetClient.java L452-455) + rules array reset. */
+  1569→  clearObjectives(): void {
+  1570→    this.executor.clear();
+  1571→    // Java: state.rules.objectives.clear() — the serializer then writes [].
+  1572→    state.rules.objectives = [];
+  1573→    this.source = state.rules.objectives;
+  1574→    this.executor = this.empty;
+  1575→  }
+  1576→
+  1577→  private executor: MapObjectives = this.empty;
+  1578→}
+  1579→
+  1580→export const objectivesRuntime = new ObjectivesRuntime();
+  1581→
+  1582→// Register the save-time writeback (see core/state.ts setObjectivesWriteSync).
+  1583→// Module-eval side effect is a plain variable set — state.ts is always fully
+  1584→// evaluated before this module (this file imports it).
+  1585→setObjectivesWriteSync(writebackObjectives);
+  1586→

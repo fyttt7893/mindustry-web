@@ -17,7 +17,9 @@
  *   entities      = short customIdMapCount + (short id, utf name)*,
  *                   teamBlocks, world entities
  *   markers       = UBJson map ("{}" = 0x7B 0x7D when empty)
- *   custom        = int32 chunkCount(0)
+ *   custom        = int32 chunkCount + (utf name + int32-length chunk)*
+ *                  (W14-FOG2 G6: "static-fog-data" — fogControl's RLE
+ *                  per-team discovered bits, FogControl.java L440-512)
  *
  * Deviations from Java (documented):
  * - All IO is synchronous over in-memory ByteBufs; the zlib wrap (deflate/
@@ -35,6 +37,11 @@
  *   unit/bullet id counters (desktop one global), so ids only collide
  *   meaningfully within one entity kind.
  * - Markers are always written empty ("{}") and discarded on load.
+ * - Custom chunks: the registry (addCustomChunk) is Java-verbatim; the port
+ *   registers its one builtin chunk ("static-fog-data") from
+ *   renderer.initGL instead of the data layer's module init, to avoid the
+ *   saveio ↔ fogcontrol ↔ world module cycle (Java registers in FogControl's
+ *   constructor, FogControl.java L97).
  * - MapMarkers/UBJson, campaign sector info, data patches (asset embedding)
  *   and control groups are not tracked; defaults matching the Java "empty"
  *   output are written instead.
@@ -63,7 +70,10 @@ import {
   GameStats,
   parseArcJson,
   state,
+  Env,
 } from '@/game/mindustry/core/state';
+import { Planets } from '@/game/mindustry/content/planets';
+import type { Planet } from '@/game/mindustry/type/types';
 import { Events, SaveLoadEvent, SaveWriteEvent } from '@/game/mindustry/core/events';
 import { WorldContext, world } from '@/game/mindustry/world/world';
 import { Point2 } from '@/game/mindustry/world/tile';
@@ -77,6 +87,12 @@ import { entityIO } from './entityio';
 // ===========================================================================
 
 /** Legacy block name -> modern name (SaveFileReader.fallback, full table). */
+/**
+ * Last parsed `viewpos` from a map/save meta region (Java SaveVersion L168-171
+ * sets player+camera from it). Consumed by inputhandler.begin() — W12-R7 D1.
+ */
+export let lastViewPos: { x: number; y: number } | null = null;
+
 export const fallback = new Map<string, string>([
   ['dart-mech-pad', 'legacy-mech-pad'],
   ['dart-ship-pad', 'legacy-mech-pad'],
@@ -230,6 +246,38 @@ export function readRegion(name: string, stream: ByteBuf, cons: (input: ByteBuf,
   return length;
 }
 
+// ---------------------------------------------------------------------------
+// custom chunks (W14-FOG2 G6 — Java SaveVersion.customChunks / CustomChunk)
+// ---------------------------------------------------------------------------
+
+/**
+ * mindustry.io.SaveFileReader.CustomChunk — payload codec for a named chunk
+ * inside the "custom" region (int count + [utf name + int-length-prefixed
+ * payload]*). Registered via {@link addCustomChunk}; Java's FogControl
+ * implements exactly this surface for "static-fog-data" (FogControl.java
+ * L440-512).
+ */
+export interface CustomSaveChunk {
+  /** Java CustomChunk.shouldWrite — chunks can opt out per save. */
+  shouldWrite(): boolean;
+  /** Java CustomChunk.write(DataOutput) — Writes is the port's DataOutput. */
+  write(stream: Writes): void;
+  /** Java CustomChunk.read(DataInput) — Reads is the port's DataInput. */
+  read(stream: Reads): void;
+}
+
+/** Java SaveVersion.customChunks (OrderedMap — insertion ordered, put replaces). */
+const customChunks = new Map<string, CustomSaveChunk>();
+
+/**
+ * Java SaveVersion.addCustomChunk(name, chunk) (SaveVersion.java L39-41) —
+ * "mostly used for mods that need to save extra data". The port's builtin
+ * registrant: fogControl's "static-fog-data" (wired in renderer.initGL).
+ */
+export function addCustomChunk(name: string, chunk: CustomSaveChunk): void {
+  customChunks.set(name, chunk);
+}
+
 // ===========================================================================
 // value formatting (Java String.valueOf semantics for meta tags)
 // ===========================================================================
@@ -315,11 +363,38 @@ export function defaultSaveOptions(): SaveOptions {
 /** SaveReadState. */
 export class SaveReadState {
   ruleString: string | null = null;
+  /** Java saveState.context.getSector() (FileMapGenerator's FilterContext
+   *  returns the preset sector): the port has no sector-carrying context, so
+   *  loadBytes stashes the launch-assigned state.rules.sector here (across the
+   *  Logic.reset) — SaveVersion.java L199-204 restores it in readRules. */
+  sector: string | null = null;
   constructor(public context: WorldContext) {}
 }
 
 /** Names from a save's content header that failed to resolve (diagnostics). */
 export const unresolvedContentNames: { type: number; name: string }[] = [];
+
+/**
+ * Planet.applyRules(rules, customGame=false) (Planet.java L295-306) for the
+ * port's string sector encoding ("planetName-sectorId"): ruleSetter, then
+ * rules.attributes reset to the planet defaults, env and planet id. Java's
+ * L303-305 CampaignRules.apply tail (fog/difficulty multipliers) is applied by
+ * the launch path instead (dialogs-campaign applyCampaignRules on the final
+ * rules object — ui/ is not importable from io/ without a cycle), so it is
+ * not re-run here; the ruleSetter part is idempotent and matches what Java
+ * re-applies at readRules time.
+ */
+function applySectorPlanetRules(rules: GameRules, sector: string): void {
+  const idx = sector.lastIndexOf('-');
+  const planetName = idx === -1 ? sector : sector.substring(0, idx);
+  const planet = (Planets as unknown as Record<string, Planet | null>)[planetName] ?? null;
+  if (planet == null) return;
+  planet.ruleSetter(rules);
+  rules.attributes.clear();
+  rules.attributes.add(planet.defaultAttributes);
+  rules.env = planet.defaultEnv;
+  rules.planet = planet.name;
+}
 
 /** DataPatcher.patchFormatVersion. */
 export const patchFormatVersion = 2;
@@ -417,8 +492,20 @@ export abstract class SaveVersion {
       this.readRules(saveState);
     }
 
-    // viewpos / controlledType / playerteam / controlGroups are client-only
-    // camera/input state; the web port re-derives them after load.
+    // W12-R7 D1: Java SaveVersion.java L168-171 restores viewpos into the
+    // player position + camera on load. The port's Player carries no
+    // position, so the parsed value is stashed here and consumed by
+    // inputhandler.begin() (camera + player-unit spawn).
+    lastViewPos = null;
+    const viewposStr = stringMapGet(map, 'viewpos', '(0,0)');
+    const vm = /^\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)$/.exec(viewposStr);
+    if (vm != null) {
+      const vx = parseFloat(vm[1]!), vy = parseFloat(vm[2]!);
+      if (vx !== 0 || vy !== 0) lastViewPos = { x: vx, y: vy };
+    }
+
+    // controlledType / playerteam / controlGroups are client-only input
+    // state; the web port re-derives them after load.
 
     const mapname = stringMapGet(map, 'mapname', 'Unknown');
     const found = saveRegistry.byName(mapname);
@@ -431,7 +518,21 @@ export abstract class SaveVersion {
     if (state.rules.spawns.length === 0) {
       state.rules.spawns = new GameRules().spawns;
     }
-    // sector-based rule application: not supported yet (no campaign)
+    // Java SaveVersion.java L199-204: the context sector is restored onto the
+    // freshly-read rules (the rules tag has no sector — Sector is not
+    // JSON-serializable in Java), then the planet rules are re-applied. The
+    // port's sector sources: the launch stash (campaign map load — the context
+    // analog) or, when resuming one of this port's own saves, the sector the
+    // save's rules JSON carried (Java: SaveSlot.load's makeSectorContext).
+    const sector = saveState.sector ?? state.rules.sector;
+    if (sector !== null) {
+      state.rules.sector = sector;
+      applySectorPlanetRules(state.rules, sector);
+    }
+    // Java SaveVersion.java L206-209: replace the default serpulo env with erekir
+    if (state.rules.planet === 'serpulo' && (state.rules.env & Env.scorching) !== 0) {
+      state.rules.planet = 'erekir';
+    }
   }
 
   // -------------------------------------------------------------------
@@ -682,6 +783,9 @@ export abstract class SaveVersion {
               // skip the entity region, as the entity and its IO code are now gone
               skipChunk(stream);
             }
+
+            // Java: SaveVersion.java L376 — fired after each center building.
+            context.onReadBuilding?.();
           }
         } else if (!hadData) {
           // never read consecutive blocks if there's data
@@ -796,6 +900,10 @@ export abstract class SaveVersion {
   }
 
   readWorldEntities(stream: ByteBuf, mapping: (SaveEntityReader | null)[]): void {
+    // Java: SaveVersion.java L484-520 — reset per-load remap state so a failed
+    // load can't leak stale entity ids into the next one (entityio.beginRead).
+    worldEntityIO?.beginRead();
+
     const used = new Set<number>();
 
     const amount = stream.readInt();
@@ -836,15 +944,40 @@ export abstract class SaveVersion {
     stream.pos = stream.length;
   }
 
+  /**
+   * Java SaveVersion.customChunks + addCustomChunk (SaveVersion.java L31-41,
+   * CustomChunk = SaveFileReader.CustomChunk). Registered chunks ride in the
+   * "custom" region; unknown names are skipped on load (Java readCustomChunks
+   * L100-111). W14-FOG2 G6: "static-fog-data" (fogControl) registers from
+   * renderer.initGL — late, to avoid the saveio ↔ fogcontrol ↔ world module
+   * cycle (Java registers in FogControl's constructor, L97).
+   */
   writeCustomChunks(stream: ByteBuf, _net: boolean): void {
-    stream.writeInt(0); // no custom chunks (mods register these)
+    // Java: chunks = customChunks.orderedKeys().select(shouldWrite() && ...)
+    let count = 0;
+    for (const chunk of customChunks.values()) {
+      if (chunk.shouldWrite()) count++;
+    }
+    stream.writeInt(count);
+    for (const [name, chunk] of customChunks) {
+      if (!chunk.shouldWrite()) continue;
+      writeUTFBytes(stream, name);
+      // Java: writeChunk(stream, writes -> chunk.write(writes.output))
+      writeChunk(stream, (writes) => chunk.write(writes));
+    }
   }
 
   readCustomChunks(stream: ByteBuf): void {
     const amount = stream.readInt();
     for (let i = 0; i < amount; i++) {
-      readUTFBytes(stream); // chunk name (unknown chunks are skipped like Java)
-      skipChunk(stream);
+      const name = readUTFBytes(stream);
+      const chunk = customChunks.get(name);
+      if (chunk !== undefined) {
+        // Java: readChunk(stream, chunk::read) — bounded payload copy
+        readChunkReads(stream, (reads) => chunk.read(reads));
+      } else {
+        skipChunk(stream);
+      }
     }
   }
 }
@@ -957,6 +1090,9 @@ export class ShortChunkSaveVersion extends SaveVersion {
             } else {
               skipLegacyShortChunk(stream);
             }
+
+            // Java: ShortChunkSaveVersion.java L134 — fired after each center building.
+            context.onReadBuilding?.();
           }
         } else if (hadDataOld || hadDataNew) {
           if (hadDataOld) {
@@ -978,6 +1114,8 @@ export class ShortChunkSaveVersion extends SaveVersion {
   }
 
   override readWorldEntities(stream: ByteBuf, mapping: (SaveEntityReader | null)[]): void {
+    worldEntityIO?.beginRead(); // reset per-load remap state (see base class)
+
     const used = new Set<number>();
     const amount = stream.readInt();
     for (let j = 0; j < amount; j++) {
@@ -1027,6 +1165,8 @@ export class LegacySaveVersion2 extends LegacyRegionSaveVersion {
   }
 
   override readWorldEntities(stream: ByteBuf, mapping: (SaveEntityReader | null)[]): void {
+    worldEntityIO?.beginRead(); // reset per-load remap state (see base class)
+
     const amount = stream.readInt();
     for (let j = 0; j < amount; j++) {
       readLegacyShortChunk(stream, (input, len) => {
@@ -1177,7 +1317,24 @@ export const saveRegistry = {
 /** Save format header. */
 export const saveHeader = new Uint8Array([0x4d, 0x53, 0x41, 0x56]); // "MSAV"
 
+// Java SaveIO.java L22: versionArray = Save1..Save13 — v1-3 are LegacySaveVersion
+// readers whose meta region framing is identical; the port registers meta-only
+// stubs so old bundled maps (e.g. canyon.msav v2) parse in the map registry like
+// vanilla. Full LegacySaveVersion world readers are W16 scope; playing such a
+// map fails gracefully through recoverFromMapLoadError.
+// Java: mindustry/io/versions/Save1.java, Save2.java, Save3.java
+export class Save1 extends SaveVersion {
+  constructor() { super(1); }
+}
+export class Save2 extends SaveVersion {
+  constructor() { super(2); }
+}
+export class Save3 extends SaveVersion {
+  constructor() { super(3); }
+}
+
 export const versionArray: SaveVersion[] = [
+  new Save1(), new Save2(), new Save3(),
   new Save4(), new Save5(), new Save6(), new Save7(), new Save8(), new Save9(),
   new Save10(), new Save11(), new Save12(), new Save13(),
 ];
@@ -1291,7 +1448,13 @@ export const SaveIO = {
   /** Loads from raw (deflated) save bytes. */
   async loadBytes(raw: Uint8Array, context: WorldContext): Promise<void> {
     try {
-      // Logic.reset() — clears previous game state before reading
+      // Logic.reset() — clears previous game state before reading. The launch
+      // pipeline (game.ts 'system' stage) assigns the final campaign rules —
+      // incl. rules.sector — BEFORE the load (Java World.setSectorRules #1,
+      // World.java L265-297); state.reset() replaces state.rules, so the
+      // sector is stashed on the read state and restored by readRules (Java:
+      // the context's getSector() — SaveVersion.java L199-204).
+      const prevSector = state.rules.sector;
       state.reset();
 
       const data = await inflate(raw);
@@ -1303,7 +1466,9 @@ export const SaveIO = {
         throw new Error(`Unknown save version: ${version}. Are you trying to load a save from a newer version?`);
       }
 
-      ver.read(stream, new SaveReadState(context));
+      const saveState = new SaveReadState(context);
+      saveState.sector = prevSector;
+      ver.read(stream, saveState);
       Events.fire(new SaveLoadEvent(context.isMap?.() ?? false));
     } finally {
       world.setGenerating(false);

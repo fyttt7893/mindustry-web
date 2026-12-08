@@ -38,7 +38,7 @@
 import { Core } from '@/game/core';
 import { Table } from '@/game/arc/scene/table';
 import type { Group } from '@/game/arc/scene/element';
-import { ButtonGroup, ScrollPane } from '@/game/arc/scene/widgets';
+import { ButtonGroup, ScrollPane, openOsTextInput } from '@/game/arc/scene/widgets';
 import type { TextField, ImageButton } from '@/game/arc/scene/widgets';
 import { BaseDialog } from '@/game/arc/scene/dialog';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
@@ -47,6 +47,8 @@ import { Color } from '@/game/arc/graphics/color';
 import { Align } from '@/game/arc/graphics/font';
 import { Time } from '@/game/arc/util/time';
 import { content, ContentType } from '@/game/mindustry/core/content';
+import { state } from '@/game/mindustry/core/state';
+import { Mathf } from '@/game/arc/util/math';
 import { Events, ResetEvent } from '@/game/mindustry/core/events';
 import type { PlayerRef } from '@/game/mindustry/core/events';
 import { Vars } from '@/game/mindustry/core/vars';
@@ -60,10 +62,14 @@ import {
 } from '@/game/mindustry/world/blocks/distribution';
 import { UnloaderBuild } from '@/game/mindustry/world/blocks/storage';
 import { MessageBuild, LogicBuild } from '@/game/mindustry/world/blocks/logicblocks';
+import { ConstructBuild } from '@/game/mindustry/world/blocks/buildblock';
 import {
   PayloadSourceBuild, PayloadRouterBuild,
   canProduceBlock, canProduceUnit, canSortBlock, canSortUnit,
 } from '@/game/mindustry/world/blocks/payloads';
+import { UnitFactoryBuild } from '@/game/mindustry/world/blocks/units';
+import { UnitFactoryBlock } from '@/game/mindustry/content/blocks-def';
+import { contentUnlockedNow } from '@/game/mindustry/game/research';
 import { showLogicDialog } from './dialogs-logic';
 import { Styles } from './styles';
 import { Icon } from './icons';
@@ -338,17 +344,83 @@ function buildConfiguration(table: Table, build: Building): void {
     buildMessageConfig(table, build);
   } else if (build instanceof LogicBuild) {
     buildLogicConfig(table, build);
+  } else if (build instanceof ConstructBuild) {
+    // W11-A1b (mission-mandated): tapping a construction site shows its
+    // requirements + progress (v159.7 ConstructBuild has no config UI).
+    buildConstructConfig(table, build);
+  } else if (build instanceof UnitFactoryBuild) {
+    // Java UnitFactory.java L277-341: unlocked, non-banned plan units in the
+    // standard ItemSelection grid (5x4 Block defaults); plan index is the
+    // config. The unit-command button row (L294-330) is not ported (unit
+    // command system — W15-F5 Remaining #6). Reconstructor has no config UI.
+    const plans = (build.block as UnitFactoryBlock).plans;
+    const units = plans.map((p) => content.getByName(ContentType.unit, p.unit) as UnitType | null)
+      .filter((u): u is UnitType => u != null && contentUnlockedNow(u) && !state.rules.isBannedUnit(u.name));
+    if (units.length > 0) {
+      ItemSelection.buildTable(table, units, () => build.unit() as Selectable | null,
+        (v) => build.configure(plans.findIndex((p) => p.unit === (v as UnitType).name)), 5, 4);
+    } else {
+      table.table(Styles.black3, (t) => t.add(bundleGet('none', 'none')).color(Color.lightGray));
+    }
   }
   // else: Java default — empty table.
 }
 
 /**
- * MessageBlock.java L109-154 buildConfiguration (desktop branch — the web port
- * always takes it): pencil button → BaseDialog with the message text, an
+ * The construction-site requirements table (mission-mandated UX, W11-A1b):
+ * one row of item icons with remaining/total counts and a progress readout
+ * (mirrors ConstructBuild.drawSelect's hover row — the blockconfig variant
+ * appears on TAP, like every other config table).
+ */
+function buildConstructConfig(table: Table, build: ConstructBuild): void {
+  const block = build.plan?.block ?? null;
+  if (block === null || block.requirements.length === 0) return;
+
+  table.background(Styles.black6);
+  table.label((): string => build.getDisplayName()).color(Color.lightGray).padBottom(4);
+  table.row();
+
+  for (let i = 0; i < block.requirements.length; i++) {
+    const stack = block.requirements[i];
+    const region = uiIconRegion(stack.item);
+    if (region != null) {
+      table.image(region).size(24);
+    }
+    const idx = i;
+    const total = Math.round(stack.amount * state.rules.buildCostMultiplier);
+    table.label((): string => `${build.itemsLeft[idx] ?? 0}/${total}`)
+      .color(Color.lightGray).padLeft(2).padRight(8).top();
+  }
+
+  table.row();
+  table.label((): string => `${Math.round(Mathf.clamp(build.progressv, 0, 1) * 100)}%`)
+    .color(new Color().setHex('ffd37f')).padTop(4); // Pal.accent
+}
+
+/**
+ * MessageBlock.java L109-154 buildConfiguration: pencil button → mobile: the
+ * OS text input (L111-124 — TextInput multiline, maxLength, accepted →
+ * configure when changed); desktop: BaseDialog with the message text, an
  * "n / maxTextLength" counter and an OK button that applies configure(text).
  */
 function buildMessageConfig(table: Table, build: MessageBuild): void {
   table.button(Icon.pencil, Styles.cleari, () => {
+    // Java L111-124 (mobile branch): the OS input dialog replaces the whole
+    // edit dialog — the web openOsTextInput bar is the getTextInput analog.
+    if (Vars.mobile && openOsTextInput({
+      text: build.message.toString(),
+      multiline: true,
+      maxLength: build.maxTextLength,
+      accepted: (str: string) => {
+        if (str !== build.message.toString()) build.configure(str);
+      },
+    })) {
+      // Java calls deselect() here (→ config.hideConfig()); our Building.deselect
+      // is a UI-wave stub, so call the fragment directly.
+      blockConfig.hideConfig();
+      return;
+    }
+
     const dialog = new BaseDialog(bundleGet('editmessage', 'Edit Message'));
     dialog.setFillParent(false);
 

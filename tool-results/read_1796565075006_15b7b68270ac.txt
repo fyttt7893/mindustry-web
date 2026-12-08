@@ -1,0 +1,1136 @@
+     1→/**
+     2→ * command-ai.ts — port of mindustry/ai/types/CommandAI.java (v159.7 @ c9686eb5)
+     3→ * PLUS the command/stance content types it depends on:
+     4→ *   mindustry/ai/UnitCommand.java  (command descriptors + loadAll L74-117)
+     5→ *   mindustry/ai/UnitStance.java   (stance descriptors + loadAll L83-104)
+     6→ *   mindustry/ai/ItemUnitStance.java (per-item mine stances)
+     7→ *   mindustry/ai/UnitGroup.java    (command formation groups — see CommandGroup)
+     8→ *
+     9→ * CommandAI is the controller of every player-commandable unit that is not
+    10→ * player-possessed (Java UnitType.controller prov: `!playerControllable ||
+    11→ * (u.team.isAI() && !rtsAi) ? aiController.get() : new CommandAI()`). It owns
+    12→ * the command queue (shift-clicked waypoints), the current command (move /
+    13→ * repair / rebuild / assist / mine / payload commands), the stance bits
+    14→ * (holdFire / pursueTarget / patrol / ram / boost / holdPosition / mineAuto /
+    15→ * item-<item>) and the per-command sub-controller (UnitCommand.controller).
+    16→ *
+    17→ * WEB-PORT NOTES / DEVIATIONS:
+    18→ *  - ControlPathfinder (per-unit A* path requests, `controlPath.getPathPosition`,
+    19→ *    raycastFastAvoid, isNearObstacle) is NOT ported. CommandAI.defaultBehavior
+    20→ *    L332-341 therefore moves in a straight line toward the command
+    21→ *    destination (vecOut = vecMovePos, `unreachable` never fires — the
+    22→ *    unreachableBuildings list stays empty). isNearObstacle (used by the
+    23→ *    blocking-unit check, ControlPathfinder.java L1086-1088) is approximated
+    24→ *    with a solid-tile Bresenham raycast (World.raycast), and the formation
+    25→ *    updateRaycast uses the same approximation instead of raycastFastAvoid.
+    26→ *  - Payload commands (enterPayload / loadUnits / loadBlocks / unloadPayload /
+    27→ *    loopPayload) are only reachable on Payloadc units; no port unit has
+    28→ *    payloads yet (W10-B2 follow-up), so those branches are inert guards.
+    29→ *  - The formation solver (UnitGroup.calculateFormation) runs synchronously
+    30→ *    instead of on Vars.mainExecutor, and the IntQuadTree pair query is a
+    31→ *    plain O(n²) ordered-pair loop (identical arithmetic).
+    32→ *  - `readAttackTarget`/afterRead (save/load re-link) is a no-op: the port
+    33→ *    does not serialize controller state (see report).
+    34→ *  - UnitType.commands (content/units.ts) is never populated by the content
+    35→ *    wave, so typeCommands() computes the default list from UnitType
+    36→ *    properties exactly like UnitType.init (Java UnitType.java L1060-1101).
+    37→ */
+    38→import { Vec2, Mathf } from '@/game/arc/util/math';
+    39→import { Time } from '@/game/arc/util/time';
+    40→import { state } from '@/game/mindustry/core/state';
+    41→import { Vars } from '@/game/mindustry/core/vars';
+    42→import { content } from '@/game/mindustry/core/content';
+    43→import { ContentType } from '@/game/mindustry/core/content';
+    44→import type { Item } from '@/game/mindustry/type/types';
+    45→import { world, World } from '@/game/mindustry/world/world';
+    46→import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
+    47→import { AIController, setLength, type Teamc, type Position, isUnitTarget, targetHitSize } from '@/game/mindustry/ai/aicontroller';
+    48→import { getUnitAI } from '@/game/mindustry/ai';
+    49→import { RepairAI } from '@/game/mindustry/ai/types/repair-ai';
+    50→import { BuilderAI } from '@/game/mindustry/ai/types/builder-ai';
+    51→import { MinerAI } from '@/game/mindustry/ai/types/miner-ai';
+    52→import type { Unit } from '@/game/mindustry/entities/unit';
+    53→import type { UnitType } from '@/game/mindustry/content/units';
+    54→import type { Bullet } from '@/game/mindustry/entities/bullets';
+    55→
+    56→// ---------------------------------------------------------------------------
+    57→// UnitCommand (mindustry/ai/UnitCommand.java)
+    58→// ---------------------------------------------------------------------------
+    59→
+    60→/**
+    61→ * Java UnitCommand — a pattern of behavior an RTS-controlled unit follows.
+    62→ * The port's UnitType stores commands as NAMES (string[]), so this registry
+    63→ * is keyed by name.
+    64→ */
+    65→export interface UnitCommandDef {
+    66→  readonly name: string;
+    67→  /** Name of the UI icon (Java Icon class name — UI wave). */
+    68→  readonly icon: string;
+    69→  /**
+    70→   * Controller this unit uses while the command is active; null = default
+    71→   * CommandAI behavior (Java `controller` Func, null → u -> null).
+    72→   */
+    73→  readonly controller?: ((unit: Unit) => AIController) | null;
+    74→  /** Auto-switch away to `move` when given a position. */
+    75→  switchToMove: boolean;
+    76→  /** Whether to draw the movement/attack target. */
+    77→  drawTarget: boolean;
+    78→  /** Whether to reset targets when switching to/from this command. */
+    79→  resetTarget: boolean;
+    80→  /** Snap the command destination to ally buildings. */
+    81→  snapToBuilding: boolean;
+    82→  /** Arrive at this command's exact endpoint. */
+    83→  exactArrival: boolean;
+    84→  /** Refresh the stance list when selected (deprecated in Java). */
+    85→  refreshOnSelect: boolean;
+    86→}
+    87→
+    88→/** Java UnitCommand.loadAll (L74-117). */
+    89→function command(name: string, icon: string, controller: ((unit: Unit) => AIController) | null, init?: Partial<UnitCommandDef>): UnitCommandDef {
+    90→  return {
+    91→    name,
+    92→    icon,
+    93→    controller,
+    94→    switchToMove: true,
+    95→    drawTarget: false,
+    96→    resetTarget: true,
+    97→    snapToBuilding: false,
+    98→    exactArrival: false,
+    99→    refreshOnSelect: false,
+   100→    ...init,
+   101→  };
+   102→}
+   103→
+   104→/** The vanilla command set (Java UnitCommand statics). */
+   105→export const UnitCommands = {
+   106→  move: command('move', 'right', null, { drawTarget: true, resetTarget: false }),
+   107→  repair: command('repair', 'modeSurvival', () => new RepairAI()),
+   108→  rebuild: command('rebuild', 'hammer', () => new BuilderAI()),
+   109→  assist: command('assist', 'players', () => {
+   110→    const ai = new BuilderAI();
+   111→    ai.onlyAssist = true;
+   112→    return ai;
+   113→  }),
+   114→  mine: command('mine', 'production', () => new MinerAI(), { refreshOnSelect: true }),
+   115→  enterPayload: command('enterPayload', 'downOpen', null, {
+   116→    switchToMove: false, drawTarget: true, resetTarget: false, snapToBuilding: true,
+   117→  }),
+   118→  loadUnits: command('loadUnits', 'upload', null, {
+   119→    switchToMove: false, drawTarget: true, resetTarget: false,
+   120→  }),
+   121→  loadBlocks: command('loadBlocks', 'up', null, {
+   122→    switchToMove: false, drawTarget: true, resetTarget: false, exactArrival: true,
+   123→  }),
+   124→  unloadPayload: command('unloadPayload', 'download', null, {
+   125→    switchToMove: false, drawTarget: true, resetTarget: false,
+   126→  }),
+   127→  loopPayload: command('loopPayload', 'resize', null, {
+   128→    switchToMove: false, drawTarget: true, resetTarget: false,
+   129→  }),
+   130→} as const;
+   131→
+   132→/** All vanilla commands in UnitCommand.loadAll order. */
+   133→export const allUnitCommands: readonly UnitCommandDef[] = [
+   134→  UnitCommands.move, UnitCommands.repair, UnitCommands.rebuild, UnitCommands.assist,
+   135→  UnitCommands.mine, UnitCommands.enterPayload, UnitCommands.loadUnits,
+   136→  UnitCommands.loadBlocks, UnitCommands.unloadPayload, UnitCommands.loopPayload,
+   137→];
+   138→
+   139→/** Java UnitCommand lookup by name (save files / UnitType.commands strings). */
+   140→export function unitCommandByName(name: string): UnitCommandDef | null {
+   141→  for (const c of allUnitCommands) if (c.name === name) return c;
+   142→  return null;
+   143→}
+   144→
+   145→/**
+   146→ * The commands a unit type supports. Java UnitType.init L1060-1101 fills
+   147→ * `commands` with these defaults when empty; content/units.ts never fills
+   148→ * the port's UnitType.commands, so compute them here (cached per type).
+   149→ */
+   150→const typeCommandsCache = new WeakMap<UnitType, string[]>();
+   151→
+   152→export function typeCommands(type: UnitType): string[] {
+   153→  const cached = typeCommandsCache.get(type);
+   154→  if (cached !== undefined) return cached;
+   155→
+   156→  const commands: string[] = [];
+   157→  if (type.commands.length > 0) {
+   158→    commands.push(...type.commands);
+   159→  } else {
+   160→    // Java: if(commands.size == 0){ ... } (UnitType.java L1060-1101)
+   161→    commands.push(UnitCommands.move.name);
+   162→    if (type.allowedInPayloads) commands.push(UnitCommands.enterPayload.name);
+   163→    if (type.canBoost) {
+   164→      if (type.buildSpeed > 0) commands.push(UnitCommands.rebuild.name, UnitCommands.assist.name);
+   165→      if (type.mineTier > 0) commands.push(UnitCommands.mine.name);
+   166→    }
+   167→    // healing, mining and building is only supported for flying units
+   168→    if (type.flying) {
+   169→      if (type.canHeal) commands.push(UnitCommands.repair.name);
+   170→      if (type.buildSpeed > 0) commands.push(UnitCommands.rebuild.name, UnitCommands.assist.name);
+   171→      if (type.mineTier > 0) commands.push(UnitCommands.mine.name);
+   172→    }
+   173→    // Payloadc units: no port unit has payloads — payload commands unreachable
+   174→  }
+   175→  typeCommandsCache.set(type, commands);
+   176→  return commands;
+   177→}
+   178→
+   179→// ---------------------------------------------------------------------------
+   180→// UnitStance (mindustry/ai/UnitStance.java + ItemUnitStance.java)
+   181→// ---------------------------------------------------------------------------
+   182→
+   183→/** Java UnitStance — a firing-mode bit CommandAI tracks (Java uses a Bits). */
+   184→export interface UnitStanceDef {
+   185→  readonly name: string;
+   186→  readonly icon: string;
+   187→  /** Keybind name (Java KeyBind) — null for mineAuto. */
+   188→  readonly keybind: string | null;
+   189→  /** Whether this stance can be toggled on/off (UI). */
+   190→  readonly toggle: boolean;
+   191→  /** Commands mutually exclusive with this stance (convenience lists). */
+   192→  readonly incompatibleCommands: readonly string[];
+   193→  /** Stances mutually exclusive with this stance (UnitStance.init bits). */
+   194→  readonly incompatibleStances: readonly string[];
+   195→}
+   196→
+   197→/** The vanilla stances (Java UnitStance.loadAll L83-104). */
+   198→export const UnitStances = {
+   199→  stop: { name: 'stop', icon: 'cancel', keybind: 'cancelOrders', toggle: false, incompatibleCommands: [], incompatibleStances: [] },
+   200→  holdFire: { name: 'holdfire', icon: 'none', keybind: 'unitStanceHoldFire', toggle: true, incompatibleCommands: [], incompatibleStances: [] },
+   201→  pursueTarget: { name: 'pursuetarget', icon: 'right', keybind: 'unitStancePursueTarget', toggle: true, incompatibleCommands: [], incompatibleStances: [] },
+   202→  patrol: {
+   203→    name: 'patrol', icon: 'refresh', keybind: 'unitStancePatrol', toggle: true,
+   204→    // Java L88: incompatibleCommands.addAll(repair, assist, rebuild)
+   205→    incompatibleCommands: ['repair', 'assist', 'rebuild'], incompatibleStances: [],
+   206→  },
+   207→  ram: { name: 'ram', icon: 'rightOpen', keybind: 'unitStanceRam', toggle: true, incompatibleCommands: [], incompatibleStances: [] },
+   208→  boost: {
+   209→    name: 'boost', icon: 'up', keybind: 'unitStanceBoost', toggle: true,
+   210→    // Java L92: incompatibleCommands.addAll(rebuild, repair, assist, enterPayload)
+   211→    incompatibleCommands: ['rebuild', 'repair', 'assist', 'enterPayload'], incompatibleStances: [],
+   212→  },
+   213→  holdPosition: { name: 'holdposition', icon: 'effect', keybind: 'unitStanceHoldPosition', toggle: true, incompatibleCommands: [], incompatibleStances: [] },
+   214→  mineAuto: { name: 'mineauto', icon: 'settings', keybind: null, toggle: false, incompatibleCommands: [], incompatibleStances: [] },
+   215→} as const satisfies Record<string, UnitStanceDef>;
+   216→
+   217→/** Java ItemUnitStance — per-item mine stances ("item-<name>"), built lazily. */
+   218→const itemStances = new Map<string, UnitStanceDef>();
+   219→
+   220→export function itemStance(item: Item): UnitStanceDef {
+   221→  const name = `item-${item.name}`;
+   222→  let stance = itemStances.get(name);
+   223→  if (stance === undefined) {
+   224→    // Java ItemUnitStance ctor: incompatibleStances.add(mineAuto).addAll(
+   225→    // mineAuto.incompatibleStances) — i.e. [mineAuto]; plus the symmetric
+   226→    // registration (UnitStance.init) gives mineAuto the item stance's bit,
+   227→    // which setStance(mineAuto) implements via allItemStanceNames below.
+   228→    stance = { name, icon: name, keybind: null, toggle: true, incompatibleCommands: [], incompatibleStances: [UnitStances.mineAuto.name] };
+   229→    itemStances.set(name, stance);
+   230→  }
+   231→  return stance;
+   232→}
+   233→
+   234→/** Java ItemUnitStance.all() — every registered item stance. */
+   235→export function allItemStances(): UnitStanceDef[] {
+   236→  const items = content.byType(ContentType.item) as unknown as Item[];
+   237→  const out: UnitStanceDef[] = [];
+   238→  for (const item of items) out.push(itemStance(item));
+   239→  return out;
+   240→}
+   241→
+   242→/** Java UnitStance.isCompatible — null command or no incompatible bit. */
+   243→export function stanceCompatible(stance: UnitStanceDef, command: UnitCommandDef | null): boolean {
+   244→  return command === null || !stance.incompatibleCommands.includes(command.name);
+   245→}
+   246→
+   247→// ---------------------------------------------------------------------------
+   248→// CommandGroup (mindustry/ai/UnitGroup.java)
+   249→// ---------------------------------------------------------------------------
+   250→
+   251→/** Java Vars.unitCollisionRadiusScale (Vars.java L121) — also in ground-ai.ts. */
+   252→const unitCollisionRadiusScale = 0.6;
+   253→
+   254→/** Java PhysicsProcess layer constants (PhysicsProcess.java L15-17). */
+   255→export const layerGround = 0;
+   256→export const layerLegs = 1;
+   257→export const layerFlying = 2;
+   258→
+   259→/** Java UnitComp.collisionLayer (UnitComp.java L478-480). */
+   260→export function collisionLayer(unit: Unit): number {
+   261→  const legLayer = (unit.type as unknown as { legPhysicsLayer?: boolean }).legPhysicsLayer !== false;
+   262→  return unit.type.allowLegStep && legLayer ? layerLegs : unit.isGrounded() ? layerGround : layerFlying;
+   263→}
+   264→
+   265→/**
+   266→ * First solid tile hit along a Bresenham tile raycast (stand-in for Java
+   267→ * ControlPathfinder.raycast / raycastFastAvoid, which raycast the control
+   268→ * path grid).
+   269→ */
+   270→function raycastSolid(x1: number, y1: number, x2: number, y2: number): { x: number; y: number } | null {
+   271→  let hit: { x: number; y: number } | null = null;
+   272→  World.raycastEach(x1, y1, x2, y2, (x, y) => {
+   273→    const tile = world.tile(x, y);
+   274→    if (tile != null && tile.solid()) {
+   275→      hit = { x, y };
+   276→      return true;
+   277→    }
+   278→    return false;
+   279→  });
+   280→  return hit;
+   281→}
+   282→
+   283→/**
+   284→ * Java UnitGroup — a group of units commanded to reach the same point; holds
+   285→ * per-unit formation offsets (relative to the group centroid) computed by a
+   286→ * compress-then-separate circle solver, then raycast-trimmed to reachable
+   287→ * spots. Runs synchronously (no worker thread) with O(n²) pair physics.
+   288→ */
+   289→export class CommandGroup {
+   290→  units: Unit[] = [];
+   291→  collisionLayer = layerGround;
+   292→  positions: number[] = [];
+   293→  originalPositions: number[] = [];
+   294→  valid = false;
+   295→
+   296→  /** Java UnitGroup.calculateFormation (L22-154), synchronous. */
+   297→  calculateFormation(dest: Vec2, collisionLayer: number): void {
+   298→    this.collisionLayer = collisionLayer;
+   299→
+   300→    let cx = 0, cy = 0;
+   301→    for (const unit of this.units) {
+   302→      cx += unit.x;
+   303→      cy += unit.y;
+   304→    }
+   305→    cx /= this.units.length;
+   306→    cy /= this.units.length;
+   307→    const positions = new Array<number>(this.units.length * 2);
+   308→
+   309→    // all positions are relative to the center
+   310→    for (let i = 0; i < this.units.length; i++) {
+   311→      const unit = this.units[i];
+   312→      positions[i * 2] = unit.x - cx;
+   313→      positions[i * 2 + 1] = unit.y - cy;
+   314→      const ai = getUnitAI(unit);
+   315→      if (ai instanceof CommandAI) ai.groupIndex = i;
+   316→    }
+   317→
+   318→    // formation solver (Java runs this on mainExecutor; synchronous here)
+   319→    const maxSpaceUsage = 0.7;
+   320→    let compress = true;
+   321→    let compressionIterations = 0;
+   322→    let physicsIterations = 0;
+   323→    let totalIterations = 0;
+   324→    const maxPhysicsIterations = Math.min(1 + Math.trunc(Math.pow(this.units.length, 0.65) / 10), 6);
+   325→    const v2 = new Vec2();
+   326→
+   327→    while (totalIterations++ < 40 && physicsIterations < maxPhysicsIterations) {
+   328→      let spaceUsed = 0;
+   329→
+   330→      if (compress) {
+   331→        compressionIterations++;
+   332→
+   333→        let maxDst = 1, totalArea = 0;
+   334→        for (let a = 0; a < this.units.length; a++) {
+   335→          // v1.set(positions[a*2], positions[a*2+1]).lerp(v2.set(0,0), 0.3)
+   336→          positions[a * 2] += (0 - positions[a * 2]) * 0.3;
+   337→          positions[a * 2 + 1] += (0 - positions[a * 2 + 1]) * 0.3;
+   338→
+   339→          const rad = this.units[a].hitSize * unitCollisionRadiusScale;
+   340→          maxDst = Math.max(maxDst, Mathf.len(positions[a * 2], positions[a * 2 + 1]) + rad);
+   341→          totalArea += Math.PI * rad * rad;
+   342→        }
+   343→
+   344→        const boundingArea = Math.PI * maxDst * maxDst;
+   345→        spaceUsed = totalArea / boundingArea;
+   346→
+   347→        compress = spaceUsed <= maxSpaceUsage && compressionIterations < 20;
+   348→      }
+   349→
+   350→      // uncompress units
+   351→      if (!compress || spaceUsed > 0.5) {
+   352→        physicsIterations++;
+   353→
+   354→        // Java queries an IntQuadTree per unit — every ORDERED pair (a, b) is
+   355→        // visited, so a plain double loop is the exact equivalent.
+   356→        for (let a = 0; a < this.units.length; a++) {
+   357→          const unit = this.units[a];
+   358→          const x = positions[a * 2], y = positions[a * 2 + 1], radius = unit.hitSize / 2;
+   359→
+   360→          for (let b = 0; b < this.units.length; b++) {
+   361→            if (a === b) continue;
+   362→            const ox = positions[b * 2], oy = positions[b * 2 + 1];
+   363→            const other = this.units[b];
+   364→
+   365→            // simulate collision physics
+   366→            const rs = (radius + other.hitSize / 2) * 1.2;
+   367→            const dst = Mathf.dst(x, y, ox, oy);
+   368→            if (dst < rs) {
+   369→              v2.set(x - ox, y - oy);
+   370→              setLength(v2, rs - dst);
+   371→              const mass1 = unit.hitSize, mass2 = other.hitSize;
+   372→              const ms = mass1 + mass2, m1 = mass2 / ms, m2 = mass1 / ms;
+   373→              const scl = 1;
+   374→
+   375→              positions[a * 2] += v2.x * m1 * scl;
+   376→              positions[a * 2 + 1] += v2.y * m1 * scl;
+   377→              positions[b * 2] -= v2.x * m2 * scl;
+   378→              positions[b * 2 + 1] -= v2.y * m2 * scl;
+   379→            }
+   380→          }
+   381→        }
+   382→      }
+   383→    }
+   384→
+   385→    this.positions = positions;
+   386→    this.originalPositions = positions.slice();
+   387→
+   388→    // raycast from the destination to the offset to make sure it's reachable
+   389→    for (let a = 0; a < this.units.length; a++) {
+   390→      this.updateRaycast(a, dest);
+   391→    }
+   392→
+   393→    this.valid = true;
+   394→  }
+   395→
+   396→  /** Java UnitGroup.updateRaycast (L160-185) — pull unreachable spots back. */
+   397→  updateRaycast(index: number, dest: Position): void {
+   398→    if (this.collisionLayer === layerFlying || this.originalPositions.length === 0 || this.positions.length === 0) return;
+   399→
+   400→    // coordinates in world space
+   401→    const x = this.originalPositions[index * 2] + dest.x;
+   402→    const y = this.originalPositions[index * 2 + 1] + dest.y;
+   403→
+   404→    // Java: ControlPathfinder.raycastFastAvoid(team, cost, dest → offset)
+   405→    const res = raycastSolid(World.toTile(dest.x), World.toTile(dest.y), World.toTile(x), World.toTile(y));
+   406→
+   407→    // collision found, make the destination the point right before it
+   408→    if (res != null) {
+   409→      const v1 = new Vec2(res.x * Vars.tilesize - dest.x, res.y * Vars.tilesize - dest.y);
+   410→      setLength(v1, Math.max(v1.len() - Vars.tilesize - 4, 0));
+   411→      this.positions[index * 2] = v1.x;
+   412→      this.positions[index * 2 + 1] = v1.y;
+   413→    }
+   414→  }
+   415→}
+   416→
+   417→// ---------------------------------------------------------------------------
+   418→// CommandAI (mindustry/ai/types/CommandAI.java)
+   419→// ---------------------------------------------------------------------------
+   420→
+   421→/** Java CommandAI statics (L19-22). */
+   422→const maxCommandQueueSize = 50;
+   423→const avoidInterval = 10;
+   424→const transferStateNone = 0;
+   425→const transferStateLoad = 1;
+   426→const transferStateUnload = 2;
+   427→
+   428→/** A queued command location: a Vec2 waypoint or a Teamc target (Java Position). */
+   429→export type CommandQueueEntry = Vec2 | Teamc;
+   430→
+   431→/** Whether a queue entry is a Teamc (unit/building target) — Java `instanceof Teamc`. */
+   432→function isTeamcEntry(e: CommandQueueEntry): e is Teamc {
+   433→  return (e as Teamc).team !== undefined && typeof (e as Teamc).isValid === 'function';
+   434→}
+   435→
+   436→/** arc Vec2.epsilonEquals(o, eps). */
+   437→function epsilonEquals(v: Vec2, ox: number, oy: number, eps: number): boolean {
+   438→  return Math.abs(v.x - ox) < eps && Math.abs(v.y - oy) < eps;
+   439→}
+   440→
+   441→/** Java CommandAI — controller of player-commandable non-possessed units. */
+   442→export class CommandAI extends AIController {
+   443→  // Java public fields
+   444→  commandQueue: CommandQueueEntry[] = [];
+   445→  targetPos: Vec2 | null = null;
+   446→  attackTarget: Teamc | null = null;
+   447→  /** Group of units that were all commanded to reach the same point. */
+   448→  group: CommandGroup | null = null;
+   449→  groupIndex = 0;
+   450→  /** All encountered unreachable buildings of this AI (Building.pos() ints). */
+   451→  unreachableBuildings: number[] = [];
+   452→  /** ID of unit read as target (save/load; unused — ported for parity). */
+   453→  readAttackTarget = -1;
+   454→
+   455→  // Java protected fields
+   456→  protected stopAtTarget = false;
+   457→  protected stopWhenInRange = false;
+   458→  protected lastTargetPos: Vec2 | null = null;
+   459→  protected blockingUnit = false;
+   460→  protected timeSpentBlocked = 0;
+   461→  protected payloadPickupCooldown = 0;
+   462→  protected transferState = transferStateNone;
+   463→
+   464→  /** Current command this unit is following. */
+   465→  command: UnitCommandDef | null = null;
+   466→  /** Enabled stance names (Java: Bits over content.unitStances()). */
+   467→  stances = new Set<string>();
+   468→  /** Current controller instance based on command. */
+   469→  protected commandController: AIController | null = null;
+   470→  /** Last command type assigned (change detection). */
+   471→  protected lastCommand: UnitCommandDef | null = null;
+   472→
+   473→  // -- command / stance API --------------------------------------------------
+   474→
+   475→  /** Java CommandAI.currentCommand (L51-53). */
+   476→  currentCommand(): UnitCommandDef {
+   477→    return this.command ?? UnitCommands.move;
+   478→  }
+   479→
+   480→  /**
+   481→   * Java CommandAI.command(UnitCommand) (L56-63): assign a command when the
+   482→   * unit type supports it; clears mine tile + build plans.
+   483→   */
+   484→  commandWith(command: UnitCommandDef | null): void {
+   485→    if (command != null && typeCommands(this.u.type).includes(command.name)) {
+   486→      // clear old state.
+   487→      this.u.mineTile = null;
+   488→      this.u.clearBuilding();
+   489→      this.command = command;
+   490→    }
+   491→  }
+   492→
+   493→  /** Java CommandAI.hasStance (L66-68). */
+   494→  override hasStance(stance: unknown): boolean {
+   495→    const s = stance as UnitStanceDef | null | undefined;
+   496→    return s != null && this.stances.has(s.name);
+   497→  }
+   498→
+   499→  /** Java CommandAI.setStance(stance, enabled) (L70-76). */
+   500→  setStanceEnabled(stance: UnitStanceDef, enabled: boolean): void {
+   501→    if (enabled) {
+   502→      this.setStance(stance);
+   503→    } else {
+   504→      this.disableStance(stance);
+   505→    }
+   506→  }
+   507→
+   508→  /** Java CommandAI.setStance (L78-85). */
+   509→  setStance(stance: UnitStanceDef): void {
+   510→    // this happens when an older save reads the removed "stop" stance
+   511→    if (stance === UnitStances.stop) return;
+   512→
+   513→    // Java: stances.andNot(stance.incompatibleStanceBits)
+   514→    for (const inc of stance.incompatibleStances) this.stances.delete(inc);
+   515→    // symmetric registration of ItemUnitStance ↔ mineAuto (UnitStance.init):
+   516→    // mineAuto's incompatible bits contain every item stance.
+   517→    if (stance === UnitStances.mineAuto) {
+   518→      for (const item of allItemStances()) this.stances.delete(item.name);
+   519→    }
+   520→    this.stances.add(stance.name);
+   521→    this.stanceChanged();
+   522→  }
+   523→
+   524→  /** Java CommandAI.disableStance (L87-90). */
+   525→  disableStance(stance: UnitStanceDef): void {
+   526→    this.stances.delete(stance.name);
+   527→    this.stanceChanged();
+   528→  }
+   529→
+   530→  /** Java CommandAI.stanceChanged (L92-96). */
+   531→  override stanceChanged(): void {
+   532→    if (this.commandController != null && !(this.commandController instanceof CommandAI)) {
+   533→      this.commandController.stanceChanged();
+   534→    }
+   535→  }
+   536→
+   537→  /** Java CommandAI.init (L99-104). */
+   538→  override init(): void {
+   539→    if (this.command == null) {
+   540→      const type = this.u.type;
+   541→      const defaultName = type.defaultCommand;
+   542→      const commands = typeCommands(type);
+   543→      this.command = (defaultName == null && commands.length > 0
+   544→        ? unitCommandByName(commands[0])
+   545→        : (defaultName != null ? unitCommandByName(defaultName) : null));
+   546→      if (this.command == null) this.command = UnitCommands.move;
+   547→    }
+   548→  }
+   549→
+   550→  /** Java CommandAI.isLogicControllable (L106-109). */
+   551→  isLogicControllable(): boolean {
+   552→    return !this.hasCommand();
+   553→  }
+   554→
+   555→  /** Java CommandAI.isAttacking (L111-113). */
+   556→  isAttacking(): boolean {
+   557→    return this.target != null && this.u.within(this.target.x, this.target.y, this.u.range() + 10);
+   558→  }
+   559→
+   560→  // -- main update -------------------------------------------------------------
+   561→
+   562→  /** Java CommandAI.updateUnit (L116-171). */
+   563→  override updateUnit(): void {
+   564→    const unit = this.u;
+   565→
+   566→    if (this.command === UnitCommands.mine && !this.hasStance(UnitStances.mineAuto) && !this.hasAnyItemStance()) {
+   567→      this.setStance(UnitStances.mineAuto);
+   568→    }
+   569→
+   570→    // pursue the target if relevant
+   571→    if (this.hasStance(UnitStances.pursueTarget) && !this.hasStance(UnitStances.patrol) &&
+   572→      this.target != null && this.attackTarget == null && this.targetPos == null) {
+   573→      this.commandTargetAt(this.target, false);
+   574→    }
+   575→
+   576→    // pursue the target for patrol, keeping the current position
+   577→    if (this.hasStance(UnitStances.patrol) && this.hasStance(UnitStances.pursueTarget) &&
+   578→      this.target != null && this.attackTarget == null) {
+   579→      // commanding a target overwrites targetPos, so add it to the queue
+   580→      if (this.targetPos != null) {
+   581→        this.commandQueue.push(this.targetPos.cpy());
+   582→      }
+   583→      this.commandTargetAt(this.target, false);
+   584→    }
+   585→
+   586→    // remove invalid targets
+   587→    if (this.commandQueue.length > 0) {
+   588→      this.commandQueue = this.commandQueue.filter((e) => !(isTeamcEntry(e) && !e.isValid()));
+   589→    }
+   590→
+   591→    // assign defaults
+   592→    if (this.command == null && typeCommands(unit.type).length > 0) {
+   593→      const name = unit.type.defaultCommand ?? typeCommands(unit.type)[0];
+   594→      this.command = unitCommandByName(name);
+   595→    }
+   596→
+   597→    // update command controller based on index.
+   598→    const curCommand = this.command;
+   599→    if (this.lastCommand !== curCommand) {
+   600→      this.lastCommand = curCommand;
+   601→      this.commandController = curCommand == null ? null : (curCommand.controller ? curCommand.controller(unit) : null);
+   602→    }
+   603→
+   604→    // use the command controller if it is provided, and bail out.
+   605→    if (this.commandController != null) {
+   606→      if (this.commandController.unit !== unit) this.commandController.setUnit(unit);
+   607→      this.commandController.updateUnit();
+   608→    } else {
+   609→      this.defaultBehavior();
+   610→      if (this.shouldBoost() && unit.type.canBoost) {
+   611→        // auto land when near target
+   612→        if ((this.attackTarget != null && unit.within(this.attackTarget.x, this.attackTarget.y, unit.range())) ||
+   613→          (this.hasStance(UnitStances.patrol) && this.target != null && unit.within(this.target.x, this.target.y, unit.range()))) {
+   614→          unit.updateBoosting(false);
+   615→        } else {
+   616→          unit.updateBoosting(true);
+   617→        }
+   618→      } else {
+   619→        // boosting control is not supported, so just don't.
+   620→        unit.updateBoosting(false);
+   621→      }
+   622→    }
+   623→  }
+   624→
+   625→  /** Java CommandAI.shouldBoost (L173-175). */
+   626→  protected shouldBoost(): boolean {
+   627→    return this.hasStance(UnitStances.boost) || this.command === UnitCommands.enterPayload;
+   628→  }
+   629→
+   630→  /** Java CommandAI.clearCommands (L177-181). */
+   631→  clearCommands(): void {
+   632→    this.commandQueue.length = 0;
+   633→    this.targetPos = null;
+   634→    this.attackTarget = null;
+   635→  }
+   636→
+   637→  /** Whether any item mine stance is enabled (Java ItemUnitStance.all().contains). */
+   638→  protected hasAnyItemStance(): boolean {
+   639→    for (const item of allItemStances()) {
+   640→      if (this.stances.has(item.name)) return true;
+   641→    }
+   642→    return false;
+   643→  }
+   644→
+   645→  /** Java CommandAI.tryPickupUnit (L183-188) — Payloadc units only (inert). */
+   646→  protected tryPickupUnit(): void {
+   647→    const pay = this.u as unknown as { canPickup?: (u: Unit) => boolean };
+   648→    if (typeof pay.canPickup !== 'function') return; // no Payloadc units (W10-B2)
+   649→    const unit = this.u;
+   650→    const target = Groups.unit.closest(unit.team, unit.x, unit.y, unit.type.hitSize * 2, (u) =>
+   651→      u.isAI() && u !== unit && u.isGrounded() && (pay.canPickup as (u: Unit) => boolean)(u) && u.within(unit.x, unit.y, u.hitSize + unit.hitSize));
+   652→    if (target != null) {
+   653→      // Java: Call.pickedUnitPayload(unit, target) — unit payloads (W10-B2)
+   654→      const picked = (target as unknown as { pickedUnitPayload?: (u: Unit, t: Unit) => void }).pickedUnitPayload;
+   655→      if (typeof picked === 'function') picked(unit, target);
+   656→    }
+   657→  }
+   658→
+   659→  /** Java CommandAI.findMainTarget (L190-196). */
+   660→  override findMainTarget(x: number, y: number, range: number, air: boolean, ground: boolean): Teamc | null {
+   661→    if (!this.u.type.autoFindTarget && !this.hasStance(UnitStances.patrol) &&
+   662→      !(this.targetPos == null || this.nearAttackTarget(this.u.x, this.u.y, this.u.range()))) {
+   663→      return null;
+   664→    }
+   665→    return super.findMainTarget(x, y, range, air, ground);
+   666→  }
+   667→
+   668→  /** Java CommandAI.defaultBehavior (L198-410). */
+   669→  protected defaultBehavior(): void {
+   670→    const unit = this.u;
+   671→
+   672→    // -- payload command handling (Java L200-239) — no Payloadc units yet --
+   673→    if (this.isPayloadUnit()) {
+   674→      this.payloadPickupCooldown -= Time.delta;
+   675→      // auto-drop everything (unloadPayloadCommand)
+   676→      if (this.command === UnitCommands.unloadPayload && this.hasPayload()) {
+   677→        this.dropPayload();
+   678→      }
+   679→      // try to pick up what's under it (loadUnitsCommand)
+   680→      if (this.command === UnitCommands.loadUnits) {
+   681→        this.tryPickupUnit();
+   682→      }
+   683→      // try to pick up a block (loadBlocksCommand)
+   684→      if (this.command === UnitCommands.loadBlocks && (this.targetPos == null || unit.within(this.targetPos.x, this.targetPos.y, 1))) {
+   685→        const build = world.buildWorld(unit.x, unit.y);
+   686→        if (build != null && state.teams.canInteract(unit.team, build.team)) {
+   687→          // payloads on units are W10-B2 follow-up; blocks with payloads
+   688→          // exist but no unit can carry them yet.
+   689→        }
+   690→      }
+   691→    }
+   692→
+   693→    // enter payload command (Java L230-239) — requires an acceptPayload building
+   694→    if (this.command === UnitCommands.enterPayload && unit.type.allowedInPayloads) {
+   695→      const buildOn = world.buildWorld(unit.x, unit.y);
+   696→      if (buildOn != null && (this.targetPos == null || world.buildWorld(this.targetPos.x, this.targetPos.y) === buildOn)) {
+   697→        const accept = (buildOn as unknown as { acceptPayload?: (b: unknown, p: unknown) => boolean }).acceptPayload;
+   698→        if (buildOn.team === unit.team && typeof accept === 'function' &&
+   699→          accept.call(buildOn, buildOn, { unit })) {
+   700→          const entered = (unit as unknown as { unitEnteredPayload?: (u: Unit, b: unknown) => void }).unitEnteredPayload;
+   701→          if (typeof entered === 'function') entered(unit, buildOn);
+   702→          return; // no use updating after this, the unit is gone!
+   703→        }
+   704→      }
+   705→    }
+   706→
+   707→    this.updateVisuals();
+   708→    this.updateTargeting();
+   709→
+   710→    if (this.attackTarget != null && this.invalid(this.attackTarget)) {
+   711→      this.attackTarget = null;
+   712→      this.targetPos = null;
+   713→    }
+   714→
+   715→    // move on to the next target
+   716→    if (this.attackTarget == null && this.targetPos == null) {
+   717→      this.finishPath();
+   718→    }
+   719→
+   720→    const ramming = this.hasStance(UnitStances.ram);
+   721→
+   722→    if (this.attackTarget != null) {
+   723→      if (this.targetPos == null) {
+   724→        this.targetPos = new Vec2();
+   725→        this.lastTargetPos = this.targetPos;
+   726→      }
+   727→      this.targetPos.set(this.attackTarget.x, this.attackTarget.y);
+   728→
+   729→      // Java L263-268: ground units target the closest solid-free EDGE tile of
+   730→      // a solid target building (unless legged or ramming)
+   731→      const build = !isUnitTarget(this.attackTarget) ? this.attackTarget : null;
+   732→      if (unit.isGrounded() && build != null && build.tile != null && build.tile.solid() &&
+   733→        !unit.type.allowLegStep && !ramming) {
+   734→        const best = build.findClosestEdge(unit, (t) => t.solid());
+   735→        if (best != null) {
+   736→          this.targetPos.set(best.worldx(), best.worldy());
+   737→        }
+   738→      }
+   739→    }
+   740→
+   741→    let alwaysArrive = false;
+   742→
+   743→    const engageRange = unit.type.range - 10;
+   744→    const withinAttackRange = this.attackTarget != null &&
+   745→      unit.within(this.attackTarget.x, this.attackTarget.y, engageRange) && !ramming;
+   746→
+   747→    if (this.targetPos != null) {
+   748→      let move = true;
+   749→      let isFinalPoint = this.commandQueue.length === 0;
+   750→      const vecOut = new Vec2(this.targetPos.x, this.targetPos.y);
+   751→      const vecMovePos = new Vec2(this.targetPos.x, this.targetPos.y);
+   752→
+   753→      // the enter payload command requires an exact position
+   754→      if (this.group != null && this.group.valid && this.groupIndex < this.group.units.length &&
+   755→        this.command !== UnitCommands.enterPayload) {
+   756→        vecMovePos.add(this.group.positions[this.groupIndex * 2], this.group.positions[this.groupIndex * 2 + 1]);
+   757→      }
+   758→
+   759→      const targetBuild = world.buildWorld(this.targetPos.x, this.targetPos.y);
+   760→
+   761→      if (
+   762→        (this.hasStance(UnitStances.patrol) && !this.hasStance(UnitStances.pursueTarget) &&
+   763→          this.target != null && unit.within(this.target.x, this.target.y, unit.type.range - 2) && !unit.type.circleTarget) ||
+   764→        // Java operator precedence: (enterPayload && within4) || (targetBuild != null && ...)
+   765→        // — the building-stop clause applies to EVERY command whose position
+   766→        // sits on a building (units stop at 0.9× half-size of it).
+   767→        (this.command === UnitCommands.enterPayload && unit.within(this.targetPos.x, this.targetPos.y, 4)) ||
+   768→        (targetBuild != null && !unit.type.circleTarget &&
+   769→          unit.within(targetBuild.x, targetBuild.y, targetBuild.block!.size * Vars.tilesize / 2 * 0.9)) ||
+   770→        (this.command === UnitCommands.loopPayload && unit.within(vecMovePos.x, vecMovePos.y, 10))
+   771→      ) {
+   772→        move = false;
+   773→      }
+   774→
+   775→      if (unit.isGrounded() && !ramming) {
+   776→        // Java L297-310: stop-for-blocking-ally check every avoidInterval.
+   777→        // Java Units.nearbyCheck(x, y, w, h) is a rect query; the port's
+   778→        // nearby(team, x, y, size) is the same square (centered, full width).
+   779→        if (this.timer.get2(AIController.timerTarget3, avoidInterval)) {
+   780→          const dx = Angles2.trnsx(unit.rotation, unit.hitSize / 2);
+   781→          const dy = Angles2.trnsy(unit.rotation, unit.hitSize / 2);
+   782→          const max = unit.hitSize / 2;
+   783→          const radius = Math.max(7, max);
+   784→          const margin = 4;
+   785→          const tileX = World.toTile(unit.x), tileY = World.toTile(unit.y);
+   786→          const targetPos = this.targetPos!;
+   787→          this.blockingUnit = false;
+   788→          Groups.unit.nearby(unit.team, unit.x + dx, unit.y + dy, radius, (u) => {
+   789→            if (this.blockingUnit || u === unit) return;
+   790→            const ai = getUnitAI(u);
+   791→            if (!(ai instanceof CommandAI) || ai.targetPos == null) return;
+   792→            // Java: u.within(unit, u.hitSize/2 + unit.hitSize/2 + margin)
+   793→            if (!u.within(unit.x, unit.y, u.hitSize / 2 + unit.hitSize / 2 + margin)) return;
+   794→            // stop for another unit only if it's closer to the target
+   795→            // (Java: ai.targetPos.equals(targetPos) — exact Vec2 equality)
+   796→            if (!(ai.targetPos.x === targetPos.x && ai.targetPos.y === targetPos.y &&
+   797→              Angles2.dist2(u.x, u.y, targetPos.x, targetPos.y) < Angles2.dist2(unit.x, unit.y, targetPos.x, targetPos.y))) return;
+   798→            // don't stop if they're facing the same way
+   799→            if (Angles2.withinAngle(unit.rotation, u.rotation, 15)) return;
+   800→            // must be near an obstacle, stopping in open ground is pointless
+   801→            if (!isNearObstacle(unit, tileX, tileY, World.toTile(u.x), World.toTile(u.y))) return;
+   802→            this.blockingUnit = true;
+   803→          });
+   804→        }
+   805→
+   806→        const maxBlockTime = 60 * 5;
+   807→
+   808→        if (this.blockingUnit) {
+   809→          this.timeSpentBlocked += Time.delta;
+   810→          if (this.timeSpentBlocked >= maxBlockTime * 2) {
+   811→            this.timeSpentBlocked = 0;
+   812→          }
+   813→        } else {
+   814→          this.timeSpentBlocked = 0;
+   815→        }
+   816→
+   817→        // Java L328-342: controlPath.getPathPosition — per-unit A* NOT ported;
+   818→        // move straight toward the (formation-adjusted) destination.
+   819→        if (withinAttackRange) {
+   820→          move = true;
+   821→          vecOut.set(vecMovePos.x, vecMovePos.y);
+   822→        } else {
+   823→          vecOut.set(vecMovePos.x, vecMovePos.y);
+   824→          // `unreachable` never fires without the control pathfinder; the
+   825→          // naval anti-wiggle check needs result.next — dropped (deviation).
+   826→        }
+   827→
+   828→        // rare case where unit must be perfectly aligned (1-tile gaps)
+   829→        alwaysArrive = epsilonEquals(vecOut, World.toTile(unit.x) * Vars.tilesize, World.toTile(unit.y) * Vars.tilesize, Mathf.epsilon);
+   830→        // final point when the returned coordinate equals the input
+   831→        isFinalPoint = isFinalPoint && epsilonEquals(vecMovePos, vecOut.x, vecOut.y, 4.1);
+   832→
+   833→        // unreachable-building recording requires the pathfinder — inert.
+   834→      } else {
+   835→        vecOut.set(vecMovePos.x, vecMovePos.y);
+   836→      }
+   837→
+   838→      if (this.command === UnitCommands.loopPayload) {
+   839→        alwaysArrive = true;
+   840→      }
+   841→
+   842→      if (move) {
+   843→        if (unit.type.circleTarget && this.attackTarget != null) {
+   844→          this.target = this.attackTarget;
+   845→          this.circleAttack(unit.type.circleTargetRadius);
+   846→        } else {
+   847→          this.moveToFull(vecOut,
+   848→            withinAttackRange ? engageRange :
+   849→              unit.isGrounded() ? 0 :
+   850→                this.attackTarget != null && !ramming ? engageRange : 0,
+   851→            unit.isFlying() ? 40 : 100, false, null, isFinalPoint || alwaysArrive);
+   852→        }
+   853→      }
+   854→
+   855→      // if stopAtTarget is set, stop trying to move to the target once it is
+   856→      // reached - used for defending
+   857→      if (this.attackTarget != null && this.stopAtTarget &&
+   858→        unit.within(this.attackTarget.x, this.attackTarget.y, engageRange - 1)) {
+   859→        this.attackTarget = null;
+   860→      }
+   861→
+   862→      if (unit.isFlying() && move && !(unit.type.circleTarget && !unit.type.omniMovement) &&
+   863→        (this.attackTarget == null || !unit.within(this.attackTarget.x, this.attackTarget.y, unit.type.range))) {
+   864→        unit.lookAtPos(vecMovePos.x, vecMovePos.y);
+   865→      } else {
+   866→        this.faceTarget();
+   867→      }
+   868→
+   869→      // reached destination, end pathfinding
+   870→      if (this.attackTarget == null && (
+   871→        unit.within(vecMovePos.x, vecMovePos.y, this.currentCommand().exactArrival && this.commandQueue.length === 0
+   872→          ? 1
+   873→          : Math.max(5, unit.hitSize / 2)) ||
+   874→        // for circling units, it doesn't need to reach the exact waypoint.
+   875→        (!unit.type.omniMovement && unit.type.flying && !unit.type.rotateMoveFirst &&
+   876→          !this.currentCommand().exactArrival &&
+   877→          Angles2.angleDist(unit.angleTo(vecMovePos.x, vecMovePos.y), unit.rotation) > 60 &&
+   878→          unit.within(vecMovePos.x, vecMovePos.y,
+   879→            Math.min(50, 360 / unit.type.rotateSpeed * unit.type.speed / (Math.PI * 2))))
+   880→      )) {
+   881→        this.finishPath();
+   882→      }
+   883→
+   884→      if (this.stopWhenInRange && this.targetPos != null && unit.within(vecMovePos.x, vecMovePos.y, engageRange * 0.9)) {
+   885→        this.finishPath();
+   886→        this.stopWhenInRange = false;
+   887→      }
+   888→    } else if (this.target != null) {
+   889→      if (unit.type.circleTarget && this.shouldFire()) {
+   890→        this.circleAttack(unit.type.circleTargetRadius);
+   891→      } else {
+   892→        this.faceTarget();
+   893→      }
+   894→    }
+   895→  }
+   896→
+   897→  /** Java CommandAI.finishPath (L412-486). */
+   898→  protected finishPath(): void {
+   899→    // the enter payload command never finishes until they are actually accepted
+   900→    if (this.command === UnitCommands.enterPayload && this.commandQueue.length === 0 && this.targetPos != null) {
+   901→      const build = world.buildWorld(this.targetPos.x, this.targetPos.y);
+   902→      if (build != null && (build.block as unknown as { acceptsUnitPayloads?: boolean }).acceptsUnitPayloads === true) {
+   903→        return;
+   904→      }
+   905→    }
+   906→
+   907→    // loopPayload transfer cycle (Java L418-458) — Payloadc units only
+   908→    if (this.command === UnitCommands.loopPayload && this.isPayloadUnit()) {
+   909→      if (this.transferState === transferStateNone) {
+   910→        this.transferState = this.hasPayload() ? transferStateUnload : transferStateLoad;
+   911→      }
+   912→
+   913→      if (this.payloadPickupCooldown > 0) return;
+   914→
+   915→      if (this.transferState === transferStateUnload) {
+   916→        // drop until there's a failure
+   917→        let prev = -1;
+   918→        while (this.hasPayload() && prev !== this.payloadCount()) {
+   919→          prev = this.payloadCount();
+   920→          this.dropPayload();
+   921→        }
+   922→        if (this.hasPayload()) return;
+   923→        this.payloadPickupCooldown = 60;
+   924→      } else if (this.transferState === transferStateLoad) {
+   925→        // pick up units until there's a failure
+   926→        let prev = -1;
+   927→        while (prev !== this.payloadCount()) {
+   928→          prev = this.payloadCount();
+   929→          this.tryPickupUnit();
+   930→        }
+   931→        if (!this.hasPayload()) return;
+   932→        this.payloadPickupCooldown = 60;
+   933→      }
+   934→
+   935→      // it will never finish
+   936→      if (this.commandQueue.length === 0) {
+   937→        return;
+   938→      }
+   939→    }
+   940→
+   941→    this.transferState = transferStateNone;
+   942→
+   943→    const prev = this.targetPos;
+   944→    this.targetPos = null;
+   945→
+   946→    if (this.commandQueue.length > 0) {
+   947→      const next = this.commandQueue.shift()!;
+   948→      if (isTeamcEntry(next)) {
+   949→        this.commandTargetAt(next, this.stopAtTarget);
+   950→      } else {
+   951→        this.commandPosition(next.cpy(), false);
+   952→      }
+   953→
+   954→      if (prev != null && (this.hasStance(UnitStances.patrol) || this.command === UnitCommands.loopPayload)) {
+   955→        this.commandQueue.push(prev.cpy());
+   956→      }
+   957→
+   958→      // make sure spot in formation is reachable
+   959→      if (this.group != null) {
+   960→        this.group.updateRaycast(this.groupIndex, isTeamcEntry(next) ? { x: next.x, y: next.y } : next);
+   961→      }
+   962→    } else {
+   963→      if (this.group != null) {
+   964→        this.group = null;
+   965→      }
+   966→    }
+   967→  }
+   968→
+   969→  /** Java CommandAI.removed (L488-491) — clearUnitAI (ai/index.ts) drops the
+   970→   * controller wholesale; queue cleanup happens with it. Kept for parity. */
+   971→  removed(_unit: Unit): void {
+   972→    this.clearCommands();
+   973→  }
+   974→
+   975→  /** Java CommandAI.commandQueue(Position) (L493-503). */
+   976→  commandQueuePush(location: CommandQueueEntry): void {
+   977→    if (this.targetPos == null && this.attackTarget == null) {
+   978→      if (isTeamcEntry(location)) {
+   979→        this.commandTargetAt(location, this.stopAtTarget);
+   980→      } else {
+   981→        this.commandPosition(location.cpy(), false);
+   982→      }
+   983→    } else if (this.commandQueue.length < maxCommandQueueSize && !this.commandQueue.includes(location)) {
+   984→      this.commandQueue.push(location);
+   985→    }
+   986→  }
+   987→
+   988→  /** Java CommandAI.afterRead (L505-511) — save/load re-link (port: no-op). */
+   989→  afterRead(_unit: Unit): void {
+   990→    // the port does not serialize controller state (see report); kept 1:1.
+   991→  }
+   992→
+   993→  /** Java CommandAI.shouldFire (L513-516). */
+   994→  override shouldFire(): boolean {
+   995→    return !this.hasStance(UnitStances.holdFire);
+   996→  }
+   997→
+   998→  /**
+   999→   * Java CommandAI.hit (L518-527): AI teams counter-attack the shooter.
+  1000→   * Hook: called from the bullet-hit path (see report for the damage.ts diff).
+  1001→   */
+  1002→  hit(bullet: Bullet): void {
+  1003→    const unit = this.u;
+  1004→    const owner = bullet.owner as unknown as (Teamc & { originX?: number }) | null | undefined;
+  1005→    // Java: !(bullet.owner instanceof Bullet) && bullet.owner instanceof Teamc —
+  1006→    // bullets (chain owners) are excluded; the port's Bullet is the only owner
+  1007→    // type with an `originX` field.
+  1008→    const isBullet = owner != null && owner.originX !== undefined;
+  1009→    if (unit.team.isAI() && owner != null && !isBullet && owner.team !== unit.team &&
+  1010→      this.attackTarget == null &&
+  1011→      !(isUnitTarget(owner) && !owner.checkTarget(unit.type.targetAir, unit.type.targetGround)) &&
+  1012→      this.timer.get2(AIController.timerTarget4, 60 * 10)) {
+  1013→      this.commandTargetAt(owner, true);
+  1014→    }
+  1015→  }
+  1016→
+  1017→  /** Java CommandAI.keepState (L530-532). */
+  1018→  keepState(): boolean {
+  1019→    return true;
+  1020→  }
+  1021→
+  1022→  /** Java CommandAI.findTarget (L535-537). */
+  1023→  override findTarget(x: number, y: number, range: number, air: boolean, ground: boolean): Teamc | null {
+  1024→    if (!this.nearAttackTarget(x, y, range)) {
+  1025→      return super.findTarget(x, y, range, air, ground);
+  1026→    }
+  1027→    return isHittable(this.attackTarget, air, ground) ? this.attackTarget : null;
+  1028→  }
+  1029→
+  1030→  /** Java CommandAI.nearAttackTarget (L539-541). */
+  1031→  nearAttackTarget(x: number, y: number, range: number): boolean {
+  1032→    return this.attackTarget != null &&
+  1033→      this.attackTarget.team != null &&
+  1034→      Angles2.within(this.attackTarget.x, this.attackTarget.y, x, y, range + 3 + targetHitSize(this.attackTarget) / 2);
+  1035→  }
+  1036→
+  1037→  /** Java CommandAI.retarget (L543-547) — faster with an explicit target. */
+  1038→  override retarget(): boolean {
+  1039→    return this.timer.get2(AIController.timerTarget, this.attackTarget != null ? 10 : 20);
+  1040→  }
+  1041→
+  1042→  /** Java CommandAI.hasCommand (L549-551). */
+  1043→  hasCommand(): boolean {
+  1044→    return this.targetPos != null;
+  1045→  }
+  1046→
+  1047→  /** Java CommandAI.setupLastPos (L553-555). */
+  1048→  setupLastPos(): void {
+  1049→    this.lastTargetPos = this.targetPos;
+  1050→  }
+  1051→
+  1052→  /** Java CommandAI.commandPosition(Vec2) (L557-565) — forwards to sub-controller. */
+  1053→  commandPositionTo(pos: Vec2 | null): void {
+  1054→    if (pos == null) return;
+  1055→    this.commandPosition(pos.cpy(), false);
+  1056→    if (this.commandController != null) {
+  1057→      this.commandController.commandPosition(pos);
+  1058→    }
+  1059→  }
+  1060→
+  1061→  /**
+  1062→   * Java CommandAI.commandPosition(Vec2, boolean) (L567-580). The second
+  1063→   * parameter is optional (the 1-arg Java overload passes false).
+  1064→   */
+  1065→  override commandPosition(pos: Vec2 | null, stopWhenInRange = false): void {
+  1066→    if (pos == null) return;
+  1067→
+  1068→    // this is an allocation, but it's relatively rarely called anyway, and
+  1069→    // outside mutations must be prevented
+  1070→    this.targetPos = pos.cpy();
+  1071→    this.lastTargetPos = this.targetPos;
+  1072→    if (this.command != null && this.command.snapToBuilding) {
+  1073→      const build = world.buildWorld(this.targetPos.x, this.targetPos.y);
+  1074→      if (build != null && build.team === this.u.team) {
+  1075→        this.targetPos.set(build.x, build.y);
+  1076→      }
+  1077→    }
+  1078→    this.attackTarget = null;
+  1079→    this.stopWhenInRange = stopWhenInRange;
+  1080→  }
+  1081→
+  1082→  /** Java CommandAI.commandTarget(Teamc) (L582-588) — forwards to sub-controller. */
+  1083→  commandTargetTo(moveTo: Teamc | null): void {
+  1084→    this.commandTargetAt(moveTo, false);
+  1085→    if (this.commandController != null) {
+  1086→      this.commandController.commandTarget(moveTo);
+  1087→    }
+  1088→  }
+  1089→
+  1090→  /**
+  1091→   * Java CommandAI.commandTarget(Teamc, boolean) (L590-594). The second
+  1092→   * parameter is optional (the 1-arg Java overload passes false).
+  1093→   */
+  1094→  commandTargetAt(moveTo: Teamc | null, stopAtTarget = false): void {
+  1095→    this.attackTarget = moveTo;
+  1096→    this.stopAtTarget = stopAtTarget;
+  1097→  }
+  1098→
+  1099→  // -- payload-unit duck-typing (Payloadc — W10-B2 follow-up) ------------------
+  1100→
+  1101→  protected isPayloadUnit(): boolean {
+  1102→    return typeof (this.u as unknown as { hasPayload?: unknown }).hasPayload === 'function';
+  1103→  }
+  1104→
+  1105→  protected hasPayload(): boolean {
+  1106→    const p = this.u as unknown as { hasPayload?: () => boolean };
+  1107→    return typeof p.hasPayload === 'function' && p.hasPayload();
+  1108→  }
+  1109→
+  1110→  protected payloadCount(): number {
+  1111→    const p = this.u as unknown as { payloads?: { size: number } | null };
+  1112→    return p.payloads != null ? p.payloads.size : 0;
+  1113→  }
+  1114→
+  1115→  protected dropPayload(): void {
+  1116→    const p = this.u as unknown as { dropPayload?: (x: number, y: number) => void };
+  1117→    if (typeof p.dropPayload === 'function') p.dropPayload(this.u.x, this.u.y);
+  1118→  }
+  1119→}
+  1120→
+  1121→/** Java Units.isHittable (Units.java L138-140). */
+  1122→export function isHittable(target: Teamc | null, air: boolean, ground: boolean): boolean {
+  1123→  if (target == null) return false;
+  1124→  if (isUnitTarget(target)) return target.checkTarget(air, ground);
+  1125→  return ground;
+  1126→}
+  1127→
+  1128→/**
+  1129→ * Java ControlPathfinder.isNearObstacle (ControlPathfinder.java L1086-1088):
+  1130→ * `raycast(team.id, unit.type.pathCost, x1, y1, x2, y2)` — a tile raycast on
+  1131→ * the control path grid. Approximated with a solid-tile Bresenham raycast.
+  1132→ */
+  1133→function isNearObstacle(unit: Unit, x1: number, y1: number, x2: number, y2: number): boolean {
+  1134→  return raycastSolid(x1, y1, x2, y2) != null;
+  1135→}
+  1136→

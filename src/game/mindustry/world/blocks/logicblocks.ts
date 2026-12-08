@@ -77,6 +77,7 @@ import type { LVar } from '../../logic/logic';
 import type { BuildingLike } from '../../logic/logic';
 import { canDraw, findRegion, st, BehaviorBuild } from './behavior-bridge';
 import { Point2 } from '../tile';
+import type { Tile } from '../tile';
 
 const tilesize = Vars.tilesize;
 
@@ -1219,6 +1220,38 @@ export class SwitchBuild extends BehaviorBuild {
 /** Config handler: switch state. */
 export function switchConfig(build: Building, value: unknown): void {
   build.enabled = value === true;
+}
+
+// ===========================================================================
+// Block-level canBreak rules (W16-A9, R9-3)
+// ===========================================================================
+
+/**
+ * Java LogicBlock.canBreak (LogicBlock.java L118-121) → accessible()
+ * (LogicBlock.java L114-116): privileged processors (world-processor) can only
+ * be broken in the editor / playtest / with allowEditWorldProcessors.
+ */
+export function logicCanBreak(this: Block, _tile: Tile): boolean {
+  return (
+    st<LogicBlockStats>(this).privileged !== true ||
+    state.rules.editor ||
+    state.playtestingMap != null ||
+    state.rules.allowEditWorldProcessors
+  );
+}
+
+/**
+ * Java SwitchBlock.canBreak (SwitchBlock.java L35-38), MemoryBlock.canBreak
+ * (MemoryBlock.java L35-38), MessageBlock.canBreak (MessageBlock.java L68-71)
+ * → accessible() (no playtestingMap clause — the build-level accessible() of
+ * LogicBuild only).
+ */
+export function logicAccessibleCanBreak(this: Block, _tile: Tile): boolean {
+  return (
+    st<LogicBlockStats>(this).privileged !== true ||
+    state.rules.editor ||
+    state.rules.allowEditWorldProcessors
+  );
 }
 
 /** re-export Point2 (config typing) */

@@ -27,8 +27,10 @@
  * and then post-processed per-pixel exactly like the Java original:
  *   - glyph alpha = coverage^gamma (gamma 1.8, FreeType Bitmap.getPixmap —
  *     FreeTypeFontParameter.gamma default),
- *   - main glyph composited over itself/border/shadow TWICE
- *     (FreeTypeFontParameter.renderCount default 2) → a' = a + a*(1-a),
+ *   - every renderCount(2) composite is a SEQUENTIAL draw of the single
+ *     gamma'd mainPixmap over the current page (border pixmap, then the
+ *     shadow stamp) — integer OVER is not associative (±1 on ~22%/~46% of
+ *     alpha/rgb inputs), so Java's draw order is replicated exactly,
  *   - border (outline font) = stroked silhouette in borderColor, gamma'd
  *     (borderGamma 1.8), drawn under the main glyph (Pixmap.blend = OVER),
  *   - shadow (def font) = main silhouette in shadowColor, offset
@@ -55,6 +57,7 @@ import { Texture } from './texture';
 import { TextureRegion } from './region';
 import { PixmapPacker, type PackerContext2D } from './pixmap';
 import { Draw, packColor } from './batch';
+import { Scl } from '../util/math';
 import type { GL } from './gl';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -183,6 +186,36 @@ export class FontData {
   isWhitespace(c: string): boolean {
     return c === '\n' || c === '\r' || c === '\t' || c === ' ';
   }
+
+  /** arc FontData.breakChars (Font.java L540) — extra characters a line may
+   *  break after. Vanilla Mindustry NEVER sets it, so this stays null and
+   *  isBreakChar() is always false: CJK break-anywhere comes solely from
+   *  GlyphLayout.java L193-196 (run.x == 0 && wrapIndex == 0 → i - 1). */
+  breakChars: string[] | null = null;
+
+  /** Java: Font.java L919-924. */
+  isBreakChar(c: string): boolean {
+    if (this.breakChars == null) return false;
+    for (const br of this.breakChars) if (c === br) return true;
+    return false;
+  }
+
+  /**
+   * Java: Font.java L907-917 — the first valid glyph index to wrap to the
+   * next line, scanning backwards from `start` (the xAdvance index of the
+   * glyph that did not fit). Whitespace/break chars return i + 1 (break
+   * after them); no candidate → 0 (whole run moves).
+   */
+  getWrapIndex(glyphs: Glyph[], start: number): number {
+    let i = start - 1;
+    if (this.isWhitespace(String.fromCharCode(glyphs[i].id))) return i;
+    for (; i > 0; i--) if (!this.isWhitespace(String.fromCharCode(glyphs[i].id))) break;
+    for (; i > 0; i--) {
+      const ch = String.fromCharCode(glyphs[i].id);
+      if (this.isWhitespace(ch) || this.isBreakChar(ch)) return i + 1;
+    }
+    return 0;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -232,6 +265,15 @@ export interface FontOptions {
    * Default true.
    */
   integer?: boolean;
+  /**
+   * W15-M2b: Mindustry's FreetypeFontLoader scales the raster size of every
+   * font by Scl.scl at load time — `size = (int)(Scl.scl(size))` (Fonts.java
+   * L253-256) — EXCEPT the "unscaled" set {iconLarge, logic} (Fonts.java L31).
+   * The outline font's borderWidth is likewise Scl-scaled (`borderWidth =
+   * Scl.scl(2f)`, Fonts.java L248-251) while iconLarge's fixed 5f is not.
+   * Scl.scl === 1 on desktop, so this is a no-op there (bit-identical).
+   */
+  unscaled?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -324,9 +366,124 @@ for (let c = 0; c < 256; c++) {
   GAMMA_LUT[c] = Math.floor(255 * Math.pow(c / 255, FONT_GAMMA));
 }
 
-/** arc Pixmap.blend alpha: srcA + dstA*(1 - srcA/255), integer math. */
+/**
+ * MAIN-GLYPH COVERAGE CALIBRATION (W12-A1e, round-6 "text too bold").
+ *
+ * Java's main pixmap coverage comes from FreeType with autoMedium hinting
+ * (FreeTypeFontGenerator.getLoadingFlags: FT_LOAD_FORCE_AUTOHINT |
+ * FT_LOAD_TARGET_NORMAL). The browser canvas (Skia) instead renders glyphs
+ * unhinted with its own text-gamma boost: measured coverage ≈ linear A8
+ * coverage ^ (1/2.2) (W12-A1e per-pixel fit, @napi-rs/canvas Skia replication
+ * of this exact function). Replicated end-to-end for e/o/a/m/i/0/8/M/W/P/l/S
+ * at 18px, our canvas path produced def-font ink (gamma 1.8 + renderCount 2 +
+ * 2px shadow) +8%..+22% OVER the Java FreeType ground truth (mean +13.9%):
+ *
+ *   glyph   e     o     a     m     i     0     8     M     W     P     l     S
+ *   before +8.0 +14.5  +9.6 +16.3 +22.0  +8.1 +12.5 +11.3 +13.8 +16.8 +20.3 +13.0 %
+ *
+ * Fix: one calibrated inverse power on the MAIN glyph alpha BEFORE the Java
+ * gamma — cov' = 255*(cov/255)^2.45 (median per-pixel canvas→FreeType power
+ * ≈ 2.2-2.6; ink fit optimum 2.35 [body] .. 2.55 [body+shadow], 2.45 = joint
+ * optimum). After the correction (same glyph set, vs FreeType GT):
+ *
+ *   def ink (body+shadow): mean +0.4%, rms 1.9%, worst 3.8%
+ *     (was mean +13.9%, worst +22.0%)
+ *   main ink (body only):  mean -1.2%, rms 2.9%, worst 6.0%
+ *     (was mean +19.0%, worst +23.8%)
+ *
+ * Border/shadow stay Java-exact: borderCov keeps the raw strokeText coverage
+ * (A1d verified ring 1:1), and the shadow derives from the corrected main
+ * exactly as Java's derives from its own (thinner) main pixmap. Applied to
+ * the main path only — interior (255) and empty (0) coverages are unchanged.
+ *
+ * Derivation + measurement scripts: agent-ctx/tmp/w12a1e-{ft-gt.py,
+ * canvas-sim.ts,analyze.py}; table + fidelity notes: agent-ctx/W12-A1e.md.
+ * If R1's pre-baked FreeType atlas (fix-ladder step 3) ever lands, set this
+ * exponent to 1.0 and the canvas path becomes Java-exact again.
+ */
+const MAIN_COV_EXPONENT = 2.45;
+const MAIN_COV_LUT = new Uint8Array(256);
+for (let c = 0; c < 256; c++) {
+  MAIN_COV_LUT[c] = Math.round(255 * Math.pow(c / 255, MAIN_COV_EXPONENT));
+}
+
+/**
+ * arc Pixmap.blend alpha (Pixmap.java L719-720): `dstA -= (dstA*srcA)/255`
+ * with Java integer division, then `a = dstA' + srcA`. (The previous form
+ * `srcA + floor(dstA*(255-srcA)/255)` is algebraically equal but off by 1 on
+ * ~97% of integer inputs — W14-A1 brute force, agent-ctx/tmp/w14a1-verify.py.)
+ */
 function blendAlpha(srcA: number, dstA: number): number {
-  return srcA + Math.floor(dstA * (255 - srcA) / 255);
+  return srcA + (dstA - Math.floor(dstA * srcA / 255));
+}
+
+// blendPx result registers (avoids per-pixel array allocation)
+let blendR = 0, blendG = 0, blendB = 0, blendA = 0;
+
+/**
+ * arc Pixmap.blend (Pixmap.java L709-725): straight-alpha integer src-over of
+ * (sr,sg,sb,sa) over (dr,dg,db,da); the result lands in blendR/G/B/A.
+ * Replicates Java exactly, including the early returns (srcA 0 → dst,
+ * dstA 0 → src) and the integer forms `dstA -= (dstA*srcA)/255`,
+ * `(dstRGB*dstA' + srcRGB*srcA)/a`.
+ */
+function blendPx(sr: number, sg: number, sb: number, sa: number,
+                 dr: number, dg: number, db: number, da: number): void {
+  if (sa === 0) { blendR = dr; blendG = dg; blendB = db; blendA = da; return; }
+  if (da === 0) { blendR = sr; blendG = sg; blendB = sb; blendA = sa; return; }
+  const da2 = da - Math.floor(da * sa / 255);
+  const a = da2 + sa;
+  blendR = Math.floor((dr * da2 + sr * sa) / a);
+  blendG = Math.floor((dg * da2 + sg * sa) / a);
+  blendB = Math.floor((db * da2 + sb * sa) / a);
+  blendA = a;
+}
+
+/**
+ * (w+2)x(h+2) copy of `src` with the outermost pixel row/column replicated
+ * into a 1px ring (plus the 4 corners) — arc PixmapPacker's duplicateBorder
+ * (PixmapPacker.java L274-286). Mindustry packs every font glyph through
+ * UI.packer = new PixmapPacker(4096, 2048, 2, true) (Fonts.java L241): with
+ * linear filtering, samples at a glyph quad's edge blend the edge texel with
+ * the adjacent padding texel, so the padding must REPEAT the edge pixels —
+ * transparent padding would render the outermost border/shadow row at ~half
+ * strength on scaled/non-integer text.
+ */
+function expandBorder(src: ImageData): ImageData {
+  const w = src.width, h = src.height;
+  const out = new ImageData(w + 2, h + 2);
+  const s = src.data, d = out.data;
+  const stride = (w + 2) * 4;
+  // interior rows
+  for (let y = 0; y < h; y++) {
+    d.set(s.subarray(y * w * 4, (y + 1) * w * 4), (y + 1) * stride + 4);
+  }
+  // top / bottom edge rows (replicate rows 0 and h-1)
+  d.set(s.subarray(0, w * 4), 4);
+  d.set(s.subarray((h - 1) * w * 4, h * w * 4), ((h + 1) * (w + 2) + 1) * 4);
+  // left / right edge columns
+  for (let y = 0; y < h; y++) {
+    const dl = ((y + 1) * (w + 2) + 1) * 4;
+    const sl = y * w * 4;
+    d[dl - 4] = s[sl]; d[dl - 3] = s[sl + 1]; d[dl - 2] = s[sl + 2]; d[dl - 1] = s[sl + 3];
+    const dr = dl + w * 4;
+    const sr = sl + (w - 1) * 4;
+    d[dr] = s[sr]; d[dr + 1] = s[sr + 1]; d[dr + 2] = s[sr + 2]; d[dr + 3] = s[sr + 3];
+  }
+  // 4 corners
+  const o00 = 0;
+  const o10 = (w + 1) * 4;
+  const o01 = (h + 1) * (w + 2) * 4;
+  const o11 = o01 + (w + 1) * 4;
+  const c00 = 0;
+  const c10 = (w - 1) * 4;
+  const c01 = (h - 1) * w * 4;
+  const c11 = c01 + (w - 1) * 4;
+  d[o00] = s[c00]; d[o00 + 1] = s[c00 + 1]; d[o00 + 2] = s[c00 + 2]; d[o00 + 3] = s[c00 + 3];
+  d[o10] = s[c10]; d[o10 + 1] = s[c10 + 1]; d[o10 + 2] = s[c10 + 2]; d[o10 + 3] = s[c10 + 3];
+  d[o01] = s[c01]; d[o01 + 1] = s[c01 + 1]; d[o01 + 2] = s[c01 + 2]; d[o01 + 3] = s[c01 + 3];
+  d[o11] = s[c11]; d[o11 + 1] = s[c11 + 1]; d[o11 + 2] = s[c11 + 2]; d[o11 + 3] = s[c11 + 3];
+  return out;
 }
 
 /** '#rrggbb' / '#rrggbbaa' → [r,g,b,a∈0..1] (fallback darkGray). */
@@ -346,7 +503,12 @@ let scratchCtx: PackerContext2D | null = null;
 let scratchW = 0;
 let scratchH = 0;
 function getScratch(w: number, h: number): PackerContext2D {
-  if (scratchCtx && scratchW >= w && scratchH >= h) return scratchCtx;
+  if (scratchCtx && scratchW >= w && scratchH >= h) {
+    // callers do device-space clearRect/getImageData on the returned context —
+    // make sure a previous user's leftover transform can never shift them
+    scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+    return scratchCtx;
+  }
   const sw = Math.max(w, scratchW, 64);
   const sh = Math.max(h, scratchH, 64);
   if (typeof OffscreenCanvas !== 'undefined') {
@@ -384,7 +546,8 @@ export interface GlyphRunInfo {
   lineIndex: number;
 }
 
-/** Simplified GlyphLayout: wrapped lines + colored runs (W1 contract). */
+/** arc GlyphLayout port: wrapped lines + colored runs (setText is ported
+ *  line-for-line from GlyphLayout.java in Font.layoutInto — W14-A2e). */
 export class GlyphLayout {
   width = 0;
   height = 0;
@@ -395,16 +558,6 @@ export class GlyphLayout {
     font.layoutInto(this, text, wrapWidth, align, color);
     return this;
   }
-}
-
-/** word token used by the wrap algorithm */
-interface Word {
-  text: string;
-  color: Color;
-  markup: boolean;
-  ink: number; // ink width of the word (arc run-width math)
-  pen: number; // pen advance after this word
-  lineOffset: number; // pen origin of the word's first glyph within the line
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -443,15 +596,22 @@ export class Font {
 
   constructor(faceName: string, size: number, opts?: FontOptions) {
     this.faceName = faceName;
-    this.size = size;
-    this.outline = opts?.outline ?? 0;
+    // W15-M2b (Fonts.java L253-256, FreetypeFontLoader.loadSync): the raster
+    // size is Scl-scaled for every font except the unscaled set {iconLarge,
+    // logic} (L31); the outline font's borderWidth is Scl-scaled too
+    // (L248-251: Scl.scl(2f) — iconLarge's fixed 5f never is). Scl.scl === 1
+    // on desktop/web, so this constructor is a NO-OP there (verified
+    // pixel-identity by inspection: 18*1=18, 2*1=2, same exact-metrics hits).
+    const scl = opts?.unscaled === true ? 1 : Scl.scl;
+    this.size = Math.trunc(size * scl);
+    this.outline = (opts?.outline ?? 0) * scl;
     this.outlineColor = opts?.outlineColor ?? '#3f3f3f';
     this.shadowOffset = opts?.shadowOffset ?? 0;
     this.shadowColor = opts?.shadowColor ?? '#3f3f3f';
     this.fallbackFaces = opts?.fallbackFaces ?? [];
     this.integer = opts?.integer ?? true;
     this.hasOutline = this.outline > 0;
-    this.exact = getExactMetrics(faceName, size);
+    this.exact = getExactMetrics(faceName, this.size);
     this.data = new FontData();
     this.buildCssFont();
     this.measureMetrics();
@@ -593,6 +753,10 @@ export class Font {
           : this.exactAdvance(cp) ?? Math.ceil(m.width || this.data.spaceXadvance);
         glyph = blankGlyph(cp, advance);
         glyph.fixedWidth = ch === '\t';
+        // Java FreeTypeFontGenerator L509-516: a space glyph's width is set
+        // to its xadvance (+ padRight = 0) so wrap/ink math measures
+        // trailing spaces at their advance instead of 0.
+        if (ch === ' ') glyph.width = advance;
         this.data.glyphs.set(cp, glyph);
         return glyph;
       }
@@ -632,7 +796,16 @@ export class Font {
         page: region.page,
         srcX: region.x, srcY: region.y, srcW, srcH,
         xoffset: boxLeft,
-        yoffset: this.data.capHeight + boxTop,
+        // Scale-INDEPENDENT baseline: Java's incremental getGlyph divides
+        // the (setScale-mutated) metrics back out — FreeTypeFontGenerator
+        // L730 `baseline = ((flipped ? -ascent : ascent) + capHeight) /
+        // scaleY` — because createGlyph stores yoffset in unscaled units and
+        // FontCache.addGlyph multiplies by scaleY at draw. data.capHeight is
+        // already scaled here when a glyph is FIRST rasterized while the
+        // font is scaled (world labels set ~0.25-0.3 before CJK markers
+        // draw), so without /scaleY the capHeight component would be
+        // double-scaled at draw (W14-R1 M4; latent).
+        yoffset: this.data.capHeight / this.data.scaleY + boxTop,
         // arc: xadvance = FreeType.toInt(hinted advance) (+ borderWidth + spaceX,
         // which cancel out for Mindustry's outline font and are 0 elsewhere)
         xadvance: this.exactAdvance(cp) ?? Math.ceil(m.width || 1),
@@ -659,9 +832,12 @@ export class Font {
    *   main   = Bitmap.getPixmap(color, gamma=1.8)   alpha = 255*(cov/255)^1.8
    *   border = stroked silhouette, gamma'd, UNDER main
    *   shadow = composite silhouette in shadowColor, offset +shadowOffsetY
-   *   main is composited over the layer below renderCount (2) times:
-   *     (M over M) over L  — Porter-Duff OVER is associative, so the doubled
-   *     main D = (color, a + a*(1-a)) over the lower layer L is exact.
+   *   every renderCount(2) composite is a SEQUENTIAL draw of the single
+   *     mainPixmap over the current page (borderPixmap, then the shadow
+   *     stamp), replicated in Java's draw order — integer OVER is NOT
+   *     associative (±1 on ~22%/~46% of alpha/rgb inputs, W14-A1 brute
+   *     force, agent-ctx/tmp/w14a1-verify.py), so closed forms like
+   *     "(M over M) over L" are avoided.
    *
    * Compositing uses arc Pixmap.blend's integer straight-alpha OVER math.
    * Output is written un-premultiplied via putImageData (raw replacement).
@@ -678,7 +854,15 @@ export class Font {
     sctx.textAlign = 'left';
     sctx.textBaseline = 'alphabetic';
 
-    // border coverage (outline fonts): white stroke on transparent, alpha only
+    // border coverage (outline fonts): white stroke on transparent, alpha only.
+    // Java: FreeTypeFontGenerator.createGlyph L544-565 — the stroker (L418-423:
+    // radius borderWidth*64 in 26.6 fixed point = borderWidth px, LINECAP_ROUND +
+    // LINEJOIN_ROUND, borderStraight=false) produces the OUTER band only via
+    // FT_Glyph_StrokeBorder inside=false (FreeType.java L591-595). A canvas
+    // stroke centered on the glyph outline with lineWidth = borderWidth*2 has
+    // the same outer half; the inner half lands under the main fill and is
+    // hidden by the OVER composite below (= borderPixmap.draw(mainPixmap,
+    // offsetX, offsetY, true), L557-559 — main UNDER nothing, OVER the border).
     let borderCov: Uint8ClampedArray | null = null;
     if (this.outline > 0) {
       sctx.strokeStyle = '#ffffff';
@@ -687,7 +871,15 @@ export class Font {
       sctx.miterLimit = 2;
       sctx.strokeText(ch, 0, 0);
       borderCov = sctx.getImageData(0, 0, srcW, srcH).data;
-      sctx.clearRect(0, 0, srcW, srcH);
+      // Clear the read region in DEVICE space. clearRect is subject to the
+      // CTM and the (-boxLeft,-boxTop) translation is active, so passing
+      // (0,0,srcW,srcH) here would only wipe the [x0..)x[y0..) corner of the
+      // canvas: the stale stroke left everywhere else is picked up as MAIN
+      // coverage by the fill pass below, turning the border ring and the
+      // counter-lining stroke into white glyph growth with a dark band only
+      // along the bottom edge (W12-A1d root cause of the missing outline —
+      // verified against the W9-D3 glyph-page dump).
+      sctx.clearRect(boxLeft, boxTop, srcW, srcH);
     }
     // main glyph coverage: white fill on transparent (alpha = AA coverage)
     sctx.fillStyle = '#ffffff';
@@ -701,79 +893,88 @@ export class Font {
     const shadowOff = this.shadowOffset > 0 ? Math.round(this.shadowOffset) : 0;
     const n = srcW * srcH;
 
-    // per-pixel alphas: gA = gamma'd main, bA = gamma'd border,
-    // aC1 = single main-over-border composite (the shadow's source),
-    // dMain = double-rendered main (M over M)
+    // per-pixel alphas: gA = gamma'd main, bA = gamma'd border
+    // (main coverage goes through MAIN_COV_LUT first — see its derivation
+    // block: Skia's unhinted gamma-boosted coverage ≈ FreeType autohint
+    // coverage ^ (1/2.2); the 2.45 power inverts the ~14% ink overshoot.)
     const gA = new Uint16Array(n);
     const bA = hasBorder ? new Uint16Array(n) : null;
-    const aC1 = new Uint16Array(n);
     for (let i = 0; i < n; i++) {
-      const g = GAMMA_LUT[mainCov[i * 4 + 3]];
-      gA[i] = g;
-      const b = hasBorder ? Math.floor(GAMMA_LUT[borderCov![i * 4 + 3]] * ba) : 0;
-      if (bA) bA[i] = b;
-      aC1[i] = hasBorder ? blendAlpha(g, b) : g;
+      gA[i] = GAMMA_LUT[MAIN_COV_LUT[mainCov[i * 4 + 3]]];
+      if (bA) bA[i] = Math.floor(GAMMA_LUT[borderCov![i * 4 + 3]] * ba);
     }
 
-    // layer = D over (border): D = (white, dMain) — M over M
-    // rgbL/aL follow Pixmap.blend with src = D, dst = border
+    // ── stage 1: the glyph layer (Java: mainPixmap after the border pass) ──
+    // Border fonts: borderPixmap starts as B and mainPixmap is drawn over it
+    // renderCount(2) times, sequentially (L557-563). Plain/shadow fonts keep
+    // the SINGLE mainPixmap here — the plain self-draw (L601-602) happens in
+    // stage 2. layerA is also the shadow stamp's source (L577-591: the stamp
+    // copies the post-border mainPixmap alpha of the pixel above).
+    const layerR = new Uint8Array(n);
+    const layerG = new Uint8Array(n);
+    const layerB = new Uint8Array(n);
+    const layerA = new Uint16Array(n);
+    for (let i = 0; i < n; i++) {
+      const m = gA[i];
+      if (!hasBorder) {
+        layerR[i] = 255; layerG[i] = 255; layerB[i] = 255; layerA[i] = m;
+        continue;
+      }
+      // draw 1: src (white, m) over dst (borderColor, bA)
+      blendPx(255, 255, 255, m, br, bgc, bbc, bA![i]);
+      // draw 2: src (white, m) over the draw-1 result
+      blendPx(255, 255, 255, m, blendR, blendG, blendB, blendA);
+      layerR[i] = blendR; layerG[i] = blendG; layerB[i] = blendB; layerA[i] = blendA;
+    }
+
+    // ── stage 2: shadow pass (L567-598) / plain self-draw (L599-603) ──
+    // The stage-1 layer is drawn over the shadow stamp renderCount(2) times,
+    // sequentially. The stamp is (shadowColor, layerAlpha[y-shadowOff]*a)
+    // (L577-591); rows above the stamp see two draws over empty pixels =
+    // M over M. Plain fonts (no border, no shadow) self-draw renderCount-1
+    // = 1 time; bordered fonts without a shadow (outline / iconLarge) take
+    // no stage-2 draw at all (L599 `else if borderWidth == 0`).
     const out = new ImageData(srcW, srcH);
     const dst = out.data;
     for (let y = 0; y < srcH; y++) {
       for (let x = 0; x < srcW; x++) {
         const i = y * srcW + x;
-        const dMain = blendAlpha(gA[i], gA[i]); // renderCount = 2
-        let aL: number, rL: number, gL: number, bL: number;
-        if (hasBorder) {
-          const b = bA![i];
-          const dstW = Math.floor(b * (255 - dMain) / 255);
-          aL = dMain + dstW;
-          if (aL <= 0) continue;
-          rL = Math.floor((255 * dMain + br * dstW) / aL);
-          gL = Math.floor((255 * dMain + bgc * dstW) / aL);
-          bL = Math.floor((255 * dMain + bbc * dstW) / aL);
-        } else {
-          aL = dMain;
-          rL = 255; gL = 255; bL = 255;
-          if (aL <= 0) {
-            // no glyph here — the shadow may still cover this pixel
-            if (shadowOff <= 0 || y < shadowOff) continue;
+        const la = layerA[i];
+        let fr: number, fg: number, fb: number, fa: number;
+        if (shadowOff <= 0) {
+          if (hasBorder) {
+            fr = layerR[i]; fg = layerG[i]; fb = layerB[i]; fa = la;
+          } else {
+            fr = 255; fg = 255; fb = 255; fa = blendAlpha(la, la);
           }
-        }
-
-        let aF = aL, rF = rL, gF = gL, bF = bL;
-        if (shadowOff > 0 && hasBorder) {
-          // Java: the bordered composite itself is drawn over the shadow
-          // pixmap renderCount (2) times → C1 over C1 (RGB unchanged)
-          aF = blendAlpha(aL, aL);
-        }
-        if (shadowOff > 0 && y >= shadowOff) {
-          // shadow source alpha = the (pre-shadow) composite alpha of the
-          // pixel shadowOffsetY above, times shadowColor.a
-          const sSrc = aC1[i - shadowOff * srcW];
+        } else if (y < shadowOff) {
+          fr = layerR[i]; fg = layerG[i]; fb = layerB[i]; fa = blendAlpha(la, la);
+        } else {
+          const sSrc = layerA[i - shadowOff * srcW];
           if (sSrc > 0) {
             const sAA = Math.floor(sSrc * sa);
-            const dstW = Math.floor(sAA * (255 - aF) / 255);
-            const a2 = aF + dstW;
-            if (a2 > 0) {
-              rF = Math.floor((rL * aF + src * dstW) / a2);
-              gF = Math.floor((gL * aF + sgc * dstW) / a2);
-              bF = Math.floor((bL * aF + sbc * dstW) / a2);
-              aF = a2;
-            }
+            // draw 1: layer over the stamp; draw 2: layer over draw-1
+            blendPx(layerR[i], layerG[i], layerB[i], la, src, sgc, sbc, sAA);
+            blendPx(layerR[i], layerG[i], layerB[i], la, blendR, blendG, blendB, blendA);
+            fr = blendR; fg = blendG; fb = blendB; fa = blendA;
+          } else {
+            fr = layerR[i]; fg = layerG[i]; fb = layerB[i]; fa = blendAlpha(la, la);
           }
         }
 
         const o = i * 4;
-        dst[o] = rF;
-        dst[o + 1] = gF;
-        dst[o + 2] = bF;
-        dst[o + 3] = aF;
+        dst[o] = fr;
+        dst[o + 1] = fg;
+        dst[o + 2] = fb;
+        dst[o + 3] = fa;
       }
     }
 
+    // Write with the duplicateBorder ring into the page padding (see
+    // expandBorder) — the packer reserves (w+2)x(h+2) per glyph, so the
+    // ring lands exactly in the padding around this region.
     const pageCtx = this.packer.getPageImage(region.page).getContext('2d') as PackerContext2D;
-    pageCtx.putImageData(out, region.x, region.y);
+    pageCtx.putImageData(expandBorder(out), region.x - 1, region.y - 1);
     this.packer.pageDirty[region.page] = true;
   }
 
@@ -843,30 +1044,6 @@ export class Font {
 
   // -- measurement ---------------------------------------------------------------
 
-  /**
-   * Ink width / trailing pen of a text fragment (arc getGlyphs + adjustLastGlyph
-   * math with padLeft/Right = 0; the first glyph gets the -xoffset adjustment).
-   */
-  protected runInk(text: string): { ink: number; pen: number } {
-    let pen = 0;
-    let prev: Glyph | null = null;
-    const sx = this.data.scaleX;
-    for (const ch of text) {
-      const cp = ch.codePointAt(0)!;
-      const g = this.data.getGlyph(cp);
-      if (g == null) continue;
-      if (prev == null) {
-        pen = g.fixedWidth ? 0 : -g.xoffset * sx;
-      } else {
-        pen += prev.xadvance * sx;
-      }
-      prev = g;
-    }
-    if (prev == null) return { ink: 0, pen: 0 };
-    const lastWidth = prev.fixedWidth ? prev.xadvance * sx : (prev.width + prev.xoffset) * sx;
-    return { ink: pen + lastWidth, pen: pen + prev.xadvance * sx };
-  }
-
   /** Plain-text width (markup stripped), max over lines, in current scale. */
   getWidth(text: string): number {
     return this.getLayout(text).width;
@@ -884,9 +1061,23 @@ export class Font {
     return layout;
   }
 
-  // -- layout (markup parse + word wrap) --------------------------------------
+  // -- layout (GlyphLayout.java 1:1: markup parse + arc wrap) ------------------
 
-  /** Internal: fills `out` with the laid-out runs/lines of `text`. */
+  /**
+   * Internal: fills `out` with the laid-out runs/lines of `text`.
+   *
+   * Line-for-line port of arc GlyphLayout.setText (GlyphLayout.java L73-303)
+   * with FontData.getGlyphs (Font.java L866-901), FontData.getWrapIndex
+   * (Font.java L907-917) and GlyphLayout.wrap/adjustLastGlyph — replaces the
+   * old simplified word-splitter (W14-R1 C1). Vanilla properties:
+   *   - breaks happen at whitespace via getWrapIndex; when a run STARTS its
+   *     line (run.x == 0) and no break char is found, the i-1 fallback breaks
+   *     BETWEEN ANY TWO GLYPHS — vanilla's CJK break-anywhere behavior
+   *     (breakChars is never set in vanilla Mindustry);
+   *   - markup runs keep their color across wrapped lines;
+   *   - padLeft/padRight are 0 (FreeTypeFontGenerator) and port glyphs carry
+   *     no kerning pairs (see W14-A1).
+   */
   layoutInto(out: GlyphLayout, text: string, wrapWidth: number, align: number, baseColor: Color): void {
     out.lines.length = 0;
     out.runs.length = 0;
@@ -897,226 +1088,394 @@ export class Font {
     }
     this.ensureGlyphs(text);
 
-    const sx = this.data.scaleX;
-    const markup = this.data.markupEnabled;
-    const wrap = wrapWidth > this.data.spaceXadvance * sx * 3;
+    const fontData = this.data;
+    const scaleX = fontData.scaleX;
+    const markupEnabled = fontData.markupEnabled;
+    // Java: GlyphLayout.java L78-81 — wrap off when the target can't fit ~3
+    // spaces (fontData.spaceXadvance is already scale-adjusted).
+    const wrap = wrapWidth > fontData.spaceXadvance * 3;
 
-    // 1. tokenize into per-paragraph colored words
-    const paragraphs: Word[][] = [];
-    let words: Word[] = [];
-    const colorStack: Color[] = [baseColor];
-    let cur = '';
-    let i = 0;
-    const flushWord = (): void => {
-      if (cur.length === 0) return;
-      const color = colorStack[colorStack.length - 1];
-      const { ink, pen } = this.runInk(cur);
-      words.push({ text: cur, color: color.cpy(), markup: colorStack.length > 1, ink, pen, lineOffset: 0 });
-      cur = '';
+    // Java GlyphLayout.GlyphRun (GlyphLayout.java L502-516).
+    interface Run {
+      color: Color;
+      markup: boolean;
+      glyphs: Glyph[];
+      /** glyphs.length+1 entries: [0] = first-glyph left offset, [k] = advance onto glyph k-1, last = last-glyph width. */
+      xAdvances: number[];
+      x: number;
+      y: number;
+      width: number;
+      /** visual line index (port addition — arc tracks only y). */
+      lineIndex: number;
+    }
+    const runs: Run[] = [];
+
+    const isWsGlyph = (g: Glyph): boolean => fontData.isWhitespace(String.fromCharCode(g.id));
+
+    // Java: GlyphLayout.adjustLastGlyph (GlyphLayout.java L419-425) — the last
+    // xAdvance becomes the glyph's width (tight bounds).
+    const adjustLastGlyph = (run: Run): void => {
+      const last = run.glyphs[run.glyphs.length - 1];
+      if (last == null || last.fixedWidth) return;
+      const width = (last.width + last.xoffset) * scaleX; // - padRight (= 0)
+      run.width += width - run.xAdvances[run.xAdvances.length - 1];
+      run.xAdvances[run.xAdvances.length - 1] = width;
     };
-    const parseAt = (idx: number): { push: boolean; color: Color | null; next: number } | null => {
-      const start = idx + 1;
-      if (start >= text.length) return null;
-      const first = text[start];
-      if (first === '[') return null; // escape handled by caller
-      if (first === ']') return { push: false, color: null, next: start + 1 };
+
+    // Java: GlyphLayout.wrap (GlyphLayout.java L360-416) — splits `first` at
+    // wrapIndex, trimming whitespace on both sides of the split. Returns the
+    // second run, or null when everything past the wrap point was whitespace.
+    const wrapSplit = (first: Run, wrapIndex: number, widthIndex: number): Run | null => {
+      const glyphCount = first.glyphs.length;
+
+      // Skip whitespace before the wrap index.
+      let firstEnd = wrapIndex;
+      while (firstEnd > 0 && isWsGlyph(first.glyphs[firstEnd - 1])) firstEnd--;
+
+      // Skip whitespace after the wrap index.
+      let secondStart = wrapIndex;
+      while (secondStart < glyphCount && isWsGlyph(first.glyphs[secondStart])) secondStart++;
+
+      // Increase first run width up to the end index.
+      while (widthIndex < firstEnd) first.width += first.xAdvances[widthIndex++];
+      // Reduce first run width by the wrapped glyphs that have contributed to the width.
+      for (let n = firstEnd + 1; widthIndex > n;) first.width -= first.xAdvances[--widthIndex];
+
+      let second: Run | null = null;
+      if (secondStart < glyphCount) {
+        const glyphs2 = first.glyphs.slice(secondStart);
+        // Java removes entries [1..secondStart] then overwrites entry 0 with
+        // the new line-start offset (GlyphLayout.java L398-399).
+        const xAdvances2 = first.xAdvances.slice(secondStart + 1);
+        xAdvances2.unshift(-glyphs2[0].xoffset * scaleX); // - padLeft (= 0)
+        second = {
+          color: first.color.cpy(), markup: first.markup,
+          glyphs: glyphs2, xAdvances: xAdvances2,
+          x: 0, y: 0, width: 0, lineIndex: 0,
+        };
+        first.glyphs = first.glyphs.slice(0, firstEnd);
+        first.xAdvances = first.xAdvances.slice(0, firstEnd + 1);
+      } else {
+        // Second run is empty, just trim whitespace glyphs from end of first run.
+        first.glyphs.length = firstEnd;
+        first.xAdvances.length = firstEnd + 1;
+      }
+
+      if (firstEnd === 0) {
+        // If the first run is now empty, remove it.
+        runs.pop();
+      } else {
+        adjustLastGlyph(first);
+      }
+      return second;
+    };
+
+    // Java: FontData.getGlyphs (Font.java L866-901) over a plain source range
+    // (no tags inside; "[[" escapes collapse to one '[' glyph).
+    const getGlyphsFor = (start: number, end: number, lastGlyph: Glyph | null): { glyphs: Glyph[]; xAdvances: number[] } => {
+      const glyphs: Glyph[] = [];
+      const xAdvances: number[] = [];
+      let i = start;
+      while (i < end) {
+        const ch = text[i++];
+        const glyph = fontData.getGlyph(ch.codePointAt(0)!);
+        if (glyph == null) continue; // missingGlyph == null in the port
+        glyphs.push(glyph);
+        if (lastGlyph == null) {
+          // First glyph on a line: adjust so it isn't drawn left of 0.
+          xAdvances.push(glyph.fixedWidth ? 0 : -glyph.xoffset * scaleX); // - padLeft
+        } else {
+          xAdvances.push(lastGlyph.xadvance * scaleX); // + kerning (none in port)
+        }
+        lastGlyph = glyph;
+        // "[[" is an escaped left square bracket — skip the second character.
+        if (markupEnabled && ch === '[' && i < end && text[i] === '[') i++;
+      }
+      if (lastGlyph != null) {
+        xAdvances.push(lastGlyph.fixedWidth ? lastGlyph.xadvance * scaleX
+          : (lastGlyph.width + lastGlyph.xoffset) * scaleX); // - padRight
+      }
+      return { glyphs, xAdvances };
+    };
+
+    // Java: GlyphLayout.parseColorMarkup (GlyphLayout.java L427-471). `from`
+    // is the index just past '['. Returns: >= 0 valid tag (chars consumed
+    // from `from`; 0 = "[]" pop), -1 = not a tag, -2 = "[[" escape.
+    const parseColorMarkup = (from: number): number => {
+      if (from === end) return -1; // String ended with "[".
+      const first = text[from];
       if (first === '#') {
+        // Parse hex color RRGGBBAA where AA is optional and defaults to 0xFF
+        // when fewer than 6 chars are used.
         let colorInt = 0;
-        for (let j = start + 1; j < text.length; j++) {
-          const ch = text[j];
+        for (let i = from + 1; i < end; i++) {
+          const ch = text[i];
           if (ch === ']') {
-            const digits = j - start - 1;
-            if (digits < 1 || digits > 8 || digits === 7) return null;
-            if (digits <= 6) colorInt = (colorInt << 4) | 0xff;
-            return { push: true, color: new Color().rgba8888(colorInt >>> 0), next: j + 1 };
-          }
-          let v: number;
-          if (ch >= '0' && ch <= '9') v = ch.charCodeAt(0) - 48;
-          else if (ch >= 'a' && ch <= 'f') v = ch.charCodeAt(0) - 87;
-          else if (ch >= 'A' && ch <= 'F') v = ch.charCodeAt(0) - 55;
-          else return null;
-          colorInt = colorInt * 16 + v;
-        }
-        return null;
-      }
-      const close = text.indexOf(']', start);
-      if (close === -1) return null;
-      const name = text.substring(start, close);
-      const named = Colors.get(name) ?? Colors.get(name.toLowerCase());
-      if (named == null) return null;
-      return { push: true, color: named.cpy(), next: close + 1 };
-    };
-    while (i < text.length) {
-      const c = text[i];
-      if (c === '\n') {
-        flushWord();
-        paragraphs.push(words);
-        words = [];
-        i++;
-        continue;
-      }
-      if (markup && c === '[') {
-        const parsed = parseAt(i);
-        if (parsed != null) {
-          flushWord();
-          if (parsed.push) colorStack.push(parsed.color!);
-          else if (colorStack.length > 1) colorStack.pop();
-          i = parsed.next;
-          continue;
-        }
-        if (i + 1 < text.length && text[i + 1] === '[') {
-          cur += '[';
-          i += 2;
-          continue;
-        }
-        cur += '[';
-        i++;
-        continue;
-      }
-      if (c === ' ' || c === '\t') {
-        flushWord();
-        let sp = '';
-        while (i < text.length && (text[i] === ' ' || text[i] === '\t')) { sp += text[i]; i++; }
-        const { ink, pen } = this.runInk(sp);
-        words.push({ text: sp, color: colorStack[colorStack.length - 1].cpy(), markup: colorStack.length > 1, ink, pen, lineOffset: 0 });
-        continue;
-      }
-      cur += c;
-      i++;
-    }
-    flushWord();
-    paragraphs.push(words);
-
-    // 2. wrap words into lines (word wrap at whitespace; hard-break long words)
-    const lineWords: Word[][] = [];
-    for (const para of paragraphs) {
-      let line: Word[] = [];
-      let lineWidth = 0;
-      let started = false;
-      let paraStarted = false;
-      const pushLine = (): void => {
-        // trim trailing space words
-        while (line.length > 0 && line[line.length - 1].text.trim().length === 0) line.pop();
-        lineWords.push(line);
-        line = [];
-        lineWidth = 0;
-        started = false;
-      };
-      const appendWord = (w: Word): void => {
-        if (!started) {
-          w.lineOffset = 0;
-          lineWidth = w.ink;
-          started = true;
-        } else {
-          w.lineOffset = lineWidth;
-          lineWidth += w.ink;
-        }
-        line.push(w);
-      };
-      for (const w of para) {
-        const isSpace = w.text.trim().length === 0;
-        if (wrap && started && !isSpace && lineWidth + w.ink > wrapWidth) {
-          pushLine();
-          // drop leading whitespace on the new line
-          if (isSpace) continue;
-        }
-        if (wrap && !started && isSpace && paraStarted) continue;
-        if (wrap && !started && !isSpace && w.ink > wrapWidth) {
-          // hard-break a single overlong word by glyphs
-          let chunk = '';
-          let chunkInk = 0;
-          for (const ch of w.text) {
-            const cp = ch.codePointAt(0)!;
-            const g = this.data.getGlyph(cp);
-            const adv = g ? g.xadvance * sx : 0;
-            if (chunk.length > 0 && chunkInk + adv > wrapWidth) {
-              const { ink, pen } = this.runInk(chunk);
-              appendWord({ text: chunk, color: w.color, markup: w.markup, ink, pen, lineOffset: 0 });
-              pushLine();
-              chunk = '';
-              chunkInk = 0;
+            if (i < from + 2 || i > from + 9 || i === from + 8) break; // Illegal number of hex digits.
+            if (i - from <= 7) { // RRGGBB or fewer chars.
+              for (let k = 0, nn = 9 - (i - from); k < nn; k++) colorInt = colorInt * 16;
+              colorInt = (colorInt | 0xff) >>> 0;
             }
-            chunk += ch;
-            chunkInk += adv;
+            colorStack.push(new Color().rgba8888(colorInt));
+            return i - from;
           }
-          if (chunk.length > 0) {
-            const { ink, pen } = this.runInk(chunk);
-            appendWord({ text: chunk, color: w.color, markup: w.markup, ink, pen, lineOffset: 0 });
-          }
-          paraStarted = true;
-          continue;
+          if (ch >= '0' && ch <= '9') colorInt = colorInt * 16 + (ch.charCodeAt(0) - 48);
+          else if (ch >= 'a' && ch <= 'f') colorInt = colorInt * 16 + (ch.charCodeAt(0) - 87);
+          else if (ch >= 'A' && ch <= 'F') colorInt = colorInt * 16 + (ch.charCodeAt(0) - 55);
+          else break; // Unexpected character in hex color.
         }
-        appendWord(w);
-        paraStarted = true;
+        return -1;
       }
-      pushLine();
+      if (first === '[') return -2; // "[[" is an escaped left square bracket.
+      if (first === ']') { // "[]" is a "pop" color tag.
+        if (colorStack.length > 1) colorStack.pop();
+        return 0;
+      }
+      // Parse named color — exact name, like arc (no case fallback).
+      const close = text.indexOf(']', from + 1);
+      if (close !== -1) {
+        const named = Colors.get(text.substring(from, close));
+        if (named != null) {
+          colorStack.push(named.cpy());
+          return close - from;
+        }
+      }
+      return -1; // Unknown color name / unclosed tag.
+    };
+
+    // Java: GlyphLayout.setText main loop (GlyphLayout.java L90-271).
+    let x = 0, y = 0, width = 0;
+    let lines = 0, blankLines = 0, lineIndex = 0;
+    let lastGlyph: Glyph | null = null;
+    const colorStack: Color[] = [baseColor];
+    let color = baseColor;
+    // `markup` mirrors `color`/`nextColor` assignments (arc has no flag — a
+    // run's color simply IS the tag color; the port needs the flag for
+    // drawLayout's mul-vs-replace decision). Reading colorStack.length at
+    // run creation would be one boundary STALE because parseColorMarkup
+    // pushes/pops while scanning the tag that ENDS the run.
+    let colorMarkup = false;
+    let nextColor = baseColor;
+    let nextColorMarkup = false;
+    let start = 0;
+    let runStart = 0;
+    const end = text.length;
+
+    outer:
+    while (true) {
+      // Each run is delimited by newline or left square bracket.
+      let runEnd = -1;
+      let newline = false;
+      if (start === end) {
+        if (runStart === end) break; // End of string with no run to process.
+        runEnd = end; // End of string, process last run.
+      } else {
+        const c = text[start++];
+        if (c === '\n') {
+          runEnd = start - 1;
+          newline = true;
+        } else if (c === '[' && markupEnabled) {
+          const length = parseColorMarkup(start);
+          if (length >= 0) {
+            runEnd = start - 1;
+            start += length + 1;
+            nextColor = colorStack[colorStack.length - 1];
+            nextColorMarkup = colorStack.length > 1;
+          } else if (length === -2) {
+            start++; // Skip first of "[[" escape sequence.
+            continue outer;
+          }
+        }
+      }
+
+      if (runEnd !== -1) {
+        if (runEnd !== runStart) { // Eg, when a color tag is at text start or a line is "\n".
+          const { glyphs, xAdvances } = getGlyphsFor(runStart, runEnd, lastGlyph);
+          if (glyphs.length !== 0) {
+            const run: Run = {
+              color: color.cpy(), markup: colorMarkup,
+              glyphs, xAdvances,
+              x, y, width: 0, lineIndex,
+            };
+            if (lastGlyph != null) {
+              // Move back the width of the last glyph from the previous run
+              // (GlyphLayout.java L147-150 — its ink contribution was added
+              // by the previous run's final xAdvance entry).
+              x -= lastGlyph.fixedWidth ? lastGlyph.xadvance * scaleX
+                : (lastGlyph.width + lastGlyph.xoffset) * scaleX; // - padRight
+            }
+            lastGlyph = glyphs[glyphs.length - 1];
+            run.x = x;
+            run.y = y;
+            if (newline || runEnd === end) adjustLastGlyph(run);
+            runs.push(run);
+
+            if (!wrap) { // No wrap (GlyphLayout.java L159-166).
+              let runWidth = 0;
+              for (let i = 0; i < xAdvances.length; i++) runWidth += xAdvances[i];
+              x += runWidth;
+              run.width = runWidth;
+            } else {
+              // Wrap or truncate-less wrap (GlyphLayout.java L168-251).
+              let cur = run;
+              let curXA = xAdvances;
+              let n = curXA.length;
+              x += curXA[0];
+              cur.width = curXA[0];
+              if (n > 1) {
+                x += curXA[1];
+                cur.width += curXA[1];
+              }
+              for (let i = 2; i < n; i++) {
+                const glyph = cur.glyphs[i - 1];
+                const glyphWidth = (glyph.width + glyph.xoffset) * scaleX; // - padRight (L176)
+                if (x + glyphWidth <= wrapWidth) {
+                  // Glyph fits.
+                  x += curXA[i];
+                  cur.width += curXA[i];
+                  continue;
+                }
+
+                // Wrap.
+                let wrapIndex = fontData.getWrapIndex(cur.glyphs, i);
+                if ((cur.x === 0 && wrapIndex === 0) // Require at least one glyph per line.
+                  || wrapIndex >= cur.glyphs.length) { // Wrap at least the glyph that didn't fit.
+                  wrapIndex = i - 1;
+                }
+                let next: Run | null;
+                if (wrapIndex === 0) { // Move entire run to next line (GlyphLayout.java L198-224).
+                  next = cur;
+                  cur.width = 0;
+
+                  // Remove leading whitespace.
+                  let wi = 0;
+                  while (wi < cur.glyphs.length && isWsGlyph(cur.glyphs[wi])) wi++;
+                  if (wi > 0) {
+                    cur.glyphs.splice(0, wi);
+                    cur.xAdvances.splice(1, wi);
+                  }
+                  if (cur.glyphs.length > 0) {
+                    cur.xAdvances[0] = -cur.glyphs[0].xoffset * scaleX; // - padLeft
+                  }
+
+                  if (runs.length > 1) { // Previous run is now at the end of a line.
+                    const previous = runs[runs.length - 2];
+                    let lastIndex = previous.glyphs.length - 1;
+                    for (; lastIndex > 0; lastIndex--) {
+                      const g = previous.glyphs[lastIndex];
+                      if (!isWsGlyph(g)) break;
+                      previous.width -= previous.xAdvances[lastIndex + 1];
+                    }
+                    previous.glyphs.length = lastIndex + 1;
+                    previous.xAdvances.length = lastIndex + 2;
+                    adjustLastGlyph(previous);
+                    width = Math.max(width, previous.x + previous.width);
+                  }
+                } else {
+                  next = wrapSplit(cur, wrapIndex, i);
+                  width = Math.max(width, cur.x + cur.width);
+                  if (next == null) { // All wrapped glyphs were whitespace.
+                    x = 0;
+                    y += fontData.down;
+                    lines++;
+                    lineIndex++;
+                    lastGlyph = null;
+                    break;
+                  }
+                  runs.push(next);
+                }
+
+                // Start the loop over with the new run on the next line
+                // (GlyphLayout.java L238-250).
+                cur = next;
+                curXA = next.xAdvances;
+                n = curXA.length;
+                x = curXA[0];
+                if (n > 1) x += curXA[1];
+                next.width += x;
+                y += fontData.down;
+                lines++;
+                lineIndex++;
+                next.x = 0;
+                next.y = y;
+                next.lineIndex = lineIndex;
+                i = 1; // Java L248 — the for-increment resumes the fit check at glyph 1.
+                lastGlyph = null; // Java L250 — stale lastGlyph would mis-apply the move-back.
+              }
+            }
+          }
+          // (glyphs.length === 0 → Java frees the run and breaks `runEnded`.)
+        }
+
+        if (newline) {
+          // Next run will be on the next line.
+          width = Math.max(width, x);
+          x = 0;
+          let down = fontData.down;
+          if (runEnd === runStart) { // Blank line.
+            down *= fontData.blankLineScale;
+            blankLines++;
+          } else lines++;
+          lineIndex++;
+          y += down;
+          lastGlyph = null;
+        }
+
+        runStart = start;
+        color = nextColor;
+        colorMarkup = nextColorMarkup;
+      }
+    }
+    width = Math.max(width, x);
+
+    // Align runs to center or right of wrapWidth (GlyphLayout.java L278-299).
+    if ((align & Align.left) === 0) {
+      const center = (align & Align.center) !== 0;
+      let lineWidth = 0;
+      let lineY = Number.NEGATIVE_INFINITY;
+      let lineStart = 0;
+      for (let i = 0, n = runs.length; i < n; i++) {
+        const run = runs[i];
+        if (run.y !== lineY) {
+          lineY = run.y;
+          let shift = wrapWidth - lineWidth;
+          if (center) shift /= 2;
+          while (lineStart < i) runs[lineStart++].x += shift;
+          lineWidth = 0;
+        }
+        lineWidth = Math.max(lineWidth, run.x + run.width);
+      }
+      let shift = wrapWidth - lineWidth;
+      if (center) shift /= 2;
+      while (lineStart < runs.length) runs[lineStart++].x += shift;
     }
 
-    // 3. emit lines + runs (exact pen walk per line, arc advance math)
-    let maxWidth = 0;
-    for (let li = 0; li < lineWords.length; li++) {
-      const ws = lineWords[li];
-      let lineText = '';
-      let pen = 0;
-      let prev: Glyph | null = null;
-
-      interface RunAcc { text: string; color: Color; markup: boolean; start: number; endPen: number; last: Glyph | null; }
-      let acc: RunAcc | null = null;
-      const accs: RunAcc[] = [];
-      const sameColor = (a: Color, b: Color): boolean =>
-        a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a;
-      for (const w of ws) {
-        lineText += w.text;
-        if (acc && acc.markup === w.markup && sameColor(acc.color, w.color)) {
-          acc.text += w.text;
-        } else {
-          acc = { text: w.text, color: w.color, markup: w.markup, start: w.lineOffset, endPen: pen, last: prev };
-          accs.push(acc);
-        }
-        for (const ch of w.text) {
-          const cp = ch.codePointAt(0)!;
-          const g = this.data.getGlyph(cp);
-          if (g == null) continue;
-          if (prev == null) pen += g.fixedWidth ? 0 : -g.xoffset * sx;
-          else pen += prev.xadvance * sx;
-          prev = g;
-        }
-        if (acc) { acc.endPen = pen; acc.last = prev; }
+    // Emit port GlyphRunInfo + per-line records.
+    const lineCount = 1 + lines + blankLines;
+    for (let i = 0; i < lineCount; i++) out.lines.push({ text: '', width: 0 });
+    for (const run of runs) {
+      let text2 = '';
+      for (const g of run.glyphs) text2 += String.fromCodePoint(g.id);
+      out.runs.push({
+        text: text2,
+        x: run.x,
+        y: run.y,
+        width: run.width,
+        color: run.color,
+        markup: run.markup,
+        lineIndex: run.lineIndex,
+      });
+      const line = out.lines[run.lineIndex];
+      if (line != null) {
+        line.text += text2;
+        line.width = Math.max(line.width, run.x + run.width);
       }
-      const lastVisual = prev == null ? 0
-        : prev.fixedWidth ? prev.xadvance * sx : (prev.width + prev.xoffset) * sx;
-      const lineWidth = pen + lastVisual;
-
-      // arc GlyphLayout: alignment applies whenever halign != left — with
-      // targetWidth 0 (no wrap), center shifts each line by -lineWidth/2 and
-      // right by -lineWidth, so the text is centered/right-aligned around x.
-      let shift = 0;
-      if ((align & Align.left) === 0) {
-        shift = wrapWidth - lineWidth;
-        if ((align & Align.right) === 0) shift /= 2; // center
-      }
-      for (const a of accs) {
-        const aLast = a.last;
-        const aEnd = a.endPen;
-        const aWidth = aLast == null ? 0
-          : aLast.fixedWidth ? (aEnd - a.start + aLast.xadvance * sx)
-            : (aEnd - a.start + (aLast.width + aLast.xoffset) * sx);
-        out.runs.push({
-          text: a.text,
-          x: shift + a.start,
-          y: li * this.data.down,
-          width: aWidth,
-          color: a.color,
-          markup: a.markup,
-          lineIndex: li,
-        });
-      }
-      out.lines.push({ text: lineText, width: lineWidth });
-      maxWidth = Math.max(maxWidth, lineWidth);
     }
 
-    out.width = maxWidth;
-    out.height = this.data.capHeight + Math.max(0, lineWords.length - 1) * this.data.down;
+    out.width = width;
+    // Java L302: capHeight - lines*down - blankLines*down*blankLineScale
+    // (arc `down` is negative; this y-down port negates it back).
+    out.height = fontData.capHeight + lines * fontData.down + blankLines * fontData.down * fontData.blankLineScale;
   }
 
   /** Removes markup tags; `[[` becomes `[` (plain measurement / search text). */
@@ -1175,7 +1534,7 @@ export class Font {
 
   /**
    * Draws text. y = cap-line of the first line (see file docs). Markup colors
-   * replace the base color per run (alpha multiplied by the base alpha).
+   * multiply the base color per run on ALL channels (FontCache.java L141).
    */
   draw(text: string, x: number, y: number, color?: number | Color, align?: number, wrapWidth?: number): GlyphLayout {
     const base = color == null ? this.color : (color instanceof Color ? color : new Color().rgba8888(color >>> 0));
@@ -1206,8 +1565,12 @@ export class Font {
       }
       const runColor = tmpColor1;
       if (run.markup) {
-        runColor.setc(run.color);
-        runColor.a = run.color.a * base.a;
+        // Java FontCache.tint (FontCache.java L141): tempColor.set(run.color)
+        // .mul(tint) — markup colors multiply the base color on ALL channels
+        // (Label.java L224-225 color.mul(fontColor) feeds that tint), NOT
+        // alpha-only: markup runs on tinted/disabled labels must desaturate
+        // with the label (W14-A1 report patch / W14-R1 H2).
+        runColor.setc(run.color).mul(base);
       } else {
         runColor.setc(base);
       }
@@ -1252,12 +1615,126 @@ export class Font {
       }
     }
   }
+
+  // -- draw (world pass, y-up) ----------------------------------------------
+  // W14-A4: Java/arc has ONE Font.draw used in BOTH the UI scene and the
+  // y-up world (WorldLabelComp.drawAt L121, Block.drawPlaceText L549) — arc
+  // is y-up everywhere. This port's draw/drawLayout above is y-DOWN native
+  // (the UI scene), so world-pass text (The Onset tutorial markers, drill
+  // place text, construction-site counts) rendered vertically mirrored:
+  // upside-down glyphs + icons, reversed line order, inverted yoffsets.
+  // drawWorld/drawLayoutWorld replicate arc FontCache.addGlyph's exact y-up
+  // quad math using the port's stored (y-down) glyph fields:
+  //   addText (FontCache.java L557) passes y + data.ascent into addToCache,
+  //   so arc quad top = y + run.y + (ascent + yoffsetArc + h)·scaleY with
+  //   yoffsetArc = −ascent − yoffsetPort − h (W12-R1 D1's conversion, all in
+  //   unscaled units) — the two ascent terms CANCEL, leaving
+  //   ⇒ top = lineY − yoffsetPort·scaleY, bot = top − h·scaleY
+  //   (W14-R1 M5: the earlier −ascent term here was a sign-derivation slip).
+  // The UPPER-left vertex takes (u, v2) and the LOWER-left (u, v) — arc
+  // FontCache.java L391-434 vertex order — so glyphs, embedded content-icon
+  // glyphs (icons.ts registerContentIcons) and font-rasterized glyphs all
+  // render upright under the y-up world camera. Lines stack DOWN the screen:
+  // arc data.down = −lineHeight while this port's layout run.y = +lineHeight,
+  // hence lineY = y − run.y.
+
+  /**
+   * Draws text in WORLD space (inside renderer's beginWorldPass bracket —
+   * y-up projection). Same signature/semantics as draw(); see the section
+   * comment above. Java: arc Font.draw (y-up) via WorldLabelComp.drawAt.
+   */
+  drawWorld(text: string, x: number, y: number, color?: number | Color, align?: number, wrapWidth?: number): GlyphLayout {
+    const base = color == null ? this.color : (color instanceof Color ? color : new Color().rgba8888(color >>> 0));
+    const halign = align ?? Align.left;
+    const layout = this.layoutScratch;
+    this.layoutInto(layout, text, wrapWidth ?? 0, halign, base);
+    this.drawLayoutWorld(layout, x, y, base);
+    return layout;
+  }
+
+  /** y-up-space variant of drawLayout (see the section comment above). */
+  drawLayoutWorld(layout: GlyphLayout, x: number, y: number, base: Color): void {
+    const batch = Draw.batch;
+    if (!batch) return;
+    const d = this.data;
+    const sx = d.scaleX, sy = d.scaleY;
+    let prev: Glyph | null = null;
+    let curLine = -1;
+    for (const run of layout.runs) {
+      if (run.lineIndex !== curLine) {
+        prev = null;
+        curLine = run.lineIndex;
+      }
+      const runColor = tmpColor1;
+      if (run.markup) {
+        // Same full-channel multiply as drawLayout (FontCache.java L141
+        // set(run.color).mul(tint); W14-A1 report patch / W14-R1 H2).
+        runColor.setc(run.color).mul(base);
+      } else {
+        runColor.setc(base);
+      }
+      const packed = packColor(runColor.r, runColor.g, runColor.b, runColor.a);
+      // arc run.y is negative-down (data.down = -lineHeight); the port's
+      // layout stores +down — either way line 1 sits BELOW line 0 on screen.
+      const lineCapY = y - run.y;
+      let pen = x + run.x;
+      for (const ch of run.text) {
+        const cp = ch.codePointAt(0)!;
+        const g = this.data.getGlyph(cp);
+        if (g == null) continue;
+        if (prev == null) {
+          pen += g.fixedWidth ? 0 : -g.xoffset * sx;
+        } else {
+          pen += prev.xadvance * sx;
+        }
+        if (g.texture != null && g.width > 0 && g.height > 0) {
+          let gx = pen + g.xoffset * sx;
+          // arc FontCache.addText (L557) adds +data.ascent to y, then
+          // addGlyph's quad top = y + run.y + (ascent + yoffsetArc + h)·sy;
+          // with yoffsetArc = −ascent − yoffsetPort − h (W12-R1 D1 identity,
+          // unscaled units) BOTH ascent terms cancel ⇒ top = lineY −
+          // yoffset·sy — NO extra −ascent (the old form was 1px low at
+          // scale 1; W14-R1 M5, re-derived and verified on 'M':
+          // y+1·s+(−18)·s+15·s = y−2·s = y−yoffset·s).
+          let top = lineCapY - g.yoffset * sy;
+          let gw = g.width * sx;
+          let gh = g.height * sy;
+          if (this.integer) {
+            gx = Math.round(gx);
+            top = Math.round(top);
+            gw = Math.round(gw);
+            gh = Math.round(gh);
+          }
+          const bot = top - gh;
+          const gx2 = gx + gw;
+          // Corner UV attachment = arc addGlyph vertex order: LOWER-left ←
+          // (u, v), UPPER-left ← (u, v2), UPPER-right ← (u2, v2),
+          // LOWER-right ← (u2, v) — same UV list as drawLayout, positions
+          // passed top-first (this batch takes corners 1..4; no face culling).
+          batch.quadTex(
+            g.texture,
+            gx, top, gx, bot, gx2, bot, gx2, top,
+            g.u, g.v2, g.u, g.v, g.u2, g.v, g.u2, g.v2,
+            packed, packed, packed, packed,
+          );
+        }
+        prev = g;
+      }
+    }
+  }
 }
 
 const tmpColor1 = new Color();
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Mindustry color registry (arc Colors.reset + UI.java + Pal.java)
+// Markup color registry — EXACTLY vanilla (W14-A2f; W14-R1 H-finding):
+//   arc Colors.reset()  — arc-core/src/arc/graphics/Colors.java L52-97
+//   + UI.loadColors()   — mindustry/core/src/mindustry/core/UI.java L104-110
+// Vanilla registers NO Pal.* color as a markup name and never overrides
+// [gray]: bundle strings' [gray] resolves to arc gray #7f7f7f (Color.java
+// L14), NOT Pal.gray #454545 — the old ~70-Pal-color table + [gray] override
+// made ~26 bundle strings render darker than vanilla. Values mirror
+// logic.ts's ColorsMap (the same vanilla table for mlog %[] literals).
 // ─────────────────────────────────────────────────────────────────────────────
 
 function put(name: string, hex: string, alpha = 1): void {
@@ -1266,90 +1743,59 @@ function put(name: string, hex: string, alpha = 1): void {
   Colors.set(name, c);
 }
 
+/** arc Color.java statics, keyed exactly as arc Colors.reset() puts them. */
+const arcColors: Array<[string, string]> = [
+  ['CLEAR', '#00000000'], ['BLACK', '#000000'],
+  ['WHITE', '#ffffff'], ['LIGHT_GRAY', '#bfbfbf'], ['GRAY', '#7f7f7f'], ['DARK_GRAY', '#3f3f3f'],
+  ['LIGHT_GREY', '#bfbfbf'], ['GREY', '#7f7f7f'], ['DARK_GREY', '#3f3f3f'],
+  ['BLUE', '#4169e1'], // = Color.royal — "overridden for better visuals" (Colors.java L70)
+  ['NAVY', '#000080'], ['ROYAL', '#4169e1'], ['SLATE', '#708090'], ['SKY', '#87ceeb'],
+  ['CYAN', '#00ffff'], ['TEAL', '#008080'],
+  ['GREEN', '#38d667'], // "overridden for better visuals" (Colors.java L79)
+  ['ACID', '#7fff00'], ['LIME', '#32cd32'], ['FOREST', '#228b22'], ['OLIVE', '#6b8e23'],
+  ['YELLOW', '#ffff00'], ['GOLD', '#ffd700'], ['GOLDENROD', '#daa520'], ['ORANGE', '#ffa500'],
+  ['BROWN', '#8b4513'], ['TAN', '#d2b48c'], ['BRICK', '#b22222'],
+  ['RED', '#e55454'], // "overridden for better visuals" (Colors.java L89)
+  ['SCARLET', '#ff341c'], ['CRIMSON', '#dc143c'], ['CORAL', '#ff7f50'], ['SALMON', '#fa8072'],
+  ['PINK', '#ff69b4'], ['MAGENTA', '#ff00ff'],
+  ['PURPLE', '#a020f0'], ['VIOLET', '#ee82ee'], ['MAROON', '#b03060'],
+];
+
 /**
- * Installs the full markup color palette:
- *  - arc Colors.reset() base set (lower + UPPER case keys, arc values)
- *  - Mindustry UI.java additions (accent, unlaunched, highlight, stat, negstat)
- *  - every Pal.* color (markup usage like [accent], [lightgray], [stat]...)
- * Idempotent.
+ * Installs the markup color palette — EXACTLY the vanilla set (arc
+ * Colors.reset() + Mindustry UI.loadColors()'s 5 additions), plus a small
+ * PORT-INTERNAL block for the logic editor's syntax highlighting (vanilla
+ * LogicDialog.java L84 colors tokens with direct Pal.* objects, not markup;
+ * the port's lcanvas.ts/dialogs-logic.ts emit [name] markup instead — these
+ * keys never appear in bundles). Idempotent.
  */
 export function registerMindustryColors(): void {
-  // arc base colors (Color.java statics; GREEN/RED overridden for visuals)
-  const base: Record<string, string> = {
-    clear: '#00000000', black: '#000000',
-    white: '#ffffff', lightgray: '#bfbfbf', gray: '#7f7f7f', darkgray: '#3f3f3f',
-    blue: '#4169e1', navy: '#000080', royal: '#4169e1', slate: '#708090', sky: '#87ceeb',
-    cyan: '#00ffff', teal: '#008080',
-    green: '#38d667', acid: '#7fff00', lime: '#32cd32', forest: '#228b22', olive: '#6b8e23',
-    yellow: '#ffff00', gold: '#ffd700', goldenrod: '#daa520', orange: '#ffa500',
-    brown: '#8b4513', tan: '#d2b48c', brick: '#b22222',
-    red: '#e55454', scarlet: '#ff341c', crimson: '#dc143c', coral: '#ff7f50',
-    salmon: '#fa8072', pink: '#ff69b4', magenta: '#ff00ff',
-    purple: '#a020f0', violet: '#ee82ee', maroon: '#b03060',
-  };
-  for (const [name, hex] of Object.entries(base)) {
-    put(name, hex);
-    put(name.toUpperCase(), hex);
+  // arc Colors.reset() (Colors.java L52-93): the predefined UPPER-case map.
+  for (const [name, hex] of arcColors) put(name, hex, name === 'CLEAR' ? 0 : 1);
+  // Colors.java L96: lowercase copy of every key, '_' stripped.
+  for (const [name] of arcColors) {
+    Colors.set(name.toLowerCase().replace(/_/g, ''), Colors.get(name)!);
   }
-  // alternate spellings arc registers
-  Colors.set('lightgrey', Colors.get('lightgray')!);
-  Colors.set('grey', Colors.get('gray')!);
-  Colors.set('darkgrey', Colors.get('darkgray')!);
 
-  // Mindustry UI.java
-  put('accent', '#ffd37f');
+  // UI.loadColors() (UI.java L104-110) — Mindustry's ONLY markup additions.
+  put('accent', '#ffd37f');  // Pal.accent  (Pal.java L79)
   put('unlaunched', '#8982ed');
   putC('highlight', new Color().setHex('#ffd37f').lerp(Color.white, 0.3));
-  put('stat', '#ffd37f');
-  put('negstat', '#e55454');
-  put('negativeStat', '#e55454');
+  put('stat', '#ffd37f');    // Pal.stat   (Pal.java L80)
+  put('negstat', '#e55454'); // Pal.negativeStat (Pal.java L81)
 
-  // Pal.java — every color field under its Pal name
-  const pal: Record<string, string> = {
-    water: '#596ab8', darkOutline: '#2d2f39', thoriumPink: '#f9a3c7', coalBlack: '#272727',
-    items: '#2ea756', command: '#eab678',
-    sap: '#665c9f', sapBullet: '#bf92f9', sapBulletBack: '#6d56bf',
-    regen: '#d1efff', reactorPurple: '#bf92f9', reactorPurple2: '#8a73c6', spore: '#7457ce',
-    bulletYellow: '#fff8e8', bulletYellowBack: '#f9c27a',
-    darkMetal: '#6e7080', darkerMetal: '#565666', darkestMetal: '#38393f',
-    missileYellow: '#ffd2ae', missileYellowBack: '#e58956', meltdownHit: '#ffb98b',
-    plastaniumBack: '#d8d97f', plastaniumFront: '#fffac6',
-    lightFlame: '#ffdd55', darkFlame: '#db401c', lightPyraFlame: '#ffb855', darkPyraFlame: '#db661c',
-    turretHeat: '#ab3400', lightOrange: '#f68021', lightishOrange: '#f8ad42', lighterOrange: '#f6e096',
-    lightishGray: '#a2a2a2', darkishGray: '#4d4d4d', darkerGray: '#333333', darkestGray: '#1a1a1a',
-    darkestestGray: '#0d0d0d', ammo: '#ff8947', rubble: '#1c1817',
-    boostTo: '#ffad4d', boostFrom: '#ff7f57', lancerLaser: '#a9d8ff',
-    stoneGray: '#8f8f8f', engine: '#ffbb64', yellowBoltFront: '#ffd27e',
-    health: '#ff341c', heal: '#98ffa9', bar: '#708090',
-    accentBack: '#d4816b', place: '#6335f8', remove: '#e55454', noplace: '#ffa697',
-    removeBack: '#a73e3e', placeRotate: '#ffd37f', breakInvalid: '#d44b3d', range: '#f4ba6e',
-    power: '#fbad67', powerBar: '#ec7b4c', powerLight: '#fbd367', placing: '#ffd37f',
-    unitFront: '#ffa665', unitBack: '#d06b53', lightTrail: '#ffe2a9', surge: '#f3e979',
-    plastanium: '#a1b46e', redSpark: '#fbb97f', orangeSpark: '#d2b29c',
-    redDust: '#ffa480', redderDust: '#ff7b69', plasticSmoke: '#f1e479', adminChat: '#ff4000',
-    neoplasmOutline: '#2e191d', neoplasm1: '#f98f4a', neoplasmMid: '#e05438', neoplasm2: '#9e172c',
-    neoplasmAcid: '#8ead44', neoplasmAcidGlow: '#68e43e',
-    logicBlocks: '#d4816b', logicControl: '#6bb2b2', logicOperations: '#877bad',
-    logicIo: '#a08a8a', logicUnits: '#c7b59d', logicWorld: '#6b84d4',
-    berylShot: '#b1dd7e', tungstenShot: '#768a9a', plasticBurn: '#e9ead3', muddy: '#432722',
-    redLight: '#feb380', slagOrange: '#ffa166', techBlue: '#8ca9e8', vent: '#6b4e4e', vent2: '#3b2a2a',
-    copperAmmoFront: '#eac1a8', copperAmmoBack: '#d39169',
-    graphiteAmmoBack: '#7d89d8', graphiteAmmoFront: '#dae1ee',
-    siliconAmmoBack: '#707594', siliconAmmoFront: '#999ba0',
-    glassAmmoBack: '#b9c9df', glassAmmoFront: '#ffffff',
-    scrapAmmoFront: '#f5e0cc', scrapAmmoBack: '#d8887e',
-    surgeAmmoFront: '#ffffff', surgeAmmoBack: '#f3e979',
-    blastAmmoBack: '#e9665b', blastAmmoFront: '#eeab89',
-    thoriumAmmoBack: '#f595be', thoriumAmmoFront: '#ffffff',
-  };
-  for (const [name, hex] of Object.entries(pal)) {
-    put(name, hex);
-  }
-  // Pal colors that are derived Color objects in Java
-  Colors.set('suppress', new Color().setHex('#665c9f').mulFloat(1.6));
-  put('shadow', '#000000', 0.22);
-  put('shield', '#ffd37f', 0.7);
-  put('gray', '#454545'); // Pal.gray overrides arc gray for Mindustry markup
+  // PORT-INTERNAL (NOT vanilla): logic-editor highlight names — lcanvas.ts
+  // categoryDefs (darkishGray/logic*) + dialogs-logic.ts classMarkup
+  // (ammo=string tokens, place=number tokens, Java LogicDialog typeColor).
+  put('darkishGray', '#4d4d4d');
+  put('logicIo', '#a08a8a');
+  put('logicBlocks', '#d4816b');
+  put('logicOperations', '#877bad');
+  put('logicControl', '#6bb2b2');
+  put('logicUnits', '#c7b59d');
+  put('logicWorld', '#6b84d4');
+  put('ammo', '#ff8947');    // Pal.ammo
+  put('place', '#6335f8');   // Pal.place
 }
 
 function putC(name: string, c: Color): void {

@@ -1,0 +1,1365 @@
+     1→     1→/**
+     2→     2→ * MobileInput — port of mindustry.input.MobileInput.java (v159.7) plus the arc
+     3→     3→ * gesture engine it plugs into (arc-core/src/arc/input/GestureDetector.java,
+     4→     4→ * Arc @208a754044).
+     5→     5→ *
+     6→     6→ * SOURCES:
+     7→     7→ *   mindustry/core/src/mindustry/input/MobileInput.java (v159.7, 1121 lines)
+     8→     8→ *     — the whole gesture scheme: tap/touchDown/touchUp/longPress/pan/panStop/
+     9→     9→ *       zoom (L518-1003), update() (L772-912), updateMovement (L1008-1118),
+    10→    10→ *       autoPan (L914-941), checkTargets (L90-106), the selectPlans placement
+    11→    11→ *       queue + confirm flow (tap L676-740, buildPlacementUI L192-268).
+    12→    12→ *   mindustry/core/src/mindustry/input/InputHandler.java
+    13→    13→ *     — GestureDetector registration `new GestureDetector(20, 0.5f, 0.3f,
+    14→    14→ *       0.15f, this)` + processor order (add() L2240-2249: the Scene consumes
+    15→    15→ *       UI touches FIRST, then the detector, then the raw InputHandler),
+    16→    16→ *       selectedUnit/selectedControlBuild (L2045-2065), flushSelectPlans
+    17→    17→ *       (L1798-1812), tapCommandUnit (L1127-1151).
+    18→    18→ *   arc/arc-core/src/arc/input/GestureDetector.java (@208a754044)
+    19→    19→ *     — the FULL detector now lives in ./gesturedetector.ts (W15-M1b EXACT
+    20→    20→ *       port: tap square 20, tapCountInterval 0.5s, longPress 0.3s — custom
+    21→    21→ *       values, NOT the 1.1s default — maxFlingDelay 0.15s, complete
+    22→    22→ *       VelocityTracker + fling/pinch callbacks, InputMultiplexer scene-first
+    23→    23→ *       DOM plumbing).
+    24→    24→ *   mindustry/core/src/mindustry/core/Control.java
+    25→    25→ *     — L371-375: `if(mobile) input = new MobileInput(); else input = new
+    26→    26→ *       DesktopInput();` — the mode branch lives in inputhandler.ts.
+    27→    27→ *
+    28→    28→ * ARCHITECTURE (web deviations, documented):
+    29→    29→ * - The port's arc input layer (arc/input/input.ts WebInput) already unifies
+    30→    30→ *   mouse + touch via DOM pointer events, but has a SINGLE processor — the
+    31→    31→ *   Scene. Java instead multiplexes every event over [Scene, GestureDetector,
+    32→    32→ *   InputHandler]. This controller therefore attaches its OWN DOM pointer
+    33→    33→ *   listeners to the canvas (the "boot event wiring" of the task contract) and
+    34→    34→ *   runs the ported GestureDetector on that stream; pointers that START over a
+    35→    35→ *   scene element (scene.hasMouseAt) are dropped up-front, replicating the
+    36→    36→ *   Java multiplexer order (Scene first). Like Java, every handler ALSO
+    37→    37→ *   re-checks scene.hasMouse per event (MobileInput.java L531/L612/L685).
+    38→    38→ * - Pointer indices: Java mobile touches are 0,1,2… (SDL). Browsers hand out
+    39→    39→ *   pointerIds; this detector assigns its own sequential indices (first
+    40→    40→ *   non-UI pointer = 0, second = 1 — GestureDetector ignores pointer > 1),
+    41→    41→ *   mirroring the WebInput "mouse = primary/0" convention so a forced
+    42→    42→ *   ?device=mobile session driven with a mouse behaves like Java's SDL
+    43→    43→ *   mouse→touch-0 mapping.
+    44→    44→ * - No arc Timer: the long-press task uses setTimeout(300ms) with explicit
+    45→    45→ *   cancel — same semantics as arc.util.Timer.schedule/cancel.
+    46→    46→ * - payloadTarget / Payloadc branches (longPress L627-643, updateMovement
+    47→    47→ *   L1039-1064) are NOT ported: the payload subsystem is absent (W8-I3 A1).
+    48→    48→ * - queueCommandMode (queued orders) and commandBuildings are omitted in this
+    49→    49→ *   first slice; rebuildMode/rebuildArea is stubbed — see W14-M1.md.
+    50→    50→ * - The mobile placement UI (Java buildPlacementUI/buildUI L192-353) lives in
+    51→    51→ *   the INPUT module in Java, so a minimal version is built here; W14-M2 owns
+    52→    52→ *   the polished hud.ts layout (bottom build bar placement/positioning).
+    53→    53→ */
+    54→    54→import { Core } from '@/game/core';
+    55→    55→import { KeyCode } from '@/game/arc/input/input';
+    56→    56→import { Mathf, Vec2, Scl, Rect } from '@/game/arc/util/math';
+    57→    57→import { GestureDetector, type GestureListener } from '@/game/mindustry/input/gesturedetector';
+    58→    58→import { Time } from '@/game/arc/util/time';
+    59→    59→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    60→    60→import { state } from '@/game/mindustry/core/state';
+    61→    61→import { Events, LineConfirmEvent } from '@/game/mindustry/core/events';
+    62→    62→import { Team } from '@/game/mindustry/core/teams';
+    63→    63→import { Vars, appSettings } from '@/game/mindustry/core/vars';
+    64→    64→import { world, World } from '@/game/mindustry/world/world';
+    65→    65→import { Tile } from '@/game/mindustry/world/tile';
+    66→    66→import { BuildPlan, PlaceMode } from '@/game/mindustry/input/inputhandler';
+    67→    67→import type { InputHandler } from '@/game/mindustry/input/inputhandler';
+    68→    68→import type { Block } from '@/game/mindustry/world/block';
+    69→    69→import type { Building } from '@/game/mindustry/world/building';
+    70→    70→import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
+    71→    71→import type { Unit } from '@/game/mindustry/entities/unit';
+    72→    72→import { Fx, Pal } from '@/game/mindustry/entities/effects';
+    73→    73→import { invalidateTarget, findDamagedTile, targetHitSize } from '@/game/mindustry/ai/aicontroller';
+    74→    74→import type { Teamc } from '@/game/mindustry/ai/aicontroller';
+    75→    75→import { activelyBuilding } from '@/game/mindustry/ai/plans';
+    76→    76→import { Predict } from '@/game/mindustry/entities/predict';
+    77→    77→import { renderer } from '@/game/mindustry/graphics/renderer';
+    78→    78→import { Table } from '@/game/arc/scene/table';
+    79→    79→import { ImageButton } from '@/game/arc/scene/widgets';
+    80→    80→import { Styles } from '@/game/mindustry/ui/styles';
+    81→    81→import { Icon } from '@/game/mindustry/ui/icons';
+    82→    82→import { createSchematicFromWorld } from '@/game/mindustry/ui/dialogs-schematics';
+    83→    83→
+    84→    84→const tilesize = Vars.tilesize;
+    85→    85→
+    86→    86→// ===========================================================================
+    87→    87→// MobileInput — port of MobileInput.java
+    88→    88→// ===========================================================================
+    89→    89→
+    90→    90→/** arc Mathf.slerp (Mathf.java L455-458) — not in the port's Mathf yet. */
+    91→    91→function slerpDeg(from: number, to: number, progress: number): number {
+    92→    92→  return from + (to - from) * progress;
+    93→    93→}
+    94→    94→
+    95→    95→/** arc Interp.swingIn — gdx swingIn: a -> a*a*a. */
+    96→    96→function swingIn(a: number): number {
+    97→    97→  return a * a * a;
+    98→    98→}
+    99→    99→
+   100→   100→/** arc Vec2.limit (Vec2.java) — clamp length. */
+   101→   101→function limitVec(v: Vec2, max: number): Vec2 {
+   102→   102→  const len = v.len();
+   103→   103→  if (len > max && len > 0) v.scl(max / len);
+   104→   104→  return v;
+   105→   105→}
+   106→   106→
+   107→   107→/** arc Vec2.setAngle (Vec2.java) — set the angle, keep the length. */
+   108→   108→function setVecAngle(v: Vec2, degrees: number): Vec2 {
+   109→   109→  const len = v.len();
+   110→   110→  v.set(Mathf.cosDeg(degrees) * len, Mathf.sinDeg(degrees) * len);
+   111→   111→  return v;
+   112→   112→}
+   113→   113→
+   114→   114→/** CSS-pixel canvas width (the space WebInput/mouse coords live in). */
+   115→   115→function cssCanvasSize(): { width: number; height: number } {
+   116→   116→  const graphics = Core.graphics;
+   117→   117→  const app = Core.app as unknown as { canvas?: HTMLCanvasElement | null } | null;
+   118→   118→  const canvas = app?.canvas ?? null;
+   119→   119→  const width = canvas !== null && canvas.clientWidth > 0 ? canvas.clientWidth : (graphics?.width ?? 1);
+   120→   120→  const height = canvas !== null && canvas.clientHeight > 0 ? canvas.clientHeight : (graphics?.height ?? 1);
+   121→   121→  return { width, height };
+   122→   122→}
+   123→   123→
+   124→   124→/**
+   125→   125→ * Java Drawf.target (Drawf.java L275-289): the rotating targeting square the
+   126→   126→ * mobile scheme draws over the current autofire target (MobileInput.java
+   127→   127→ * L451-460). Not in the port's drawf.ts — ported here (graphics module is
+   128→   128→ * outside this task's ownership).
+   129→   129→ */
+   130→   130→function drawTarget(x: number, y: number, rad: number, color = Pal.remove): void {
+   131→   131→  Lines.stroke(3);
+   132→   132→  Draw.color(Pal.gray);
+   133→   133→  Lines.poly(x, y, 4, rad, Time.time * 1.5);
+   134→   134→  Lines.spikes(x, y, (3 / 7) * rad, (6 / 7) * rad, 4, Time.time * 1.5);
+   135→   135→  Lines.stroke(1);
+   136→   136→  Draw.color(color);
+   137→   137→  Lines.poly(x, y, 4, rad, Time.time * 1.5);
+   138→   138→  Lines.spikes(x, y, (3 / 7) * rad, (6 / 7) * rad, 4, Time.time * 1.5);
+   139→   139→  Draw.reset();
+   140→   140→}
+   141→   141→
+   142→   142→/** The mobile input controller. Created by InputHandlerImpl.begin() when
+   143→   143→ *  Vars.mobile (Java Control.java L371-375); owns update() + the gesture
+   144→   144→ *  handlers from then on (the desktop poll chain is skipped). */
+   145→   145→export class MobileInput implements GestureListener {
+   146→   146→  /** Maximum speed the player can pan (MobileInput.java L34). */
+   147→   147→  private static readonly maxPanSpeed = 1.3;
+   148→   148→  /** Distance to edge of screen to start panning (L36) — Scl.scl(60f). */
+   149→   149→  readonly edgePan = Scl.sclx(60);
+   150→   150→
+   151→   151→  private readonly impl: InputHandler;
+   152→   152→
+   153→   153→  // gesture data (L39-51)
+   154→   154→  private readonly vector = new Vec2();
+   155→   155→  private readonly movement = new Vec2();
+   156→   156→  private readonly targetPos = new Vec2();
+   157→   157→  /** L40 — last pinch zoom scale (-1 = none armed). */
+   158→   158→  lastZoom = -1;
+   159→   159→  /** L43 — position where the player started dragging a line. */
+   160→   160→  lineStartX = 0;
+   161→   161→  lineStartY = 0;
+   162→   162→  /** L46 — animation scale for the line. */
+   163→   163→  lineScale = 0;
+   164→   164→  /** L48 — crosshair animation. */
+   165→   165→  crosshairScale = 0;
+   166→   166→  /** L49. */
+   167→   167→  private lastTarget: Teamc | null = null;
+   168→   168→  /** L51 — used for shifting build plans (pan while selecting). */
+   169→   169→  private shiftDeltaX = 0;
+   170→   170→  private shiftDeltaY = 0;
+   171→   171→
+   172→   172→  /** L54 — place plans to be removed (fading ghosts). */
+   173→   173→  readonly removals: BuildPlan[] = [];
+   174→   174→  /** L56 — whether the player is currently shifting all placed tiles. */
+   175→   175→  selecting = false;
+   176→   176→  /** L58 — mode flags (Java's "various modes that aren't enums"). */
+   177→   177→  lineMode = false;
+   178→   178→  schematicMode = false;
+   179→   179→  rebuildMode = false;
+   180→   180→  queueCommandMode = false;
+   181→   181→  /** L62 — whether no recipe was available when switching to break mode. */
+   182→   182→  private lastBlock: Block | null = null;
+   183→   183→  /** L64 — last placed plan (arrow/bracket overlay). */
+   184→   184→  private lastPlaced: BuildPlan | null = null;
+   185→   185→  /** L66 — down tracking for panning. */
+   186→   186→  down = false;
+   187→   187→  /** L68 — whether manual shooting (point with finger) is enabled. */
+   188→   188→  manualShooting = false;
+   189→   189→  /** L71 — current thing being shot at. */
+   190→   190→  target: Teamc | null = null;
+   191→   191→  /** L75 — unit last tapped (double-tap control — possession slice pending). */
+   192→   192→  private unitTapped: Unit | null = null;
+   193→   193→  /** L77 — control building last tapped. */
+   194→   194→  private buildingTapped: Building | null = null;
+   195→   195→
+   196→   196→  /** removals fade alpha (Java BuildPlan.animScale — port plans have none). */
+   197→   197→  private readonly removalAlpha = new Map<BuildPlan, number>();
+   198→   198→
+   199→   199→  /** The gesture engine — InputHandler.add() L2242: `new GestureDetector(20,
+   200→   200→   *  0.5f, 0.3f, 0.15f, this)` (Mindustry-custom constants). */
+   201→   201→  private readonly detector = new GestureDetector(20, 0.5, 0.3, 0.15, this);
+   202→   202→
+   203→   203→  // minimal placement UI (Java buildPlacementUI L192-268 + buildUI L279-353)
+   204→   204→  private uiRoot: Table | null = null;
+   205→   205→  private placementTable: Table | null = null;
+   206→   206→  private uiBuilt = false;
+   207→   207→  private breakBtn: ImageButton | null = null;
+   208→   208→  private rotateBtn: ImageButton | null = null;
+   209→   209→  private confirmBtn: ImageButton | null = null;
+   210→   210→  private cancelBtn: ImageButton | null = null;
+   211→   211→  private commandBtn: ImageButton | null = null;
+   212→   212→  private pauseBtn: ImageButton | null = null;
+   213→   213→
+   214→   214→  private overlaysRegistered = false;
+   215→   215→
+   216→   216→  constructor(impl: InputHandler) {
+   217→   217→    this.impl = impl;
+   218→   218→  }
+   219→   219→
+   220→   220→  // -- lifecycle ---------------------------------------------------------------
+   221→   221→
+   222→   222→  /** Java InputHandler.add() (L2240-2266): register the gesture detector +
+   223→   223→   *  build the placement UI. Called from impl.begin() on every world load. */
+   224→   224→  begin(): void {
+   225→   225→    const app = Core.app as unknown as { canvas?: HTMLCanvasElement | null } | null;
+   226→   226→    const canvas = app?.canvas ?? null;
+   227→   227→    if (canvas !== null && !this.detector.isAttached()) {
+   228→   228→      this.detector.attach(canvas);
+   229→   229→    }
+   230→   230→    // The raw InputProcessor leg of the multiplexer (InputHandler.add,
+   231→   231→    // InputHandler.java L2243 `Core.input.addProcessor(this)`) — this class
+   232→   232→    // overrides the raw touchUp (Java MobileInput.java L558-603), which ends
+   233→   233→    // line placement / box select on finger release (W16-A1 R9-1).
+   234→   234→    this.detector.rawProcessor = this;
+   235→   235→    this.detector.reset();
+   236→   236→    this.reset();
+   237→   237→    this.buildUI();
+   238→   238→    this.registerOverlays();
+   239→   239→  }
+   240→   240→
+   241→   241→  /** Java MobileInput.reset (L756-759) + updateState (L743-753). */
+   242→   242→  reset(): void {
+   243→   243→    this.manualShooting = false;
+   244→   244→    this.down = false;
+   245→   245→    this.lineMode = false;
+   246→   246→    this.schematicMode = false;
+   247→   247→    this.rebuildMode = false;
+   248→   248→    this.selecting = false;
+   249→   249→    this.target = null;
+   250→   250→    this.unitTapped = null;
+   251→   251→    this.buildingTapped = null;
+   252→   252→    this.lastPlaced = null;
+   253→   253→    this.lastBlock = null;
+   254→   254→    this.lastZoom = -1;
+   255→   255→    this.removals.length = 0;
+   256→   256→    this.removalAlpha.clear();
+   257→   257→  }
+   258→   258→
+   259→   259→  private registerOverlays(): void {
+   260→   260→    if (this.overlaysRegistered) return;
+   261→   261→    this.overlaysRegistered = true;
+   262→   262→    // renderer.drawOverlays is a public callback array (impl.registerOverlays
+   263→   263→    // uses the same hook).
+   264→   264→    renderer.drawOverlays.push(() => this.drawMobileOverlays());
+   265→   265→  }
+   266→   266→
+   267→   267→  // -- per-frame update (MobileInput.update L772-912) ---------------------------
+   268→   268→
+   269→   269→  update(): void {
+   270→   270→    const impl = this.impl;
+   271→   271→    const input = Core.input;
+   272→   272→    if (input === null) return;
+   273→   273→    const scene = Core.scene;
+   274→   274→
+   275→   275→    // Java MobileInput.updateState L743-753 — the menu clears the mobile
+   276→   276→    // state (impl.updateState's desktop clears already ran — super chain).
+   277→   277→    if (state.isMenu) {
+   278→   278→      impl.selectPlans.length = 0;
+   279→   279→      this.removals.length = 0;
+   280→   280→      this.removalAlpha.clear();
+   281→   281→      impl.mode = PlaceMode.none;
+   282→   282→      this.manualShooting = false;
+   283→   283→      return;
+   284→   284→    }
+   285→   285→    if (!state.isGame) return;
+   286→   286→
+   287→   287→    const locked = impl.locked();
+   288→   288→
+   289→   289→    if (!impl.commandMode) {
+   290→   290→      this.queueCommandMode = false; // L777-779
+   291→   291→    } else {
+   292→   292→      impl.mode = PlaceMode.none; // L780-782
+   293→   293→      this.schematicMode = false;
+   294→   294→    }
+   295→   295→
+   296→   296→    // cannot rebuild and place at the same time (L784-787)
+   297→   297→    if (impl.block !== null) this.rebuildMode = false;
+   298→   298→
+   299→   299→    const unit = impl.playerUnit();
+   300→   300→    const dead = unit === null || unit.dead;
+   301→   301→    if (dead) {
+   302→   302→      // L789-793
+   303→   303→      impl.mode = PlaceMode.none;
+   304→   304→      this.manualShooting = false;
+   305→   305→    }
+   306→   306→
+   307→   307→    if (locked || impl.block !== null || (scene !== null && scene.hasField()) || this.hasSchematic()) {
+   308→   308→      impl.commandMode = false; // L795-797
+   309→   309→    }
+   310→   310→
+   311→   311→    // validate commanding units (L800; Java also drops !allowCommand() — the
+   312→   312→    // port's Unit has no allowCommand, every selected unit is commandable)
+   313→   313→    for (let i = impl.selectedUnits.length - 1; i >= 0; i--) {
+   314→   314→      const u = impl.selectedUnits[i];
+   315→   315→      if (!u.isValid() || u.team !== Vars.player.team) {
+   316→   316→        impl.selectedUnits.splice(i, 1);
+   317→   317→      }
+   318→   318→    }
+   319→   319→
+   320→   320→    if (!impl.commandMode) {
+   321→   321→      // L802-805: Java clears commandBuildings AND selectedUnits when command
+   322→   322→      // mode exits — stale selection would re-arm the commandMode tap branch
+   323→   323→      // after re-entering (W15-P2, W15-R3b HIGH #3; commandBuildings n/a).
+   324→   324→      impl.commandRect = false;
+   325→   325→      impl.selectedUnits.length = 0;
+   326→   326→    }
+   327→   327→
+   328→   328→    // L808-810 zoom axis + L812-820 camera move axis: keyboard/gamepad only
+   329→   329→    // (the "keyboard" setting) — not ported; pinch zoom is handled by zoom().
+   330→   330→
+   331→   331→    if (unit !== null && !unit.dead && !state.isPaused && !locked) {
+   332→   332→      this.updateMovement(unit); // L832-834
+   333→   333→    }
+   334→   334→
+   335→   335→    // reset state when not placing (L836-839)
+   336→   336→    if (impl.mode === PlaceMode.none) this.lineMode = false;
+   337→   337→    if (this.lineMode && impl.mode === PlaceMode.placing && impl.block === null) this.lineMode = false;
+   338→   338→
+   339→   339→    // if there is no mode and there's a recipe, switch to placing (L845-848)
+   340→   340→    if (impl.block !== null && impl.mode === PlaceMode.none) impl.mode = PlaceMode.placing;
+   341→   341→    if (impl.block === null && impl.mode === PlaceMode.placing) impl.mode = PlaceMode.none;
+   342→   342→
+   343→   343→    // stop schematic when in block mode (L854-857)
+   344→   344→    if (impl.block !== null) this.schematicMode = false;
+   345→   345→
+   346→   346→    // stop select when not in schematic mode (L859-862)
+   347→   347→    if (!this.schematicMode && (impl.mode === PlaceMode.schematicSelect || impl.mode === PlaceMode.rebuildSelect)) {
+   348→   348→      impl.mode = PlaceMode.none;
+   349→   349→    }
+   350→   350→
+   351→   351→    if (!this.rebuildMode && impl.mode === PlaceMode.rebuildSelect) {
+   352→   352→      impl.mode = PlaceMode.none; // L864-866
+   353→   353→    }
+   354→   354→
+   355→   355→    if (impl.mode === PlaceMode.schematicSelect || impl.mode === PlaceMode.rebuildSelect) {
+   356→   356→      // L868-871 (rawTile — no block-offset snap while selecting)
+   357→   357→      impl.lastLineX = World.toTile(impl.mouseWorld().x);
+   358→   358→      impl.lastLineY = World.toTile(impl.mouseWorld().y);
+   359→   359→      this.autoPan();
+   360→   360→    }
+   361→   361→
+   362→   362→    // automatically switch to placing after a new recipe is selected (L875-878)
+   363→   363→    if (this.lastBlock !== impl.block && impl.mode === PlaceMode.breaking && impl.block !== null) {
+   364→   364→      impl.mode = PlaceMode.placing;
+   365→   365→      this.lastBlock = impl.block;
+   366→   366→    }
+   367→   367→
+   368→   368→    if (this.lineMode) {
+   369→   369→      this.lineScale = Mathf.lerpDelta(this.lineScale, 1, 0.1); // L881
+   370→   370→
+   371→   371→      // pan when near screen edges automatically (L883-886) — Java checks
+   372→   372→      // Core.input.isTouched(0); this detector's pointer 0 is the gesture
+   373→   373→      // finger (see header note on pointer indices).
+   374→   374→      if (this.detector.isTouched(0)) this.autoPan();
+   375→   375→
+   376→   376→      const lx = impl.cursorTileX();
+   377→   377→      const ly = impl.cursorTileY();
+   378→   378→
+   379→   379→      if ((impl.lastLineX !== lx || impl.lastLineY !== ly) && impl.isPlacing()) {
+   380→   380→        impl.lastLineX = lx;
+   381→   381→        impl.lastLineY = ly;
+   382→   382→        impl.updateLinePlans(); // L893 — updateLine(lineStart, cursor)
+   383→   383→      }
+   384→   384→    } else {
+   385→   385→      impl.linePlans.length = 0; // L896
+   386→   386→      this.lineScale = 0;
+   387→   387→    }
+   388→   388→
+   389→   389→    // remove place plans that have disappeared (L900-907) — Java lerps
+   390→   390→    // plan.animScale to 0 and drops at ≤0.0001; the port has no animScale so
+   391→   391→    // a parallel alpha map drives the fade (drawMobileOverlays).
+   392→   392→    for (let i = this.removals.length - 1; i >= 0; i--) {
+   393→   393→      const plan = this.removals[i];
+   394→   394→      const alpha = this.removalAlpha.get(plan) ?? 1;
+   395→   395→      const next = Mathf.lerpDelta(alpha, 0, 0.2);
+   396→   396→      this.removalAlpha.set(plan, next);
+   397→   397→      if (next <= 0.0001) {
+   398→   398→        this.removals.splice(i, 1);
+   399→   399→        this.removalAlpha.delete(plan);
+   400→   400→      }
+   401→   401→    }
+   402→   402→
+   403→   403→    // L909-911 — shooting stops while building/mining
+   404→   404→    if (impl.playerShooting && unit !== null && !unit.dead && (activelyBuilding(unit) || unit.mining())) {
+   405→   405→      impl.playerShooting = false;
+   406→   406→    }
+   407→   407→
+   408→   408→    // shared per-frame tails the desktop impl.update() runs (PlayerComp
+   409→   409→    // respawn, BuilderComp plan execution)
+   410→   410→    impl.updatePlayer();
+   411→   411→    impl.updateBuildPlans();
+   412→   412→
+   413→   413→    this.updateUI();
+   414→   414→  }
+   415→   415→
+   416→   416→  // -- utility methods (MobileInput.java L87-186) --------------------------------
+   417→   417→
+   418→   418→  /** checkTargets (L90-106): check and assign autofire targets for a tap. */
+   419→   419→  private checkTargets(x: number, y: number): void {
+   420→   420→    const impl = this.impl;
+   421→   421→    const unit = impl.playerUnit();
+   422→   422→    if (unit === null || unit.dead) return;
+   423→   423→
+   424→   424→    const enemy = Groups.unit.closestEnemy(unit.team, x, y, 20, (u) => !u.dead);
+   425→   425→
+   426→   426→    if (enemy !== null && unit.type.canAttack) {
+   427→   427→      unit.mineTile = null;
+   428→   428→      this.target = enemy;
+   429→   429→    } else {
+   430→   430→      const build = world.buildWorld(x, y);
+   431→   431→      if (
+   432→   432→        build !== null && unit.type.canAttack &&
+   433→   433→        build.team !== unit.team && (build.team !== Team.derelict || state.rules.coreCapture)
+   434→   434→      ) {
+   435→   435→        unit.mineTile = null;
+   436→   436→        this.target = build;
+   437→   437→      } else if (build !== null && unit.type.canHeal && build.team === unit.team && build.damaged()) {
+   438→   438→        unit.mineTile = null;
+   439→   439→        this.target = build;
+   440→   440→      }
+   441→   441→    }
+   442→   442→  }
+   443→   443→
+   444→   444→  /** hasPlan (L108-111). */
+   445→   445→  private hasPlan(tile: Tile): boolean {
+   446→   446→    return this.getPlan(tile) !== null;
+   447→   447→  }
+   448→   448→
+   449→   449→  /** getPlan (L150-171): the SELECT-PLAN overlapping this tile (the mobile
+   450→   450→   *  placement queue — NOT the player's build queue, unlike impl.getPlan). */
+   451→   451→  private getPlan(tile: Tile): BuildPlan | null {
+   452→   452→    // r2: the tile's 1x1 rect centered on worldx/worldy
+   453→   453→    const cx = tile.worldx();
+   454→   454→    const cy = tile.worldy();
+   455→   455→    for (const plan of this.impl.selectPlans) {
+   456→   456→      const other = plan.tile();
+   457→   457→      if (other === null) continue;
+   458→   458→      let bx = 0;
+   459→   459→      let by = 0;
+   460→   460→      let bw = 0;
+   461→   461→      if (!plan.breaking) {
+   462→   462→        const b = plan.block!;
+   463→   463→        bw = b.size * tilesize;
+   464→   464→        bx = other.worldx() + b.offset - bw / 2;
+   465→   465→        by = other.worldy() + b.offset - bw / 2;
+   466→   466→      } else {
+   467→   467→        const b = other.block;
+   468→   468→        bw = b.size * tilesize;
+   469→   469→        bx = other.worldx() + b.offset - bw / 2;
+   470→   470→        by = other.worldy() + b.offset - bw / 2;
+   471→   471→      }
+   472→   472→      // arc Rect.overlaps (strict), tilesize rect vs plan rect
+   473→   473→      if (cx + tilesize / 2 > bx && cx - tilesize / 2 < bx + bw && cy + tilesize / 2 > by && cy - tilesize / 2 < by + bw) {
+   474→   474→        return plan;
+   475→   475→      }
+   476→   476→    }
+   477→   477→    return null;
+   478→   478→  }
+   479→   479→
+   480→   480→  /** checkOverlapPlacement (L114-147): whether this block overlaps any
+   481→   481→   *  selection plans or player plans. */
+   482→   482→  private checkOverlapPlacement(x: number, y: number, block: Block): boolean {
+   483→   483→    const impl = this.impl;
+   484→   484→    const rect = new Rect();
+   485→   485→    const otherRect = new Rect();
+   486→   486→    const s = block.size * tilesize;
+   487→   487→    rect.set(x * tilesize + block.offset - s / 2, y * tilesize + block.offset - s / 2, s, s);
+   488→   488→
+   489→   489→    const test = (plan: BuildPlan): boolean => {
+   490→   490→      const other = plan.tile();
+   491→   491→      if (other === null || plan.breaking || plan.block === null) return false;
+   492→   492→      const os = plan.block.size * tilesize;
+   493→   493→      otherRect.set(
+   494→   494→        other.worldx() + plan.block.offset - os / 2,
+   495→   495→        other.worldy() + plan.block.offset - os / 2,
+   496→   496→        os, os,
+   497→   497→      );
+   498→   498→      return rect.overlaps(otherRect);
+   499→   499→    };
+   500→   500→
+   501→   501→    for (const plan of impl.selectPlans) {
+   502→   502→      if (test(plan)) return true;
+   503→   503→    }
+   504→   504→
+   505→   505→    const unit = impl.playerUnit();
+   506→   506→    if (unit !== null && !unit.dead) {
+   507→   507→      for (const plan of impl.plans) {
+   508→   508→        if (test(plan)) return true;
+   509→   509→      }
+   510→   510→    }
+   511→   511→    return false;
+   512→   512→  }
+   513→   513→
+   514→   514→  /** removePlan (L173-178): unselect + add to the fading removals. */
+   515→   515→  private removePlan(plan: BuildPlan): void {
+   516→   516→    const plans = this.impl.selectPlans;
+   517→   517→    const idx = plans.indexOf(plan);
+   518→   518→    if (idx >= 0) plans.splice(idx, 1);
+   519→   519→    if (!plan.breaking) {
+   520→   520→      this.removals.push(plan);
+   521→   521→      if (!this.removalAlpha.has(plan)) this.removalAlpha.set(plan, 1);
+   522→   522→    }
+   523→   523→  }
+   524→   524→
+   525→   525→  /** isLinePlacing (L180-182). */
+   526→   526→  isLinePlacing(): boolean {
+   527→   527→    const mouse = this.impl.mouseWorld();
+   528→   528→    return this.impl.mode === PlaceMode.placing && this.lineMode &&
+   529→   529→      Mathf.dst(this.lineStartX * tilesize, this.lineStartY * tilesize, mouse.x, mouse.y) >= 3 * tilesize;
+   530→   530→  }
+   531→   531→
+   532→   532→  /** isAreaBreaking (L184-186). */
+   533→   533→  isAreaBreaking(): boolean {
+   534→   534→    const mouse = this.impl.mouseWorld();
+   535→   535→    return this.impl.mode === PlaceMode.breaking && this.lineMode &&
+   536→   536→      Mathf.dst(this.lineStartX * tilesize, this.lineStartY * tilesize, mouse.x, mouse.y) >= 2 * tilesize;
+   537→   537→  }
+   538→   538→
+   539→   539→  /** showCancel (L270-272) — the cancel/pause row's visibility. */
+   540→   540→  showCancel(): boolean {
+   541→   541→    const impl = this.impl;
+   542→   542→    const unit = impl.playerUnit();
+   543→   543→    return unit !== null && !unit.dead &&
+   544→   544→      (activelyBuilding(unit) || impl.block !== null || impl.mode === PlaceMode.breaking || impl.selectPlans.length > 0) &&
+   545→   545→      !this.hasSchematic();
+   546→   546→  }
+   547→   547→
+   548→   548→  /** hasSchematic (L274-276). */
+   549→   549→  hasSchematic(): boolean {
+   550→   550→    return this.impl.lastSchematic !== null && this.impl.selectPlans.length > 0;
+   551→   551→  }
+   552→   552→
+   553→   553→  // -- input events, overrides (MobileInput.java L478-740) -----------------------
+   554→   554→
+   555→   555→  /** touchDown (L518-555). */
+   556→   556→  touchDown(x: number, y: number, pointer: number, _button: KeyCode): boolean {
+   557→   557→    const impl = this.impl;
+   558→   558→    const scene = Core.scene;
+   559→   559→    if (state.isMenu || impl.locked()) return false;
+   560→   560→
+   561→   561→    this.down = true;
+   562→   562→
+   563→   563→    const unit = impl.playerUnit();
+   564→   564→    if (unit === null || unit.dead) return false;
+   565→   565→
+   566→   566→    // get tile on cursor (L526) — EVENT coords (W15-P2, W15-R3b MED #7):
+   567→   567→    // Java passes screenX/screenY through, so a second finger acts at its own
+   568→   568→    // position (WebInput only tracks the primary pointer).
+   569→   569→    const cursor = impl.cursorTileAt(x, y);
+   570→   570→    const worldPos = impl.mouseWorldAt(x, y); // L527: mouseWorld(screenX, screenY)
+   571→   571→    if (cursor === null || (scene !== null && scene.hasMouseAt(x, y))) return false;
+   572→   572→
+   573→   573→    // only begin selecting if the tapped block is a plan (L534)
+   574→   574→    this.selecting = this.hasPlan(cursor) && !impl.commandMode;
+   575→   575→
+   576→   576→    if (pointer === 0 && !this.selecting) {
+   577→   577→      if (this.schematicMode && impl.block === null) {
+   578→   578→        // engage schematic selection mode (L538-547)
+   579→   579→        impl.mode = PlaceMode.schematicSelect;
+   580→   580→        const tileX = impl.tileXAt(x);
+   581→   581→        const tileY = impl.tileYAt(y);
+   582→   582→        this.lineStartX = tileX;
+   583→   583→        this.lineStartY = tileY;
+   584→   584→        impl.lastLineX = tileX;
+   585→   585→        impl.lastLineY = tileY;
+   586→   586→      } else if (!impl.tryTapPlayer(worldPos.x, worldPos.y) && appSettings().getBool('keyboard', false)) {
+   587→   587→        // shoot on touch down when in keyboard mode (L548-551)
+   588→   588→        impl.playerShooting = !state.isEditor;
+   589→   589→      }
+   590→   590→    }
+   591→   591→
+   592→   592→    return false;
+   593→   593→  }
+   594→   594→
+   595→   595→  /** touchUp (L558-603). */
+   596→   596→  touchUp(x: number, y: number, _pointer: number, _button: KeyCode): boolean {
+   597→   597→    const impl = this.impl;
+   598→   598→    this.lastZoom = renderer.getScale();
+   599→   599→
+   600→   600→    if (!this.anyTouchDown()) this.down = false;
+   601→   601→
+   602→   602→    this.manualShooting = false; // L565
+   603→   603→    this.selecting = false; // L566
+   604→   604→
+   605→   605→    if (this.lineMode) {
+   606→   606→      // L569-570: EVENT coords (W15-P2, R3b MED #7) — tileX(screenX)/tileY(screenY).
+   607→   607→      const tileX = impl.tileXAt(x);
+   608→   608→      const tileY = impl.tileYAt(y);
+   609→   609→
+   610→   610→      if (impl.mode === PlaceMode.placing && impl.isPlacing()) {
+   611→   611→        // place down a line if in line mode (L573-575)
+   612→   612→        this.flushSelectPlans(impl.linePlans);
+   613→   613→        Events.fire(new LineConfirmEvent());
+   614→   614→      } else if (impl.mode === PlaceMode.breaking) {
+   615→   615→        impl.removeSelection(this.lineStartX, this.lineStartY, tileX, tileY);
+   616→   616→      }
+   617→   617→
+   618→   618→      this.lineMode = false;
+   619→   619→      // port bookkeeping: the desktop draw gates read selectX/breakX
+   620→   620→      impl.selectX = -1;
+   621→   621→      impl.selectY = -1;
+   622→   622→      impl.breakX = -1;
+   623→   623→      impl.breakY = -1;
+   624→   624→    } else if (impl.mode === PlaceMode.schematicSelect) {
+   625→   625→      // L581-589: capture the dragged area as a schematic + enter placement
+   626→   626→      impl.selectPlans.length = 0;
+   627→   627→      const last = createSchematicFromWorld(this.lineStartX, this.lineStartY, impl.lastLineX, impl.lastLineY);
+   628→   628→      impl.useSchematic(last);
+   629→   629→      if (impl.selectPlans.length === 0) impl.lastSchematic = null;
+   630→   630→      this.schematicMode = false;
+   631→   631→      impl.mode = PlaceMode.none;
+   632→   632→    } else if (impl.mode === PlaceMode.rebuildSelect) {
+   633→   633→      // rebuildArea is not ported (W8-I3 A16 family) — just exit the mode
+   634→   634→      impl.mode = PlaceMode.none;
+   635→   635→    } else {
+   636→   636→      const unit = impl.playerUnit();
+   637→   637→      if (unit !== null && !unit.dead) {
+   638→   638→        // L593-597: EVENT coords (W15-P2, R3b MED #7) — tileAt(screenX, screenY)
+   639→   639→        // + mouseWorld(screenX, screenY).
+   640→   640→        const tile = impl.cursorTileAt(x, y);
+   641→   641→        const mouse = impl.mouseWorldAt(x, y);
+   642→   642→        impl.tryDropItems(tile !== null ? tile.build : null, mouse.x, mouse.y); // L593-597
+   643→   643→      }
+   644→   644→    }
+   645→   645→
+   646→   646→    // select some units (L600)
+   647→   647→    impl.selectUnitsRect();
+   648→   648→
+   649→   649→    return false;
+   650→   650→  }
+   651→   651→
+   652→   652→  /**
+   653→   653→   * Java L561 `if(!Core.input.isTouched())` — arc updates its touched-pointer
+   654→   654→   * state BEFORE dispatching touchUp to processors (Input.java event loop), so
+   655→   655→   * this reads "any OTHER finger still down". The port's WebInput drains its
+   656→   656→   * DOM queue per-frame (the releasing pointer is still counted when this
+   657→   657→   * runs), so the DETECTOR's live touched map — which deletes the pointer
+   658→   658→   * before dispatch (gesturedetector onPointerUp) — is the timing-accurate
+   659→   659→   * equivalent for game-layer pointers (W16-A1).
+   660→   660→   */
+   661→   661→  private anyTouchDown(): boolean {
+   662→   662→    return this.detector.isTouched(0) || this.detector.isTouched(1) ||
+   663→   663→      this.detector.isTouched(2) || this.detector.isTouched(3);
+   664→   664→  }
+   665→   665→
+   666→   666→  /** longPress (L606-673). */
+   667→   667→  longPress(x: number, y: number): boolean {
+   668→   668→    const impl = this.impl;
+   669→   669→    const scene = Core.scene;
+   670→   670→    if (state.isMenu || impl.locked()) return false;
+   671→   671→    const unit = impl.playerUnit();
+   672→   672→    if (unit === null || unit.dead) return false;
+   673→   673→
+   674→   674→    // get tile on cursor (L610) — EVENT coords (W15-P2, R3b MED #7): Java
+   675→   675→    // longPress passes the detector x/y into tileAt/mouseWorld.
+   676→   676→    const cursor = impl.cursorTileAt(x, y);
+   677→   677→    if (cursor === null || (scene !== null && scene.hasMouseAt(x, y)) || this.schematicMode) return false;
+   678→   678→
+   679→   679→    if (impl.mode === PlaceMode.none) {
+   680→   680→      const pos = impl.mouseWorldAt(x, y); // L613: mouseWorld(x, y)
+   681→   681→
+   682→   682→      if (impl.commandMode) {
+   683→   683→        // long press begins rect selection (L620-624) — commandRectX/Y read
+   684→   684→        // the TRACKED mouse (Java L623-625 input.mouseWorldX/Y, not the event
+   685→   685→        // coords — vanilla quirk, kept 1:1).
+   686→   686→        const tracked = impl.mouseWorld();
+   687→   687→        impl.commandRect = true;
+   688→   688→        impl.commandRectX = tracked.x;
+   689→   689→        impl.commandRectY = tracked.y;
+   690→   690→      } else {
+   691→   691→        // L627-647: payload pickup branches are not ported (no payload
+   692→   692→        // system); plain manual shooting (L644-647)
+   693→   693→        this.manualShooting = true;
+   694→   694→        this.target = null;
+   695→   695→      }
+   696→   696→
+   697→   697→      if (!state.isPaused) Fx.select.at(pos.x, pos.y); // L650
+   698→   698→    } else {
+   699→   699→      // long pressing enables line mode (L653-669)
+   700→   700→      this.lineStartX = cursor.x;
+   701→   701→      this.lineStartY = cursor.y;
+   702→   702→      impl.lastLineX = cursor.x;
+   703→   703→      impl.lastLineY = cursor.y;
+   704→   704→      this.lineMode = true;
+   705→   705→
+   706→   706→      if (impl.mode === PlaceMode.breaking) {
+   707→   707→        impl.breakX = cursor.x; // port bookkeeping (desktop draw gate)
+   708→   708→        impl.breakY = cursor.y;
+   709→   709→        if (!state.isPaused) Fx.tapBlock.at(cursor.worldx(), cursor.worldy(), 1);
+   710→   710→      } else if (impl.block !== null) {
+   711→   711→        // Java updateLine(lineStart, cursor) — the port's updateLinePlans
+   712→   712→        // reads selectX/selectY as the line origin
+   713→   713→        impl.selectX = this.lineStartX;
+   714→   714→        impl.selectY = this.lineStartY;
+   715→   715→        impl.updateLinePlans();
+   716→   716→        if (!state.isPaused) {
+   717→   717→          Fx.tapBlock.at(cursor.worldx() + impl.block.offset, cursor.worldy() + impl.block.offset, impl.block.size);
+   718→   718→        }
+   719→   719→      }
+   720→   720→    }
+   721→   721→
+   722→   722→    return false;
+   723→   723→  }
+   724→   724→
+   725→   725→  /** tap (L676-740) — the core tap dispatch. */
+   726→   726→  tap(x: number, y: number, count: number, _button: KeyCode): boolean {
+   727→   727→    const impl = this.impl;
+   728→   728→    const scene = Core.scene;
+   729→   729→    if (state.isMenu || this.lineMode || impl.locked()) return false;
+   730→   730→
+   731→   731→    // L681-682: EVENT coords (W15-P2, W15-R3b MED #7) — mouseWorld(x, y) +
+   732→   732→    // tileAt(x, y); selectedUnit/selectedControlBuild below keep the tracked
+   733→   733→    // mouse (Java L2148-2172 reads Core.input.mouseWorld() there).
+   734→   734→    const mouse = impl.mouseWorldAt(x, y);
+   735→   735→    const cursor = impl.cursorTileAt(x, y);
+   736→   736→
+   737→   737→    // ignore off-screen taps (L684-685)
+   738→   738→    if (cursor === null || (scene !== null && scene.hasMouseAt(x, y))) return false;
+   739→   739→
+   740→   740→    // Call.tileTap — multiplayer ping, not ported.
+   741→   741→
+   742→   742→    const linked: Tile = cursor.build === null ? cursor : (cursor.build.tile ?? cursor); // L689
+   743→   743→
+   744→   744→    const unit = impl.playerUnit();
+   745→   745→    const dead = unit === null || unit.dead;
+   746→   746→    if (!dead) this.checkTargets(mouse.x, mouse.y); // L691-693
+   747→   747→
+   748→   748→    if (this.hasPlan(cursor) && !impl.commandMode) {
+   749→   749→      // remove if plan present (L696-697)
+   750→   750→      this.removePlan(this.getPlan(cursor)!);
+   751→   751→    } else if (impl.mode === PlaceMode.placing && impl.isPlacing() && impl.block !== null &&
+   752→   752→      impl.validPlace(cursor.x, cursor.y, impl.block, impl.rotation) &&
+   753→   753→      !this.checkOverlapPlacement(cursor.x, cursor.y, impl.block)) {
+   754→   754→      // add to selection queue if it's a valid place position (L698-700)
+   755→   755→      impl.selectPlans.push(this.lastPlaced = new BuildPlan(cursor.x, cursor.y, impl.rotation, impl.block, impl.block.nextConfig()));
+   756→   756→    } else if (impl.mode === PlaceMode.breaking && impl.validBreak(linked.x, linked.y) && !this.hasPlan(linked)) {
+   757→   757→      // add to selection queue if it's a valid BREAK position (L701-703)
+   758→   758→      impl.selectPlans.push(new BuildPlan(linked.x, linked.y));
+   759→   759→    } else if (impl.commandMode && impl.selectedUnits.length > 0) {
+   760→   760→      // handle selecting units with command mode (L704-706; commandBuildings
+   761→   761→      // not ported) — Java passes queueCommandMode; the port's commandTap has
+   762→   762→      // no queue variant.
+   763→   763→      impl.commandTap(mouse.x, mouse.y);
+   764→   764→    } else if (impl.commandMode) {
+   765→   765→      this.tapCommandUnit(); // L707-708
+   766→   766→    } else {
+   767→   767→      // control units (L711-737)
+   768→   768→      if (count === 2) {
+   769→   769→        // double tap: control a unit/building — possession (Call.unitControl/
+   770→   770→        // buildingControlSelect) is not ported in this slice; run the Java
+   771→   771→        // fallback chain pieces that exist (L724).
+   772→   772→        if (!impl.checkConfigTap() && !impl.tryBeginMine(cursor)) {
+   773→   773→          impl.tileTapped(linked.build);
+   774→   774→        }
+   775→   775→        return false;
+   776→   776→      }
+   777→   777→
+   778→   778→      this.unitTapped = this.selectedUnit(); // L730
+   779→   779→      this.buildingTapped = this.selectedControlBuild(); // L731
+   780→   780→
+   781→   781→      // prevent mining if placing/breaking blocks (L733-736)
+   782→   782→      if (
+   783→   783→        !impl.tryRepairDerelict(cursor) && !impl.tryStopMine() && !impl.canTapPlayer(mouse.x, mouse.y) &&
+   784→   784→        !impl.checkConfigTap() && !impl.tileTapped(linked.build) &&
+   785→   785→        impl.mode === PlaceMode.none && !appSettings().getBool('doubletapmine', false)
+   786→   786→      ) {
+   787→   787→        impl.tryBeginMine(cursor);
+   788→   788→      }
+   789→   789→    }
+   790→   790→
+   791→   791→    return false;
+   792→   792→  }
+   793→   793→
+   794→   794→  /** Java InputHandler.selectedUnit (L2045-2054): the closest player-team AI
+   795→   795→   *  unit within 40 units of the cursor whose grown hitbox contains it. */
+   796→   796→  private selectedUnit(): Unit | null {
+   797→   797→    const impl = this.impl;
+   798→   798→    const unit = impl.playerUnit();
+   799→   799→    if (unit === null || unit.dead) return null;
+   800→   800→    const mouse = impl.mouseWorld();
+   801→   801→    const closest = Groups.unit.closest(unit.team, mouse.x, mouse.y, 40, (u) => u.isAI() && u.type.playerControllable);
+   802→   802→    if (closest !== null &&
+   803→   803→      Math.abs(mouse.x - closest.x) <= closest.hitSize / 2 + 6 &&
+   804→   804→      Math.abs(mouse.y - closest.y) <= closest.hitSize / 2 + 6) {
+   805→   805→      return closest;
+   806→   806→    }
+   807→   807→    return null;
+   808→   808→  }
+   809→   809→
+   810→   810→  /** Java InputHandler.selectedControlBuild (L2056-2065). */
+   811→   811→  private selectedControlBuild(): Building | null {
+   812→   812→    const impl = this.impl;
+   813→   813→    const unit = impl.playerUnit();
+   814→   814→    if (unit === null || unit.dead) return null;
+   815→   815→    const mouse = impl.mouseWorld();
+   816→   816→    const build = world.buildWorld(mouse.x, mouse.y);
+   817→   817→    if (build !== null && build.team === unit.team && build.canControlSelect(unit)) {
+   818→   818→      return build;
+   819→   819→    }
+   820→   820→    return null;
+   821→   821→  }
+   822→   822→
+   823→   823→  /** Java InputHandler.tapCommandUnit (L1127-1151) — tap-toggle single units
+   824→   824→   *  into the command selection. */
+   825→   825→  private tapCommandUnit(): void {
+   826→   826→    const impl = this.impl;
+   827→   827→    const unit = this.selectedUnit();
+   828→   828→    if (unit != null) {
+   829→   829→      const idx = impl.selectedUnits.indexOf(unit);
+   830→   830→      if (idx < 0) impl.selectedUnits.push(unit);
+   831→   831→      else impl.selectedUnits.splice(idx, 1);
+   832→   832→    }
+   833→   833→    // the selectedControlBuild branch toggles commandBuildings — not ported.
+   834→   834→  }
+   835→   835→
+   836→   836→  /** Java InputHandler.flushSelectPlans (L1798-1812): line plans → select
+   837→   837→   *  plans (dedup via getPlanRect over player+select plans). */
+   838→   838→  private flushSelectPlans(plans: BuildPlan[]): void {
+   839→   839→    const impl = this.impl;
+   840→   840→    for (const plan of plans) {
+   841→   841→      if (plan.block !== null && impl.validPlace(plan.x, plan.y, plan.block, plan.rotation, null, true)) {
+   842→   842→        const other = impl.getPlanRect(plan.x, plan.y, plan.block.size, null);
+   843→   843→        const copy = new BuildPlan(plan.x, plan.y, plan.rotation, plan.block, plan.config);
+   844→   844→        if (other === null) {
+   845→   845→          impl.selectPlans.push(copy);
+   846→   846→        } else if (!other.breaking && other.x === plan.x && other.y === plan.y && other.block !== null && other.block.size === plan.block.size) {
+   847→   847→          const oi = impl.selectPlans.indexOf(other);
+   848→   848→          if (oi >= 0) impl.selectPlans.splice(oi, 1);
+   849→   849→          impl.selectPlans.push(copy);
+   850→   850→        }
+   851→   851→      }
+   852→   852→    }
+   853→   853→  }
+   854→   854→
+   855→   855→  // -- camera gestures (L914-1003) ------------------------------------------------
+   856→   856→
+   857→   857→  /** autoPan (L914-941): pan toward the screen edge the cursor is at. */
+   858→   858→  private autoPan(): void {
+   859→   859→    const input = Core.input;
+   860→   860→    if (input === null) return;
+   861→   861→    const { width, height } = cssCanvasSize();
+   862→   862→
+   863→   863→    const screenX = input.mouseX;
+   864→   864→    const screenY = input.mouseY;
+   865→   865→    let panX = 0;
+   866→   866→    let panY = 0;
+   867→   867→
+   868→   868→    if (screenX <= this.edgePan) panX = -(this.edgePan - screenX);
+   869→   869→    if (screenX >= width - this.edgePan) panX = screenX - width + this.edgePan;
+   870→   870→    // Y-axis flip (W15-P2, W15-R3b HIGH #2): Java input is y-UP (arc
+   871→   871→    // SdlInput.java L51 `y = getHeight() - input[3]`), so its formulas
+   872→   872→    // (MobileInput.java L928-936) yield panY>0 at the PHYSICAL top edge →
+   873→   873→    // `position.y += panY` scrolls the camera UP (the line/rubber band
+   874→   874→    // extends toward the edge). This port's mouseY is y-DOWN CSS (input.ts),
+   875→   875→    // and camMove() adds straight to the y-UP camera position — so the edge
+   876→   876→    // formulas must be sign-flipped: top edge → positive panY (camera up),
+   877→   877→    // bottom edge → negative (camera down). X is not flipped.
+   878→   878→    if (screenY <= this.edgePan) panY = this.edgePan - screenY; // top edge → camera up
+   879→   879→    if (screenY >= height - this.edgePan) panY = (height - screenY) - this.edgePan; // bottom → down
+   880→   880→
+   881→   881→    this.vector.set(panX, panY).scl(renderer.camera.width / Math.max(width, 1));
+   882→   882→    limitVec(this.vector, MobileInput.maxPanSpeed);
+   883→   883→
+   884→   884→    // pan view (L938-940): Java adds the screen-axis delta straight to the
+   885→   885→    // world-axis camera — camMove(x, y) reproduces that verbatim.
+   886→   886→    renderer.camMove(this.vector.x, this.vector.y);
+   887→   887→  }
+   888→   888→
+   889→   889→  /** pan (L944-986): one-finger camera drag / plan-shift drag. */
+   890→   890→  pan(_x: number, _y: number, deltaX: number, deltaY: number): boolean {
+   891→   891→    const impl = this.impl;
+   892→   892→    const scene = Core.scene;
+   893→   893→    const input = Core.input;
+   894→   894→    if (scene === null || scene.hasDialog() || appSettings().getBool('keyboard', false) || impl.locked() || impl.commandRect) {
+   895→   895→      return false;
+   896→   896→    }
+   897→   897→
+   898→   898→    const { width } = cssCanvasSize();
+   899→   899→    const scale = renderer.camera.width / Math.max(width, 1); // L947
+   900→   900→    deltaX *= scale;
+   901→   901→    deltaY *= scale;
+   902→   902→
+   903→   903→    // can't pan in line mode with one finger or while dropping items! (L951-953)
+   904→   904→    if ((this.lineMode && !(input !== null && input.getTouchesCount() > 1)) || impl.isDroppingItem() || this.schematicMode) {
+   905→   905→      return false;
+   906→   906→    }
+   907→   907→
+   908→   908→    // do not pan with manual shooting enabled (L956-957)
+   909→   909→    if (!this.down || this.manualShooting) return false;
+   910→   910→
+   911→   911→    if (this.selecting) {
+   912→   912→      // pan all plans (L959-975)
+   913→   913→      this.shiftDeltaX += deltaX;
+   914→   914→      this.shiftDeltaY += deltaY;
+   915→   915→
+   916→   916→      const shiftedX = Math.trunc(this.shiftDeltaX / tilesize);
+   917→   917→      const shiftedY = Math.trunc(this.shiftDeltaY / tilesize);
+   918→   918→
+   919→   919→      if (Math.abs(shiftedX) > 0 || Math.abs(shiftedY) > 0) {
+   920→   920→        for (const plan of this.impl.selectPlans) {
+   921→   921→          if (plan.breaking) continue; // don't shift removal plans
+   922→   922→          plan.x += shiftedX;
+   923→   923→          plan.y += shiftedY;
+   924→   924→        }
+   925→   925→        this.shiftDeltaX %= tilesize;
+   926→   926→        this.shiftDeltaY %= tilesize;
+   927→   927→      }
+   928→   928→    } else {
+   929→   929→      // pan camera (L977-980): Java `camera.position.x -= deltaX;
+   930→   930→      // camera.position.y -= deltaY` (y-UP delta) ≡ (-dx, +dy) with the
+   931→   931→      // port's y-DOWN CSS delta. Direct position update, NOT camMove() —
+   932→   932→      // camMove's internal renderer.clamp() is the hard edge stop
+   933→   933→      // (W15-P2, W15-R3b MED #6).
+   934→   934→      const cam = renderer.camera;
+   935→   935→      cam.position.x -= deltaX;
+   936→   936→      cam.position.y += deltaY;
+   937→   937→    }
+   938→   938→
+   939→   939→    // L983: camera.position.clamp(-camera.width/4f, -camera.height/4f,
+   940→   940→    // world.unitWidth()+camera.width/4f, world.unitHeight()+camera.height/4f)
+   941→   941→    // — vanilla lets you pan ¼ viewport PAST the map edge; the port's
+   942→   942→    // renderer.clamp() stops dead at the border (W15-P2, R3b MED #6).
+   943→   943→    {
+   944→   944→      const cam = renderer.camera;
+   945→   945→      cam.position.x = Mathf.clamp(cam.position.x, -cam.width / 4, world.unitWidth() + cam.width / 4);
+   946→   946→      cam.position.y = Mathf.clamp(cam.position.y, -cam.height / 4, world.unitHeight() + cam.height / 4);
+   947→   947→      cam.update();
+   948→   948→    }
+   949→   949→    return false;
+   950→   950→  }
+   951→   951→
+   952→   952→  /** panStop (L988-992). */
+   953→   953→  panStop(_x: number, _y: number, _pointer: number, _button: KeyCode): boolean {
+   954→   954→    this.shiftDeltaX = 0;
+   955→   955→    this.shiftDeltaY = 0;
+   956→   956→    return false;
+   957→   957→  }
+   958→   958→
+   959→   959→  /** zoom (L995-1003): two-finger pinch. */
+   960→   960→  zoom(initialDistance: number, distance: number): boolean {
+   961→   961→    if (appSettings().getBool('keyboard', false)) return false;
+   962→   962→    if (this.lastZoom < 0) {
+   963→   963→      this.lastZoom = renderer.getScale();
+   964→   964→    }
+   965→   965→    renderer.setScale((distance / initialDistance) * this.lastZoom);
+   966→   966→    return true;
+   967→   967→  }
+   968→   968→
+   969→   969→  /** GestureDetector.GestureListener.pinchStop (default no-op) — required by
+   970→   970→   *  the interface; MobileInput does not override it. */
+   971→   971→  pinchStop(): void {
+   972→   972→    // no-op (Java GestureListener default)
+   973→   973→  }
+   974→   974→
+   975→   975→  /** GestureDetector.GestureListener.fling (default false) — required by the
+   976→   976→   *  interface; MobileInput does not override it. */
+   977→   977→  fling(_velocityX: number, _velocityY: number, _button: KeyCode): boolean {
+   978→   978→    return false; // no-op (Java GestureListener default)
+   979→   979→  }
+   980→   980→
+   981→   981→  /** GestureDetector.GestureListener.pinch (default false) — required by the
+   982→   982→   *  interface; MobileInput does not override it. */
+   983→   983→  pinch(_initialPointer1: Vec2, _initialPointer2: Vec2, _pointer1: Vec2, _pointer2: Vec2): boolean {
+   984→   984→    return false; // no-op (Java GestureListener default)
+   985→   985→  }
+   986→   986→
+   987→   987→  // -- movement (L1006-1118) --------------------------------------------------------
+   988→   988→
+   989→   989→  /** updateMovement (L1008-1118): the mobile unit scheme — the unit walks
+   990→   990→   *  toward the CAMERA CENTER; taps pick autofire targets; long-press aims
+   991→   991→   *  manual shooting at the finger. */
+   992→   992→  private updateMovement(unit: Unit): void {
+   993→   993→    const impl = this.impl;
+   994→   994→    const type = unit.type;
+   995→   995→    if (type == null) return; // L1011-1012
+   996→   996→
+   997→   997→    const omni = type.omniMovement;
+   998→   998→    const allowHealing = type.canHeal;
+   999→   999→    const targetBuild = this.target as Building | null;
+  1000→  1000→    const validHealTarget = allowHealing && targetBuild !== null && targetBuild.isValid() &&
+  1001→  1001→      targetBuild.team === unit.team && targetBuild.damaged() &&
+  1002→  1002→      unit.within(targetBuild.x, targetBuild.y, unit.range());
+  1003→  1003→    const boosted = false; // Java: Mechc && isFlying() — no mech player units
+  1004→  1004→
+  1005→  1005→    // reset target if invalid (L1018-1023)
+  1006→  1006→    if ((invalidateTarget(this.target, unit.team, unit.x, unit.y, unit.range()) && !validHealTarget) || state.isEditor) {
+  1007→  1007→      this.target = null;
+  1008→  1008→    }
+  1009→  1009→
+  1010→  1010→    this.targetPos.set(renderer.camera.position.x, renderer.camera.position.y); // L1025
+  1011→  1011→
+  1012→  1012→    const attractDst = 15; // L1027
+  1013→  1013→    const speed = unit.speed();
+  1014→  1014→    const range = unit.hasWeapons() ? unit.range() : 0;
+  1015→  1015→    const mouseAngle = Angles2.angle(unit.x, unit.y, unit.aimX, unit.aimY);
+  1016→  1016→    const aimCursor = omni && impl.playerShooting && unit.hasWeapons() && !boosted && type.faceTarget; // L1031
+  1017→  1017→
+  1018→  1018→    if (aimCursor) {
+  1019→  1019→      unit.lookAt(mouseAngle);
+  1020→  1020→    } else {
+  1021→  1021→      unit.lookAt(impl.prefRotation(unit));
+  1022→  1022→    }
+  1023→  1023→
+  1024→  1024→    // L1039-1064 payload target branches — not ported (no payload system).
+  1025→  1025→
+  1026→  1026→    this.movement.set(this.targetPos.x - unit.x, this.targetPos.y - unit.y); // L1066
+  1027→  1027→    limitVec(this.movement, speed);
+  1028→  1028→    setVecAngle(this.movement, slerpDeg(this.movement.angle(), unit.vel.angle(), 0.05)); // L1067
+  1029→  1029→
+  1030→  1030→    if (unit.within(this.targetPos.x, this.targetPos.y, attractDst)) {
+  1031→  1031→      // L1069-1072
+  1032→  1032→      this.movement.zero();
+  1033→  1033→      unit.vel.x = Mathf.approachDelta(unit.vel.x, 0, (speed * type.accel) / 2);
+  1034→  1034→      unit.vel.y = Mathf.approachDelta(unit.vel.y, 0, (speed * type.accel) / 2);
+  1035→  1035→    }
+  1036→  1036→
+  1037→  1037→    // L1074-1077: boost when the target is far (the solid-overlap half of
+  1038→  1038→    // Java's check needs EntityCollisions.overlapsTile — not ported; the
+  1039→  1039→    // far-target clause covers the common case. Documented deviation.)
+  1040→  1040→    Vars.player.boosting = !unit.within(this.targetPos.x, this.targetPos.y, 85);
+  1041→  1041→
+  1042→  1042→    unit.movePref(this.movement); // L1079
+  1043→  1043→
+  1044→  1044→    // update shooting if not building + not mining (L1082)
+  1045→  1045→    if (!activelyBuilding(unit) && unit.mineTile === null && !state.isEditor) {
+  1046→  1046→      const mouse = impl.mouseWorld();
+  1047→  1047→      if (this.manualShooting) {
+  1048→  1048→        // manual shooting at the finger (L1085-1088)
+  1049→  1049→        impl.playerShooting = !boosted;
+  1050→  1050→        unit.aim(mouse.x, mouse.y);
+  1051→  1051→      } else if (this.target === null) {
+  1052→  1052→        impl.playerShooting = false;
+  1053→  1053→        // L1090-1100: autotarget. Java gates on !(player.unit() instanceof
+  1054→  1054→        // BlockUnitUnit && ...ControlBlock && !shouldAutoTarget()) — the port
+  1055→  1055→        // has no block-unit possession, so the pref + canAttack gate is the
+  1056→  1056→        // whole condition. Units.closestTarget's building half (Java L1092's
+  1057→  1057→        // `u -> type.targetGround && type.targetBuildingsMobile`) follows the
+  1058→  1058→        // unit scan — same shape as AIController.closestTarget's
+  1059→  1059→        // indexer.findEnemyTile stand-in.
+  1060→  1060→        if (appSettings().getBool('autotarget', true) && type.canAttack) {
+  1061→  1061→          this.target = Groups.unit.closestTarget(
+  1062→  1062→            unit.team, unit.x, unit.y, range,
+  1063→  1063→            (u) => u.checkTarget(type.targetAir, type.targetGround),
+  1064→  1064→          ) ?? (type.targetGround && type.targetBuildingsMobile
+  1065→  1065→            ? this.closestEnemyBuilding(unit.team, unit.x, unit.y, range)
+  1066→  1066→            : null);
+  1067→  1067→        }
+  1068→  1068→        if (allowHealing && this.target === null) {
+  1069→  1069→          const damaged = findDamagedTile(unit.team, unit.x, unit.y);
+  1070→  1070→          if (damaged !== null && unit.within(damaged.x, damaged.y, range)) {
+  1071→  1071→            this.target = damaged;
+  1072→  1072→          }
+  1073→  1073→        }
+  1074→  1074→        // aim at cursor (L1105)
+  1075→  1075→        unit.aim(mouse.x, mouse.y);
+  1076→  1076→      } else {
+  1077→  1077→        // L1107-1113: aim at the intercept position. Java:
+  1078→  1078→        //   intercept = weapons.contains(w -> w.predictTarget)
+  1079→  1079→        //     ? Predict.intercept(unit, target, weapons.first().bullet)
+  1080→  1080→        //     : Tmp.v1.set(target)
+  1081→  1081→        // (the predicate scans ALL weapons; the BULLET is always the first
+  1082→  1082→        // weapon's). Java also stores the aim point in player.mouseX/Y
+  1083→  1083→        // (PlayerComp @SyncLocal) — the port's Player has no such fields;
+  1084→  1084→        // impl.mouseWorld() covers every consumer.
+  1085→  1085→        const weapon = type.weapons[0];
+  1086→  1086→        const predict = type.weapons.some((w) => w.predictTarget);
+  1087→  1087→        let interceptX = this.target.x;
+  1088→  1088→        let interceptY = this.target.y;
+  1089→  1089→        if (predict && weapon != null) {
+  1090→  1090→          const targetVel = (this.target as Unit).vel;
+  1091→  1091→          const predicted = Predict.intercept(unit.x, unit.y, this.target.x, this.target.y,
+  1092→  1092→            targetVel?.x ?? 0, targetVel?.y ?? 0, weapon.bullet.speed);
+  1093→  1093→          interceptX = predicted.x;
+  1094→  1094→          interceptY = predicted.y;
+  1095→  1095→        }
+  1096→  1096→        impl.playerShooting = !boosted;
+  1097→  1097→        unit.aim(interceptX, interceptY);
+  1098→  1098→      }
+  1099→  1099→    }
+  1100→  1100→
+  1101→  1101→    unit.controlWeapons(true, impl.playerShooting && !boosted); // L1117
+  1102→  1102→  }
+  1103→  1103→
+  1104→  1104→  /** Java Units.closestTarget building half — indexer.findEnemyTile
+  1105→  1105→   *  (Units.java L272-281): nearest enemy building within range (+ hitSize/2
+  1106→  1106→   *  padding). Stand-in scan over present teams' building lists, identical to
+  1107→  1107→   *  AIController.closestTarget (aicontroller.ts). */
+  1108→  1108→  private closestEnemyBuilding(team: Team, x: number, y: number, range: number): Building | null {
+  1109→  1109→    if (team === Team.derelict) return null;
+  1110→  1110→    let best: Building | null = null;
+  1111→  1111→    let bestDst = Infinity;
+  1112→  1112→    const consider = (enemy: Team): void => {
+  1113→  1113→      if (enemy === team || (enemy === Team.derelict && !state.rules.coreCapture)) return;
+  1114→  1114→      for (const b of state.teams.get(enemy).buildings as Building[]) {
+  1115→  1115→        if (b == null || !b.isValid()) continue;
+  1116→  1116→        const d = Angles2.dist2(x, y, b.x, b.y);
+  1117→  1117→        if (d < bestDst && d <= (range + targetHitSize(b) / 2) ** 2) {
+  1118→  1118→          bestDst = d;
+  1119→  1119→          best = b;
+  1120→  1120→        }
+  1121→  1121→      }
+  1122→  1122→    };
+  1123→  1123→    if (state.teams.present.length === 0) {
+  1124→  1124→      for (const enemy of Team.all) consider(enemy);
+  1125→  1125→    } else {
+  1126→  1126→      for (const data of state.teams.present) consider(data.team);
+  1127→  1127→    }
+  1128→  1128→    return best;
+  1129→  1129→  }
+  1130→  1130→
+  1131→  1131→  // -- mobile drawing (drawBottom/drawOverSelect subset) -----------------------------
+  1132→  1132→
+  1133→  1133→  /**
+  1134→  1134→   * The mobile-only overlay pass: fading removals (drawBottom L357-373 minus
+  1135→  1135→   * the line preview — the shared drawOverlays already renders linePlans via
+  1136→  1136→   * the selectX/breakX bookkeeping) + the targeting crosshair (drawOverSelect
+  1137→  1137→   * L450-460). The shared inputhandler drawOverlays draws the selectPlans
+  1138→  1138→   * ghosts and the break rect already (see W14-M1.md coordination notes).
+  1139→  1139→   */
+  1140→  1140→  private drawMobileOverlays(): void {
+  1141→  1141→    if (!state.isGame || Draw.batch === null) return;
+  1142→  1142→
+  1143→  1143→    // draw plans about to be removed (L361-373)
+  1144→  1144→    for (const plan of this.removals) {
+  1145→  1145→      const tile = plan.tile();
+  1146→  1146→      if (tile === null) continue;
+  1147→  1147→      const alpha = this.removalAlpha.get(plan) ?? 1;
+  1148→  1148→      Draw.alpha(alpha);
+  1149→  1149→      if (plan.breaking) {
+  1150→  1150→        this.impl.drawSelected(plan.x, plan.y, tile.block, Pal.remove);
+  1151→  1151→      } else if (plan.block !== null) {
+  1152→  1152→        this.impl.drawPlan(plan.x, plan.y, plan.block, plan.rotation, true);
+  1153→  1153→      }
+  1154→  1154→      Draw.reset();
+  1155→  1155→    }
+  1156→  1156→
+  1157→  1157→    // draw targeting crosshair (L450-460)
+  1158→  1158→    if (this.target != null && !state.isEditor && !this.manualShooting) {
+  1159→  1159→      if (this.target !== this.lastTarget) {
+  1160→  1160→        this.crosshairScale = 0;
+  1161→  1161→        this.lastTarget = this.target;
+  1162→  1162→      }
+  1163→  1163→      this.crosshairScale = Mathf.lerpDelta(this.crosshairScale, 1, 0.2);
+  1164→  1164→      drawTarget(this.target.x, this.target.y, 7 * swingIn(this.crosshairScale), Pal.remove);
+  1165→  1165→    }
+  1166→  1166→
+  1167→  1167→    Draw.reset();
+  1168→  1168→  }
+  1169→  1169→
+  1170→  1170→  // -- mobile placement UI (buildPlacementUI L192-268 + buildUI L279-353) -----------
+  1171→  1171→  // MINIMAL first slice (see header): break / rotate / confirm (bottom-left,
+  1172→  1172→  // above the M2 build bar) + command / cancel / pause-building. W14-M2 owns
+  1173→  1173→  // the polished hud.ts layout and bottom positioning.
+  1174→  1174→
+  1175→  1175→  private buildUI(): void {
+  1176→  1176→    // W14-M2b wiring patch: the polished mobile UI (ui/mobileui.ts) builds its
+  1177→  1177→    // own 1:1 button set from HudFragment/MobileInput — skip this minimal slice
+  1178→  1178→    // so the two never duplicate (flag set at mobileui.ts module init).
+  1179→  1179→    if ((globalThis as { __W14M2_POLISHED_MOBILE_UI__?: boolean }).__W14M2_POLISHED_MOBILE_UI__) return;
+  1180→  1180→    const scene = Core.scene;
+  1181→  1181→    if (scene === null) return;
+  1182→  1182→    if (this.uiBuilt) return;
+  1183→  1183→    this.uiBuilt = true;
+  1184→  1184→
+  1185→  1185→    // buildPlacementUI row (Java L192-268): break / rotate / confirm
+  1186→  1186→    const placement = new Table();
+  1187→  1187→    placement.setFillParent(true);
+  1188→  1188→    placement.bottom().left().padBottom(58);
+  1189→  1189→    placement.defaults().size(48);
+  1190→  1190→    placement.left();
+  1191→  1191→
+  1192→  1192→    const breakBtn = new ImageButton(Icon.hammer ?? null, Styles.clearNoneTogglei);
+  1193→  1193→    breakBtn.clicked(() => this.toggleBreakMode());
+  1194→  1194→    placement.add(breakBtn);
+  1195→  1195→
+  1196→  1196→    const rotateBtn = new ImageButton(Icon.right ?? null, Styles.clearNoneTogglei);
+  1197→  1197→    rotateBtn.clicked(() => this.rotatePressed());
+  1198→  1198→    placement.add(rotateBtn);
+  1199→  1199→
+  1200→  1200→    const confirmBtn = new ImageButton(Icon.ok ?? null, Styles.clearNoneTogglei);
+  1201→  1201→    confirmBtn.clicked(() => this.confirmPressed());
+  1202→  1202→    placement.add(confirmBtn);
+  1203→  1203→    scene.add(placement);
+  1204→  1204→
+  1205→  1205→    // buildUI (Java L279-353): cancel + pause-building row (bottom-left) and
+  1206→  1206→    // the command toggle above it.
+  1207→  1207→    const root = new Table();
+  1208→  1208→    root.setFillParent(true);
+  1209→  1209→    root.bottom().left().padBottom(6);
+  1210→  1210→    root.defaults().size(48);
+  1211→  1211→
+  1212→  1212→    const commandBtn = new ImageButton(Icon.units ?? null, Styles.clearNoneTogglei);
+  1213→  1213→    commandBtn.clicked(() => this.toggleCommandMode());
+  1214→  1214→    root.add(commandBtn).padBottom(4).row();
+  1215→  1215→
+  1216→  1216→    const cancelBtn = new ImageButton(Icon.cancel ?? null, Styles.clearNoneTogglei);
+  1217→  1217→    cancelBtn.clicked(() => this.cancelPressed());
+  1218→  1218→    root.add(cancelBtn);
+  1219→  1219→
+  1220→  1220→    const pauseBtn = new ImageButton(Icon.pause ?? null, Styles.clearNoneTogglei);
+  1221→  1221→    pauseBtn.clicked(() => {
+  1222→  1222→      this.impl.isBuilding = !this.impl.isBuilding;
+  1223→  1223→    });
+  1224→  1224→    root.add(pauseBtn);
+  1225→  1225→    scene.add(root);
+  1226→  1226→
+  1227→  1227→    this.uiRoot = root;
+  1228→  1228→    this.placementTable = placement;
+  1229→  1229→    this.breakBtn = breakBtn;
+  1230→  1230→    this.rotateBtn = rotateBtn;
+  1231→  1231→    this.confirmBtn = confirmBtn;
+  1232→  1232→    this.cancelBtn = cancelBtn;
+  1233→  1233→    this.commandBtn = commandBtn;
+  1234→  1234→    this.pauseBtn = pauseBtn;
+  1235→  1235→  }
+  1236→  1236→
+  1237→  1237→  /** Button checked-states + visibility (Java .update(...) lambdas). */
+  1238→  1238→  private updateUI(): void {
+  1239→  1239→    const impl = this.impl;
+  1240→  1240→    // Java confirm button (L262): visible while any selection/schematic mode
+  1241→  1241→    const showPlacement = impl.selectPlans.length > 0 || this.schematicMode || this.rebuildMode;
+  1242→  1242→    if (this.placementTable !== null) this.placementTable.setVisible(() => showPlacement);
+  1243→  1243→    if (this.breakBtn !== null) this.breakBtn.setCheckedInternal(impl.mode === PlaceMode.breaking, false);
+  1244→  1244→    if (this.confirmBtn !== null) this.confirmBtn.setCheckedInternal(this.rebuildMode, false);
+  1245→  1245→    if (this.rotateBtn !== null) {
+  1246→  1246→      const arrow = impl.block !== null && impl.block.rotate;
+  1247→  1247→      this.rotateBtn.setCheckedInternal(!arrow && this.schematicMode, false);
+  1248→  1248→    }
+  1249→  1249→    if (this.cancelBtn !== null) this.cancelBtn.setVisible(() => this.showCancel());
+  1250→  1250→    if (this.commandBtn !== null) this.commandBtn.setCheckedInternal(impl.commandMode, false);
+  1251→  1251→    if (this.pauseBtn !== null) {
+  1252→  1252→      this.pauseBtn.setCheckedInternal(!impl.isBuilding, false);
+  1253→  1253→    }
+  1254→  1254→    if (this.uiRoot !== null) {
+  1255→  1255→      // Java buildUI group gate (L301): hidden while the schematic save
+  1256→  1256→      // prompt/console is up — neither exists in the port; keep the command/
+  1257→  1257→      // cancel row visible in-game only.
+  1258→  1258→      this.uiRoot.setVisible(() => state.isGame);
+  1259→  1259→    }
+  1260→  1260→  }
+  1261→  1261→
+  1262→  1262→  // -- placement UI actions (buildPlacementUI button bodies, L195-267) --------------
+  1263→  1263→
+  1264→  1264→  /** The hammer button (L195-198): toggle break mode. */
+  1265→  1265→  toggleBreakMode(): void {
+  1266→  1266→    const impl = this.impl;
+  1267→  1267→    impl.mode = impl.mode === PlaceMode.breaking
+  1268→  1268→      ? (impl.block === null ? PlaceMode.none : PlaceMode.placing)
+  1269→  1269→      : PlaceMode.breaking;
+  1270→  1270→    this.lastBlock = impl.block;
+  1271→  1271→  }
+  1272→  1272→
+  1273→  1273→  /** The rotate button (L206-217): rotate rotatable blocks, else toggle
+  1274→  1274→   *  schematic mode (the copy-icon branch; active ghosts rotate in place). */
+  1275→  1275→  rotatePressed(): void {
+  1276→  1276→    const impl = this.impl;
+  1277→  1277→    if (impl.block !== null && impl.block.rotate) {
+  1278→  1278→      impl.rotation = Mathf.mod(impl.rotation + 1, 4);
+  1279→  1279→      if (this.lineMode) impl.updateLinePlans();
+  1280→  1280→    } else if (impl.selectPlans.length > 0) {
+  1281→  1281→      impl.rotatePlans(impl.selectPlans, 1);
+  1282→  1282→    } else {
+  1283→  1283→      this.schematicMode = !this.schematicMode;
+  1284→  1284→      if (this.schematicMode) {
+  1285→  1285→        impl.block = null;
+  1286→  1286→        impl.mode = PlaceMode.none;
+  1287→  1287→      } else {
+  1288→  1288→        this.rebuildMode = false;
+  1289→  1289→      }
+  1290→  1290→    }
+  1291→  1291→  }
+  1292→  1292→
+  1293→  1293→  /** The confirm button (L227-267): actually place/break all selected blocks. */
+  1294→  1294→  confirmPressed(): void {
+  1295→  1295→    const impl = this.impl;
+  1296→  1296→    if (this.schematicMode) {
+  1297→  1297→      this.rebuildMode = !this.rebuildMode;
+  1298→  1298→      return;
+  1299→  1299→    }
+  1300→  1300→    const unit = impl.playerUnit();
+  1301→  1301→    if (unit === null || unit.dead) return;
+  1302→  1302→
+  1303→  1303→    for (const plan of impl.selectPlans) {
+  1304→  1304→      const tile = plan.tile();
+  1305→  1305→      if (tile === null) continue;
+  1306→  1306→
+  1307→  1307→      if (!plan.breaking && plan.block !== null) {
+  1308→  1308→        // actually place (L237-250)
+  1309→  1309→        if (impl.validPlace(plan.x, plan.y, plan.block, plan.rotation, null, true)) {
+  1310→  1310→          const other = impl.getPlanRect(plan.x, plan.y, plan.block.size, null);
+  1311→  1311→          const copy = new BuildPlan(plan.x, plan.y, plan.rotation, plan.block, plan.config);
+  1312→  1312→          if (other === null) {
+  1313→  1313→            impl.plans.push(copy);
+  1314→  1314→          } else if (!other.breaking && other.x === plan.x && other.y === plan.y &&
+  1315→  1315→            other.block !== null && other.block.size === plan.block.size) {
+  1316→  1316→            const oi = impl.plans.indexOf(other);
+  1317→  1317→            if (oi >= 0) impl.plans.splice(oi, 1);
+  1318→  1318→            impl.plans.push(copy);
+  1319→  1319→          }
+  1320→  1320→        }
+  1321→  1321→        impl.rotation = plan.rotation;
+  1322→  1322→      } else if (plan.breaking) {
+  1323→  1323→        impl.tryBreakBlock(tile.x, tile.y); // L252
+  1324→  1324→      }
+  1325→  1325→    }
+  1326→  1326→
+  1327→  1327→    // move all current plans to removal array so they fade out (L258)
+  1328→  1328→    for (const r of impl.selectPlans) {
+  1329→  1329→      if (!r.breaking) {
+  1330→  1330→        this.removals.push(r);
+  1331→  1331→        if (!this.removalAlpha.has(r)) this.removalAlpha.set(r, 1);
+  1332→  1332→      }
+  1333→  1333→    }
+  1334→  1334→    impl.selectPlans.length = 0;
+  1335→  1335→    this.selecting = false;
+  1336→  1336→  }
+  1337→  1337→
+  1338→  1338→  /** The cancel button (buildUI L284-291): clear building + placement. */
+  1339→  1339→  cancelPressed(): void {
+  1340→  1340→    const impl = this.impl;
+  1341→  1341→    const unit = impl.playerUnit();
+  1342→  1342→    if (unit !== null && !unit.dead) {
+  1343→  1343→      impl.plans.length = 0; // Java player.unit().clearBuilding()
+  1344→  1344→    }
+  1345→  1345→    impl.selectPlans.length = 0;
+  1346→  1346→    impl.mode = PlaceMode.none;
+  1347→  1347→    impl.block = null;
+  1348→  1348→    this.lastPlaced = null;
+  1349→  1349→  }
+  1350→  1350→
+  1351→  1351→  /** The command button (buildUI L308-315). */
+  1352→  1352→  toggleCommandMode(): void {
+  1353→  1353→    const impl = this.impl;
+  1354→  1354→    impl.commandMode = !impl.commandMode;
+  1355→  1355→    if (impl.commandMode) {
+  1356→  1356→      impl.block = null;
+  1357→  1357→      this.rebuildMode = false;
+  1358→  1358→      impl.mode = PlaceMode.none;
+  1359→  1359→    } else {
+  1360→  1360→      impl.commandRect = false;
+  1361→  1361→      impl.selectedUnits.length = 0;
+  1362→  1362→    }
+  1363→  1363→  }
+  1364→  1364→}
+  1365→  1365→

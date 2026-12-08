@@ -53,6 +53,7 @@ import type { Drawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
 import { Align } from '@/game/arc/graphics/font';
 import { inflateRaw } from '@/game/arc/util/inflate';
+import { Vars } from '@/game/mindustry/core/vars';
 import { Styles, Pal } from './styles';
 import { Icon, Iconc } from './icons';
 
@@ -73,8 +74,9 @@ function bundleFormat(key: string, args: (string | number)[]): string {
   return b.get(key, args);
 }
 
-/** Java Vars.mobile — the web port is a desktop client. */
-const MOBILE = false;
+/** Java Vars.mobile — runtime read (ModsDialog.java L49/L287/L383-390 branch
+ *  on the live static; `?device=mobile` must adapt the mods UI). */
+function isMobile(): boolean { return Vars.mobile; }
 
 /** Java Vars.modGuideURL. */
 const MOD_GUIDE_URL = 'https://mindustrygame.github.io/wiki/modding/1-modding/';
@@ -632,7 +634,7 @@ class ModsDialogImpl extends BaseDialog {
     this.addCloseButton();
     this.buttons.button(bundleGet('mods.guide'), Icon.link, () => openURI(MOD_GUIDE_URL)).size(210, 64);
 
-    if (!MOBILE) {
+    if (!isMobile()) {
       // no explicit size — inherits the addCloseButton defaults (210x64)
       this.buttons.button(bundleGet('mods.openfolder'), Icon.link, () => this.openFolder());
     }
@@ -815,7 +817,7 @@ class ModsDialogImpl extends BaseDialog {
         }
       };
 
-      if (!MOBILE) {
+      if (!isMobile()) {
         this.cont.table((search) => {
           search.image(Icon.zoom).padRight(8);
           search.field('', rebuild).growX();

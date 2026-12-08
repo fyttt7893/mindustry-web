@@ -26,8 +26,10 @@ import { MapIO } from '@/game/mindustry/io/mapio';
 import { maps } from '@/game/mindustry/maps/maps';
 import type { GameMap } from '@/game/mindustry/maps/maps';
 import { worldLoad } from '@/game/mindustry/core/loadrenderer';
+import { bundle } from '@/game/mindustry/core/bundles';
 import { getMusic, Musics, initAudioManifest, type Music } from '@/game/arc/audio/audio';
 import { UI } from '@/game/mindustry/ui/ui';
+import { renderer } from '@/game/mindustry/graphics/renderer';
 import type { Block } from '@/game/mindustry/world/block';
 
 // ---------------------------------------------------------------------------
@@ -170,6 +172,21 @@ export interface StartGameOptions {
   playtesting?: boolean;
 }
 
+/**
+ * Java World.loadMap's invalid-map error (World.java L350-392): carries the
+ * already-localized bundle message ("@map.invalid" / "@map.nospawn"[.pvp/
+ * .attack]). W15-P1 (R2 HIGH#1): thrown from the load/contentcreate stages
+ * below; dialogs.ts recoverFromMapLoadError (W15-F10b) catches it, shows the
+ * message and returns to the menu — the two compose (detection at load,
+ * recovery in the UI layer) instead of duplicating Java's post-back-to-menu.
+ */
+export class InvalidMapError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidMapError';
+  }
+}
+
 /** Loads a map (or generated/random map) and enters the game. */
 export async function startGame(map: GameMap | null, opts: StartGameOptions = {}): Promise<void> {
   const scene = Core.scene;
@@ -190,6 +207,11 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
       status: 'Loading...',
       run: () => {
         state.reset();
+        // Java World.setSectorRules #1 (World.java L265-297): the sector's
+        // rules are assigned BEFORE generate/load so anything reading
+        // state.rules.sector during the load (fog, mapArea, objectives)
+        // sees it. Campaign launchSector passes final opts.rules (W12-R7 D2).
+        if (opts.rules != null) state.rules = opts.rules;
       },
     },
     {
@@ -198,7 +220,16 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
       run: async () => {
         if (loadedMap !== null && loadedMap.fi !== null) {
           // map file: identical reader path as saves (MapIO.loadMap → SaveIO.load)
-          await MapIO.loadMap(loadedMap.fi, world.context);
+          try {
+            await MapIO.loadMap(loadedMap.fi, world.context);
+          } catch (e) {
+            // Java World.loadMap L350-357: catch → ui.showErrorMessage(
+            // "@map.invalid") + post state.set(menu) + invalidMap = true.
+            // The throw routes to recoverFromMapLoadError (menu return).
+            console.error('[game] map load failed', e);
+            world.setInvalidMap(true);
+            throw new InvalidMapError(bundle.format('map.invalid'));
+          }
         } else {
           // generated map (W4-G) or shuffled built-in fallback
           let generated = false;
@@ -235,7 +266,35 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
           ? { name: loadedMap.name(), tags: Object.fromEntries(loadedMap.tags), width: loadedMap.width, height: loadedMap.height, spawns: loadedMap.spawns, teams: loadedMap.teams.size }
           : { name: 'Generated Map', tags: {} };
 
-        Events.fire(new WorldLoadEvent());
+        // Java World.loadMap L358-392 (non-headless): invalidMap reset per
+        // load, then the core-count validation — no defaultTeam cores &&
+        // !pvp → "@map.nospawn"; pvp with < 2 core teams →
+        // "@map.nospawn.pvp"; attackMode with a coreless waveTeam →
+        // "@map.nospawn.attack". Invalid → error dialog + back to menu
+        // (here: throw → recoverFromMapLoadError, same recovery as load
+        // failures — W15-P1, composes with W15-F10b).
+        world.setInvalidMap(false);
+        if (state.teams.cores(rules.defaultTeam).length === 0 && !rules.pvp) {
+          world.setInvalidMap(true);
+          throw new InvalidMapError(bundle.format('map.nospawn', [rules.defaultTeam.coloredName()]));
+        } else if (rules.pvp) {
+          // pvp maps need two cores to be valid
+          if (state.teams.getActive().filter((d) => d.hasCore()).length < 2) {
+            world.setInvalidMap(true);
+            throw new InvalidMapError(bundle.format('map.nospawn.pvp'));
+          }
+        } else if (rules.attackMode) {
+          // attack maps need two cores to be valid
+          if (rules.waveTeam.data().noCores()) {
+            world.setInvalidMap(true);
+            throw new InvalidMapError(bundle.format('map.nospawn.attack', [rules.waveTeam.coloredName()]));
+          }
+        }
+
+        // NOTE: no WorldLoadEvent fire here — world.ts's loadMap finalize
+        // already fired it (Java fires exactly once per load; the duplicate
+        // was W12-R7 D2). The campaign overrides run from logic.beginRun
+        // where state.rules is final.
 
         // switch UI
         if (scene != null) UI.hideAll(scene);
@@ -259,7 +318,13 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
       status: 'Ready',
       run: () => {
         UI.showHUD();
-        playGameMusic();
+        // W14-A3b: while the sector-landing cutscene is playing, the random
+        // game track must NOT start over the land music (Musics.land, started
+        // by launchanim.ts at Trigger.newGame). Java's SoundControl fades out
+        // the previous track and its ambient scheduler only starts a random
+        // track once nothing is playing; the port's approximation starts the
+        // game track when the cutscene ends (CoreLaunchAnimator.endLaunch).
+        if (!renderer.isCutscene()) playGameMusic();
       },
     },
   ]);

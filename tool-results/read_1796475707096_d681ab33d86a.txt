@@ -1,0 +1,779 @@
+     1→/**
+     2→ * drawparts.ts — port of mindustry.entities.part.* (v159.7 @ c9686eb5):
+     3→ *   mindustry/core/src/mindustry/entities/part/DrawPart.java   (PartParams,
+     4→ *     PartMove, PartProgress + CompatFix combinators, base class)
+     5→ *   mindustry/core/src/mindustry/entities/part/RegionPart.java (the big one)
+     6→ *   mindustry/core/src/mindustry/entities/part/FlarePart.java
+     7→ *   mindustry/core/src/mindustry/entities/part/HoverPart.java
+     8→ *   mindustry/core/src/mindustry/entities/part/ShapePart.java
+     9→ * plus the two CALL SITES that drive parts on units:
+    10→ *   mindustry/core/src/mindustry/type/Weapon.java   draw() L232-244 (under
+    11→ *     parts, before the weapon sprite) + L271-281 (over parts, after heat)
+    12→ *   mindustry/core/src/mindustry/type/UnitType.java draw() L1558-1576
+    13→ *     (unit-level parts, after shields; Scaled life for missiles L1569-1571)
+    14→ * — see graphics/unitrenderer.ts for the wiring.
+    15→ *
+    16→ * There is NO WeaponPart class in v159.7: weapon barrels/greebles are plain
+    17→ * DrawParts attached to `Weapon.parts`, and `DrawPart.weaponIndex` selects
+    18→ * which mount a UNIT-level part reads its reload/warmup/heat/recoil from.
+    19→ * Legs (LegPart/DrawPart in UnitType.drawLegs) and TentaclePart are NOT part
+    20→ * of this file (later waves).
+    21→ *
+    22→ * ─── z-sorting emulation (important) ─────────────────────────────────────────
+    23→ * Java renders the whole frame through a z-SORTED batch (Draw.sort(true)):
+    24→ * sprites are reordered globally by z, stable per equal z. In particular
+    25→ * RegionPart's heat glow is drawn at `Draw.z() + heatLayerOffset` (default +1,
+    26→ * RegionPart.java L146), which sorts ABOVE every same-layer unit body drawn in
+    27→ * the rest of the frame — not just above this unit's own sprite. This port's
+    28→ * batch is immediate-mode, so drawparts queues those heat glows
+    29→ * (queueHeatGlow) and the unit renderer flushes them at the END of each unit
+    30→ * pass (flushHeatGlows, stable-sorted by z) — same visual order as Java:
+    31→ *   ground pass  → bodies (60..61) → heat glows (61..62) → bullets (100)…
+    32→ *   flying pass  → bodies (115)    → heat glows (116)    → …
+    33→ *
+    34→ * ─── deviations (documented) ─────────────────────────────────────────────────
+    35→ *  - Drawf.light (RegionPart.heatLight) is a no-op: the port has no light
+    36→ *    renderer yet (port-wide deviation, see effects.ts Drawf.light).
+    37→ *  - RegionPart.getOutlines (sprite outline generation at pack time) is not
+    38→ *    ported — the release atlas already contains -outline regions.
+    39→ *  - arc's sin/cos lookup tables are replaced with exact Math.sin/cos
+    40→ *    (table precision is ~1e-4 rad; visually identical).
+    41→ *  - PartProgress is a plain function type; Java's default-method chaining is
+    42→ *    emulated by the fluent `pp(...)` builder (all CompatFix combinators).
+    43→ */
+    44→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    45→import type { AtlasRegion } from '@/game/arc/graphics/region';
+    46→import { Color } from '@/game/arc/graphics/color';
+    47→import { Mathf } from '@/game/arc/util/math';
+    48→import { Time } from '@/game/arc/util/time';
+    49→import { Core } from '@/game/core';
+    50→import { Pal } from '../entities/bullets';
+    51→import { Drawf, Interp } from '../entities/effects';
+    52→import { Layer } from './layer';
+    53→
+    54→export { Interp };
+    55→
+    56→// ---------------------------------------------------------------------------
+    57→// PartParams (DrawPart.java L25-51)
+    58→// ---------------------------------------------------------------------------
+    59→
+    60→/** Parameters for drawing a part in draw() (Java DrawPart.PartParams). */
+    61→export class PartParams {
+    62→  warmup = 0;
+    63→  reload = 0;
+    64→  smoothReload = 0;
+    65→  heat = 0;
+    66→  recoil = 0;
+    67→  life = 0;
+    68→  charge = 0;
+    69→  x = 0;
+    70→  y = 0;
+    71→  rotation = 0;
+    72→  sideOverride = -1;
+    73→  sideMultiplier = 1;
+    74→
+    75→  /** Java PartParams.set(...) — also resets sideOverride/-life/sideMultiplier. */
+    76→  set(
+    77→    warmup: number, reload: number, smoothReload: number, heat: number,
+    78→    recoil: number, charge: number, x: number, y: number, rotation: number,
+    79→  ): this {
+    80→    this.warmup = warmup;
+    81→    this.reload = reload;
+    82→    this.heat = heat;
+    83→    this.recoil = recoil;
+    84→    this.smoothReload = smoothReload;
+    85→    this.charge = charge;
+    86→    this.x = x;
+    87→    this.y = y;
+    88→    this.rotation = rotation;
+    89→    this.sideOverride = -1;
+    90→    this.life = 0;
+    91→    this.sideMultiplier = 1;
+    92→    return this;
+    93→  }
+    94→
+    95→  /** Java PartParams.setRecoil. */
+    96→  setRecoil(recoil: number): this {
+    97→    this.recoil = recoil;
+    98→    return this;
+    99→  }
+   100→}
+   101→
+   102→/** The single shared params instance (Java DrawPart.params static). */
+   103→export const partParams = new PartParams();
+   104→
+   105→// ---------------------------------------------------------------------------
+   106→// PartProgress (DrawPart.java L73-284) — named progresses + CompatFix chain
+   107→// ---------------------------------------------------------------------------
+   108→
+   109→/** Java PartProgress: a function of the draw params. */
+   110→export type PartProgress = (p: PartParams) => number;
+   111→
+   112→/** Named base progresses (DrawPart.java L75-90). */
+   113→export const PartProgress = {
+   114→  /** Reload of the weapon - 1 right after shooting, 0 when ready to fire. */
+   115→  reload: ((p: PartParams) => p.reload) as PartProgress,
+   116→  /** Reload, but smoothed out, so there is no sudden jump between 0-1. */
+   117→  smoothReload: ((p: PartParams) => p.smoothReload) as PartProgress,
+   118→  /** Weapon warmup, 0 when not firing, 1 when actively shooting. */
+   119→  warmup: ((p: PartParams) => p.warmup) as PartProgress,
+   120→  /** Weapon charge, 0 when beginning to charge, 1 when finished. */
+   121→  charge: ((p: PartParams) => p.charge) as PartProgress,
+   122→  /** Weapon recoil with no curve applied. */
+   123→  recoil: ((p: PartParams) => p.recoil) as PartProgress,
+   124→  /** Weapon heat, 1 when just fired, 0 when it has cooled down. */
+   125→  heat: ((p: PartParams) => p.heat) as PartProgress,
+   126→  /** Lifetime fraction, 0 to 1. Only for missiles. */
+   127→  life: ((p: PartParams) => p.life) as PartProgress,
+   128→  /** Current unscaled value of Time.time. */
+   129→  time: (() => Time.time) as PartProgress,
+   130→};
+   131→
+   132→/** PartProgress.constant(value) (DrawPart.java L94-96). */
+   133→export function ppConstant(value: number): PartProgress {
+   134→  return () => value;
+   135→}
+   136→
+   137→/** PartParams getClamp(p, clamp) — clamp AFTER evaluating (L98-104). */
+   138→function getClamp(progress: PartProgress, p: PartParams, clamp: boolean): number {
+   139→  return clamp ? Mathf.clamp(progress(p), 0, 1) : progress(p);
+   140→}
+   141→
+   142→/**
+   143→ * Fluent chain over PartProgress — mirrors Java's default methods
+   144→ * (`progress.delay(0.3f).blend(PartProgress.reload, 0.3f)`), all of which
+   145→ * delegate to the static CompatFix helpers (DrawPart.java L196-284).
+   146→ * `.out` unwraps the plain function for the `progress`/`heatProgress` fields.
+   147→ */
+   148→export class PartProgressChain {
+   149→  constructor(readonly out: PartProgress) {}
+   150→
+   151→  /** inv() — 1 - self (CompatFix.inv L198). */
+   152→  inv(): PartProgressChain { return new PartProgressChain((p) => 1 - this.out(p)); }
+   153→  /** slope() — Mathf.slope(self) = 1 - |v - 0.5|·2 (L202 + arc Mathf.java L594). */
+   154→  slope(): PartProgressChain { return new PartProgressChain((p) => 1 - Math.abs(this.out(p) - 0.5) * 2); }
+   155→  /** clamp() — Mathf.clamp(self, 0, 1) (L206). */
+   156→  clamp(): PartProgressChain { return new PartProgressChain((p) => Mathf.clamp(this.out(p), 0, 1)); }
+   157→  /** add(amount) / add(other) (L210-215). */
+   158→  add(amount: number | PartProgress): PartProgressChain {
+   159→    return typeof amount === 'number'
+   160→      ? new PartProgressChain((p) => this.out(p) + amount)
+   161→      : new PartProgressChain((p) => this.out(p) + amount(p));
+   162→  }
+   163→  /** delay(amount) — (self - amount) / (1 - amount) (L218). */
+   164→  delay(amount: number): PartProgressChain {
+   165→    return new PartProgressChain((p) => (this.out(p) - amount) / (1 - amount));
+   166→  }
+   167→  /** curve(offset, duration) — (self - offset) / duration, NO clamping (L222). */
+   168→  curve(offset: number, duration: number): PartProgressChain {
+   169→    return new PartProgressChain((p) => (this.out(p) - offset) / duration);
+   170→  }
+   171→  /** sustain(offset, grow, sustain) (L226-231). */
+   172→  sustain(offset: number, grow: number, sustain: number): PartProgressChain {
+   173→    return new PartProgressChain((p) => {
+   174→      const val = this.out(p) - offset;
+   175→      return Math.min(Math.max(val, 0) / grow, (grow + sustain + grow - val) / grow);
+   176→    });
+   177→  }
+   178→  /** shorten(amount) — self / (1 - amount) (L233). */
+   179→  shorten(amount: number): PartProgressChain {
+   180→    return new PartProgressChain((p) => this.out(p) / (1 - amount));
+   181→  }
+   182→  /** compress(start, end) — Mathf.curve(self, start, end), arc linear ramp (L237 + arc Mathf.java L608). */
+   183→  compress(start: number, end: number): PartProgressChain {
+   184→    return new PartProgressChain((p) => {
+   185→      const f = this.out(p);
+   186→      if (f < start) return 0;
+   187→      if (f > end) return 1;
+   188→      return (f - start) / (end - start);
+   189→    });
+   190→  }
+   191→  /** blend(other, amount) — Mathf.lerp(self, other, amount) (L242). */
+   192→  blend(other: PartProgress, amount: number): PartProgressChain {
+   193→    return new PartProgressChain((p) => Mathf.lerp(this.out(p), other(p), amount));
+   194→  }
+   195→  /** mul(other) / mul(amount) (L245-250). */
+   196→  mul(amount: number | PartProgress): PartProgressChain {
+   197→    return typeof amount === 'number'
+   198→      ? new PartProgressChain((p) => this.out(p) * amount)
+   199→      : new PartProgressChain((p) => this.out(p) * amount(p));
+   200→  }
+   201→  /** min(other) (L253). */
+   202→  min(other: PartProgress): PartProgressChain {
+   203→    return new PartProgressChain((p) => Math.min(this.out(p), other(p)));
+   204→  }
+   205→  /** sin(offset, scl, mag) — self + sin((Time.time + offset)/scl)·mag (L257 + arc Mathf L90). */
+   206→  sin(offset: number, scl: number, mag: number): PartProgressChain {
+   207→    return new PartProgressChain((p) => this.out(p) + Math.sin((Time.time + offset) / scl) * mag);
+   208→  }
+   209→  /** absin(scl, mag) — self + arc Mathf.absin(Time.time, scl, mag) (L265 + arc Mathf L78). */
+   210→  absin(scl: number, mag: number): PartProgressChain {
+   211→    return new PartProgressChain((p) => this.out(p) + (Math.sin(Time.time / (scl * 2)) * mag + mag) / 2);
+   212→  }
+   213→  /** mod(amount) — Mathf.mod(self, amount) (L269). */
+   214→  mod(amount: number): PartProgressChain {
+   215→    return new PartProgressChain((p) => Mathf.mod(this.out(p), amount));
+   216→  }
+   217→  /** loop(time) — Mathf.mod(self/time, 1) (L273). */
+   218→  loop(time: number): PartProgressChain {
+   219→    return new PartProgressChain((p) => Mathf.mod(this.out(p) / time, 1));
+   220→  }
+   221→  /** curve(interp) — interp.apply(self) (L281). */
+   222→  curveInterp(interp: (a: number) => number): PartProgressChain {
+   223→    return new PartProgressChain((p) => interp(this.out(p)));
+   224→  }
+   225→}
+   226→
+   227→/** Start a PartProgress chain: `pp(PartProgress.warmup).delay(0.3).out`. */
+   228→export function pp(progress: PartProgress): PartProgressChain {
+   229→  return new PartProgressChain(progress);
+   230→}
+   231→
+   232→/** arc Mathf.absin(in, scl, mag) — (sin(in/(scl·2))·mag + mag)/2 (arc Mathf.java L78-80).
+   233→ *  Used by the custom lambdas in UnitTypes (e.g. anthicus blade heatProgress). */
+   234→export function arcAbsin(input: number, scl: number, mag: number): number {
+   235→  return (Math.sin(input / (scl * 2)) * mag + mag) / 2;
+   236→}
+   237→
+   238→// ---------------------------------------------------------------------------
+   239→// PartMove (DrawPart.java L53-71)
+   240→// ---------------------------------------------------------------------------
+   241→
+   242→/** Java DrawPart.PartMove — a move/rotate/grow offset driven by a progress. */
+   243→export class PartMove {
+   244→  constructor(
+   245→    public progress: PartProgress = PartProgress.warmup,
+   246→    public x = 0, public y = 0,
+   247→    public gx = 0, public gy = 0,
+   248→    public rot = 0,
+   249→  ) {}
+   250→}
+   251→
+   252→// ---------------------------------------------------------------------------
+   253→// DrawPart base (DrawPart.java L8-22)
+   254→// ---------------------------------------------------------------------------
+   255→
+   256→/** Blending modes used by parts (arc Blending.java L5-8). */
+   257→export type PartBlending = 'normal' | 'additive';
+   258→
+   259→export abstract class DrawPart {
+   260→  /** If true, turret shading is used. Set up by the block drawer (D3), NOT units. */
+   261→  turretShading = false;
+   262→  /** If true, the layer is overridden to be under the weapon/turret itself. */
+   263→  under = false;
+   264→  /** For units, this is the index of the weapon this part gets its progress for. */
+   265→  weaponIndex = 0;
+   266→  /** Which recoil counter to use. < 0 to use base recoil. */
+   267→  recoilIndex = -1;
+   268→
+   269→  abstract draw(params: PartParams): void;
+   270→  load(_name: string): void {}
+   271→
+   272→  /** Web-port lazy load: the port resolves atlas regions at first draw, not in
+   273→   *  a content load phase (Java UnitType.load → part.load(name) L1147-1149 /
+   274→   *  Weapon.load → part.load(name) L574-577). */
+   275→  private loadedOnce = false;
+   276→  loadOnce(name: string): void {
+   277→    if (this.loadedOnce) return;
+   278→    this.loadedOnce = true;
+   279→    this.load(name);
+   280→  }
+   281→}
+   282→
+   283→// ---------------------------------------------------------------------------
+   284→// Heat glow queue (Java z-sorted batch emulation — see module header)
+   285→// ---------------------------------------------------------------------------
+   286→
+   287→interface HeatGlowEntry { z: number; seq: number; run: () => void; }
+   288→const heatGlowQueue: HeatGlowEntry[] = [];
+   289→let heatGlowSeq = 0;
+   290→
+   291→/** Queue a Drawf.additive heat-glow draw at `z` (flushed by the unit renderer). */
+   292→function queueHeatGlow(z: number, run: () => void): void {
+   293→  heatGlowQueue.push({ z, seq: heatGlowSeq++, run });
+   294→}
+   295→
+   296→/** Flush queued heat glows in stable z order (Java's globally sorted batch). */
+   297→export function flushHeatGlows(): void {
+   298→  if (heatGlowQueue.length === 0) return;
+   299→  heatGlowQueue.sort((a, b) => a.z - b.z || a.seq - b.seq);
+   300→  const pz = Draw.z();
+   301→  for (let i = 0; i < heatGlowQueue.length; i++) heatGlowQueue[i].run();
+   302→  heatGlowQueue.length = 0;
+   303→  Draw.z(pz);
+   304→}
+   305→
+   306→/** GL enums for arc Blending.additive (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA). */
+   307→const GL_SRC_ALPHA = 0x0302, GL_ONE = 0x0001, GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+   308→
+   309→/**
+   310→ * Drawf.additive(region, color, alpha, x, y, rotation, layer, originX, originY)
+   311→ * (Drawf.java L194-203) — additive-blended region at an explicit layer.
+   312→ * The z is queued (see module header): the draw itself runs at flush time.
+   313→ */
+   314→function drawfAdditive(
+   315→  region: AtlasRegion, color: Color, alpha: number,
+   316→  x: number, y: number, rotation: number, layer: number,
+   317→  originX: number, originY: number,
+   318→): void {
+   319→  const pz = Draw.z();
+   320→  const w = region.width * Draw.scl * Draw.xscl, h = region.height * Draw.scl * Draw.yscl;
+   321→  const ox = w / 2 + originX * Draw.scl * Draw.xscl;
+   322→  const oy = h / 2 + originY * Draw.scl * Draw.yscl;
+   323→  // capture the color now — later draws mutate shared Color instances
+   324→  const cr = color.r, cg = color.g, cb = color.b, ca = alpha * color.a;
+   325→  queueHeatGlow(layer, () => {
+   326→    Draw.z(layer);
+   327→    Draw.color(cr, cg, cb, ca);
+   328→    Draw.batch!.setBlendFunc(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+   329→    Draw.rect(region, x, y, w, h, ox, oy, rotation);
+   330→    Draw.batch!.blend();
+   331→    Draw.color();
+   332→    Draw.z(pz);
+   333→  });
+   334→}
+   335→
+   336→// shared temps (Java Tmp.v1/Tmp.c1; Tmp.v2's rotation is inlined in RegionPart)
+   337→const tmpV1 = { x: 0, y: 0 };
+   338→const tmpC1 = new Color();
+   339→
+   340→/** Vec2.rotateRadExact — exact-trig CCW rotation by radians (arc Vec2.java L486). */
+   341→function rotateRad(x: number, y: number, radians: number): void {
+   342→  const cos = Math.cos(radians), sin = Math.sin(radians);
+   343→  const nx = x * cos - y * sin;
+   344→  const ny = x * sin + y * cos;
+   345→  tmpV1.x = nx; tmpV1.y = ny;
+   346→}
+   347→
+   348→// ---------------------------------------------------------------------------
+   349→// RegionPart (RegionPart.java)
+   350→// ---------------------------------------------------------------------------
+   351→
+   352→/** Java RegionPart — region-driven part with mirror/move/heat/children. */
+   353→export class RegionPart extends DrawPart {
+   354→  /** Java RegionPart.childParam — a PER-INSTANCE params object for children
+   355→   *  (must NOT be the shared DrawPart.params, which the weapon/unit passes
+   356→   *  keep re-reading between parts). */
+   357→  private childParam = new PartParams();
+   358→
+   359→  /** Appended to unit/weapon/block name and drawn. */
+   360→  suffix = '';
+   361→  /** Overrides suffix if set. */
+   362→  name: string | null = null;
+   363→  heat: AtlasRegion | null = null;
+   364→  light: AtlasRegion | null = null;
+   365→  regions: (AtlasRegion | null)[] = [];
+   366→  outlines: (AtlasRegion | null)[] = [];
+   367→
+   368→  /** If true, parts are mirrored across the turret. Requires -1 and -2 regions. */
+   369→  mirror = false;
+   370→  /** If true, an outline is drawn under the part. */
+   371→  outline = true;
+   372→  /** If true, this part has an outline created 'in-place'. Currently vanilla only, do not use this! */
+   373→  replaceOutline = false;
+   374→  /** If true, the base + outline regions are drawn. Set to false for heat-only regions. */
+   375→  drawRegion = true;
+   376→  /** If true, the heat region produces light. */
+   377→  heatLight = false;
+   378→  /** Whether to clamp progress to (0-1). */
+   379→  clampProgress = true;
+   380→  /** Progress function for determining position/rotation. */
+   381→  progress: PartProgress = PartProgress.warmup;
+   382→  /** Progress function for scaling. */
+   383→  growProgress: PartProgress = PartProgress.warmup;
+   384→  /** Progress function for heat alpha. */
+   385→  heatProgress: PartProgress = PartProgress.heat;
+   386→  blending: PartBlending = 'normal';
+   387→  layer = -1;
+   388→  layerOffset = 0;
+   389→  heatLayerOffset = 1;
+   390→  turretHeatLayer = Layer.turretHeat;
+   391→  outlineLayerOffset = -0.001;
+   392→  // note that origin DOES NOT AFFECT child parts
+   393→  x = 0; y = 0; xScl = 1; yScl = 1; rotation = 0; originX = 0; originY = 0;
+   394→  moveX = 0; moveY = 0; growX = 0; growY = 0; moveRot = 0;
+   395→  heatLightOpacity = 0.3;
+   396→  color: Color | null = null;
+   397→  colorTo: Color | null = null;
+   398→  mixColor: Color | null = null;
+   399→  mixColorTo: Color | null = null;
+   400→  heatColor: Color = Pal.turretHeat.cpy();
+   401→  children: DrawPart[] = [];
+   402→  moves: PartMove[] = [];
+   403→
+   404→  /** Java RegionPart(String region) — suffix only. */
+   405→  constructor(suffix = '') { super(); this.suffix = suffix; }
+   406→
+   407→  /** Java RegionPart(region, blending, color) — outline = false. */
+   408→  static colored(suffix: string, blending: PartBlending, color: Color): RegionPart {
+   409→    const part = new RegionPart(suffix);
+   410→    part.blending = blending;
+   411→    part.color = color;
+   412→    part.outline = false;
+   413→    return part;
+   414→  }
+   415→
+   416→  override draw(params: PartParams): void {
+   417→    // Java: RegionPart.java L67-177
+   418→    const z = Draw.z();
+   419→    if (this.layer > 0) Draw.z(this.layer);
+   420→    // TODO 'under' should not be special cased like this... (Java comment L70)
+   421→    if (this.under && this.turretShading) Draw.z(z - 0.0001);
+   422→    Draw.z(Draw.z() + this.layerOffset);
+   423→
+   424→    const prevZ = Draw.z();
+   425→    const prog = getClamp(this.progress, params, this.clampProgress);
+   426→    const sclProg = getClamp(this.growProgress, params, this.clampProgress);
+   427→    let mx = this.moveX * prog, my = this.moveY * prog,
+   428→      mr = this.moveRot * prog + this.rotation,
+   429→      gx = this.growX * sclProg, gy = this.growY * sclProg;
+   430→
+   431→    if (this.moves.length > 0) {
+   432→      for (let i = 0; i < this.moves.length; i++) {
+   433→        const move = this.moves[i];
+   434→        const p = getClamp(move.progress, params, this.clampProgress);
+   435→        mx += move.x * p;
+   436→        my += move.y * p;
+   437→        mr += move.rot * p;
+   438→        gx += move.gx * p;
+   439→        gy += move.gy * p;
+   440→      }
+   441→    }
+   442→
+   443→    const len = this.mirror && params.sideOverride === -1 ? 2 : 1;
+   444→    const preXscl = Draw.xscl, preYscl = Draw.yscl;
+   445→    Draw.xscl *= this.xScl + gx;
+   446→    Draw.yscl *= this.yScl + gy;
+   447→    const prevMixCol = Draw.getMixColorPacked(), prevCol = Draw.getColorPacked();
+   448→
+   449→    for (let s = 0; s < len; s++) {
+   450→      // use specific side if necessary
+   451→      const i = params.sideOverride === -1 ? s : params.sideOverride;
+   452→
+   453→      // can be null
+   454→      const region = this.drawRegion && this.regions.length > 0
+   455→        ? this.regions[Math.min(i, this.regions.length - 1)] : null;
+   456→      const sign = (i === 0 ? 1 : -1) * params.sideMultiplier;
+   457→      rotateRad((this.x + mx) * sign, this.y + my, (params.rotation - 90) * Mathf.radiansDeg);
+   458→
+   459→      Draw.xscl *= sign;
+   460→
+   461→      if (this.originX !== 0 || this.originY !== 0) {
+   462→        // correct for offset caused by origin shift (L108-111)
+   463→        const ocos = Math.cos((params.rotation - 90) * Mathf.radiansDeg);
+   464→        const osin = Math.sin((params.rotation - 90) * Mathf.radiansDeg);
+   465→        const vx = -this.originX * Draw.xscl, vy = -this.originY * Draw.yscl;
+   466→        // Tmp.v2.set(vx, vy).rotate(deg) → then .add(originX*xscl, originY*yscl)
+   467→        const rx2 = vx * ocos - vy * osin + this.originX * Draw.xscl;
+   468→        const ry2 = vx * osin + vy * ocos + this.originY * Draw.yscl;
+   469→        tmpV1.x -= rx2;
+   470→        tmpV1.y -= ry2;
+   471→      }
+   472→
+   473→      const rx = params.x + tmpV1.x;
+   474→      const ry = params.y + tmpV1.y;
+   475→      const rot = mr * sign + params.rotation - 90;
+   476→
+   477→      if (this.outline && this.drawRegion) {
+   478→        Draw.z(prevZ + this.outlineLayerOffset);
+   479→        const outlineRegion = this.outlines[Math.min(i, this.regions.length - 1)];
+   480→        if (outlineRegion != null) this.rect(outlineRegion, rx, ry, rot);
+   481→        Draw.z(prevZ);
+   482→      }
+   483→
+   484→      if (this.drawRegion && region != null) {
+   485→        if (this.color != null && this.colorTo != null) {
+   486→          Draw.colorLerp(this.color, this.colorTo, prog);
+   487→        } else if (this.color != null) {
+   488→          Draw.color(this.color);
+   489→        }
+   490→
+   491→        if (this.mixColor != null && this.mixColorTo != null) {
+   492→          Draw.mixcolLerp(this.mixColor, this.mixColorTo, prog);
+   493→        } else if (this.mixColor != null) {
+   494→          Draw.mixcol(this.mixColor, this.mixColor.a);
+   495→        }
+   496→
+   497→        if (this.blending === 'additive') {
+   498→          Draw.batch!.setBlendFunc(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+   499→        } else {
+   500→          Draw.batch!.blend();
+   501→        }
+   502→        this.rect(region, rx, ry, rot);
+   503→        Draw.batch!.blend();
+   504→        if (this.color != null) Draw.color();
+   505→      }
+   506→
+   507→      if (this.heat != null) {
+   508→        const hprog = getClamp(this.heatProgress, params, this.clampProgress);
+   509→        tmpC1.setc(this.heatColor).aof(hprog * this.heatColor.a);
+   510→        drawfAdditive(this.heat, tmpC1, 1, rx, ry, rot,
+   511→          this.turretShading ? this.turretHeatLayer : Draw.z() + this.heatLayerOffset,
+   512→          this.originX, this.originY);
+   513→        // Java: if (heatLight) Drawf.light(rx, ry, light.found() ? light : heat,
+   514→        //   rot, Tmp.c1, heatLightOpacity * hprog); — light renderer not ported.
+   515→      }
+   516→
+   517→      Draw.xscl *= sign;
+   518→    }
+   519→
+   520→    Draw.batch!.setPackedColor(prevCol);
+   521→    Draw.batch!.setPackedMixColor(prevMixCol);
+   522→
+   523→    Draw.z(z);
+   524→
+   525→    // draw child, if applicable - only at the end (L158-174)
+   526→    if (this.children.length > 0) {
+   527→      for (let s = 0; s < len; s++) {
+   528→        const i = (params.sideOverride === -1 ? s : params.sideOverride);
+   529→        const sign = (i === 1 ? -1 : 1) * params.sideMultiplier;
+   530→        rotateRad((this.x + mx) * sign, this.y + my, (params.rotation - 90) * Mathf.radiansDeg);
+   531→
+   532→        this.childParam.set(params.warmup, params.reload, params.smoothReload, params.heat,
+   533→          params.recoil, params.charge, params.x + tmpV1.x, params.y + tmpV1.y, mr * sign + params.rotation);
+   534→        this.childParam.sideMultiplier = params.sideMultiplier;
+   535→        this.childParam.life = params.life;
+   536→        this.childParam.sideOverride = i;
+   537→        for (const child of this.children) {
+   538→          child.draw(this.childParam);
+   539→        }
+   540→      }
+   541→    }
+   542→
+   543→    Draw.xscl = preXscl;
+   544→    Draw.yscl = preYscl;
+   545→  }
+   546→
+   547→  /** Java RegionPart.rect (L179-182) — region sized by Draw.xscl/yscl, rotated
+   548→   *  about w/2 + originX·xscl. */
+   549→  private rect(region: AtlasRegion, x: number, y: number, rotation: number): void {
+   550→    const w = region.width * Draw.scl * Draw.xscl, h = region.height * Draw.scl * Draw.yscl;
+   551→    Draw.rect(region, x, y, w, h, w / 2 + this.originX * Draw.xscl, h / 2 + this.originY * Draw.yscl, rotation);
+   552→  }
+   553→
+   554→  override load(name: string): void {
+   555→    // Java: RegionPart.java L184-211
+   556→    const realName = this.name == null ? name + this.suffix : this.name;
+   557→    const atlas = Core.atlas;
+   558→
+   559→    if (this.drawRegion) {
+   560→      if (this.mirror && this.turretShading) {
+   561→        this.regions = [
+   562→          atlas?.opt(`${realName}-r`) ?? null,
+   563→          atlas?.opt(`${realName}-l`) ?? null,
+   564→        ];
+   565→        this.outlines = [
+   566→          atlas?.opt(`${realName}-r-outline`) ?? null,
+   567→          atlas?.opt(`${realName}-l-outline`) ?? null,
+   568→        ];
+   569→      } else {
+   570→        this.regions = [atlas?.opt(realName) ?? null];
+   571→        this.outlines = [atlas?.opt(`${realName}-outline`) ?? null];
+   572→      }
+   573→    }
+   574→
+   575→    this.heat = atlas?.opt(`${realName}-heat`) ?? null;
+   576→    this.light = atlas?.opt(`${realName}-light`) ?? null;
+   577→    for (const child of this.children) {
+   578→      child.turretShading = this.turretShading;
+   579→      child.load(name);
+   580→    }
+   581→  }
+   582→}
+   583→
+   584→// ---------------------------------------------------------------------------
+   585→// FlarePart (FlarePart.java)
+   586→// ---------------------------------------------------------------------------
+   587→
+   588→/** Java FlarePart — spinning tech-blue/white triangle flare. */
+   589→export class FlarePart extends DrawPart {
+   590→  sides = 4;
+   591→  radius = 100;
+   592→  radiusTo = -1;
+   593→  stroke = 6;
+   594→  innerScl = 0.5;
+   595→  innerRadScl = 0.33;
+   596→  x = 0; y = 0; rotation = 0; rotMove = 0; spinSpeed = 0;
+   597→  followRotation = false;
+   598→  color1: Color = Pal.techBlue.cpy();
+   599→  color2: Color = Color.white.cpy();
+   600→  clampProgress = true;
+   601→  progress: PartProgress = PartProgress.warmup;
+   602→  layer = Layer.effect;
+   603→
+   604→  override draw(params: PartParams): void {
+   605→    // Java: FlarePart.java L20-48
+   606→    const z = Draw.z();
+   607→    if (this.layer > 0) Draw.z(this.layer);
+   608→
+   609→    const prog = getClamp(this.progress, params, this.clampProgress);
+   610→    const i = params.sideOverride === -1 ? 0 : params.sideOverride;
+   611→
+   612→    const sign = (i === 0 ? 1 : -1) * params.sideMultiplier;
+   613→    const rad = (params.rotation - 90) * Mathf.radiansDeg;
+   614→    const cos = Math.cos(rad), sin = Math.sin(rad);
+   615→    const vx = this.x * sign, vy = this.y;
+   616→    tmpV1.x = vx * cos - vy * sin;
+   617→    tmpV1.y = vx * sin + vy * cos;
+   618→
+   619→    const rx = params.x + tmpV1.x;
+   620→    const ry = params.y + tmpV1.y;
+   621→    const rot = (this.followRotation ? params.rotation : 0) + this.rotMove * prog
+   622→      + this.rotation + Time.time * this.spinSpeed;
+   623→    const radius = this.radiusTo < 0 ? this.radius : Mathf.lerp(this.radius, this.radiusTo, prog);
+   624→
+   625→    Draw.color(this.color1);
+   626→    for (let j = 0; j < this.sides; j++) {
+   627→      Drawf.tri(rx, ry, this.stroke, radius, (j * 360) / this.sides + rot);
+   628→    }
+   629→
+   630→    Draw.color(this.color2);
+   631→    for (let j = 0; j < this.sides; j++) {
+   632→      Drawf.tri(rx, ry, this.stroke * this.innerScl, radius * this.innerRadScl, (j * 360) / this.sides + rot);
+   633→    }
+   634→
+   635→    Draw.color();
+   636→    Draw.z(z);
+   637→  }
+   638→}
+   639→
+   640→// ---------------------------------------------------------------------------
+   641→// HoverPart (HoverPart.java)
+   642→// ---------------------------------------------------------------------------
+   643→
+   644→/** Java HoverPart — pulsing polygon rings (elude). */
+   645→export class HoverPart extends DrawPart {
+   646→  radius = 4;
+   647→  x = 0; y = 0; rotation = 0; phase = 50; stroke = 3; minStroke = 0.12;
+   648→  circles = 2;
+   649→  sides = 4;
+   650→  color: Color = Color.white.cpy();
+   651→  mirror = false;
+   652→  layer = -1;
+   653→  layerOffset = 0;
+   654→
+   655→  override draw(params: PartParams): void {
+   656→    // Java: HoverPart.java L16-50
+   657→    const z = Draw.z();
+   658→    if (this.layer > 0) Draw.z(this.layer);
+   659→    if (this.under && this.turretShading) Draw.z(z - 0.0001);
+   660→
+   661→    Draw.z(Draw.z() + this.layerOffset);
+   662→
+   663→    const len = this.mirror && params.sideOverride === -1 ? 2 : 1;
+   664→
+   665→    Draw.color(this.color);
+   666→
+   667→    for (let c = 0; c < this.circles; c++) {
+   668→      const fin = ((Time.time / this.phase + c / this.circles) % 1);
+   669→      Lines.stroke((1 - fin) * this.stroke + this.minStroke);
+   670→
+   671→      for (let s = 0; s < len; s++) {
+   672→        // use specific side if necessary
+   673→        const i = params.sideOverride === -1 ? s : params.sideOverride;
+   674→
+   675→        const sign = (i === 0 ? 1 : -1) * params.sideMultiplier;
+   676→        const rad = (params.rotation - 90) * Mathf.radiansDeg;
+   677→        const cos = Math.cos(rad), sin = Math.sin(rad);
+   678→        const vx = this.x * sign, vy = this.y;
+   679→        tmpV1.x = vx * cos - vy * sin;
+   680→        tmpV1.y = vx * sin + vy * cos;
+   681→
+   682→        const rx = params.x + tmpV1.x;
+   683→        const ry = params.y + tmpV1.y;
+   684→
+   685→        Lines.poly(rx, ry, this.sides, this.radius * fin, params.rotation);
+   686→      }
+   687→    }
+   688→
+   689→    Draw.reset();
+   690→
+   691→    Draw.z(z);
+   692→  }
+   693→}
+   694→
+   695→// ---------------------------------------------------------------------------
+   696→// ShapePart (ShapePart.java)
+   697→// ---------------------------------------------------------------------------
+   698→
+   699→/** Java ShapePart — procedural polygon/circle part (disrupt-missile orb). */
+   700→export class ShapePart extends DrawPart {
+   701→  circle = false;
+   702→  hollow = false;
+   703→  sides = 3;
+   704→  radius = 3;
+   705→  radiusTo = -1;
+   706→  stroke = 1;
+   707→  strokeTo = -1;
+   708→  x = 0; y = 0; rotation = 0;
+   709→  moveX = 0; moveY = 0; moveRot = 0;
+   710→  rotateSpeed = 0;
+   711→  color: Color = Color.white.cpy();
+   712→  colorTo: Color | null = null;
+   713→  mirror = false;
+   714→  clampProgress = true;
+   715→  progress: PartProgress = PartProgress.warmup;
+   716→  layer = -1;
+   717→  layerOffset = 0;
+   718→
+   719→  override draw(params: PartParams): void {
+   720→    // Java: ShapePart.java L23-73
+   721→    const z = Draw.z();
+   722→    if (this.layer > 0) Draw.z(this.layer);
+   723→    if (this.under && this.turretShading) Draw.z(z - 0.0001);
+   724→
+   725→    Draw.z(Draw.z() + this.layerOffset);
+   726→
+   727→    const prog = getClamp(this.progress, params, this.clampProgress);
+   728→    const baseRot = Time.time * this.rotateSpeed;
+   729→    const rad = this.radiusTo < 0 ? this.radius : Mathf.lerp(this.radius, this.radiusTo, prog);
+   730→    const str = this.strokeTo < 0 ? this.stroke : Mathf.lerp(this.stroke, this.strokeTo, prog);
+   731→
+   732→    const len = this.mirror && params.sideOverride === -1 ? 2 : 1;
+   733→
+   734→    for (let s = 0; s < len; s++) {
+   735→      // use specific side if necessary
+   736→      const i = params.sideOverride === -1 ? s : params.sideOverride;
+   737→
+   738→      const sign = (i === 0 ? 1 : -1) * params.sideMultiplier;
+   739→      const radn = (params.rotation - 90) * Mathf.radiansDeg;
+   740→      const cos = Math.cos(radn), sin = Math.sin(radn);
+   741→      const vx = (this.x + this.moveX * prog) * sign, vy = this.y + this.moveY * prog;
+   742→      tmpV1.x = vx * cos - vy * sin;
+   743→      tmpV1.y = vx * sin + vy * cos;
+   744→
+   745→      const rx = params.x + tmpV1.x;
+   746→      const ry = params.y + tmpV1.y;
+   747→
+   748→      if (this.colorTo != null) {
+   749→        Draw.colorLerp(this.color, this.colorTo, prog);
+   750→      } else {
+   751→        Draw.color(this.color);
+   752→      }
+   753→
+   754→      // NOTE: exact Java precedence (L56): params.rotation - 90 * sign + ...
+   755→      const shapeRot = this.moveRot * prog * sign + params.rotation - 90 * sign
+   756→        + this.rotation * sign + baseRot * sign;
+   757→
+   758→      if (!this.hollow) {
+   759→        if (!this.circle) {
+   760→          Fill.poly(rx, ry, this.sides, rad, shapeRot);
+   761→        } else {
+   762→          Fill.circle(rx, ry, rad);
+   763→        }
+   764→      } else if (str > 0.0001) {
+   765→        Lines.stroke(str);
+   766→        if (!this.circle) {
+   767→          Lines.poly(rx, ry, this.sides, rad, shapeRot);
+   768→        } else {
+   769→          Lines.circle(rx, ry, rad);
+   770→        }
+   771→        Lines.stroke(1);
+   772→      }
+   773→      Draw.color();
+   774→    }
+   775→
+   776→    Draw.z(z);
+   777→  }
+   778→}
+   779→

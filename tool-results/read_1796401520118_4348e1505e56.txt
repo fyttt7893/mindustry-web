@@ -1,0 +1,1915 @@
+     1→/**
+     2→ * blockrenderer.ts — port of mindustry.graphics.BlockRenderer + FloorRenderer
+     3→ * (the terrain cache) plus the building draw pieces of mindustry.gen.BuildingComp.
+     4→ *
+     5→ * Java references (v159.7 @ c9686eb5):
+     6→ *   mindustry/core/src/mindustry/graphics/BlockRenderer.java   (frame pass, shadows/darkness)
+     7→ *   mindustry/core/src/mindustry/graphics/FloorRenderer.java   (per-chunk terrain cache)
+     8→ *   mindustry/core/src/mindustry/graphics/CacheLayer.java      (layer order)
+     9→ *   mindustry/core/src/mindustry/world/blocks/environment/Floor.java      (drawBase/edges/nonLayer)
+    10→ *   mindustry/core/src/mindustry/world/blocks/environment/StaticWall.java (wall variants + -large)
+    11→ *   mindustry/core/src/mindustry/world/blocks/environment/Cliff.java      (cliffmask tint)
+    12→ *   mindustry/core/src/mindustry/entities/comp/BuildingComp.java (draw/drawCracks/drawTeam)
+    13→ *
+    14→ * ─── The cache (R-E performance fix) ─────────────────────────────────────────
+    15→ * Java caches ALL static terrain into per-chunk (30×30 tiles) GPU meshes, one
+    16→ * mesh per CacheLayer per chunk, and draws 1 draw call per mesh per frame.
+    17→ * This port does exactly the same: `FloorRendererImpl` builds vertex buffers
+    18→ * in the shared SpriteBatch vertex format (24 bytes: pos.xy, uv.xy, packed
+    19→ * color, pad) and renders them with the sprite shader (the same program the
+    20→ * batch uses), one `drawElements` per chunk-layer-texture segment. Cached
+    21→ * content: floor variants + edge blending + ore/overlay floors + static walls
+    22→ * (incl. `-large` 2×2 walls and cliff masks) — everything Java's FloorRenderer
+    23→ * caches. Re-rendered only when a chunk is dirtied (tile/floor/overlay change).
+    24→ *
+    25→ * Chunk quads reference atlas regions from multiple atlas pages; segments are
+    26→ * grouped per texture (JS Map insertion order) so painter order is preserved
+    27→ * inside a page. Vertex UVs are recorded in the y-up "world pass" convention
+    28→ * (vTop/vBottom normalized) so the cache renders correctly regardless of the
+    29→ * atlas region flip state at build time.
+    30→ *
+    31→ * Frame pass order (Java Renderer.draw):
+    32→ *   Layer.floor        — floor cache layers, CacheLayer order (water…normal)
+    33→ *   Layer.block - 1    — shadows (world-sized 1px/tile texture)
+    34→ *   Layer.block - 0.09 — walls cache layer
+    35→ *   Layer.block(+.1)   — dynamic blocks (Java blockTree = cacheLayer `normal`)
+    36→ *   Layer.darkness     — darkness texture
+    37→ *
+    38→ * ─── What is and isn't ported ────────────────────────────────────────────────
+    39→ * PORTED 1:1:
+    40→ *  - FloorRenderer: chunkSize 30, eager pre-cache at world load, dirty-flag
+    41→ *    recache of visible chunks, view-range chunk iteration, per-layer meshes,
+    42→ *    chunk bounds (± tilesize/2) culling, used-layer scan incl. the ±1 border.
+    43→ *  - cacheChunkLayer's three branches: wall blocks (walls layer, dark cliffs
+    44→ *    with data ≥ 5 skipped), floor.drawBase (variants + edges + overlay +
+    45→ *    liquid overlayAlpha redraw), floor.drawNonLayer (cross-layer edge bleed).
+    46→ *  - Floor.drawEdges/drawBlended/doEdge/realBlendId (blendGroup ids, liquid
+    47→ *    ore special case, blender sort prioritizing the real floor, the
+    48→ *    `|| own edges == null` doEdge clause; edge grids resolved through the
+    49→ *    blend GROUP like Java Floor.edges → blendGroup.asFloor().edges).
+    50→ *  - FloorRenderer's walls-layer `growSprites` (0.04 world-unit quad grow
+    51→ *    while caching the walls layer — FloorRenderBatch.draw).
+    52→ *  - StaticWall.drawBase: `-large` 64×64 split into 2×2, eq() group check,
+    53→ *    randomSeed(pack) < 0.5 pick, variants; wall ores on top (wallOre).
+    54→ *  - Cliff.drawBase: cliffmask[data & 0xff] tinted floor.mapColor × 1.6.
+    55→ *  - Block.drawBase variant picks via the bit-exact arc randomSeed INT overload
+    56→ *    (layer.ts xorshift128+ port — fixes the 3-variant distribution bug).
+    57→ *  - processBlocks visible-tile caching keyed on camera tile pos + range.
+    58→ *  - drawBlocks pass: base draw → cracks → foreign-team border. Static blocks
+    59→ *    dispatch by class: StaticProp boulders immediate at Layer.block (Java
+    60→ *    BuildingCacheLayer.normal=30), dynamic Props queued at blockProp (32) +
+    61→ *    '-shadow' at block-1, TallBlock crystals/trees queued at power±1 (69/71)
+    62→ *    — flushed by renderer at the groundUnit/darkness layer boundaries
+    63→ *    (flushStaticZ; Java sorted-batch equivalent).
+    64→ *  - SteamVent (W9-A8): floorDrawMain draws the PARENT floor variant per tile
+    65→ *    + ONE 96×96 sprite per complete 3×3 patch at its top-right tile
+    66→ *    (SteamVent.java); reload() collects updateFloors patch anchors and
+    67→ *    processBlocks() ticks the 15s vent-steam effect (Fx.ventSteam, Pal.vent).
+    68→ *  - drawCracks: `cracks-<size>-<idx>` regions (8 stages, sizes 1..7), stage
+    69→ *    from health fraction, rotation (pos%4)*90, colorl(0.2, …) — exact.
+    70→ *  - Block shadows: world-sized 1px/tile texture (black, alpha 0.71 where
+    71→ *    block.displayShadow) drawn with LINEAR filtering at Layer.block-1 — the
+    72→ *    same visual as Java's shadow FrameBuffer + darkness shader.
+    73→ *  - Darkness overlay: world.getDarkness baked to alpha (1 - colorl) at
+    74→ *    Layer.darkness, 9×9 dirty neighborhood on tile change (recacheWall).
+    75→ *
+    76→ * SIMPLIFICATIONS (visual-only; documented in the work report):
+    77→ *  - Java caches drawCached buildings (conveyors' neighbors: routers/sorters/
+    78→ *    junctions/conduits…) into SpriteCaches per BuildingCacheLayer. Our content
+    79→ *    never sets block.drawCached, so all buildings draw dynamically — the same
+    80→ *    visuals, O(visible buildings) quads/frame instead of O(1).
+    81→ *  - No FBO water animation (CacheLayer.ShaderLayer begin/end): liquid floors
+    82→ *    draw their variant sprites directly — identical to Java with
+    83→ *    animateWater=false. No fog of war, no block lighting (Drawf.light no-op).
+    84→ *  - TiledFloor/autotile floors (erekir tile-gen) are not ported; they fall
+    85→ *    back to the variant path. erekir maps will need a follow-up.
+    86→ *  - Static wall blocks with a Building (never occurs — StaticWall/Cliff have
+    87→ *    no builds) draw their static sprites.
+    88→ *
+    89→ * ─── Region flip note ────────────────────────────────────────────────────────
+    90→ * Cached vertex data is emitted in the y-up world-pass convention (see
+    91→ * MeshRecorder) so it is drawn correctly inside renderer's world pass while
+    92→ * the atlas regions are v-flipped, and stays correct if a chunk is rebuilt
+    93→ * while they are not. The shadow/darkness textures are renderer-private and
+    94→ * use inverted v/v2 UVs directly.
+    95→ *
+    96→ * ─── Headless safety ─────────────────────────────────────────────────────────
+    97→ * Every draw method no-ops (without throwing) while Core.atlas / Draw.batch /
+    98→ * GL are absent, so the module is importable and testable headless. With
+    99→ * GL absent the chunk cache still BUILDS (CPU vertex data + stats/counters)
+   100→ * — the /tmp benchmark harness uses that path.
+   101→ */
+   102→import { Draw, packColor } from '@/game/arc/graphics/batch';
+   103→import { Core } from '@/game/core';
+   104→import { TextureRegion } from '@/game/arc/graphics/region';
+   105→import type { AtlasRegion } from '@/game/arc/graphics/region';
+   106→import { Texture } from '@/game/arc/graphics/texture';
+   107→import { Color } from '@/game/arc/graphics/color';
+   108→import type { GL } from '@/game/arc/graphics/gl';
+   109→import { Mathf } from '@/game/arc/util/math';
+   110→import { Log } from '@/game/arc/util/struct';
+   111→import { world } from '../world/world';
+   112→import type { Block } from '../world/block';
+   113→import { CacheLayer } from '../world/block';
+   114→import { Building } from '../world/building';
+   115→import type { Tile } from '../world/tile';
+   116→import type { FloorBlock } from '../content/blocks-def';
+   117→import { CliffBlock, OreBlock, PropBlock, StaticPropBlock, StaticWallBlock, SteamVentBlock, TallBlockDef, TreeBlockDef } from '../content/blocks-def';
+   118→import { state } from '../core/state';
+   119→import { Fx, Pal } from '../entities/effects';
+   120→import { Time } from '@/game/arc/util/time';
+   121→import { Events, TileChangeEvent, TilePreChangeEvent, TileFloorChangeEvent, TileOverlayChangeEvent, WorldLoadEvent } from '../core/events';
+   122→import { Vars } from '../core/vars';
+   123→import { Layer, randomSeedIndex, randomSeedFloat, randomSeedRange } from './layer';
+   124→import { minimap } from './minimap';
+   125→
+   126→/** mindustry.graphics.BlockRenderer constants. */
+   127→export const crackRegions = 8;
+   128→export const maxCrackSize = 7;
+   129→/** Java BlockRenderer.chunkSize / FloorRenderer.chunksize. */
+   130→export const chunkSize = 30;
+   131→/** Java FloorRenderer.maxSprites per chunk layer (chunkSize² × 9). */
+   132→export const maxSpritesPerChunkLayer = chunkSize * chunkSize * 9;
+   133→/** Max quads per GL segment (Uint16 index limit: 16384×4 = 65536 vertices). */
+   134→const maxQuadsPerSegment = 16384;
+   135→
+   136→/** Java BlockRenderer.shadowColor (Color(0,0,0,0.71)). */
+   137→export const shadowColor = new Color(0, 0, 0, 0.71);
+   138→/** Alpha of a shadowed texel after the darkness shader (1 - 0.29 gray). */
+   139→const shadowAlpha = 0.71;
+   140→
+   141→/** Java Vars.enableDarkness (web port: no settings wiring yet). */
+   142→export let enableDarkness = true;
+   143→export function setEnableDarkness(v: boolean): void {
+   144→  enableDarkness = v;
+   145→}
+   146→
+   147→/**
+   148→ * Camera shape needed from the renderer (avoids an import cycle).
+   149→ * `combined` is the y-up world projection the batch uses during the world pass.
+   150→ */
+   151→export interface CameraLike {
+   152→  position: { x: number; y: number };
+   153→  width: number;
+   154→  height: number;
+   155→  combined: Float32Array;
+   156→}
+   157→
+   158→/** 1×1 px RGBA upload scratch (Java Pixmaps.drawPixel). */
+   159→const px = new Uint8Array(4);
+   160→
+   161→/** Java Floor.drawEdges d8 iteration order (Geometry.d8). */
+   162→const d8x = [1, 1, 0, -1, -1, -1, 0, 1];
+   163→const d8y = [0, 1, 1, 1, 0, -1, -1, -1];
+   164→
+   165→/** Java Vars.darkRadius (recacheWall neighborhood). */
+   166→const darkRadius = 4;
+   167→
+   168→// ---------------------------------------------------------------------------
+   169→// z-deferred static-block draws (Java `Draw.sort(true)` inter-layering).
+   170→// Java's sorted SpriteBatch draws a block's z-32 prop sprite / z-69/71 tall
+   171→// block AFTER all z-30 blocks and AROUND the ground-unit pass (Layer 60); this
+   172→// port defers those draws here and the renderer flushes them at the Java layer
+   173→// boundaries (see flushStaticZ below).
+   174→// ---------------------------------------------------------------------------
+   175→
+   176→interface ZDraw {
+   177→  z: number;
+   178→  seq: number;
+   179→  fn: () => void;
+   180→}
+   181→
+   182→const zDraws: ZDraw[] = [];
+   183→let zDrawSeq = 0;
+   184→
+   185→/** Queue a static-block draw at a layer (Java Draw.z + sorted batch). */
+   186→function queueZDraw(z: number, fn: () => void): void {
+   187→  zDraws.push({ z, seq: zDrawSeq++, fn });
+   188→}
+   189→
+   190→/**
+   191→ * Run (and remove) queued static-block draws with z < upTo, ordered by
+   192→ * (z, insertion) — the renderer calls this at Layer.groundUnit and
+   193→ * Layer.darkness so props/tall blocks interleave with units exactly like
+   194→ * Java's sorted flush.
+   195→ */
+   196→export function flushStaticZ(upTo: number): void {
+   197→  if (zDraws.length === 0) return;
+   198→  let any = false;
+   199→  for (let i = 0; i < zDraws.length; i++) any ||= zDraws[i].z < upTo;
+   200→  if (!any) return;
+   201→  const run: ZDraw[] = [];
+   202→  const keep: ZDraw[] = [];
+   203→  for (const e of zDraws) (e.z < upTo ? run : keep).push(e);
+   204→  run.sort((a, b) => a.z - b.z || a.seq - b.seq);
+   205→  for (const e of run) e.fn();
+   206→  zDraws.length = 0;
+   207→  for (const e of keep) zDraws.push(e);
+   208→}
+   209→
+   210→/** whether Building.draw is overridden by a behavior class. */
+   211→function hasDrawOverride(build: Building): boolean {
+   212→  return build.draw !== Building.prototype.draw;
+   213→}
+   214→
+   215→/** Duck-typed ConstructBuild state (entities/input wave provides it). */
+   216→interface ConstructState {
+   217→  current?: Block | null;
+   218→  previous?: Block | null;
+   219→  progress?: number;
+   220→}
+   221→
+   222→/** A floor/overlay/wall block viewed with its FloorBlock extension fields. */
+   223→type FBlock = Block & FloorBlock;
+   224→
+   225→function asFBlock(b: Block): FBlock {
+   226→  return b as FBlock;
+   227→}
+   228→
+   229→function isAir(b: Block): boolean {
+   230→  return b.id === 0;
+   231→}
+   232→
+   233→// ---------------------------------------------------------------------------
+   234→// UV helpers — all cached UVs are stored in the y-up "world pass" convention.
+   235→// ---------------------------------------------------------------------------
+   236→
+   237→/** A quad's texture mapping, flip-state independent. */
+   238→export interface UVRect {
+   239→  texture: Texture | null;
+   240→  u: number;
+   241→  u2: number;
+   242→  /** GL v of the sprite's image TOP row (the larger v). */
+   243→  vTop: number;
+   244→  /** GL v of the sprite's image BOTTOM row (the smaller v). */
+   245→  vBottom: number;
+   246→  width: number;
+   247→  height: number;
+   248→  /** atlas region name (debug recording / tests). */
+   249→  name?: string;
+   250→}
+   251→
+   252→/** Normalizes any TextureRegion (flipped or not) into a UVRect. */
+   253→function uvOf(region: TextureRegion): UVRect {
+   254→  const vTop = Math.max(region.v, region.v2);
+   255→  const vBottom = Math.min(region.v, region.v2);
+   256→  return {
+   257→    texture: region.texture,
+   258→    u: Math.min(region.u, region.u2),
+   259→    u2: Math.max(region.u, region.u2),
+   260→    vTop,
+   261→    vBottom,
+   262→    width: region.width,
+   263→    height: region.height,
+   264→    name: (region as AtlasRegion).name,
+   265→  };
+   266→}
+   267→
+   268→/** Java CacheLayer.all draw order (arc registers tar before cryofluid — our
+   269→ *  block.ts enum swaps them; this array restores the Java order). */
+   270→const LAYER_DRAW_ORDER: CacheLayer[] = [
+   271→  CacheLayer.water, CacheLayer.mud, CacheLayer.tar, CacheLayer.slag,
+   272→  CacheLayer.arkycite, CacheLayer.cryofluid, CacheLayer.space, CacheLayer.normal,
+   273→];
+   274→
+   275→// ---------------------------------------------------------------------------
+   276→// MeshRecorder — captures quads in the SpriteBatch vertex format.
+   277→// Mirrors arc's FloorRenderBatch: no mix color, one packed color per quad.
+   278→// ---------------------------------------------------------------------------
+   279→
+   280→const WHITE_PACKED = packColor(1, 1, 1, 1);
+   281→
+   282→/** Growable interleaved vertex buffer (24 bytes / vertex, 4 vertices / quad). */
+   283→class QuadBuffer {
+   284→  private buf = new ArrayBuffer(2048 * 4 * 24);
+   285→  private f32 = new Float32Array(this.buf);
+   286→  private u32 = new Uint32Array(this.buf);
+   287→  quads = 0;
+   288→
+   289→  private grow(): void {
+   290→    const cap = this.quads + 256;
+   291→    if (cap * 4 * 24 <= this.buf.byteLength) return;
+   292→    let size = this.buf.byteLength;
+   293→    while (cap * 4 * 24 > size) size *= 2;
+   294→    const next = new ArrayBuffer(size);
+   295→    new Float32Array(next).set(this.f32.subarray(0, this.quads * 24));
+   296→    this.buf = next;
+   297→    this.f32 = new Float32Array(next);
+   298→    this.u32 = new Uint32Array(next);
+   299→  }
+   300→
+   301→  /** One quad: 4 corners + per-corner uv (world-pass convention) + packed color. */
+   302→  push(
+   303→    x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number,
+   304→    u: number, u2: number, vTop: number, vBottom: number,
+   305→    c: number,
+   306→  ): void {
+   307→    if ((this.quads + 1) * 96 > this.buf.byteLength) this.grow();
+   308→    let o = this.quads * 24;
+   309→    // corner1 (x, y) → (u, vBottom); corner2 (x, y+h) → (u, vTop);
+   310→    // corner3 (x+w, y+h) → (u2, vTop); corner4 (x+w, y) → (u2, vBottom)
+   311→    this.f32[o] = x1; this.f32[o + 1] = y1; this.f32[o + 2] = u; this.f32[o + 3] = vBottom; this.u32[o + 4] = c;
+   312→    o += 6;
+   313→    this.f32[o] = x2; this.f32[o + 1] = y2; this.f32[o + 2] = u; this.f32[o + 3] = vTop; this.u32[o + 4] = c;
+   314→    o += 6;
+   315→    this.f32[o] = x3; this.f32[o + 1] = y3; this.f32[o + 2] = u2; this.f32[o + 3] = vTop; this.u32[o + 4] = c;
+   316→    o += 6;
+   317→    this.f32[o] = x4; this.f32[o + 1] = y4; this.f32[o + 2] = u2; this.f32[o + 3] = vBottom; this.u32[o + 4] = c;
+   318→    this.quads++;
+   319→  }
+   320→
+   321→  /** Exact-size Float32Array copy of the used range (for GL upload / asserts). */
+   322→  data(): Float32Array {
+   323→    return this.f32.slice(0, this.quads * 24);
+   324→  }
+   325→}
+   326→
+   327→/** One drawable range: a texture + its vertex data. */
+   328→export interface MeshSegment {
+   329→  texture: Texture | null;
+   330→  data: Float32Array;
+   331→  quads: number;
+   332→  /** GL handles (null until first draw with a live context). */
+   333→  vao: WebGLVertexArrayObject | null;
+   334→  vbo: WebGLBuffer | null;
+   335→  /** how many quads were drawn through this segment this frame (stats/tests). */
+   336→  drawnQuads: number;
+   337→}
+   338→
+   339→/**
+   340→ * Records static terrain quads. `debugNames` (tests only, enabled via
+   341→ * `blockrenderer.debugRecordNames`) collects the region name of every quad.
+   342→ */
+   343→class MeshRecorder {
+   344→  private segments = new Map<Texture | null, QuadBuffer>();
+   345→  private colorPacked = WHITE_PACKED;
+   346→  quads = 0;
+   347→  debugNames: string[] | null = null;
+   348→  /**
+   349→   * Java FloorRenderBatch grow (FloorRenderer.growSprites): quads recorded
+   350→   * while caching the walls layer are expanded by 0.04 world units on every
+   351→   * side to hide precision seams between adjacent wall sprites.
+   352→   */
+   353→  grow = 0;
+   354→
+   355→  setColor(r: number, g: number, b: number, a: number): void {
+   356→    this.colorPacked = packColor(Mathf.clamp(r, 0, 1), Mathf.clamp(g, 0, 1), Mathf.clamp(b, 0, 1), Mathf.clamp(a, 0, 1));
+   357→  }
+   358→
+   359→  setWhite(): void {
+   360→    this.colorPacked = WHITE_PACKED;
+   361→  }
+   362→
+   363→  alpha(a: number): void {
+   364→    const alpha = (Mathf.clamp(a, 0, 1) * 255) | 0;
+   365→    this.colorPacked = ((this.colorPacked & 0x00ffffff) | (alpha << 24)) >>> 0;
+   366→  }
+   367→
+   368→  /**
+   369→   * Centered rect (Draw.rect semantics): size defaults to region size × Draw.scl;
+   370→   * optional CCW rotation about the center (exact SpriteBatch.draw math).
+   371→   */
+   372→  rect(uv: UVRect, x: number, y: number, rotation?: number, w?: number, h?: number): void {
+   373→    const width = w ?? uv.width * Draw.scl;
+   374→    const height = h ?? uv.height * Draw.scl;
+   375→    let buf = this.segments.get(uv.texture);
+   376→    if (buf === undefined) {
+   377→      buf = new QuadBuffer();
+   378→      this.segments.set(uv.texture, buf);
+   379→    }
+   380→    const c = this.colorPacked;
+   381→    // Java FloorRenderBatch.draw grow: x -= grow; y -= grow; width += grow*2
+   382→    // (center unchanged, quad expanded — applied before the rotation branch)
+   383→    const px = x - width / 2 - this.grow;
+   384→    const py = y - height / 2 - this.grow;
+   385→    const gwidth = width + this.grow * 2;
+   386→    const gheight = height + this.grow * 2;
+   387→    if (rotation === undefined || Mathf.zero(rotation)) {
+   388→      const fx2 = px + gwidth;
+   389→      const fy2 = py + gheight;
+   390→      buf.push(px, py, px, fy2, fx2, fy2, fx2, py, uv.u, uv.u2, uv.vTop, uv.vBottom, c);
+   391→    } else {
+   392→      // arc Batch.draw rotation (origin = center)
+   393→      const worldOriginX = px + gwidth / 2;
+   394→      const worldOriginY = py + gheight / 2;
+   395→      const fx = -gwidth / 2;
+   396→      const fy = -gheight / 2;
+   397→      const fx2 = gwidth / 2;
+   398→      const fy2 = gheight / 2;
+   399→      const cos = Mathf.cosDeg(rotation);
+   400→      const sin = Mathf.sinDeg(rotation);
+   401→      const x1 = cos * fx - sin * fy + worldOriginX;
+   402→      const y1 = sin * fx + cos * fy + worldOriginY;
+   403→      const x2 = cos * fx - sin * fy2 + worldOriginX;
+   404→      const y2 = sin * fx + cos * fy2 + worldOriginY;
+   405→      const x3 = cos * fx2 - sin * fy2 + worldOriginX;
+   406→      const y3 = sin * fx2 + cos * fy2 + worldOriginY;
+   407→      const x4 = x1 + (x3 - x2);
+   408→      const y4 = y3 - (y2 - y1);
+   409→      buf.push(x1, y1, x2, y2, x3, y3, x4, y4, uv.u, uv.u2, uv.vTop, uv.vBottom, c);
+   410→    }
+   411→    this.quads++;
+   412→    if (this.debugNames !== null) this.debugNames.push(uv.name ?? '?');
+   413→  }
+   414→
+   415→  /** Finish into upload-ready segments (texture insertion order preserved). */
+   416→  finish(): MeshSegment[] {
+   417→    const out: MeshSegment[] = [];
+   418→    for (const [texture, buf] of this.segments) {
+   419→      const data = buf.data();
+   420→      for (let off = 0; off < buf.quads; off += maxQuadsPerSegment) {
+   421→        const quads = Math.min(maxQuadsPerSegment, buf.quads - off);
+   422→        out.push({
+   423→          texture,
+   424→          data: quads === buf.quads ? data : data.slice(off * 24, (off + quads) * 24),
+   425→          quads,
+   426→          vao: null,
+   427→          vbo: null,
+   428→          drawnQuads: 0,
+   429→        });
+   430→      }
+   431→    }
+   432→    return out;
+   433→  }
+   434→}
+   435→
+   436→/** A chunk's cached mesh for one CacheLayer. */
+   437→export interface ChunkLayerMesh {
+   438→  segments: MeshSegment[];
+   439→  quads: number;
+   440→  /** world-space bounds incl. the ±tilesize/2 pad (Java ChunkMesh.bounds). */
+   441→  minX: number;
+   442→  minY: number;
+   443→  maxX: number;
+   444→  maxY: number;
+   445→  /** region names per quad — only while blockrenderer.debugRecordNames (tests). */
+   446→  debugNames?: string[];
+   447→}
+   448→
+   449→// ---------------------------------------------------------------------------
+   450→// StaticMeshRenderer — draws MeshSegments with the sprite shader (the same
+   451→// program/uniform set SpriteBatch.flush uses; no mix color, blending on).
+   452→// ---------------------------------------------------------------------------
+   453→
+   454→class StaticMeshRenderer {
+   455→  private gl: GL | null = null;
+   456→  private ibo: WebGLBuffer | null = null;
+   457→  private prog: WebGLProgram | null = null;
+   458→  private aPos = -1;
+   459→  private aUV = -1;
+   460→  private aColor = -1;
+   461→  private uProj: WebGLUniformLocation | null = null;
+   462→  private uTex: WebGLUniformLocation | null = null;
+   463→  private uColor: WebGLUniformLocation | null = null;
+   464→  private iboQuads = 0;
+   465→
+   466→  init(gl: GL | null): void {
+   467→    if (this.gl !== null || gl === null) return;
+   468→    const raw = gl.raw;
+   469→    // shader program comes from the shared sprite batch (SpriteShader)
+   470→    const batch = Draw.batch;
+   471→    const prog = batch !== null ? batch.shader.program : null;
+   472→    if (prog === null) return;
+   473→    this.gl = gl;
+   474→    this.prog = prog;
+   475→    // Attribute probing mirrors SpriteBatch.cacheLocations's fallback lists —
+   476→    // GL attribute names are case-sensitive: the sprite shader declares
+   477→    // `a_texCoord0` (capital C), so probing only the lowercase variant made
+   478→    // getAttribLocation return -1 → segment VAOs got NO uv pointer → WebGL
+   479→    // fell back to the constant generic attribute (0,0) → every cached
+   480→    // terrain quad sampled one texel (the page's white bottom-left corner)
+   481→    // → the "flat white terrain, only buildings visible" bug.
+   482→    const attr = (names: string[]): number => {
+   483→      for (const n of names) {
+   484→        const l = raw.getAttribLocation(prog, n);
+   485→        if (l >= 0) return l;
+   486→      }
+   487→      return -1;
+   488→    };
+   489→    this.aPos = attr(['a_position', 'a_Position']);
+   490→    this.aUV = attr(['a_texcoord0', 'a_texCoord0', 'a_texCoord']);
+   491→    this.aColor = attr(['a_color', 'a_Color']);
+   492→    this.uProj = gl.getUniformLocationCached(prog, 'u_projTrans');
+   493→    this.uTex = gl.getUniformLocationCached(prog, 'u_texture');
+   494→    this.uColor = gl.getUniformLocationCached(prog, 'u_color');
+   495→    if (this.aPos < 0 || this.aUV < 0 || this.aColor < 0) {
+   496→      // Without all three attributes a mesh draw would sample/blend wrong
+   497→      // (that is how the white-screen bug manifested) — refuse to draw GL-side
+   498→      // and keep the headless accounting path instead of misrendering.
+   499→      Log.err('blockrenderer',
+   500→        `terrain mesh shader is missing attributes (pos=${this.aPos} uv=${this.aUV} color=${this.aColor}) — cache draws disabled`);
+   501→      this.gl = null;
+   502→      return;
+   503→    }
+   504→    this.ibo = raw.createBuffer();
+   505→    raw.bindBuffer(raw.ELEMENT_ARRAY_BUFFER, this.ibo);
+   506→    this.iboQuads = Math.max(maxQuadsPerSegment, 2048);
+   507→    const indices = new Uint16Array(this.iboQuads * 6);
+   508→    for (let i = 0, j = 0; i < indices.length; i += 6, j += 4) {
+   509→      indices[i] = j;
+   510→      indices[i + 1] = j + 1;
+   511→      indices[i + 2] = j + 2;
+   512→      indices[i + 3] = j + 2;
+   513→      indices[i + 4] = j + 3;
+   514→      indices[i + 5] = j;
+   515→    }
+   516→    raw.bufferData(raw.ELEMENT_ARRAY_BUFFER, indices, raw.STATIC_DRAW);
+   517→    raw.bindBuffer(raw.ELEMENT_ARRAY_BUFFER, null);
+   518→  }
+   519→
+   520→  /** Uploads a segment's VBO/VAO on first use. */
+   521→  private ensure(seg: MeshSegment): void {
+   522→    const gl = this.gl;
+   523→    if (gl === null || seg.vao !== null) return;
+   524→    const raw = gl.raw;
+   525→    seg.vbo = raw.createBuffer();
+   526→    raw.bindBuffer(raw.ARRAY_BUFFER, seg.vbo);
+   527→    raw.bufferData(raw.ARRAY_BUFFER, seg.data, raw.STATIC_DRAW);
+   528→    seg.vao = raw.createVertexArray();
+   529→    raw.bindVertexArray(seg.vao);
+   530→    raw.bindBuffer(raw.ARRAY_BUFFER, seg.vbo);
+   531→    if (this.aPos >= 0) {
+   532→      raw.enableVertexAttribArray(this.aPos);
+   533→      raw.vertexAttribPointer(this.aPos, 2, raw.FLOAT, false, 24, 0);
+   534→    }
+   535→    if (this.aUV >= 0) {
+   536→      raw.enableVertexAttribArray(this.aUV);
+   537→      raw.vertexAttribPointer(this.aUV, 2, raw.FLOAT, false, 24, 8);
+   538→    }
+   539→    if (this.aColor >= 0) {
+   540→      raw.enableVertexAttribArray(this.aColor);
+   541→      raw.vertexAttribPointer(this.aColor, 4, raw.UNSIGNED_BYTE, true, 24, 16);
+   542→    }
+   543→    raw.bindBuffer(raw.ELEMENT_ARRAY_BUFFER, this.ibo);
+   544→    raw.bindVertexArray(null);
+   545→    raw.bindBuffer(raw.ARRAY_BUFFER, null);
+   546→  }
+   547→
+   548→  /**
+   549→   * Draws segments. Caller must have flushed the sprite batch. Mirrors
+   550→   * SpriteBatch.flush's GL state (program, uniforms, blending, depthMask).
+   551→   */
+   552→  drawSegments(segments: MeshSegment[], projection: Float32Array): void {
+   553→    const gl = this.gl;
+   554→    if (gl === null || this.prog === null) {
+   555→      // headless: account only
+   556→      for (const seg of segments) seg.drawnQuads = seg.quads;
+   557→      return;
+   558→    }
+   559→    const raw = gl.raw;
+   560→    raw.useProgram(this.prog);
+   561→    if (this.uProj !== null) raw.uniformMatrix4fv(this.uProj, false, projection);
+   562→    if (this.uTex !== null) raw.uniform1i(this.uTex, 0);
+   563→    if (this.uColor !== null) raw.uniform4f(this.uColor, 0, 0, 0, 0);
+   564→    raw.depthMask(false);
+   565→    raw.enable(raw.BLEND);
+   566→    raw.blendFuncSeparate(raw.SRC_ALPHA, raw.ONE_MINUS_SRC_ALPHA, raw.ONE, raw.ONE_MINUS_SRC_ALPHA);
+   567→    for (const seg of segments) {
+   568→      if (seg.texture !== null && seg.texture.glTexture !== null) seg.texture.bind(0);
+   569→      this.ensure(seg);
+   570→      if (seg.vao === null) continue;
+   571→      raw.bindVertexArray(seg.vao);
+   572→      raw.drawElements(raw.TRIANGLES, seg.quads * 6, raw.UNSIGNED_SHORT, 0);
+   573→      seg.drawnQuads = seg.quads;
+   574→    }
+   575→    raw.bindVertexArray(null);
+   576→  }
+   577→
+   578→  disposeSegment(seg: MeshSegment): void {
+   579→    const gl = this.gl;
+   580→    if (gl === null) return;
+   581→    if (seg.vao !== null) gl.raw.deleteVertexArray(seg.vao);
+   582→    if (seg.vbo !== null) gl.raw.deleteBuffer(seg.vbo);
+   583→    seg.vao = null;
+   584→    seg.vbo = null;
+   585→  }
+   586→}
+   587→
+   588→// ---------------------------------------------------------------------------
+   589→// Java Floor draw code (Floor.drawBase family) against the recorder.
+   590→// ---------------------------------------------------------------------------
+   591→
+   592→/**
+   593→ * Java SteamVent.checkAdjacent (SteamVent.java:84-92): every tile of the 3×3
+   594→ * patch whose TOP-RIGHT corner is `tile` (offsets after `sub(1,1)` = the box
+   595→ * x-2..x, y-2..y) has this vent floor.
+   596→ */
+   597→function ventCheckAdjacent(tile: Tile, floor: FBlock): boolean {
+   598→  for (let dx = -2; dx <= 0; dx++) {
+   599→    for (let dy = -2; dy <= 0; dy++) {
+   600→      const other = world.tile(tile.x + dx, tile.y + dy);
+   601→      if (other === null || other.floor !== floor) return false;
+   602→    }
+   603→  }
+   604→  return true;
+   605→}
+   606→
+   607→/**
+   608→ * Floor.drawMain — variant region at the tile center.
+   609→ * Java SteamVent.drawMain (SteamVent.java:49-58): draw the PARENT floor's
+   610→ * variant on every vent tile, then — only on the top-right tile of a full 3×3
+   611→ * vent patch — the single 96×96 (3×3-tile) vent sprite at (worldx-8, worldy-8).
+   612→ */
+   613→function floorDrawMain(d: MeshRecorder, tile: Tile, floor: FBlock): void {
+   614→  const atlas = Core.atlas;
+   615→  if (atlas === null) return;
+   616→  if (floor instanceof SteamVentBlock) {
+   617→    const parent = floor.parent;
+   618→    if (parent !== null && parent !== floor && !isAir(parent) && (parent as FloorBlock).variants !== undefined) {
+   619→      floorDrawMain(d, tile, parent as FloorBlock);
+   620→    }
+   621→    if (ventCheckAdjacent(tile, floor)) {
+   622→      const vname = floor.variants === 0
+   623→        ? floor.name
+   624→        : `${floor.name}${randomSeedIndex(tile.pos(), floor.variants - 1) + 1}`;
+   625→      const vregion = atlas.opt(vname);
+   626→      if (vregion !== null) {
+   627→        // Java: Draw.rect(variantRegions[...], tile.worldx() - tilesize, tile.worldy() - tilesize)
+   628→        d.rect(uvOf(vregion), tile.worldx() - Vars.tilesize, tile.worldy() - Vars.tilesize);
+   629→      }
+   630→    }
+   631→    return;
+   632→  }
+   633→  const name = floor.variants === 0
+   634→    ? floor.name
+   635→    : `${floor.name}${randomSeedIndex(tile.pos(), floor.variants - 1) + 1}`;
+   636→  const region = atlas.opt(name);
+   637→  if (region === null) return;
+   638→  d.rect(uvOf(region), tile.worldx(), tile.worldy());
+   639→}
+   640→
+   641→/** Floor.blendId — blendGroup (or self) content id. */
+   642→function blendIdOf(floor: FBlock): number {
+   643→  return (floor.blendGroup ?? floor).id;
+   644→}
+   645→
+   646→/** Floor.realBlendId — liquid+overlay special case (ores excluded). */
+   647→function realBlendId(floor: FBlock, tile: Tile): number {
+   648→  const tfloor = asFBlock(tile.floor);
+   649→  const toverlay = asFBlock(tile.overlay);
+   650→  if (tfloor.isLiquid && !isAir(tile.overlay) && !(tile.overlay instanceof OreBlock)) {
+   651→    return -((blendIdOf(toverlay)) | (blendIdOf(tfloor) << 15));
+   652→  }
+   653→  return blendIdOf(floor);
+   654→}
+   655→
+   656→/** Java Floor.drawEdges + drawBlended (exact port, incl. blender sort). */
+   657→function floorDrawEdges(d: MeshRecorder, tile: Tile, floor: FBlock): void {
+   658→  const atlas = Core.atlas;
+   659→  if (atlas === null) return;
+   660→  const blenders: FBlock[] = [];
+   661→  const blended = new Set<number>();
+   662→  const dirs = [0, 0, 0, 0, 0, 0, 0, 0];
+   663→  const realCache = asFBlock(tile.floor).cacheLayer;
+   664→  // Java Floor.doEdge: this floor's own (blend-group) edge grid
+   665→  const ownEdges = floorEdgeGrid(floor);
+   666→
+   667→  for (let i = 0; i < 8; i++) {
+   668→    const other = tile.nearby(d8x[i], d8y[i]);
+   669→    if (other === null) continue;
+   670→    const ob = (floor === tile.floor || isAir(other.overlay) ? other.floor : other.overlay) as FBlock;
+   671→    const obEdges = floorEdgeGrid(ob);
+   672→    if (ob.drawEdgeOut
+   673→      && (realBlendId(ob, other) > realBlendId(floor, tile) || ownEdges === null)
+   674→      && asFBlock(other.floor).cacheLayer === realCache
+   675→      && obEdges !== null) {
+   676→      if (!blended.has(ob.id)) {
+   677→        blended.add(ob.id);
+   678→        blenders.push(ob);
+   679→      }
+   680→      dirs[i] = ob.id;
+   681→    }
+   682→  }
+   683→
+   684→  // Java: blenders.sort(a -> a.id + (tile.floor() != this && a == tile.floor() ? 99999 : 0))
+   685→  const key = (b: FBlock): number => b.id + (tile.floor !== floor && b === tile.floor ? 99999 : 0);
+   686→  blenders.sort((a, b) => key(a) - key(b));
+   687→
+   688→  for (const blender of blenders) {
+   689→    const edges = floorEdgeGrid(blender)!;
+   690→    for (let i = 0; i < 8; i++) {
+   691→      const other = tile.nearby(d8x[i], d8y[i]);
+   692→      if (other === null) continue;
+   693→      const ob = (floor === tile.floor || isAir(other.overlay) ? other.floor : other.overlay) as FBlock;
+   694→      if (ob === blender && dirs[i] === blender.id) {
+   695→        // Java edge(x, y, 1 - point.x, 1 - point.y) = edges[rx][2 - ry]
+   696→        const rx = 1 - d8x[i];
+   697→        const ry = 1 - d8y[i];
+   698→        const cell = edges[rx]![2 - ry]!;
+   699→        d.rect(cell, tile.worldx(), tile.worldy());
+   700→      }
+   701→    }
+   702→  }
+   703→}
+   704→
+   705→/** Floor.drawNonLayer — neighbors of `layer` bleed their edges onto this tile. */
+   706→function floorDrawNonLayer(d: MeshRecorder, tile: Tile, layer: CacheLayer): void {
+   707→  const blenders: FBlock[] = [];
+   708→  const blended = new Set<number>();
+   709→
+   710→  for (let i = 0; i < 8; i++) {
+   711→    const other = tile.nearby(d8x[i], d8y[i]);
+   712→    if (other === null) continue;
+   713→    const ofloor = asFBlock(other.floor);
+   714→    if (ofloor.drawEdgeOut && ofloor.cacheLayer === layer && floorEdgeGrid(ofloor) !== null) {
+   715→      if (!blended.has(ofloor.id)) {
+   716→        blended.add(ofloor.id);
+   717→        blenders.push(ofloor);
+   718→      }
+   719→    }
+   720→  }
+   721→  for (const blender of blenders) {
+   722→    const edges = floorEdgeGrid(blender)!;
+   723→    for (let i = 0; i < 8; i++) {
+   724→      const other = tile.nearby(d8x[i], d8y[i]);
+   725→      if (other === null) continue;
+   726→      if (other.floor === blender) {
+   727→        const rx = 1 - d8x[i];
+   728→        const ry = 1 - d8y[i];
+   729→        const cell = edges[rx]![2 - ry]!;
+   730→        d.rect(cell, tile.worldx(), tile.worldy());
+   731→      }
+   732→    }
+   733→  }
+   734→}
+   735→
+   736→/** Floor.drawOverlay — the overlay's full drawBase (Java recursion). */
+   737→function floorDrawOverlay(d: MeshRecorder, tile: Tile, floor: FBlock): void {
+   738→  const overlay = asFBlock(tile.overlay);
+   739→  if (!isAir(tile.overlay) && overlay !== floor) {
+   740→    floorDrawBase(d, tile, overlay);
+   741→  }
+   742→}
+   743→
+   744→/** Floor.drawBase — main + edges + overlay + liquid overlayAlpha redraw. */
+   745→function floorDrawBase(d: MeshRecorder, tile: Tile, floor: FBlock): void {
+   746→  floorDrawMain(d, tile, floor);
+   747→  if (floor.drawEdgeIn) {
+   748→    floorDrawEdges(d, tile, floor);
+   749→  }
+   750→  floorDrawOverlay(d, tile, floor);
+   751→  if (!isAir(tile.overlay) && tile.floor === floor && floor.isLiquid) {
+   752→    d.alpha(1 - floor.overlayAlpha);
+   753→    floorDrawMain(d, tile, floor);
+   754→    d.setWhite();
+   755→  }
+   756→}
+   757→
+   758→// ---------------------------------------------------------------------------
+   759→// Java StaticWall / Cliff / Block drawBase (walls cache layer).
+   760→// ---------------------------------------------------------------------------
+   761→
+   762→/** StaticWall.eq — the 2×2 tile group is one block. */
+   763→function wallEq(block: Block, rx: number, ry: number): boolean {
+   764→  if (rx >= world.width() - 1 || ry >= world.height() - 1) return false;
+   765→  const a = world.tile(rx + 1, ry);
+   766→  const b = world.tile(rx, ry + 1);
+   767→  const c = world.tile(rx, ry);
+   768→  const e = world.tile(rx + 1, ry + 1);
+   769→  return a !== null && b !== null && c !== null && e !== null
+   770→    && a.block === block && b.block === block && c.block === block && e.block === block;
+   771→}
+   772→
+   773→/** StaticWall.drawBase — -large 2×2 split / variants + wall ores. */
+   774→function staticWallDrawBase(d: MeshRecorder, tile: Tile, block: Block): void {
+   775→  const atlas = Core.atlas;
+   776→  if (atlas === null) return;
+   777→  const rx = Math.trunc(tile.x / 2) * 2;
+   778→  const ry = Math.trunc(tile.y / 2) * 2;
+   779→  const large = atlas.opt(`${block.name}-large`);
+   780→  const split = large !== null ? splitGrid(large, 2) : null;
+   781→
+   782→  if (large !== null && split !== null && wallEq(block, rx, ry)
+   783→    && randomSeedFloat((ry << 16) | (rx & 0xffff)) < 0.5) {
+   784→    d.rect(split[tile.x % 2]![1 - tile.y % 2]!, tile.worldx(), tile.worldy());
+   785→  } else if (block.variants > 0) {
+   786→    const name = `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`;
+   787→    const region = atlas.opt(name);
+   788→    if (region !== null) d.rect(uvOf(region), tile.worldx(), tile.worldy());
+   789→  } else {
+   790→    const region = atlas.opt(block.name);
+   791→    if (region !== null) d.rect(uvOf(region), tile.worldx(), tile.worldy());
+   792→  }
+   793→
+   794→  // wall ores on top (Java StaticWall.drawBase tail)
+   795→  const overlay = asFBlock(tile.overlay);
+   796→  if (!isAir(tile.overlay) && overlay.wallOre) {
+   797→    floorDrawBase(d, tile, overlay);
+   798→  }
+   799→}
+   800→
+   801→/** Cliff.drawBase — cliffmask[data & 0xff] tinted by the floor color × 1.6. */
+   802→function cliffDrawBase(d: MeshRecorder, tile: Tile): void {
+   803→  const atlas = Core.atlas;
+   804→  if (atlas === null) return;
+   805→  const region = atlas.opt(`cliffmask${tile.data & 0xff}`);
+   806→  if (region === null) return;
+   807→  const c = tile.floor.mapColor;
+   808→  d.setColor(Mathf.clamp(c.r * 1.6, 0, 1), Mathf.clamp(c.g * 1.6, 0, 1), Mathf.clamp(c.b * 1.6, 0, 1), 1);
+   809→  d.rect(uvOf(region), tile.worldx(), tile.worldy());
+   810→  d.setWhite();
+   811→}
+   812→
+   813→/** walls-layer block dispatch (Java tile.block().drawBase(tile) for cacheLayer walls). */
+   814→function wallBlockDrawBase(d: MeshRecorder, tile: Tile, block: Block): void {
+   815→  if (block instanceof CliffBlock) {
+   816→    cliffDrawBase(d, tile);
+   817→  } else if (block instanceof StaticWallBlock) {
+   818→    staticWallDrawBase(d, tile, block);
+   819→  } else {
+   820→    // generic static block (Block.drawBase else-branch)
+   821→    const atlas = Core.atlas;
+   822→    if (atlas === null) return;
+   823→    const name = block.variants === 0
+   824→      ? block.name
+   825→      : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`;
+   826→    const region = atlas.opt(name);
+   827→    if (region !== null) d.rect(uvOf(region), tile.worldx(), tile.worldy());
+   828→    const overlay = asFBlock(tile.overlay);
+   829→    if (!isAir(tile.overlay) && overlay.wallOre) {
+   830→      floorDrawBase(d, tile, overlay);
+   831→    }
+   832→  }
+   833→}
+   834→
+   835→// ---------------------------------------------------------------------------
+   836→// edge/split grids (Java Floor.load: '-edge' 96×96 split 3×3; StaticWall large)
+   837→// ---------------------------------------------------------------------------
+   838→
+   839→const edgeGridCache = new Map<string, UVRect[][] | null>();
+   840→const splitGridCache = new Map<string, UVRect[][]>();
+   841→
+   842→/**
+   843→ * '<blendGroup.name>-edge' split into a 3×3 grid (Java Floor.load
+   844→ * `find(name + "-edge").split(tsize, tsize)`; the accessor used at draw time is
+   845→ * `Floor.edges(x, y)` → `blendGroup.asFloor().edges` — the grid belongs to the
+   846→ * blend GROUP, so e.g. crater-stone/hotrock use stone/basalt edges). The
+   847→ * 96×96 edge sprite at tsize=32px (tilesize/Draw.scl) is exactly 3×3.
+   848→ */
+   849→function floorEdgeGrid(floor: FBlock): UVRect[][] | null {
+   850→  const group = asFBlock(floor.blendGroup ?? floor);
+   851→  const cached = edgeGridCache.get(group.name);
+   852→  if (cached !== undefined) return cached;
+   853→  let result: UVRect[][] | null = null;
+   854→  const atlas = Core.atlas;
+   855→  if (atlas !== null) {
+   856→    const src = atlas.opt(`${group.name}-edge`);
+   857→    if (src !== null) {
+   858→      result = splitGridUV(uvOf(src), 3);
+   859→    }
+   860→  }
+   861→  edgeGridCache.set(group.name, result);
+   862→  return result;
+   863→}
+   864→
+   865→/** Splits a UVRect into an n×n grid of cells (row 0 = image top, col 0 = left).
+   866→ *  Cell `name` = '<src>:<row>-<col>' (debug recording / tests identify edge
+   867→ *  cells and `-large` wall splits without a live GL context). */
+   868→function splitGridUV(src: UVRect, n: number): UVRect[][] {
+   869→  const grid: UVRect[][] = [];
+   870→  for (let row = 0; row < n; row++) {
+   871→    const cells: UVRect[] = [];
+   872→    for (let col = 0; col < n; col++) {
+   873→      const du = (src.u2 - src.u) / n;
+   874→      const dv = (src.vTop - src.vBottom) / n;
+   875→      cells.push({
+   876→        texture: src.texture,
+   877→        u: src.u + col * du,
+   878→        u2: src.u + (col + 1) * du,
+   879→        vTop: src.vTop - row * dv,
+   880→        vBottom: src.vTop - (row + 1) * dv,
+   881→        width: src.width / n,
+   882→        height: src.height / n,
+   883→        name: src.name !== undefined ? `${src.name}:${row}-${col}` : undefined,
+   884→      });
+   885→    }
+   886→    grid.push(cells);
+   887→  }
+   888→  return grid;
+   889→}
+   890→
+   891→/** StaticWall large-region split (2×2) with cache. */
+   892→function splitGrid(src: AtlasRegion, n: number): UVRect[][] {
+   893→  const key = src.name;
+   894→  const cached = splitGridCache.get(key);
+   895→  if (cached !== undefined) return cached;
+   896→  const grid = splitGridUV(uvOf(src), n);
+   897→  splitGridCache.set(key, grid);
+   898→  return grid;
+   899→}
+   900→
+   901→
+   902→// ---------------------------------------------------------------------------
+   903→// FloorRendererImpl — port of mindustry.graphics.FloorRenderer
+   904→// ---------------------------------------------------------------------------
+   905→
+   906→export class FloorRendererImpl {
+   907→  /** cache[cx][cy][layerId] — null layer = not used by that chunk. */
+   908→  private cache: (ChunkLayerMesh | null)[][][] | null = null;
+   909→  private dirty: boolean[][] | null = null;
+   910→  private meshRenderer = new StaticMeshRenderer();
+   911→  chunksX = 0;
+   912→  chunksY = 0;
+   913→  /** frame counters (reset by drawFloor). */
+   914→  drawsThisFrame = 0;
+   915→  quadsThisFrame = 0;
+   916→  quadsTotal = 0;
+   917→
+   918→  init(gl: GL | null): void {
+   919→    this.meshRenderer.init(gl);
+   920→  }
+   921→
+   922→  /** Whether the cache exists (world loaded). */
+   923→  ready(): boolean {
+   924→    return this.cache !== null;
+   925→  }
+   926→
+   927→  /** Java FloorRenderer.reload — dispose + allocate + pre-cache every chunk. */
+   928→  reload(): void {
+   929→    this.dispose();
+   930→    if (world.width() <= 0 || world.height() <= 0) return;
+   931→    this.chunksX = Math.ceil(world.width() / chunkSize);
+   932→    this.chunksY = Math.ceil(world.height() / chunkSize);
+   933→    this.cache = [];
+   934→    this.dirty = [];
+   935→    for (let x = 0; x < this.chunksX; x++) {
+   936→      const col: (ChunkLayerMesh | null)[][] = [];
+   937→      const dcol: boolean[] = [];
+   938→      for (let y = 0; y < this.chunksY; y++) {
+   939→        col.push([]);
+   940→        dcol.push(true);
+   941→      }
+   942→      this.cache.push(col);
+   943→      this.dirty.push(dcol);
+   944→    }
+   945→    edgeGridCache.clear();
+   946→    splitGridCache.clear();
+   947→
+   948→    // Java pre-caches all chunks at load (dynamic=false)
+   949→    this.quadsTotal = 0;
+   950→    for (let x = 0; x < this.chunksX; x++) {
+   951→      for (let y = 0; y < this.chunksY; y++) {
+   952→        this.cacheChunk(x, y);
+   953→      }
+   954→    }
+   955→  }
+   956→
+   957→  dispose(): void {
+   958→    if (this.cache !== null) {
+   959→      for (const col of this.cache) {
+   960→        for (const cell of col) {
+   961→          for (const mesh of cell) {
+   962→            if (mesh == null) continue;
+   963→            for (const seg of mesh.segments) this.meshRenderer.disposeSegment(seg);
+   964→          }
+   965→        }
+   966→      }
+   967→    }
+   968→    this.cache = null;
+   969→    this.dirty = null;
+   970→    this.chunksX = 0;
+   971→    this.chunksY = 0;
+   972→    this.quadsTotal = 0;
+   973→  }
+   974→
+   975→  /** Java recacheTile — queue one tile's chunk for a rebuild. */
+   976→  recacheTile(x: number, y: number): void {
+   977→    if (this.dirty === null) return;
+   978→    const cx = Math.trunc(x / chunkSize);
+   979→    const cy = Math.trunc(y / chunkSize);
+   980→    if (cx >= 0 && cy >= 0 && cx < this.dirty.length && cy < this.dirty[0].length) {
+   981→      this.dirty[cx][cy] = true;
+   982→    }
+   983→  }
+   984→
+   985→  /** Java BlockRenderer.recacheWall — darkRadius box of chunks + darkness. */
+   986→  recacheWall(tile: Tile): void {
+   987→    for (let cx = tile.x - darkRadius; cx <= tile.x + darkRadius; cx++) {
+   988→      for (let cy = tile.y - darkRadius; cy <= tile.y + darkRadius; cy++) {
+   989→        const other = world.tile(cx, cy);
+   990→        if (other !== null) this.recacheTile(other.x, other.y);
+   991→      }
+   992→    }
+   993→  }
+   994→
+   995→  /** Java cacheChunk — rebuild every used layer mesh of a chunk. */
+   996→  cacheChunk(cx: number, cy: number): void {
+   997→    if (this.cache === null) return;
+   998→    const used = new Set<CacheLayer>();
+   999→    const x1 = Math.max(cx * chunkSize - 1, 0);
+  1000→    const y1 = Math.max(cy * chunkSize - 1, 0);
+  1001→    const x2 = Math.min((cx + 1) * chunkSize + 1, world.width());
+  1002→    const y2 = Math.min((cy + 1) * chunkSize + 1, world.height());
+  1003→    for (let tilex = x1; tilex < x2; tilex++) {
+  1004→      for (let tiley = y1; tiley < y2; tiley++) {
+  1005→        const tile = world.rawTile(tilex, tiley);
+  1006→        const wall = tile.block.cacheLayer !== CacheLayer.normal;
+  1007→        if (wall) used.add(tile.block.cacheLayer);
+  1008→        if (!wall || world.isAccessible(tilex, tiley)) {
+  1009→          used.add(asFBlock(tile.floor).cacheLayer);
+  1010→        }
+  1011→      }
+  1012→    }
+  1013→
+  1014→    const cell = this.cache[cx][cy];
+  1015→    for (let i = 0; i < cell.length; i++) {
+  1016→      const mesh = cell[i];
+  1017→      if (mesh != null) {
+  1018→        for (const seg of mesh.segments) this.meshRenderer.disposeSegment(seg);
+  1019→        this.quadsTotal -= mesh.quads;
+  1020→      }
+  1021→      cell[i] = null;
+  1022→    }
+  1023→
+  1024→    for (const layer of used) {
+  1025→      cell[layer] = this.cacheChunkLayer(cx, cy, layer);
+  1026→      if (cell[layer] != null) this.quadsTotal += cell[layer]!.quads;
+  1027→    }
+  1028→    if (this.dirty !== null) this.dirty[cx][cy] = false;
+  1029→  }
+  1030→
+  1031→  /** Java cacheChunkLayer — record one layer of one chunk. */
+  1032→  private cacheChunkLayer(cx: number, cy: number, layer: CacheLayer): ChunkLayerMesh | null {
+  1033→    if (Core.atlas === null) return null;
+  1034→    const rec = new MeshRecorder();
+  1035→    if (blockrenderer.debugRecordNames) rec.debugNames = [];
+  1036→    // Java FloorRenderer.cacheChunkLayer: `if(layer == CacheLayer.walls)
+  1037→    // growSprites = true` — wall sprites grow 0.04 to hide seams.
+  1038→    if (layer === CacheLayer.walls) rec.grow = 0.04;
+  1039→
+  1040→    for (let tilex = cx * chunkSize; tilex < (cx + 1) * chunkSize; tilex++) {
+  1041→      for (let tiley = cy * chunkSize; tiley < (cy + 1) * chunkSize; tiley++) {
+  1042→        const tile = world.tile(tilex, tiley);
+  1043→        if (tile === null) continue;
+  1044→        const floor = asFBlock(tile.floor);
+  1045→
+  1046→        if (tile.block.cacheLayer === layer && layer === CacheLayer.walls
+  1047→          && !(tile.isDarkened() && tile.data >= 5)) {
+  1048→          wallBlockDrawBase(rec, tile, tile.block);
+  1049→        } else if (floor.cacheLayer === layer
+  1050→          && (world.isAccessible(tile.x, tile.y)
+  1051→            || tile.block.cacheLayer !== CacheLayer.walls
+  1052→            || !tile.block.fillsTile)) {
+  1053→          floorDrawBase(rec, tile, floor);
+  1054→        } else if (floor.cacheLayer !== layer && layer !== CacheLayer.walls) {
+  1055→          floorDrawNonLayer(rec, tile, layer);
+  1056→        }
+  1057→      }
+  1058→    }
+  1059→
+  1060→    const chunkunits = chunkSize * Vars.tilesize;
+  1061→    return {
+  1062→      segments: rec.finish(),
+  1063→      quads: rec.quads,
+  1064→      minX: cx * chunkunits - Vars.tilesize / 2,
+  1065→      minY: cy * chunkunits - Vars.tilesize / 2,
+  1066→      maxX: (cx + 1) * chunkunits + Vars.tilesize / 2,
+  1067→      maxY: (cy + 1) * chunkunits + Vars.tilesize / 2,
+  1068→      debugNames: rec.debugNames ?? undefined,
+  1069→    };
+  1070→  }
+  1071→
+  1072→  /** Visible chunk index range (Java drawFloor bounds math). */
+  1073→  private viewRange(): { minx: number; miny: number; maxx: number; maxy: number } | null {
+  1074→    const cam = blockrenderer.cameraProvider !== null ? blockrenderer.cameraProvider() : null;
+  1075→    if (cam === null || this.cache === null) return null;
+  1076→    const chunkunits = chunkSize * Vars.tilesize;
+  1077→    const pad = Vars.tilesize / 2;
+  1078→    return {
+  1079→      minx: Math.max(Math.trunc((cam.position.x - cam.width / 2 - pad) / chunkunits), 0),
+  1080→      miny: Math.max(Math.trunc((cam.position.y - cam.height / 2 - pad) / chunkunits), 0),
+  1081→      maxx: Math.min(Math.ceil((cam.position.x + cam.width / 2 + pad) / chunkunits), this.chunksX),
+  1082→      maxy: Math.min(Math.ceil((cam.position.y + cam.height / 2 + pad) / chunkunits), this.chunksY),
+  1083→    };
+  1084→  }
+  1085→
+  1086→  private chunkInView(mesh: ChunkLayerMesh, cam: CameraLike): boolean {
+  1087→    return mesh.maxX > cam.position.x - cam.width / 2
+  1088→      && mesh.minX < cam.position.x + cam.width / 2
+  1089→      && mesh.maxY > cam.position.y - cam.height / 2
+  1090→      && mesh.minY < cam.position.y + cam.height / 2;
+  1091→  }
+  1092→
+  1093→  /**
+  1094→   * Java FloorRenderer.drawFloor — all layers except walls, in CacheLayer draw
+  1095→   * order. `processChanges` re-caches visible dirty chunks first.
+  1096→   */
+  1097→  drawFloor(processChanges = true): void {
+  1098→    const cache = this.cache;
+  1099→    const range = this.viewRange();
+  1100→    const cam = blockrenderer.cameraProvider !== null ? blockrenderer.cameraProvider() : null;
+  1101→    if (cache === null || range === null || cam === null) return;
+  1102→    this.drawsThisFrame = 0;
+  1103→    this.quadsThisFrame = 0;
+  1104→
+  1105→    // preliminary pass: process dirty chunks + collect used layers (Java)
+  1106→    const drawnLayers: CacheLayer[] = [];
+  1107→    const seen = new Set<number>();
+  1108→    for (let x = range.minx; x <= range.maxx; x++) {
+  1109→      for (let y = range.miny; y <= range.maxy; y++) {
+  1110→        if (x < 0 || y < 0 || x >= this.chunksX || y >= this.chunksY) continue;
+  1111→        const cell = cache[x][y];
+  1112→        if (cell.length === 0 || (this.dirty !== null && this.dirty[x][y] && processChanges)) {
+  1113→          this.cacheChunk(x, y);
+  1114→        }
+  1115→        for (const layer of LAYER_DRAW_ORDER) {
+  1116→          const mesh = cell[layer];
+  1117→          if (mesh != null && !seen.has(layer) && this.chunkInView(mesh, cam)) {
+  1118→            seen.add(layer);
+  1119→            drawnLayers.push(layer);
+  1120→          }
+  1121→        }
+  1122→      }
+  1123→    }
+  1124→
+  1125→    // no water animation (ShaderLayer begin/end are no-ops — animateWater off)
+  1126→    for (const layer of drawnLayers) {
+  1127→      this.drawLayerRange(layer, range, cam);
+  1128→    }
+  1129→  }
+  1130→
+  1131→  /** Java Renderer.draw: floor.beginDraw() + drawLayer(CacheLayer.walls). */
+  1132→  drawWallsLayer(): void {
+  1133→    const range = this.viewRange();
+  1134→    const cam = blockrenderer.cameraProvider !== null ? blockrenderer.cameraProvider() : null;
+  1135→    if (range === null || cam === null) return;
+  1136→    this.drawLayerRange(CacheLayer.walls, range, cam);
+  1137→  }
+  1138→
+  1139→  /** Draws one layer's visible chunk meshes. */
+  1140→  private drawLayerRange(layer: CacheLayer, range: { minx: number; miny: number; maxx: number; maxy: number }, cam: CameraLike): void {
+  1141→    const cache = this.cache;
+  1142→    if (cache === null) return;
+  1143→    const toDraw: MeshSegment[] = [];
+  1144→    for (let x = range.minx; x <= range.maxx; x++) {
+  1145→      for (let y = range.miny; y <= range.maxy; y++) {
+  1146→        if (x < 0 || y < 0 || x >= this.chunksX || y >= this.chunksY) continue;
+  1147→        const mesh = cache[x][y][layer];
+  1148→        if (mesh == null || !this.chunkInView(mesh, cam)) continue;
+  1149→        for (const seg of mesh.segments) toDraw.push(seg);
+  1150→      }
+  1151→    }
+  1152→    if (toDraw.length === 0) return;
+  1153→    Draw.flush();
+  1154→    this.meshRenderer.drawSegments(toDraw, cam.combined);
+  1155→    this.drawsThisFrame += toDraw.length;
+  1156→    for (const seg of toDraw) this.quadsThisFrame += seg.drawnQuads;
+  1157→  }
+  1158→
+  1159→  /** Dirty chunk count (diagnostics/tests — Java has no equivalent). */
+  1160→  dirtyChunkCount(): number {
+  1161→    if (this.dirty === null) return 0;
+  1162→    let n = 0;
+  1163→    for (const col of this.dirty) for (const d of col) if (d) n++;
+  1164→    return n;
+  1165→  }
+  1166→
+  1167→  /** Test/diagnostic: rebuild one chunk's meshes now (debugNames filled when
+  1168→   *  blockrenderer.debugRecordNames is on). */
+  1169→  debugRebuildChunk(cx: number, cy: number): void {
+  1170→    this.cacheChunk(cx, cy);
+  1171→  }
+  1172→
+  1173→  /** Mesh of one chunk layer (tests/diagnostics). */
+  1174→  chunkMesh(cx: number, cy: number, layer: CacheLayer): ChunkLayerMesh | null {
+  1175→    if (this.cache === null) return null;
+  1176→    if (cx < 0 || cy < 0 || cx >= this.chunksX || cy >= this.chunksY) return null;
+  1177→    const mesh = this.cache[cx][cy][layer];
+  1178→    return mesh ?? null;
+  1179→  }
+  1180→}
+  1181→
+  1182→// ---------------------------------------------------------------------------
+  1183→// BlockRenderer implementation
+  1184→// ---------------------------------------------------------------------------
+  1185→
+  1186→class BlockRendererImpl {
+  1187→  /** Java BlockRenderer.floor. */
+  1188→  readonly floor = new FloorRendererImpl();
+  1189→
+  1190→  /** cracks[size-1][i] regions ('cracks-<size>-<i>'); null until atlas loads. */
+  1191→  cracks: (AtlasRegion | null)[][] | null = null;
+  1192→
+  1193→  /** visible-tile cache (Java tileview) + camera key. */
+  1194→  private tileview: Tile[] = [];
+  1195→  private lastCamX = -99;
+  1196→  private lastCamY = -99;
+  1197→  private lastRangeX = -1;
+  1198→  private lastRangeY = -1;
+  1199→
+  1200→  /**
+  1201→   * Java BlockRenderer.updateFloors (BlockRenderer.java L47, L252-271):
+  1202→   * tiles whose floor wants per-frame render updates — SteamVent patches
+  1203→   * (floor.updateRender = checkAdjacent → the patch's top-right tile).
+  1204→   * `data` is the Java UpdateRenderState accumulator (Floor.java L424-433).
+  1205→   */
+  1206→  private updateFloors: { tile: Tile; floor: SteamVentBlock; data: number }[] = [];
+  1207→
+  1208→  private gl: GL | null = null;
+  1209→  private inited = false;
+  1210→  private warnedNoAtlas = false;
+  1211→
+  1212→  /** renderer.camera accessor (set by renderer.initGL to break the cycle). */
+  1213→  cameraProvider: (() => CameraLike | null) | null = null;
+  1214→
+  1215→  /** Test-only: record region names of cached quads (MeshRecorder.debugNames). */
+  1216→  debugRecordNames = false;
+  1217→
+  1218→  /** frame instrumentation (reset in draw()). */
+  1219→  readonly stats = {
+  1220→    /** chunk-layer segment draw calls this frame (≈ chunks×layers). */
+  1221→    meshDraws: 0,
+  1222→    /** cached quads referenced this frame. */
+  1223→    meshQuads: 0,
+  1224→    /** dynamic tiles iterated this frame (Java tileview.size). */
+  1225→    dynamicTiles: 0,
+  1226→    /** quads the cache holds in total. */
+  1227→    cacheQuads: 0,
+  1228→  };
+  1229→
+  1230→  // world-size shadow/darkness textures + dirty tiles
+  1231→  private texWidth = 0;
+  1232→  private texHeight = 0;
+  1233→  private shadowTex: Texture | null = null;
+  1234→  private darkTex: Texture | null = null;
+  1235→  private shadowRegion: TextureRegion | null = null;
+  1236→  private darkRegion: TextureRegion | null = null;
+  1237→  private shadowDirty = new Set<number>();
+  1238→  private darkDirty = new Set<number>();
+  1239→
+  1240→  // ── lifecycle ────────────────────────────────────────────────────────────
+  1241→
+  1242→  /**
+  1243→   * Called by renderer.initGL. Idempotent. `gl` may be null in headless
+  1244→   * tests — event subscriptions still work, texture building is skipped.
+  1245→   */
+  1246→  init(gl: GL | null): void {
+  1247→    this.gl = gl;
+  1248→    this.floor.init(gl);
+  1249→    if (this.inited) return;
+  1250→    this.inited = true;
+  1251→
+  1252→    Events.on(WorldLoadEvent, () => this.reload());
+  1253→    Events.on(TilePreChangeEvent, (e) => {
+  1254→      const tile = (e.tile as Tile | null);
+  1255→      if (tile === null) return;
+  1256→      // update floor below a *recently removed* solid block (Java MinimapRenderer)
+  1257→      if (tile.solid() && tile.y > 0) {
+  1258→        const low = world.tile(tile.x, tile.y - 1);
+  1259→        if (low !== null && low.block.id === 0) minimap.updatePixel(low);
+  1260→      }
+  1261→    });
+  1262→    Events.on(TileChangeEvent, (e) => {
+  1263→      const tile = (e.tile as Tile | null);
+  1264→      if (tile === null) return;
+  1265→      // Java Tile.setBlock (static) → recacheWall; Tile.changed → shadows/darkness
+  1266→      this.floor.recacheWall(tile);
+  1267→      this.markShadowAround(tile);
+  1268→      this.markDarkAround(tile);
+  1269→      // Java BlockRenderer.checkChanges: fillsTile blocks recompute wall darkness
+  1270→      if (tile.block.fillsTile && tile.isCenter()) {
+  1271→        tile.data = world.getWallDarkness(tile);
+  1272→      }
+  1273→      minimap.update(tile);
+  1274→      this.invalidate();
+  1275→    });
+  1276→    // Java Tile.recache(): floor/overlay changes recache this tile + 8 neighbors
+  1277→    Events.on(TileFloorChangeEvent, (e) => {
+  1278→      const tile = (e.tile as Tile | null);
+  1279→      if (tile === null) return;
+  1280→      this.recacheAround(tile);
+  1281→      minimap.update(tile);
+  1282→    });
+  1283→    Events.on(TileOverlayChangeEvent, (e) => {
+  1284→      const tile = (e.tile as Tile | null);
+  1285→      if (tile === null) return;
+  1286→      this.recacheAround(tile);
+  1287→      minimap.update(tile);
+  1288→    });
+  1289→  }
+  1290→
+  1291→  /** Java Tile.recache — this tile + its 8 neighbors' chunks. */
+  1292→  private recacheAround(tile: Tile): void {
+  1293→    this.floor.recacheTile(tile.x, tile.y);
+  1294→    for (let i = 0; i < 8; i++) {
+  1295→      const other = tile.nearby(d8x[i], d8y[i]);
+  1296→      if (other !== null) this.floor.recacheTile(other.x, other.y);
+  1297→    }
+  1298→    this.invalidate();
+  1299→  }
+  1300→
+  1301→  /** Force the visible-tile cache to rebuild (Java lastCamX/Y = -99). */
+  1302→  invalidate(): void {
+  1303→    this.lastCamX = -99;
+  1304→    this.lastCamY = -99;
+  1305→  }
+  1306→
+  1307→  /** Java BlockRenderer.reload — world (re)loaded: rebuild all caches. */
+  1308→  reload(): void {
+  1309→    const atlas = Core.atlas;
+  1310→    if (atlas !== null && this.cracks === null) {
+  1311→      this.cracks = [];
+  1312→      for (let size = 1; size <= maxCrackSize; size++) {
+  1313→        const row: (AtlasRegion | null)[] = [];
+  1314→        for (let i = 0; i < crackRegions; i++) {
+  1315→          row.push(atlas.opt(`cracks-${size}-${i}`));
+  1316→        }
+  1317→        this.cracks.push(row);
+  1318→      }
+  1319→    }
+  1320→
+  1321→    this.shadowDirty.clear();
+  1322→    this.darkDirty.clear();
+  1323→    this.shadowTex = null;
+  1324→    this.darkTex = null;
+  1325→    this.shadowRegion = null;
+  1326→    this.darkRegion = null;
+  1327→    this.invalidate();
+  1328→    this.floor.reload();
+  1329→
+  1330→    // Java BlockRenderer.reload (BlockRenderer.java L261-271): collect tiles
+  1331→    // with floor.updateRender(tile) — SteamVent.checkAdjacent (one entry per
+  1332→    // complete 3×3 vent patch, anchored at its top-right tile). v159.7 has no
+  1333→    // overlay that implements updateRender, so only floors are scanned.
+  1334→    this.updateFloors.length = 0;
+  1335→    const w = world.width();
+  1336→    const h = world.height();
+  1337→    for (let y = 0; y < h; y++) {
+  1338→      for (let x = 0; x < w; x++) {
+  1339→        const tile = world.rawTile(x, y);
+  1340→        const floor = tile.floor;
+  1341→        if (floor instanceof SteamVentBlock && ventCheckAdjacent(tile, floor)) {
+  1342→          this.updateFloors.push({ tile, floor, data: 0 });
+  1343→        }
+  1344→      }
+  1345→    }
+  1346→
+  1347→    if (this.gl !== null && Core.atlas !== null && world.width() > 0 && world.height() > 0) {
+  1348→      this.buildWorldTextures();
+  1349→    }
+  1350→  }
+  1351→
+  1352→  // ── world textures (shadows / darkness) ─────────────────────────────────
+  1353→
+  1354→  private buildWorldTextures(): void {
+  1355→    const w = world.width();
+  1356→    const h = world.height();
+  1357→    if (this.gl === null || w <= 0 || h <= 0) return;
+  1358→
+  1359→    this.texWidth = w;
+  1360→    this.texHeight = h;
+  1361→
+  1362→    // full initial upload buffers (RGBA per tile)
+  1363→    const shadowData = new Uint8Array(w * h * 4);
+  1364→    const darkData = new Uint8Array(w * h * 4);
+  1365→    for (let y = 0; y < h; y++) {
+  1366→      for (let x = 0; x < w; x++) {
+  1367→        const i = (y * w + x) * 4;
+  1368→        const tile = world.rawTile(x, y);
+  1369→        // shadow: black at 0.71 where the block casts one
+  1370→        if (tile.block.displayShadow(tile)) {
+  1371→          shadowData[i + 3] = Math.round(shadowAlpha * 255);
+  1372→        }
+  1373→        // darkness: alpha = 1 - colorl(dark) = min((darkness+0.5)/4, 1)
+  1374→        const dark = world.getDarkness(x, y);
+  1375→        if (dark > 0) {
+  1376→          darkData[i + 3] = Math.round(Math.min((dark + 0.5) / 4, 1) * 255);
+  1377→        }
+  1378→      }
+  1379→    }
+  1380→
+  1381→    // Java updateDarkness: fill darkness with black when map area is limited
+  1382→    // (BlockRenderer.java:313-322) — tiles outside the limit rect stay black.
+  1383→    if (state.rules.limitMapArea) {
+  1384→      const r = state.rules;
+  1385→      for (let y = 0; y < h; y++) {
+  1386→        for (let x = 0; x < w; x++) {
+  1387→          if (x < r.limitX || y < r.limitY || x >= r.limitX + r.limitWidth || y >= r.limitY + r.limitHeight) {
+  1388→            darkData[(y * w + x) * 4 + 3] = 255;
+  1389→          }
+  1390→        }
+  1391→      }
+  1392→    }
+  1393→
+  1394→    this.shadowTex = this.uploadWorldTexture(shadowData, w, h);
+  1395→    this.darkTex = this.uploadWorldTexture(darkData, w, h);
+  1396→    this.shadowRegion = this.shadowTex !== null ? this.invertedVRegion(this.shadowTex) : null;
+  1397→    this.darkRegion = this.darkTex !== null ? this.invertedVRegion(this.darkTex) : null;
+  1398→  }
+  1399→
+  1400→  /** Creates a LINEAR-filtered texture from full RGBA data (flip-Y disabled). */
+  1401→  private uploadWorldTexture(data: Uint8Array, w: number, h: number): Texture | null {
+  1402→    const gl = this.gl;
+  1403→    if (gl === null) return null;
+  1404→    const raw = gl.raw;
+  1405→    const tex = new Texture();
+  1406→    // Texture fields are private in the class contract; direct field init is
+  1407→    // the texture.ts-supported pattern for hand-built textures.
+  1408→    (tex as unknown as { gl: WebGL2RenderingContext | null }).gl = raw;
+  1409→    tex.glTexture = raw.createTexture();
+  1410→    tex.width = w;
+  1411→    tex.height = h;
+  1412→    tex.minFilter = 'linear';
+  1413→    tex.magFilter = 'linear';
+  1414→    raw.bindTexture(raw.TEXTURE_2D, tex.glTexture);
+  1415→    const prevFlip = raw.getParameter(raw.UNPACK_FLIP_Y_WEBGL) as boolean;
+  1416→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, false);
+  1417→    raw.texImage2D(raw.TEXTURE_2D, 0, raw.RGBA, w, h, 0, raw.RGBA, raw.UNSIGNED_BYTE, data);
+  1418→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, prevFlip);
+  1419→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.LINEAR);
+  1420→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.LINEAR);
+  1421→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_S, raw.CLAMP_TO_EDGE);
+  1422→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_T, raw.CLAMP_TO_EDGE);
+  1423→    return tex;
+  1424→  }
+  1425→
+  1426→  /** Full-map region with v/v2 swapped (correct in the y-up world pass). */
+  1427→  private invertedVRegion(tex: Texture): TextureRegion {
+  1428→    const region = new TextureRegion(tex, 0, 0, tex.width, tex.height);
+  1429→    const v = region.v;
+  1430→    region.v = region.v2;
+  1431→    region.v2 = v;
+  1432→    return region;
+  1433→  }
+  1434→
+  1435→  /** Single-tile sub-image upload (Java Pixmaps.drawPixel 1×1 texSubImage2D). */
+  1436→  private uploadTexPixel(tex: Texture, x: number, y: number, alpha: number): void {
+  1437→    const gl = this.gl;
+  1438→    if (gl === null || tex.glTexture === null) return;
+  1439→    const raw = gl.raw;
+  1440→    px[0] = 0; px[1] = 0; px[2] = 0;
+  1441→    px[3] = Math.round(Mathf.clamp(alpha, 0, 1) * 255);
+  1442→    raw.bindTexture(raw.TEXTURE_2D, tex.glTexture);
+  1443→    const prevFlip = raw.getParameter(raw.UNPACK_FLIP_Y_WEBGL) as boolean;
+  1444→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, false);
+  1445→    raw.texSubImage2D(raw.TEXTURE_2D, 0, x, y, 1, 1, raw.RGBA, raw.UNSIGNED_BYTE, px);
+  1446→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, prevFlip);
+  1447→  }
+  1448→
+  1449→  /** Java BlockRenderer.updateShadow: mark the block's tiles. */
+  1450→  private markShadowAround(tile: Tile): void {
+  1451→    if (this.shadowTex === null) return;
+  1452→    const size = tile.block.size;
+  1453→    const of = tile.block.sizeOffset;
+  1454→    for (let x = 0; x < size; x++) {
+  1455→      for (let y = 0; y < size; y++) {
+  1456→        const other = world.tile(tile.x + of + x, tile.y + of + y);
+  1457→        if (other !== null) this.shadowDirty.add(other.pos());
+  1458→      }
+  1459→    }
+  1460→  }
+  1461→
+  1462→  /** Java recacheWall: mark the 9×9 neighborhood for darkness updates. */
+  1463→  private markDarkAround(tile: Tile): void {
+  1464→    if (this.darkTex === null) return;
+  1465→    for (let cx = tile.x - darkRadius; cx <= tile.x + darkRadius; cx++) {
+  1466→      for (let cy = tile.y - darkRadius; cy <= tile.y + darkRadius; cy++) {
+  1467→        const other = world.tile(cx, cy);
+  1468→        if (other !== null) this.darkDirty.add(other.pos());
+  1469→      }
+  1470→    }
+  1471→  }
+  1472→
+  1473→  /** Apply pending 1×1 uploads (Java processShadows / darkEvents). */
+  1474→  private processDirty(): void {
+  1475→    if (this.shadowTex !== null && this.shadowDirty.size > 0) {
+  1476→      for (const pos of this.shadowDirty) {
+  1477→        const x = pos % this.texWidth;
+  1478→        const y = (pos - x) / this.texWidth;
+  1479→        if (x < 0 || y < 0 || x >= this.texWidth || y >= this.texHeight) continue;
+  1480→        const tile = world.tile(x, y);
+  1481→        if (tile === null) continue;
+  1482→        this.uploadTexPixel(this.shadowTex, x, y, tile.block.displayShadow(tile) ? shadowAlpha : 0);
+  1483→      }
+  1484→      this.shadowDirty.clear();
+  1485→    }
+  1486→    if (this.darkTex !== null && this.darkDirty.size > 0) {
+  1487→      for (const pos of this.darkDirty) {
+  1488→        const x = pos % this.texWidth;
+  1489→        const y = (pos - x) / this.texWidth;
+  1490→        if (x < 0 || y < 0 || x >= this.texWidth || y >= this.texHeight) continue;
+  1491→        const dark = world.getDarkness(x, y);
+  1492→        this.uploadTexPixel(this.darkTex, x, y, dark <= 0 ? 0 : Math.min((dark + 0.5) / 4, 1));
+  1493→      }
+  1494→      this.darkDirty.clear();
+  1495→    }
+  1496→  }
+  1497→
+  1498→  // ── visible tile cache (Java processBlocks) ──────────────────────────────
+  1499→
+  1500→  /** Recompute tileview when the camera cell or size changed. */
+  1501→  processBlocks(): void {
+  1502→    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+  1503→    if (cam === null) {
+  1504→      this.tileview.length = 0;
+  1505→      return;
+  1506→    }
+  1507→    const avgx = Math.trunc(cam.position.x / Vars.tilesize);
+  1508→    const avgy = Math.trunc(cam.position.y / Vars.tilesize);
+  1509→    const rangex = Math.trunc(cam.width / Vars.tilesize / 2);
+  1510→    const rangey = Math.trunc(cam.height / Vars.tilesize / 2);
+  1511→
+  1512→    // Java BlockRenderer.processBlocks (BlockRenderer.java L528-536): the
+  1513→    // updateFloors render-update loop runs EVERY frame (before the camera-key
+  1514→    // early return) unless paused. SteamVent.renderUpdate (SteamVent.java
+  1515→    // L75-81): data accumulates only when the patch's inner tile (-1,-1) is
+  1516→    // air; at effectSpacing (15s) it emits the vent-steam effect at the patch
+  1517→    // center (x*8-8, y*8-8) tinted Pal.vent.
+  1518→    if (!state.isPaused && this.updateFloors.length > 0) {
+  1519→      for (let i = 0; i < this.updateFloors.length; i++) {
+  1520→        const u = this.updateFloors[i];
+  1521→        const inner = u.tile.nearby(-1, -1);
+  1522→        if (inner !== null && inner.block.id === 0
+  1523→          && (u.data += Time.delta) >= u.floor.effectSpacing) {
+  1524→          Fx.ventSteam.at(
+  1525→            u.tile.x * Vars.tilesize - Vars.tilesize,
+  1526→            u.tile.y * Vars.tilesize - Vars.tilesize,
+  1527→            Pal.vent,
+  1528→          );
+  1529→          u.data = 0;
+  1530→        }
+  1531→      }
+  1532→    }
+  1533→
+  1534→    if (avgx === this.lastCamX && avgy === this.lastCamY
+  1535→      && rangex === this.lastRangeX && rangey === this.lastRangeY) {
+  1536→      return;
+  1537→    }
+  1538→
+  1539→    this.lastCamX = avgx;
+  1540→    this.lastCamY = avgy;
+  1541→    this.lastRangeX = rangex;
+  1542→    this.lastRangeY = rangey;
+  1543→
+  1544→    this.tileview.length = 0;
+  1545→    // Java grows the camera bounds by 2 tiles; the quadtree's spatial order is
+  1546→    // reproduced with row-major (y-major) iteration for stable painter order.
+  1547→    const x1 = Math.max(0, avgx - rangex - 2);
+  1548→    const y1 = Math.max(0, avgy - rangey - 2);
+  1549→    const x2 = Math.min(world.width() - 1, avgx + rangex + 2);
+  1550→    const y2 = Math.min(world.height() - 1, avgy + rangey + 2);
+  1551→    for (let y = y1; y <= y2; y++) {
+  1552→      for (let x = x1; x <= x2; x++) {
+  1553→        this.tileview.push(world.rawTile(x, y));
+  1554→      }
+  1555→    }
+  1556→  }
+  1557→
+  1558→  // ── shadows / darkness passes ─────────────────────────────────────────────
+  1559→
+  1560→  /**
+  1561→   * Java drawShadows (BlockRenderer.java L503-517): a camera-viewport quad,
+  1562→   * UVs from world coords + half-tile offset, drawn through Shaders.darkness.
+  1563→   *
+  1564→   * W8-D2: the previous code drew a FULL-map rect (no offset) — with
+  1565→   * world→UV = x/ww the shadow texels were half a tile out of phase with the
+  1566→   * tiles (texel i's center u = (i+0.5)/ww is the center of tile i only when
+  1567→   * the quad's world x maps to u = (x+tilesize/2)/ww). Every wall shadow bled
+  1568→   * 4 world units up/right onto the exposed tile diagonally adjacent,
+  1569→   * blacking out the ore patches that sit next to walls.
+  1570→   */
+  1571→  drawShadows(): void {
+  1572→    if (this.shadowTex === null || this.shadowRegion === null || Draw.batch === null) return;
+  1573→    this.processDirty();
+  1574→    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+  1575→    if (cam === null) return;
+  1576→    const ww = world.width() * Vars.tilesize;
+  1577→    const wh = world.height() * Vars.tilesize;
+  1578→    if (ww <= 0 || wh <= 0) return;
+  1579→
+  1580→    // Java: x/y = camera center + tilesize/2; u/v… = (x∓camera.size/2)/world
+  1581→    // size; TextureRegion.set(u, v2, u2, v) — the batch maps the quad's top
+  1582→    // edge to region.v and its bottom edge to region.v2 (same mapping as
+  1583→    // drawDarkness below; the world textures are uploaded unflipped, so
+  1584→    // GL v = worldY/wh).
+  1585→    const off = Vars.tilesize / 2;
+  1586→    const x0 = cam.position.x - cam.width / 2, x1 = cam.position.x + cam.width / 2;
+  1587→    const y0 = cam.position.y - cam.height / 2, y1 = cam.position.y + cam.height / 2;
+  1588→    this.shadowRegion.u = (x0 + off) / ww;
+  1589→    this.shadowRegion.u2 = (x1 + off) / ww;
+  1590→    this.shadowRegion.v = (y1 + off) / wh;
+  1591→    this.shadowRegion.v2 = (y0 + off) / wh;
+  1592→
+  1593→    Draw.z(Layer.block - 1);
+  1594→    Draw.color(1, 1, 1, 1);
+  1595→    Draw.rect(this.shadowRegion, cam.position.x, cam.position.y, cam.width, cam.height);
+  1596→    Draw.color();
+  1597→  }
+  1598→
+  1599→  /** Java drawDarkness: darkness texture at Layer.darkness. */
+  1600→  drawDarkness(): void {
+  1601→    if (!enableDarkness) return;
+  1602→    if (this.darkTex === null || this.darkRegion === null || Draw.batch === null) return;
+  1603→    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+  1604→    if (cam === null) return;
+  1605→    const ww = world.width() * Vars.tilesize;
+  1606→    const wh = world.height() * Vars.tilesize;
+  1607→    if (ww <= 0 || wh <= 0) return;
+  1608→
+  1609→    // Java BlockRenderer.drawDarkness (BlockRenderer.java:449-451) →
+  1610→    // arc Draw.fbo (Draw.java:297-309): a quad covering the WHOLE camera
+  1611→    // viewport, UVs from world coords + half-tile offset, CLAMP_TO_EDGE —
+  1612→    // out-of-map pixels sample the black outer border ring (borderDarkness).
+  1613→    const off = Vars.tilesize / 2;
+  1614→    const x0 = cam.position.x - cam.width / 2, x1 = cam.position.x + cam.width / 2;
+  1615→    const y0 = cam.position.y - cam.height / 2, y1 = cam.position.y + cam.height / 2;
+  1616→    // Draw.fbo recomputes ABSOLUTE UVs every frame — x/y = camera center +
+  1617→    // offset, u=(x-cam.w/2)/ww, u2=(x+cam.w/2)/ww, v=(y-cam.h/2)/wh,
+  1618→    // v2=(y+cam.h/2)/wh — then TextureRegion.set(u, v2, u2, v): the arc batch
+  1619→    // maps the quad's BOTTOM edge to region.v2 and its TOP edge to region.v.
+  1620→    // The world textures are uploaded unflipped (data row 0 = world y 0 ↔
+  1621→    // v 0), so world→UV is the direct map below.
+  1622→    // W8-D2: the previous code lerped v/v2 from the region's own PREVIOUS
+  1623→    // frame values — a feedback loop that collapsed the v-span to a single
+  1624→    // texel row within ~4 frames; the whole viewport then sampled one
+  1625→    // (wall-dense) darkness row and the terrain/ores blacked out.
+  1626→    this.darkRegion.u = (x0 + off) / ww;
+  1627→    this.darkRegion.u2 = (x1 + off) / ww;
+  1628→    this.darkRegion.v = (y1 + off) / wh;
+  1629→    this.darkRegion.v2 = (y0 + off) / wh;
+  1630→
+  1631→    Draw.z(Layer.darkness);
+  1632→    Draw.color(1, 1, 1, 1);
+  1633→    Draw.rect(this.darkRegion, cam.position.x, cam.position.y, cam.width, cam.height);
+  1634→    Draw.color();
+  1635→  }
+  1636→
+  1637→  // ── dynamic block pass (Java drawBlocks) ─────────────────────────────────
+  1638→
+  1639→  /** Java drawBlocks: base draw + cracks + team overlays for the tileview. */
+  1640→  drawBlocks(): void {
+  1641→    const atlas = Core.atlas;
+  1642→    if (atlas === null || Draw.batch === null) {
+  1643→      if (!this.warnedNoAtlas) {
+  1644→        this.warnedNoAtlas = true;
+  1645→        Log.warn('blockrenderer', 'no atlas bound — block pass skipped');
+  1646→      }
+  1647→      return;
+  1648→    }
+  1649→    const pteam = Vars.player.team;
+  1650→
+  1651→    for (let i = 0; i < this.tileview.length; i++) {
+  1652→      const tile = this.tileview[i];
+  1653→      const block = tile.block;
+  1654→      const build = tile.build;
+  1655→
+  1656→      if (block.id === 0) continue; // air
+  1657→      // Java blockTree indexes cacheLayer == normal only — walls & other
+  1658→      // cache layers are drawn by the floor cache's wall layer.
+  1659→      if (block.cacheLayer !== CacheLayer.normal) continue;
+  1660→      if (build !== null && !tile.isCenter()) continue; // multiblock proxies
+  1661→
+  1662→      Draw.z(Layer.block);
+  1663→
+  1664→      if (build === null) {
+  1665→        // static block (boulders, props) — Java Block.drawBase else-branch
+  1666→        this.drawStaticBlock(tile, block);
+  1667→      } else if (hasDrawOverride(build)) {
+  1668→        // behavior drawing (conveyors, turrets, crafters, ...)
+  1669→        build.draw();
+  1670→        // Java: every BuildingComp.draw() chain ends with drawTeamTop() —
+  1671→        // behavior draws that call super.draw() get it from the super call
+  1672→        // (CoreBlock.CoreBuild.draw), and behavior draws that override without
+  1673→        // super (Conveyor.Building.draw) belong to blocks with NO team region,
+  1674→        // where drawTeamTop is a no-op. Drawing it here after the behavior draw
+  1675→        // is therefore 1:1 with Java for every block that HAS a team region
+  1676→        // (cores, containers/vaults, projectors) while the TS behavior classes
+  1677→        // (world/blocks/storage.ts CoreBuild/StorageBuild) draw the base region
+  1678→        // only. Java: mindustry/entities/comp/BuildingComp.java L1276-1284.
+  1679→        this.drawTeamTop(build, block);
+  1680→      } else {
+  1681→        // plain Building: Java BuildingComp.draw (+construct ghost)
+  1682→        this.drawDefaultBuild(build, block);
+  1683→      }
+  1684→
+  1685→      if (build !== null) {
+  1686→        if (build.damaged()) {
+  1687→          Draw.z(Layer.blockCracks);
+  1688→          this.drawCracks(build, block);
+  1689→          Draw.z(Layer.block);
+  1690→        }
+  1691→
+  1692→        // foreign team marker (Java build.drawTeam)
+  1693→        if (build.team !== pteam && block.drawTeamOverlay) {
+  1694→          Draw.color(build.team.color);
+  1695→          Draw.rect('block-border',
+  1696→            build.x - block.size * Vars.tilesize / 2 + 4,
+  1697→            build.y - block.size * Vars.tilesize / 2 + 4);
+  1698→          Draw.color();
+  1699→        }
+  1700→      }
+  1701→
+  1702→      Draw.reset();
+  1703→    }
+  1704→    this.stats.dynamicTiles = this.tileview.length;
+  1705→  }
+  1706→
+  1707→  /**
+  1708→   * Static (building-less) block draw (Java Block.drawBase dispatch).
+  1709→   *
+  1710→   * - StaticProp boulders draw IMMEDIATELY at Layer.block — Java caches them in
+  1711→   *   the BuildingCacheLayer SpriteCache at z=BuildingCacheLayer.normal=30
+  1712→   *   (BuildingCacheLayer.java L5, StaticProp.java L7-9); tile-order vs
+  1713→   *   cache-order is not visible (boulder sprites stay inside their tile).
+  1714→   * - Dynamic Props (arkyic-boulder) queue at Layer.blockProp (32) with their
+  1715→   *   black-tinted '-shadow' variant at block-1 (Java Prop.drawBase L24-28 +
+  1716→   *   BlockRenderer.drawBlocks L731-735).
+  1717→   * - TallBlocks (crystal clusters/orbs/blocks) and trees queue shadow at
+  1718→   *   Layer.power-1 (69) and sprite at power+1 (71) — ABOVE ground units (60):
+  1719→   *   units walk behind crystals/trees (TallBlock.java L31-44, TreeBlock.java
+  1720→   *   L21-44). Rotation is the seeded rand (±rotationRand / 90° steps); the
+  1721→   *   Java per-vertex wind sway (Draw.rectv) is a documented simplification.
+  1722→   */
+  1723→  private drawStaticBlock(tile: Tile, block: Block): void {
+  1724→    const atlas = Core.atlas!;
+  1725→    if (block instanceof TallBlockDef || block instanceof TreeBlockDef) {
+  1726→      const x = tile.drawx();
+  1727→      const y = tile.drawy();
+  1728→      const isTree = block instanceof TreeBlockDef;
+  1729→      const vregion = atlas.opt(block.variants === 0
+  1730→        ? block.name
+  1731→        : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+  1732→      if (vregion === null) return;
+  1733→      const sregion = atlas.opt(block.variants === 0
+  1734→        ? `${block.name}-shadow`
+  1735→        : `${block.name}-shadow${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+  1736→      // Java TallBlock: rot = randomSeedRange(pos+1, rotationRand); TreeBlock:
+  1737→      // rot = randomSeed(pos, 0, 4) * 90 (+ wind sway — simplified away).
+  1738→      const rot = isTree
+  1739→        ? randomSeedIndex(tile.pos(), 4) * 90
+  1740→        : randomSeedRange(tile.pos() + 1, (block as TallBlockDef).rotationRand);
+  1741→      const shadowOffset = isTree ? (block as TreeBlockDef).shadowOffset : (block as TallBlockDef).shadowOffset;
+  1742→      const shadowAlpha = isTree ? -1 : (block as TallBlockDef).shadowAlpha;
+  1743→      if (sregion !== null) {
+  1744→        queueZDraw(Layer.power - 1, () => {
+  1745→          // Java TallBlock tints its shadow black at shadowAlpha; TreeBlock
+  1746→          // draws the '-shadow' region untinted (TreeBlock.java L30-35).
+  1747→          if (shadowAlpha >= 0) Draw.color(0, 0, 0, shadowAlpha);
+  1748→          Draw.rect(sregion, x + shadowOffset, y + shadowOffset, rot);
+  1749→          Draw.color();
+  1750→        });
+  1751→      }
+  1752→      queueZDraw(Layer.power + 1, () => {
+  1753→        Draw.rect(vregion, x, y, rot);
+  1754→      });
+  1755→      return;
+  1756→    }
+  1757→    if (block instanceof PropBlock && !(block instanceof StaticPropBlock)) {
+  1758→      // dynamic prop (Java Prop.drawBase — Draw.z(Layer.blockProp))
+  1759→      const vregion = atlas.opt(block.variants === 0
+  1760→        ? block.name
+  1761→        : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+  1762→      if (vregion === null) return;
+  1763→      if (block.customShadow) {
+  1764→        const sregion = atlas.opt(block.variants === 0
+  1765→          ? `${block.name}-shadow`
+  1766→          : `${block.name}-shadow${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`);
+  1767→        if (sregion !== null) {
+  1768→          // Java Block.drawShadow — black at shadowColor.a, z = block-1
+  1769→          // (sorted: under every block and under the prop sprite).
+  1770→          queueZDraw(Layer.block - 1, () => {
+  1771→            Draw.color(0, 0, 0, shadowColor.a);
+  1772→            Draw.rect(sregion, tile.drawx(), tile.drawy());
+  1773→            Draw.color();
+  1774→          });
+  1775→        }
+  1776→      }
+  1777→      queueZDraw(Layer.blockProp, () => {
+  1778→        Draw.rect(vregion, tile.drawx(), tile.drawy());
+  1779→      });
+  1780→      return;
+  1781→    }
+  1782→    const name = block.variants === 0
+  1783→      ? block.name
+  1784→      : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`;
+  1785→    const region = atlas.opt(name);
+  1786→    if (region === null) return;
+  1787→    Draw.rect(region, tile.drawx(), tile.drawy());
+  1788→  }
+  1789→
+  1790→  /** Java BuildingComp.draw + drawTeamTop for behavior-less buildings. */
+  1791→  private drawDefaultBuild(build: Building, block: Block): void {
+  1792→    const atlas = Core.atlas!;
+  1793→    const tile = build.tile!;
+  1794→    const name = block.variants === 0
+  1795→      ? block.name
+  1796→      : `${block.name}${randomSeedIndex(tile.pos(), block.variants - 1) + 1}`;
+  1797→    const region = atlas.opt(name);
+  1798→    if (region !== null) {
+  1799→      Draw.rect(region, build.x, build.y, build.drawrot());
+  1800→    }
+  1801→    // construct ghost: the entities/input wave's ConstructBuild exposes
+  1802→    // current/previous/progress (Java ConstructBlock.ConstructBuild fields)
+  1803→    const cbuild = build as unknown as ConstructState;
+  1804→    if (typeof cbuild.progress === 'number' && cbuild.current != null && cbuild.current.id !== 0) {
+  1805→      this.drawConstructPreview(build, cbuild.current, cbuild.previous ?? null, cbuild.progress);
+  1806→      return; // Java ConstructBuild.draw does not call drawTeamTop
+  1807→    }
+  1808→    this.drawTeamTop(build, block);
+  1809→  }
+  1810→
+  1811→  /**
+  1812→   * Java ConstructBlock.ConstructBuild.draw — previous block's full icon under,
+  1813→   * current block's icon with a progress-based accent tint (the Java
+  1814→   * blockbuild shader's stripe fill becomes an alpha ramp here).
+  1815→   */
+  1816→  private drawConstructPreview(
+  1817→    build: Building, current: Block, previous: Block | null, progress: number,
+  1818→  ): void {
+  1819→    const atlas = Core.atlas!;
+  1820→    if (previous != null && previous.id !== 0) {
+  1821→      const prevRegion = atlas.opt(previous.icon());
+  1822→      if (prevRegion !== null) {
+  1823→        Draw.color(1, 1, 1, 1);
+  1824→        Draw.rect(prevRegion, build.x, build.y, previous.rotate ? build.rotdeg() : 0);
+  1825→      }
+  1826→    }
+  1827→    const region = atlas.opt(current.icon()) ?? atlas.opt(current.region);
+  1828→    if (region !== null) {
+  1829→      // Java: Draw.color(Pal.accent, Pal.remove, constructColor) + blockbuild shader
+  1830→      const t = Mathf.clamp(progress, 0, 1);
+  1831→      Draw.color(1 - t, 0.35 + 0.2 * t, 0.15 * t, 0.35 + 0.65 * t);
+  1832→      Draw.rect(region, build.x, build.y,
+  1833→        current.size * Vars.tilesize, current.size * Vars.tilesize,
+  1834→        current.rotate ? build.rotdeg() + current.visualRotationOffset : 0);
+  1835→      Draw.color();
+  1836→    }
+  1837→  }
+  1838→
+  1839→  /** Java BuildingComp.drawCracks. */
+  1840→  private drawCracks(build: Building, block: Block): void {
+  1841→    if (this.cracks === null || !block.drawCracks || block.size > maxCrackSize) return;
+  1842→    const maxHealth = build.maxHealth > 0 ? build.maxHealth : block.health;
+  1843→    const healthf = maxHealth > 0 ? build.health / maxHealth : 1;
+  1844→    const idx = Mathf.clamp(Math.trunc((1 - healthf) * crackRegions), 0, crackRegions - 1);
+  1845→    const region = this.cracks[block.size - 1]?.[idx] ?? null;
+  1846→    if (region === null) return;
+  1847→    Draw.colorla(0.2, 0.1 + (1 - healthf) * 0.6);
+  1848→    Draw.rect(region, build.x, build.y, (build.tile!.pos() % 4) * 90);
+  1849→    Draw.color();
+  1850→  }
+  1851→
+  1852→  /** Java BuildingComp.drawTeamTop — team-colored '-team' overlay region.
+  1853→   *  Java: mindustry/entities/comp/BuildingComp.java L1307-1313 + Block.java
+  1854→   *  L1519-1522 (teamRegions: palette teams get '<name>-team-<team>' palette
+  1855→   *  variants, drawn UNTINTED; only when no palette variant exists is the
+  1856→   *  shared '-team' region tinted with the team color). */
+  1857→  private drawTeamTop(build: Building, block: Block): void {
+  1858→    const atlas = Core.atlas!;
+  1859→    const teamRegion = atlas.opt(block.teamRegion);
+  1860→    if (teamRegion === null) return;
+  1861→    // Java: teamRegions[team.id] = teamRegion.found() && team.hasPalette
+  1862→    //   ? Core.atlas.find(name + "-team-" + team.name, teamRegion) : teamRegion;
+  1863→    let region = teamRegion;
+  1864→    if (build.team.hasPalette) {
+  1865→      region = atlas.opt(`${block.name}-team-${build.team.name}`) ?? teamRegion;
+  1866→    }
+  1867→    // Java: if(teamRegions[team.id] == teamRegion) Draw.color(team.color);
+  1868→    // (tint only when the team has no palette variant of the region)
+  1869→    if (region === teamRegion) Draw.color(build.team.color);
+  1870→    Draw.rect(region, build.x, build.y);
+  1871→    Draw.color();
+  1872→  }
+  1873→
+  1874→  // ── full terrain+block pass (renderer entry) ─────────────────────────────
+  1875→
+  1876→  /**
+  1877→   * The terrain+block portion of the frame (called by renderer.draw between
+  1878→   * projection setup and unit drawing), in Java Renderer.draw pass order:
+  1879→   * floors(Layer.floor, cache layers water…normal) → shadows(block-1) →
+  1880→   * walls cache layer (block-0.09) → dynamic blocks(block+cracks+team) →
+  1881→   * darkness(Layer.darkness).
+  1882→   */
+  1883→  draw(): void {
+  1884→    if (state.isMenu) return;
+  1885→    this.stats.meshDraws = 0;
+  1886→    this.stats.meshQuads = 0;
+  1887→    this.stats.dynamicTiles = 0;
+  1888→    // drop any static-block z-draws left over from an aborted frame (the
+  1889→    // renderer flushes them at the groundUnit/darkness layer boundaries)
+  1890→    zDraws.length = 0;
+  1891→    zDrawSeq = 0;
+  1892→    this.processBlocks();
+  1893→    this.floor.drawFloor(true);
+  1894→    this.drawShadows();
+  1895→    // Java: Draw.draw(Layer.block - 0.09f, floor.beginDraw + drawLayer(walls))
+  1896→    this.floor.drawWallsLayer();
+  1897→    this.drawBlocks();
+  1898→    this.drawDarkness();
+  1899→    this.stats.meshDraws = this.floor.drawsThisFrame;
+  1900→    this.stats.meshQuads = this.floor.quadsThisFrame;
+  1901→    this.stats.cacheQuads = this.floor.quadsTotal;
+  1902→  }
+  1903→
+  1904→  /** Test/diagnostic hook: currently visible tile count. */
+  1905→  visibleTileCount(): number {
+  1906→    return this.tileview.length;
+  1907→  }
+  1908→}
+  1909→
+  1910→/** The BlockRenderer singleton (Java Renderer.blocks). */
+  1911→export const blockrenderer = new BlockRendererImpl();
+  1912→
+  1913→/** Java Renderer.blocks alias. */
+  1914→export const blocks = blockrenderer;
+  1915→

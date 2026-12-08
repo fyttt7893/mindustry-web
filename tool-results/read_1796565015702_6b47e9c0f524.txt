@@ -1,0 +1,778 @@
+     1→package arc.net;
+     2→
+     3→import arc.math.*;
+     4→import arc.net.FrameworkMessage.*;
+     5→import arc.struct.*;
+     6→import arc.util.*;
+     7→
+     8→import java.io.*;
+     9→import java.net.*;
+    10→import java.nio.*;
+    11→import java.nio.channels.*;
+    12→import java.util.*;
+    13→import java.util.concurrent.*;
+    14→
+    15→/**
+    16→ * Manages TCP and optionally UDP connections from many {@linkplain Client
+    17→ * Clients}.
+    18→ * @author Nathan Sweet <misc@n4te.com>
+    19→ */
+    20→public class Server implements EndPoint{
+    21→    private final NetSerializer serializer;
+    22→    private final int writeBufferSize, objectBufferSize;
+    23→    private final Selector selector;
+    24→    private int emptySelects;
+    25→    private ServerSocketChannel serverChannel;
+    26→    private UdpConnection udp;
+    27→    private Connection[] connections = {};
+    28→    private ConcurrentHashMap<InetSocketAddress, Connection> udpAddressToConnection = new ConcurrentHashMap<>();
+    29→    private IntMap<Connection> pendingConnections = new IntMap<>();
+    30→    NetListener[] listeners = {};
+    31→    private final Object listenerLock = new Object();
+    32→    private volatile boolean shutdown;
+    33→    private final Object updateLock = new Object();
+    34→    private Thread updateThread;
+    35→    private int multicastPort = 21010;
+    36→    protected InetAddress multicastGroup;
+    37→    protected DiscoveryReceiver discoveryReceiver;
+    38→    protected ServerDiscoveryHandler discoveryHandler;
+    39→    private ServerConnectFilter connectFilter;
+    40→
+    41→    private final ByteBuffer bulkWriteBuffer;
+    42→    private final Object bulkWriteLock = new Object();
+    43→
+    44→    private NetListener dispatchListener = new NetListener(){
+    45→        @Override
+    46→        public void connected(Connection connection){
+    47→            NetListener[] listeners = Server.this.listeners;
+    48→            for(NetListener listener : listeners) listener.connected(connection);
+    49→        }
+    50→
+    51→        @Override
+    52→        public void disconnected(Connection connection, DcReason reason){
+    53→            removeConnection(connection);
+    54→            NetListener[] listeners = Server.this.listeners;
+    55→            for(NetListener listener : listeners) listener.disconnected(connection, reason);
+    56→        }
+    57→
+    58→        @Override
+    59→        public void received(Connection connection, Object object){
+    60→            NetListener[] listeners = Server.this.listeners;
+    61→            for(NetListener listener : listeners) listener.received(connection, object);
+    62→        }
+    63→
+    64→        @Override
+    65→        public void idle(Connection connection){
+    66→            NetListener[] listeners = Server.this.listeners;
+    67→            for(NetListener listener : listeners) listener.idle(connection);
+    68→        }
+    69→    };
+    70→
+    71→    /**
+    72→     * @param writeBufferSize One buffer of this size is allocated for each connected
+    73→     * client. Objects are serialized to the write buffer where the
+    74→     * bytes are queued until they can be written to the TCP socket.
+    75→     * <p>
+    76→     * Normally the socket is writable and the bytes are written
+    77→     * immediately. If the socket cannot be written to and enough
+    78→     * serialized objects are queued to overflow the buffer, then the
+    79→     * connection will be closed.
+    80→     * <p>
+    81→     * The write buffer should be sized at least as large as the
+    82→     * largest object that will be sent, plus some head room to allow
+    83→     * for some serialized objects to be queued in case the buffer is
+    84→     * temporarily not writable. The amount of head room needed is
+    85→     * dependent upon the size of objects being sent and how often
+    86→     * they are sent.
+    87→     * @param objectBufferSize One (using only TCP) or three (using both TCP and UDP) buffers
+    88→     * of this size are allocated. These buffers are used to hold the
+    89→     * bytes for a single object graph until it can be sent over the
+    90→     * network or deserialized.
+    91→     * <p>
+    92→     * The object buffers should be sized at least as large as the
+    93→     * largest object that will be sent or received.
+    94→     */
+    95→    public Server(int writeBufferSize, int objectBufferSize, NetSerializer serializer){
+    96→        this.writeBufferSize = writeBufferSize;
+    97→        this.objectBufferSize = objectBufferSize;
+    98→        this.serializer = serializer;
+    99→
+   100→        bulkWriteBuffer = ByteBuffer.allocateDirect(writeBufferSize);
+   101→
+   102→        this.discoveryHandler = (address, handler) -> handler.respond(ByteBuffer.allocate(0));
+   103→
+   104→        try{
+   105→            selector = Selector.open();
+   106→        }catch(IOException ex){
+   107→            throw new RuntimeException("Error opening the selector.", ex);
+   108→        }
+   109→    }
+   110→
+   111→    public void setMulticast(String group, int multicastPort){
+   112→        this.multicastPort = multicastPort;
+   113→        try{
+   114→            multicastGroup = InetAddress.getByName(group);
+   115→        }catch(IOException e){
+   116→            e.printStackTrace();
+   117→        }
+   118→    }
+   119→
+   120→    public void setDiscoveryHandler(ServerDiscoveryHandler newDiscoveryHandler){
+   121→        discoveryHandler = newDiscoveryHandler;
+   122→    }
+   123→
+   124→    public void setConnectFilter(ServerConnectFilter connectFilter){
+   125→        this.connectFilter = connectFilter;
+   126→    }
+   127→
+   128→    public ServerConnectFilter getConnectFilter(){
+   129→        return connectFilter;
+   130→    }
+   131→
+   132→    /**
+   133→     * Opens a TCP only server.
+   134→     * @throws IOException if the server could not be opened.
+   135→     */
+   136→    public void bind(int tcpPort) throws IOException{
+   137→        bind(new InetSocketAddress(tcpPort), null);
+   138→    }
+   139→
+   140→    /**
+   141→     * Opens a TCP and UDP server. All clients must also have a TCP and an UDP
+   142→     * port.
+   143→     * @throws IOException if the server could not be opened.
+   144→     */
+   145→    public void bind(int tcpPort, int udpPort) throws IOException{
+   146→        bind(new InetSocketAddress(tcpPort), new InetSocketAddress(udpPort));
+   147→    }
+   148→
+   149→    /**
+   150→     * @param udpPort May be null.
+   151→     */
+   152→    public void bind(InetSocketAddress tcpPort, InetSocketAddress udpPort) throws IOException{
+   153→        close();
+   154→        synchronized(updateLock){
+   155→            selector.wakeup();
+   156→            try{
+   157→                serverChannel = selector.provider().openServerSocketChannel();
+   158→                serverChannel.socket().bind(tcpPort);
+   159→                serverChannel.configureBlocking(false);
+   160→                serverChannel.register(selector, SelectionKey.OP_ACCEPT);
+   161→
+   162→                if(udpPort != null){
+   163→                    udp = new UdpConnection(
+   164→                    serializer,
+   165→                    objectBufferSize);
+   166→                    udp.bind(selector, udpPort);
+   167→                }
+   168→
+   169→                if(multicastGroup != null && (udpPort == null || multicastPort != udpPort.getPort())){
+   170→                    discoveryReceiver = new DiscoveryReceiver(multicastPort);
+   171→                    discoveryReceiver.start();
+   172→                }
+   173→            }catch(IOException ex){
+   174→                close();
+   175→                throw ex;
+   176→            }
+   177→        }
+   178→    }
+   179→
+   180→    /**
+   181→     * Accepts any new connections and reads or writes any pending data for the
+   182→     * current connections.
+   183→     * @param timeout Wait for up to the specified milliseconds for a connection to
+   184→     * be ready to process. May be zero to return immediately if
+   185→     * there are no connections to process.
+   186→     */
+   187→    @Override
+   188→    public void update(int timeout) throws IOException{
+   189→        updateThread = Thread.currentThread();
+   190→        synchronized(updateLock){ // Blocks to avoid a select while the
+   191→            // selector is used to bind the server
+   192→            // connection.
+   193→        }
+   194→        long startTime = System.currentTimeMillis();
+   195→        int select;
+   196→        if(timeout > 0){
+   197→            select = selector.select(timeout);
+   198→        }else{
+   199→            select = selector.selectNow();
+   200→        }
+   201→        if(select == 0){
+   202→            emptySelects++;
+   203→            if(emptySelects == 100){
+   204→                emptySelects = 0;
+   205→                // NIO freaks and returns immediately with 0 sometimes, so try
+   206→                // to keep from hogging the CPU.
+   207→                long elapsedTime = System.currentTimeMillis() - startTime;
+   208→                try{
+   209→                    if(elapsedTime < 25) Thread.sleep(25 - elapsedTime);
+   210→                }catch(InterruptedException ignored){
+   211→                }
+   212→            }
+   213→        }else{
+   214→            emptySelects = 0;
+   215→            Set<SelectionKey> keys = selector.selectedKeys();
+   216→            synchronized(keys){
+   217→                UdpConnection udp = this.udp;
+   218→                for(Iterator<SelectionKey> iter = keys.iterator(); iter.hasNext();){
+   219→                    SelectionKey selectionKey = iter.next();
+   220→                    iter.remove();
+   221→                    Connection fromConnection = (Connection)selectionKey.attachment();
+   222→                    try{
+   223→                        int ops = selectionKey.readyOps();
+   224→
+   225→                        if(fromConnection != null){ // Must be a TCP read or
+   226→                            // write operation.
+   227→                            if(udp != null && fromConnection.udpRemoteAddress == null){
+   228→                                fromConnection.close(DcReason.error);
+   229→                                continue;
+   230→                            }
+   231→                            if((ops & SelectionKey.OP_READ) == SelectionKey.OP_READ){
+   232→                                try{
+   233→                                    while(true){
+   234→                                        Object object = fromConnection.tcp.readObject();
+   235→                                        if(object == null)
+   236→                                            break;
+   237→                                        fromConnection.notifyReceived(object);
+   238→                                    }
+   239→                                }catch(IOException | ArcNetException ex){
+   240→                                    ArcNet.handleError(new ArcNetException("Error reading TCP from connection: " + fromConnection, ex));
+   241→                                    fromConnection.close(ex.getMessage() != null && ex.getMessage().contains("closed") ? DcReason.closed : DcReason.error);
+   242→                                }
+   243→                            }
+   244→                            if((ops & SelectionKey.OP_WRITE) == SelectionKey.OP_WRITE){
+   245→                                try{
+   246→                                    fromConnection.tcp.writeOperation();
+   247→                                }catch(IOException ex){
+   248→                                    fromConnection.close(ex.getMessage() != null && ex.getMessage().contains("closed") ? DcReason.closed : DcReason.error);
+   249→                                }
+   250→                            }
+   251→                            continue;
+   252→                        }
+   253→
+   254→                        if((ops & SelectionKey.OP_ACCEPT) == SelectionKey.OP_ACCEPT){
+   255→                            ServerSocketChannel serverChannel = this.serverChannel;
+   256→                            if(serverChannel == null)
+   257→                                continue;
+   258→                            try{
+   259→                                SocketChannel socketChannel = serverChannel.accept();
+   260→                                if(socketChannel != null)
+   261→                                    acceptOperation(socketChannel);
+   262→                            }catch(IOException ex){
+   263→                                ArcNet.handleError(ex);
+   264→                            }
+   265→                            continue;
+   266→                        }
+   267→
+   268→                        // Must be a UDP read operation.
+   269→                        if(udp == null){
+   270→                            selectionKey.channel().close();
+   271→                            continue;
+   272→                        }
+   273→                        InetSocketAddress fromAddress;
+   274→                        try{
+   275→                            fromAddress = udp.readFromAddress();
+   276→                        }catch(IOException ex){
+   277→                            ArcNet.handleError(ex);
+   278→                            continue;
+   279→                        }
+   280→                        if(fromAddress == null)
+   281→                            continue;
+   282→
+   283→                        fromConnection = udpAddressToConnection.get(fromAddress);
+   284→
+   285→                        Object object;
+   286→                        try{
+   287→                            object = udp.readObject();
+   288→                        }catch(ArcNetException ex){
+   289→                            ArcNet.handleError(new ArcNetException("Error reading UDP from connection: " + fromAddress, ex));
+   290→                            continue;
+   291→                        }
+   292→
+   293→                        if(object instanceof FrameworkMessage){
+   294→                            if(object instanceof RegisterUDP){
+   295→                                // Store the fromAddress on the connection and
+   296→                                // reply over TCP with a RegisterUDP to indicate
+   297→                                // success.
+   298→                                int fromConnectionID = ((RegisterUDP)object).connectionID;
+   299→                                Connection connection = pendingConnections
+   300→                                .remove(fromConnectionID);
+   301→                                if(connection != null){
+   302→                                    if(connection.udpRemoteAddress != null) continue;
+   303→                                    connection.udpRemoteAddress = fromAddress;
+   304→                                    addConnection(connection);
+   305→                                    connection.sendTCP(new RegisterUDP());
+   306→                                    connection.notifyConnected();
+   307→                                    continue;
+   308→                                }
+   309→                                continue;
+   310→                            }
+   311→                            if(object instanceof DiscoverHost){
+   312→                                try{
+   313→                                    discoveryHandler.onDiscoverReceived(fromAddress.getAddress(), buff -> udp.datagramChannel.send(buff, fromAddress));
+   314→                                }catch(IOException ignored){
+   315→                                }
+   316→                                continue;
+   317→                            }
+   318→                        }
+   319→
+   320→                        if(fromConnection != null){
+   321→                            fromConnection.notifyReceived(object);
+   322→                            continue;
+   323→                        }
+   324→                    }catch(CancelledKeyException ex){
+   325→                        if(fromConnection != null)
+   326→                            fromConnection.close(DcReason.error);
+   327→                        else
+   328→                            selectionKey.channel().close();
+   329→                    }
+   330→                }
+   331→            }
+   332→        }
+   333→        long time = System.currentTimeMillis();
+   334→        Connection[] connections = this.connections;
+   335→        for(Connection connection : connections){
+   336→            if(connection.tcp.isTimedOut(time)){
+   337→                connection.close(DcReason.timeout);
+   338→            }else{
+   339→                if(connection.tcp.needsKeepAlive(time))
+   340→                    connection.sendTCP(FrameworkMessage.keepAlive);
+   341→            }
+   342→            if(connection.isIdle())
+   343→                connection.notifyIdle();
+   344→        }
+   345→    }
+   346→
+   347→    @Override
+   348→    public void run(){
+   349→        shutdown = false;
+   350→        while(!shutdown){
+   351→            try{
+   352→                update(250);
+   353→            }catch(IOException ex){
+   354→                close();
+   355→            }
+   356→        }
+   357→    }
+   358→
+   359→    @Override
+   360→    public void start(){
+   361→        new Thread(this, "Server").start();
+   362→    }
+   363→
+   364→    @Override
+   365→    public void stop(){
+   366→        if(shutdown)
+   367→            return;
+   368→        shutdown = true;
+   369→        close();
+   370→    }
+   371→
+   372→    private void acceptOperation(SocketChannel socketChannel){
+   373→        if(connectFilter != null){
+   374→            try{
+   375→                if(!connectFilter.accept(((InetSocketAddress)socketChannel.getRemoteAddress()).getAddress().getHostAddress())){
+   376→                    socketChannel.close();
+   377→                    return;
+   378→                }
+   379→            }catch(IOException ignored){}
+   380→        }
+   381→
+   382→        Connection connection = newConnection();
+   383→        connection.initialize(serializer,
+   384→        writeBufferSize, objectBufferSize);
+   385→        connection.endPoint = this;
+   386→        UdpConnection udp = this.udp;
+   387→        if(udp != null)
+   388→            connection.udp = udp;
+   389→        try{
+   390→            SelectionKey selectionKey = connection.tcp.accept(selector, socketChannel);
+   391→            selectionKey.attach(connection);
+   392→
+   393→            int id = generateId();
+   394→            connection.id = id;
+   395→            connection.setConnected(true);
+   396→            connection.addListener(dispatchListener);
+   397→
+   398→            if(udp == null)
+   399→                addConnection(connection);
+   400→            else
+   401→                pendingConnections.put(id, connection);
+   402→
+   403→            RegisterTCP registerConnection = new RegisterTCP();
+   404→            registerConnection.connectionID = id;
+   405→            connection.sendTCP(registerConnection);
+   406→
+   407→            if(udp == null)
+   408→                connection.notifyConnected();
+   409→        }catch(IOException ex){
+   410→            connection.close(DcReason.error);
+   411→        }
+   412→    }
+   413→
+   414→    private int generateId(){
+   415→        int[] id = {0}; //java lambda as just amazing aren't they????
+   416→        Rand rand = new Rand(); //not really concerned about allocating an object with two longs
+   417→        do{
+   418→            id[0] = rand.nextInt();
+   419→        }while(pendingConnections.containsKey(id[0]) || Structs.contains(connections, c -> c.id == id[0]));
+   420→        return id[0];
+   421→    }
+   422→
+   423→    /**
+   424→     * Allows the connections used by the server to be subclassed. This can be
+   425→     * useful for storage per connection without an additional lookup.
+   426→     */
+   427→    protected Connection newConnection(){
+   428→        return new Connection();
+   429→    }
+   430→
+   431→    private void addConnection(Connection connection){
+   432→        connections = Structs.add(connections, connection);
+   433→
+   434→        if(connection.udpRemoteAddress != null){
+   435→            udpAddressToConnection.put(connection.udpRemoteAddress, connection);
+   436→        }
+   437→    }
+   438→
+   439→    void removeConnection(Connection connection){
+   440→        connections = Structs.remove(connections, connection);
+   441→
+   442→        pendingConnections.remove(connection.id);
+   443→        if(connection.udpRemoteAddress != null){
+   444→            udpAddressToConnection.remove(connection.udpRemoteAddress);
+   445→        }
+   446→    }
+   447→
+   448→    public void sendToAllTCP(Object object){
+   449→        synchronized(bulkWriteLock){
+   450→            ByteBuffer buffer;
+   451→            try{
+   452→                buffer = serializeTCP(object);
+   453→            }catch(Throwable ex){
+   454→                ArcNet.handleError(ex);
+   455→                return;
+   456→            }
+   457→
+   458→            Connection[] connections = this.connections;
+   459→            for(Connection con : connections){
+   460→                try{
+   461→                    con.sendTCPBuffer(buffer);
+   462→                }catch(Exception e){
+   463→                    ArcNet.handleError(e);
+   464→                    con.close(DcReason.error);
+   465→                }
+   466→            }
+   467→        }
+   468→    }
+   469→
+   470→    public void sendToAllExceptTCP(int connectionID, Object object){
+   471→        synchronized(bulkWriteLock){
+   472→            ByteBuffer buffer;
+   473→            try{
+   474→                buffer = serializeTCP(object);
+   475→            }catch(Throwable ex){
+   476→                ArcNet.handleError(ex);
+   477→                return;
+   478→            }
+   479→
+   480→            Connection[] connections = this.connections;
+   481→            for(Connection con : connections){
+   482→                if(con.id == connectionID) continue;
+   483→                try{
+   484→                    con.sendTCPBuffer(buffer);
+   485→                }catch(Exception e){
+   486→                    ArcNet.handleError(e);
+   487→                    con.close(DcReason.error);
+   488→                }
+   489→            }
+   490→        }
+   491→    }
+   492→
+   493→    /** Sends the object over TCP to every connection in the list, serializing it only once. */
+   494→    public void sendToAllTCP(Object object, Iterable<Connection> connections){
+   495→        synchronized(bulkWriteLock){
+   496→            ByteBuffer buffer;
+   497→            try{
+   498→                buffer = serializeTCP(object);
+   499→            }catch(Throwable ex){
+   500→                ArcNet.handleError(ex);
+   501→                return;
+   502→            }
+   503→
+   504→            for(Connection con : connections){
+   505→                if(!con.isConnected()) continue;
+   506→                try{
+   507→                    con.sendTCPBuffer(buffer);
+   508→                }catch(Exception e){
+   509→                    ArcNet.handleError(e);
+   510→                    con.close(DcReason.error);
+   511→                }
+   512→            }
+   513→        }
+   514→    }
+   515→
+   516→
+   517→    public void sendToAllUDP(Object object){
+   518→        if(udp == null) return;
+   519→
+   520→        synchronized(bulkWriteLock){
+   521→            ByteBuffer buffer;
+   522→            try{
+   523→                buffer = serializeUDP(object);
+   524→            }catch(Throwable ex){
+   525→                ArcNet.handleError(ex);
+   526→                return;
+   527→            }
+   528→
+   529→            Connection[] connections = this.connections;
+   530→            for(Connection con : connections){
+   531→                try{
+   532→                    con.sendUDPBuffer(buffer);
+   533→                }catch(Exception e){
+   534→                    //note: 'vanilla' kryonet doesn't do this, but mindustry does this in ArcConnection#send upon error, so it's probably best to close upon error here as well and not let it propagate
+   535→                    ArcNet.handleError(e);
+   536→                    con.close(DcReason.error);
+   537→                }
+   538→            }
+   539→        }
+   540→    }
+   541→
+   542→    public void sendToAllExceptUDP(int connectionID, Object object){
+   543→        if(udp == null) return;
+   544→
+   545→        synchronized(bulkWriteLock){
+   546→            ByteBuffer buffer;
+   547→            try{
+   548→                buffer = serializeUDP(object);
+   549→            }catch(Throwable ex){
+   550→                ArcNet.handleError(ex);
+   551→                return;
+   552→            }
+   553→
+   554→            Connection[] connections = this.connections;
+   555→            for(Connection con : connections){
+   556→                if(con.id == connectionID) continue;
+   557→                try{
+   558→                    con.sendUDPBuffer(buffer);
+   559→                }catch(Exception e){
+   560→                    ArcNet.handleError(e);
+   561→                    con.close(DcReason.error);
+   562→                }
+   563→            }
+   564→        }
+   565→    }
+   566→
+   567→    /** Sends the object over UDP to every connection in the list, serializing it only once. */
+   568→    public void sendToAllUDP(Object object, Iterable<Connection> connections){
+   569→        if(udp == null) return;
+   570→
+   571→        synchronized(bulkWriteLock){
+   572→            ByteBuffer buffer;
+   573→            try{
+   574→                buffer = serializeUDP(object);
+   575→            }catch(Throwable ex){
+   576→                ArcNet.handleError(ex);
+   577→                return;
+   578→            }
+   579→
+   580→            for(Connection con : connections){
+   581→                if(!con.isConnected()) continue; //note: since this method accepts a list of connections, there may be stale connections, so filter for that (not possible otherwise)
+   582→                try{
+   583→                    con.sendUDPBuffer(buffer);
+   584→                }catch(Exception e){
+   585→                    ArcNet.handleError(e);
+   586→                    con.close(DcReason.error);
+   587→                }
+   588→            }
+   589→        }
+   590→    }
+   591→
+   592→    /** Writes an object to the bulk-write buffer for TCP, including the length prefix. */
+   593→    private ByteBuffer serializeTCP(Object object){
+   594→        synchronized(bulkWriteLock){
+   595→            bulkWriteBuffer.clear();
+   596→            int lengthLength = serializer.getLengthLength();
+   597→            try{
+   598→                bulkWriteBuffer.position(lengthLength);
+   599→                serializer.write(bulkWriteBuffer, object);
+   600→            }catch(Exception ex){
+   601→                throw new ArcNetException("Error serializing object of type: " + object.getClass().getName(), ex);
+   602→            }
+   603→            int end = bulkWriteBuffer.position();
+   604→            bulkWriteBuffer.position(0);
+   605→            serializer.writeLength(bulkWriteBuffer, end - lengthLength);
+   606→            bulkWriteBuffer.position(end);
+   607→            bulkWriteBuffer.flip();
+   608→            return bulkWriteBuffer;
+   609→        }
+   610→    }
+   611→
+   612→    /** Writes an object to the bulk-write buffer. No length prefix. */
+   613→    private ByteBuffer serializeUDP(Object object){
+   614→        synchronized(bulkWriteLock){
+   615→            bulkWriteBuffer.clear();
+   616→            try{
+   617→                serializer.write(bulkWriteBuffer, object);
+   618→            }catch(Exception ex){
+   619→                throw new ArcNetException("Error serializing object of type: " + object.getClass().getName(), ex);
+   620→            }
+   621→            bulkWriteBuffer.flip();
+   622→            return bulkWriteBuffer;
+   623→        }
+   624→    }
+   625→
+   626→    /**
+   627→     * {@inheritDoc}
+   628→     * <p>
+   629→     * Should be called before connect().
+   630→     */
+   631→    @Override
+   632→    public void addListener(NetListener listener){
+   633→        if(listener == null)
+   634→            throw new IllegalArgumentException("listener cannot be null.");
+   635→        synchronized(listenerLock){
+   636→            NetListener[] listeners = this.listeners;
+   637→            int n = listeners.length;
+   638→            for(NetListener netListener : listeners)
+   639→                if(listener == netListener)
+   640→                    return;
+   641→            NetListener[] newListeners = new NetListener[n + 1];
+   642→            newListeners[0] = listener;
+   643→            System.arraycopy(listeners, 0, newListeners, 1, n);
+   644→            this.listeners = newListeners;
+   645→        }
+   646→    }
+   647→
+   648→    @Override
+   649→    public void removeListener(NetListener listener){
+   650→        if(listener == null)
+   651→            throw new IllegalArgumentException("listener cannot be null.");
+   652→        synchronized(listenerLock){
+   653→            NetListener[] listeners = this.listeners;
+   654→            int n = listeners.length;
+   655→            NetListener[] newListeners = new NetListener[n - 1];
+   656→            for(int i = 0, ii = 0; i < n; i++){
+   657→                NetListener copyListener = listeners[i];
+   658→                if(listener == copyListener)
+   659→                    continue;
+   660→                if(ii == n - 1)
+   661→                    return;
+   662→                newListeners[ii++] = copyListener;
+   663→            }
+   664→            this.listeners = newListeners;
+   665→        }
+   666→    }
+   667→
+   668→    /**
+   669→     * Closes all open connections and the server port(s).
+   670→     */
+   671→    @Override
+   672→    public void close(){
+   673→        Connection[] connections = this.connections;
+   674→        for(Connection connection : connections) connection.close(DcReason.closed);
+   675→        this.connections = new Connection[0];
+   676→
+   677→        ServerSocketChannel serverChannel = this.serverChannel;
+   678→        if(serverChannel != null){
+   679→            try{
+   680→                serverChannel.close();
+   681→            }catch(IOException ignored){
+   682→            }
+   683→            this.serverChannel = null;
+   684→        }
+   685→
+   686→        if(discoveryReceiver != null){
+   687→            discoveryReceiver.close();
+   688→            discoveryReceiver = null;
+   689→        }
+   690→
+   691→        UdpConnection udp = this.udp;
+   692→        if(udp != null){
+   693→            udp.close();
+   694→            this.udp = null;
+   695→        }
+   696→
+   697→        synchronized(updateLock){
+   698→            // Blocks to avoid a select while the selector is used to bind the server connection.
+   699→        }
+   700→        // Select one last time to complete closing the socket.
+   701→        selector.wakeup();
+   702→        try{
+   703→            selector.selectNow();
+   704→        }catch(IOException ignored){
+   705→        }
+   706→    }
+   707→
+   708→    /**
+   709→     * Releases the resources used by this server, which may no longer be used.
+   710→     */
+   711→    public void dispose() throws IOException{
+   712→        close();
+   713→        selector.close();
+   714→    }
+   715→
+   716→    @Override
+   717→    public Thread getUpdateThread(){
+   718→        return updateThread;
+   719→    }
+   720→
+   721→    /**
+   722→     * Returns the current connections. The array returned should not be
+   723→     * modified.
+   724→     */
+   725→    public Connection[] getConnections(){
+   726→        return connections;
+   727→    }
+   728→
+   729→    class DiscoveryReceiver{
+   730→        MulticastSocket socket = null;
+   731→        Thread multicastThread;
+   732→        int multicastPort;
+   733→
+   734→        DiscoveryReceiver(int multicastPort){
+   735→            this.multicastPort = multicastPort;
+   736→        }
+   737→
+   738→        void close(){
+   739→            try{
+   740→                if(multicastThread != null) multicastThread.interrupt();
+   741→                if(socket != null){
+   742→                    socket.leaveGroup(multicastGroup);
+   743→                    socket.close();
+   744→                }
+   745→            }catch(IOException e){
+   746→                ArcNet.handleError(e);
+   747→            }
+   748→        }
+   749→
+   750→        void start(){
+   751→            multicastThread = Threads.daemon("Server Multicast Discovery", () -> {
+   752→                try{
+   753→                    socket = new MulticastSocket(multicastPort);
+   754→                    socket.joinGroup(multicastGroup);
+   755→                    DatagramPacket packet = new DatagramPacket(new byte[512], 512);
+   756→                    while(true){
+   757→                        socket.receive(packet);
+   758→                        discoveryHandler.onDiscoverReceived(packet.getAddress(), buffer -> {
+   759→                            byte[] data = buffer.array();
+   760→                            DatagramPacket out = new DatagramPacket(data, data.length);
+   761→                            out.setSocketAddress(packet.getSocketAddress());
+   762→                            socket.send(out);
+   763→                        });
+   764→                    }
+   765→                }catch(IOException e){
+   766→                    if(!(e instanceof SocketException && "Socket closed".equals(e.getMessage()))){
+   767→                        ArcNet.handleError(e);
+   768→                    }
+   769→                }
+   770→            });
+   771→        }
+   772→    }
+   773→
+   774→    public interface ServerConnectFilter{
+   775→        boolean accept(String address);
+   776→    }
+   777→}
+   778→

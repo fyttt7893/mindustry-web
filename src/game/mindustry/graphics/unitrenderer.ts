@@ -48,6 +48,8 @@ import type { Unit } from '../entities/unit';
 import type { Bullet } from '../entities/bullets';
 import {
   BasicBulletType,
+  ContinuousLaserBulletType,
+  Damage,
   LaserBulletType,
   SapBulletType,
   ShrapnelBulletType,
@@ -55,6 +57,10 @@ import {
 import type { BulletType } from '../entities/bullets';
 import type { UnitType, Weapon, WeaponMount, UnitEngine } from '../content/units';
 import { Drawf } from '../entities/effects';
+// graphics/drawf.ts is the canonical Drawf port (flameFront); the effects.ts
+// Drawf above is the legacy minimal subset (tri/light) still used by the
+// other bullet draw methods.
+import { Drawf as GfxDrawf } from './drawf';
 import { Vars } from '../core/vars';
 import { Layer, randomSeedMax } from './layer';
 import { partParams, flushHeatGlows } from './drawparts';
@@ -134,6 +140,11 @@ class UnitRendererImpl {
       if (!unit.added) continue; // falling wrecks (dead-but-added) render like Java
       const type = unit.type;
 
+      // Java: the shadow draws INSIDE UnitType.draw (L1493-1495), behind the
+      // `if(unit.inFogTo(player.team())) return;` gate (L1470) — fogged units
+      // cast no shadow either (W14-FOG3 G4).
+      if (unit.inFogTo(Vars.player.team)) continue;
+
       if (unit.isFlying() || type.shadowElevation > 0) {
         // Java UnitType.drawShadow: full body sprite, Pal.shadow tint,
         // offset by shadowTX/TY · elevation, at min(Layer.darkness, z-1)
@@ -199,6 +210,12 @@ class UnitRendererImpl {
   private drawUnit(unit: Unit): void {
     const atlas = Core.atlas!;
     const type = unit.type;
+
+    // Java: UnitType.java L1469-1471 — `if(unit.inFogTo(Vars.player.team()))
+    // return;` units in fog are NOT drawn at all (no wasVisible stickiness
+    // like buildings — units move; W14-FOG3 G4). With the fog rule off
+    // inFogTo is false, so behavior is unchanged (Ground Zero).
+    if (unit.inFogTo(Vars.player.team)) return;
 
     // Java: z = groundLayer + clamp(hitSize/4000, 0, 0.01) (ground) or flyingLayer
     const z = unit.isFlying()
@@ -541,8 +558,12 @@ class UnitRendererImpl {
       this.drawSapBullet(b, type);
     } else if (type instanceof ShrapnelBulletType) {
       this.drawShrapnelBullet(b, type);
+    } else if (type instanceof ContinuousLaserBulletType) {
+      // ContinuousLaserBulletType IS a real drawn bullet (meltdown beam) —
+      // ContinuousLaserBulletType.java L44-72, not effect-driven.
+      this.drawContinuousLaserBullet(b, type);
     }
-    // ContinuousLaser/Rail/Lightning/Fire draw through their effects; nothing here.
+    // Rail/Lightning/Fire draw through their effects; nothing here.
   }
 
   /** Java BasicBulletType.draw. */
@@ -625,6 +646,41 @@ class UnitRendererImpl {
       Lines.stroke(type.width * 8 * b.fout());
       Lines.line(b.x, b.y, tx, ty);
     }
+    Draw.reset();
+  }
+
+  /** Java ContinuousLaserBulletType.draw (meltdown beam) — L44-72, verbatim. */
+  private drawContinuousLaserBullet(b: Bullet, type: ContinuousLaserBulletType): void {
+    // Java L45: fade out over the last fadeTime ticks.
+    const fout = Mathf.clamp(
+      b.time > b.lifetime - type.fadeTime
+        ? 1 - (b.time - (b.lifetime - type.fadeTime)) / type.fadeTime
+        : 1,
+    );
+    const realLength = Damage.findLength(b, type.length * fout, type.laserAbsorb, type.pierceCap);
+    const rot = b.rotationValue();
+
+    for (let i = 0; i < type.colors.length; i++) {
+      Draw.color(tmpColor.setc(type.colors[i]).mulFloat(1 + Mathf.absin(Time.time, 1, 0.1)));
+
+      const colorFin = i / (type.colors.length - 1);
+      const baseStroke = Mathf.lerp(type.strokeFrom, type.strokeTo, colorFin);
+      const stroke = (type.width + Mathf.absin(Time.time, type.oscScl, type.oscMag)) * fout * baseStroke;
+      const ellipseLenScl = Mathf.lerp(1 - i / type.colors.length, 1, type.pointyScaling);
+
+      Lines.stroke(stroke);
+      Lines.lineAngleCap(b.x, b.y, rot, Math.max(0, realLength - type.frontLength), false);
+
+      // back ellipse
+      GfxDrawf.flameFront(b.x, b.y, type.divisions, rot + 180, type.backLength, stroke / 2);
+
+      // front ellipse (Tmp.v1.trnsExact(rot, max(0, realLength - frontLength)))
+      const vx = rotPointX(rot, Math.max(0, realLength - type.frontLength));
+      const vy = rotPointY(rot, Math.max(0, realLength - type.frontLength));
+      GfxDrawf.flameFront(b.x + vx, b.y + vy, type.divisions, rot, type.frontLength * ellipseLenScl, stroke / 2);
+    }
+
+    // Java L70-73: Drawf.light beam (no light renderer — no-op) + Draw.reset().
     Draw.reset();
   }
 

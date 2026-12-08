@@ -1,0 +1,976 @@
+     1→/**
+     2→ * buildblock.ts — port of `mindustry.world.blocks.ConstructBlock` (v159.7;
+     3→ * v6 name: `BuildBlock.java` / inner `BuildBuild` — the "block in the process
+     4→ * of construction").
+     5→ *
+     6→ * SOURCES (verified line-by-line against the real v159.7 Java, W11-A1b):
+     7→ *   mindustry/world/blocks/ConstructBlock.java — build1..16 internal blocks
+     8→ *     (ctor L39-50: update=true, health=10, consumesTap=true, solidifes=true,
+     9→ *     inEditor=false, sync=true — content/blocks.ts ConstructBlockDef);
+    10→ *     ConstructBuild L163-531: current/previous/prevBuild/progress/buildCost/
+    11→ *     lastConfig/lastBuilder/wasConstructing/activeDeconstruct/constructColor/
+    12→ *     accumulator/totalAccumulator/itemsLeft fields, updateTile L240-248,
+    13→ *     construct L278-333, deconstruct L335-399, checkRequired L401-437,
+    14→ *     setConstruct L444-461, setDeconstruct L463-476, version=1 L478-481,
+    15→ *     write/read L483-530, draw L251-276, tapped L203-211, onDestroyed L231-237.
+    16→ *   mindustry/world/Build.java — beginPlace L71-160 / beginBreak L25-67 (the
+    17→ *     placeBlockSite/deconstructSite below).
+    18→ *   mindustry/entities/comp/BuilderComp.java — the builder UNIT side (plan
+    19→ *     queue, approach within type.buildRange, one plan per builder per tick,
+    20→ *     build beam) lives in input/inputhandler.ts updateBuildPlans/drawOverlays
+    21→ *     (the player's builder component); ConstructBuild exposes addBuilder()
+    22→ *     for it.
+    23→ *   public/assets/shaders/blockbuild.frag + buildbeam.frag — the actual
+    24→ *     shader sources for the construction reveal / beam.
+    25→ *
+    26→ * PORT ARCHITECTURE (documented deviation): Java's builders CALL
+    27→ * entity.construct(bs) once per tick; the port instead keeps a per-site
+    28→ * `builders` list and consumes at the sum of registered builders' speeds in
+    29→ * updateTile — identical accounting, different driver. inputhandler.ts
+    30→ * registers the player unit as builder of exactly ONE site per frame (the
+    31→ * first actionable in-range plan, like BuilderComp's buildPlan() head).
+    32→ *
+    33→ * DEVIATIONS (documented):
+    34→ * - No GL shader for the reveal (the port's batch cannot swap shaders):
+    35→ *   CPU quads evaluating the EXACT blockbuild.frag math — diamond hole reveal
+    36→ *   (4 corner triangles), the 2-dst-unit SOLID accent edge ring (4 trapezoids)
+    37→ *   and the moving diagonal shimmer stripes clipped to the sprite's boundary
+    38→ *   band (frag cont(); approximated as a 4-texel frame — see the header).
+    39→ * - drawSelect() requirements row (hover) + the blockconfig requirements
+    40→ *   panel (tap): v159.7 ConstructBuild has NEITHER; both are mission-mandated
+    41→ *   UX for the construction system.
+    42→ * - The site draws with a remove tint while paused for missing resources
+    43→ *   (`noItems`) — vanilla has no such state visualization.
+    44→ * - Spark FX reuses Fx.colorSpark (Java Fx.spark is not in the FX catalog;
+    45→ *   appended-FX tail avoided to minimize W11-A3 conflicts).
+    46→ * - lastBuilder/lastConfig/prevBuild/overwrote are dropped (no multiplayer,
+    47→ *   no config-carrying plans that need them; config comes from the plan).
+    48→ */
+    49→import { Mathf } from '@/game/arc/util/math';
+    50→import { Color } from '@/game/arc/graphics/color';
+    51→import { Draw, Fill } from '@/game/arc/graphics/batch';
+    52→import { Time } from '@/game/arc/util/time';
+    53→import { Writes, Reads } from '@/game/arc/util/io';
+    54→import { getSound } from '@/game/arc/audio/audio';
+    55→import { Core } from '@/game/core';
+    56→import { content, ContentType } from '@/game/mindustry/core/content';
+    57→import { state } from '@/game/mindustry/core/state';
+    58→import { Team } from '@/game/mindustry/core/teams';
+    59→import { Events, BlockBuildBeginEvent, BlockBuildEndEvent } from '@/game/mindustry/core/events';
+    60→import { Vars } from '@/game/mindustry/core/vars';
+    61→import { world } from '@/game/mindustry/world/world';
+    62→import type { Block } from '@/game/mindustry/world/block';
+    63→import { Building } from '@/game/mindustry/world/building';
+    64→import type { ItemModule } from '@/game/mindustry/type/types';
+    65→import { Fx, Pal, Effect } from '@/game/mindustry/entities/effects';
+    66→import { Layer } from '@/game/mindustry/graphics/layer';
+    67→import { findRegion, canDraw, chanceDelta, randomRange } from './behavior-bridge';
+    68→import type { TextureRegion } from '@/game/arc/graphics/region';
+    69→import { BuildPlan } from '@/game/mindustry/input/inputhandler';
+    70→import type { Unit } from '@/game/mindustry/entities/unit';
+    71→import { Align } from '@/game/arc/graphics/font';
+    72→
+    73→const tilesize = Vars.tilesize;
+    74→
+    75→/** Java: ConstructBlock.builds (index = size-1). */
+    76→export const constructBlocks: Block[] = [];
+    77→
+    78→/** Java ConstructBlock.getConstructBlock(size) — the build site block for a size. */
+    79→export function getConstructBlock(size: number): Block | null {
+    80→  return constructBlocks[size - 1] ?? null;
+    81→}
+    82→
+    83→// ===========================================================================
+    84→// ConstructBuild — the building of a construction site
+    85→// ===========================================================================
+    86→
+    87→/** Java: ConstructBlock.ConstructBuild. */
+    88→export class ConstructBuild extends Building {
+    89→  /** The plan for this construct block. */
+    90→  plan: BuildPlan | null = null;
+    91→  /** Whether this is a deconstruction (Java: implied by the driving plan's
+    92→   *  `breaking` + wasConstructing; a boolean here — the port's driver needs
+    93→   *  it to match plans to sites). */
+    94→  deconstruct = false;
+    95→  /** The block being replaced (drawn under) / deconstructed. */
+    96→  previous: Block | null = null;
+    97→  /** Build progress 0..1 (deconstruct: 1..0).
+    98→   *  (Java field `progress`; renamed like all block `progress` fields —
+    99→   *  Building.progress() is a method in the port.) */
+   100→  progressv = 0;
+   101→  /** Java: buildCost = block.buildTime * state.rules.buildCostMultiplier
+   102→   *  (set in setConstruct/setDeconstruct/read). */
+   103→  buildCost = 0;
+   104→  /** Requirement accumulators (Java: accumulator/totalAccumulator/itemsLeft). */
+   105→  acc: number[] = [];
+   106→  totalAcc: number[] = [];
+   107→  itemsLeft: number[] = [];
+   108→  /** All units currently registered as builders of this site. */
+   109→  builders: Unit[] = [];
+   110→  /** Paused state: builders present but the core lacks required items. */
+   111→  noItems = false;
+   112→
+   113→  /** Java field `current` — the recipe being (de)constructed. */
+   114→  get current(): Block | null {
+   115→    return this.plan?.block ?? this.previous;
+   116→  }
+   117→
+   118→  /** Building.progress() — logic sensing (LAccess.progress). */
+   119→  override progress(): number {
+   120→    return this.progressv;
+   121→  }
+   122→
+   123→  // -- setup (Java setConstruct / setDeconstruct) ------------------------------
+   124→
+   125→  /** Java ConstructBuild.setConstruct(previous, block) L444-461 (the previous
+   126→   *  block is assigned by placeBlockSite — Build.beginPlace L153 keeps it only
+   127→   *  when it is the same size as the new block). Health is NOT touched: a
+   128→   *  fresh site keeps buildN's own 10 HP (Java Building.create). */
+   129→  setConstruct(plan: BuildPlan, block: Block): this {
+   130→    this.plan = plan;
+   131→    this.deconstruct = false;
+   132→
+   133→    const reqs = block.requirements;
+   134→    this.acc = new Array<number>(reqs.length).fill(0);
+   135→    this.totalAcc = new Array<number>(reqs.length).fill(0);
+   136→    // Java: itemsLeft[i] = round(buildCostMultiplier * reqs[i].amount)
+   137→    this.itemsLeft = reqs.map((s) => Math.round(state.rules.buildCostMultiplier * s.amount));
+   138→
+   139→    // Java setConstruct does NOT reset progress (fresh sites start at 0
+   140→    // anyway; the construct() re-init guard relies on this).
+   141→    this.noItems = false;
+   142→    this.buildCost = block.buildTime * state.rules.buildCostMultiplier;
+   143→    return this;
+   144→  }
+   145→
+   146→  /** Java ConstructBuild.setDeconstruct(previous) L463-476: progress starts
+   147→   *  FULL (L469) and itemsLeft zero-initializes (the finish pass refunds
+   148→   *  `target - itemsLeft`). Health is set by the caller (Build.beginBreak L60:
+   149→   *  maxHealth * the removed building's health fraction). x/y are passed by
+   150→   *  the caller — the entityprov runs BEFORE init() assigns this.tile. */
+   151→  setDeconstruct(previous: Block | null, block: Block, x: number, y: number): this {
+   152→    this.plan = new BuildPlan(x, y);
+   153→    this.plan.block = block;
+   154→    this.deconstruct = true;
+   155→    this.previous = previous;
+   156→
+   157→    const reqs = block.requirements;
+   158→    this.acc = new Array<number>(reqs.length).fill(0);
+   159→    this.totalAcc = new Array<number>(reqs.length).fill(0);
+   160→    this.itemsLeft = new Array<number>(reqs.length).fill(0);
+   161→
+   162→    this.progressv = 1;
+   163→    this.noItems = false;
+   164→    this.buildCost = block.buildTime * state.rules.buildCostMultiplier;
+   165→    return this;
+   166→  }
+   167→
+   168→  // -- builders (Java BuilderComp drives entity.construct per tick; the port
+   169→  //    keeps the unit list on the site — see the header ARCHITECTURE note) ---
+   170→
+   171→  /** Registers a unit as a builder of this site (deduped). */
+   172→  addBuilder(unit: Unit): void {
+   173→    if (!this.builders.includes(unit)) this.builders.push(unit);
+   174→  }
+   175→
+   176→  /** Removes a unit from the builder list (port-only: the driver moves the
+   177→   *  player between sites — Java's builder just calls construct on one). */
+   178→  removeBuilder(unit: Unit): void {
+   179→    const i = this.builders.indexOf(unit);
+   180→    if (i !== -1) this.builders.splice(i, 1);
+   181→  }
+   182→
+   183→  // -- per-frame update (Java ConstructBuild.updateTile) -----------------------
+   184→
+   185→  updateTile(): void {
+   186→    // Java L242-243: auto-remove air sites (current == air → remove()).
+   187→    if (this.plan !== null && !this.plan.breaking && (this.plan.block === null || this.plan.block.isAir())) {
+   188→      this.plan = null;
+   189→    }
+   190→    if (this.plan === null) {
+   191→      this.remove();
+   192→      if (this.tile !== null && this.tile.build === this) this.tile.remove();
+   193→      return;
+   194→    }
+   195→    this.plan.progress = this.progressv;
+   196→
+   197→    // Java L246: constructColor = lerpDelta(constructColor, activeDeconstruct ? 1 : 0, 0.2)
+   198→    this.constructColor = Mathf.lerpDelta(this.constructColor, this.deconstruct ? 1 : 0, 0.2);
+   199→
+   200→    // prune dead / removed / enemy / out-of-range builders (Java: the site
+   201→    // keeps builders while they stay valid; range is re-checked because a
+   202→    // builder that walked away must stop contributing)
+   203→    for (let i = this.builders.length - 1; i >= 0; i--) {
+   204→      const u = this.builders[i];
+   205→      if (
+   206→        !u.isValid() || u.dead || !u.added || u.team !== this.team ||
+   207→        !u.within(this.x, this.y, u.type.buildRange)
+   208→      ) {
+   209→        this.builders.splice(i, 1);
+   210→      }
+   211→    }
+   212→
+   213→    if (this.plan === null) return;
+   214→
+   215→    const infinite = state.rules.infiniteResources || state.rules.editor;
+   216→
+   217→    // total build speed = sum of builder speeds (Java: each builder calls
+   218→    // construct with bs = 1/buildCost * type.buildSpeed * buildSpeedMultiplier
+   219→    // * rules.buildSpeed(team) once per tick — BuilderComp L211)
+   220→    let speed = 0;
+   221→    for (const u of this.builders) {
+   222→      speed += u.type.buildSpeed * u.buildSpeedMultiplier * state.rules.buildSpeed(this.team);
+   223→    }
+   224→    if (speed <= 0 && !infinite) return;
+   225→
+   226→    const block = this.plan.block ?? this.previous;
+   227→    if (block === null) return;
+   228→    // Java bs = 1f / entity.buildCost * ... (progress fraction per tick)
+   229→    this.buildCost = Math.max(block.buildTime * state.rules.buildCostMultiplier, 0.0001);
+   230→    const amount = (1 / this.buildCost) * (infinite ? 1 : speed) * this.delta();
+   231→
+   232→    const before = this.progressv;
+   233→    if (this.deconstruct) {
+   234→      this.deconstructAmount(amount);
+   235→    } else {
+   236→      this.construct(amount);
+   237→    }
+   238→    this.noItems = !infinite && this.progressv === before && this.builders.length > 0;
+   239→
+   240→    // build sparks (Java: occasional Fx.spark around an active site)
+   241→    if (!this.noItems && this.progressv !== before && chanceDelta(0.06)) {
+   242→      const r = this.block!.size * tilesize / 2;
+   243→      Fx.colorSpark.at(this.x + randomRange(r), this.y + randomRange(r), Mathf.random(360), this.deconstruct ? Pal.remove : Pal.accent);
+   244→    }
+   245→  }
+   246→
+   247→  // -- requirement accounting (Java ConstructBlock.checkRequired/construct/deconstruct,
+   248→  //      ported verbatim from inputhandler.ts L1812-1932) -----------------------
+   249→
+   250→  /** The team core to consume from / refund to (Java: team.core()). */
+   251→  core(): Building | null {
+   252→    return (this.team.data().core() as Building | null) ?? null;
+   253→  }
+   254→
+   255→  /** ConstructBlock.checkRequired (v159.7). */
+   256→  private checkRequired(items: ItemModule, amount: number, remove: boolean): number {
+   257→    let maxProgress = amount;
+   258→    const reqs = this.plan!.block!.requirements;
+   259→
+   260→    for (let i = 0; i < reqs.length; i++) {
+   261→      if (this.itemsLeft[i] === 0) continue;
+   262→
+   263→      const sclamount = Math.round(state.rules.buildCostMultiplier * reqs[i].amount);
+   264→      const required = Math.trunc(this.acc[i]);
+   265→
+   266→      if (items.get(reqs[i].item) === 0 && sclamount !== 0) {
+   267→        maxProgress = 0;
+   268→      } else if (required > 0) {
+   269→        const maxUse = Math.min(required, items.get(reqs[i].item));
+   270→        const fraction = required === 0 ? 0 : maxUse / required;
+   271→
+   272→        maxProgress = Math.min(maxProgress, maxProgress * fraction);
+   273→        this.acc[i] -= maxUse;
+   274→
+   275→        if (remove) {
+   276→          items.remove(reqs[i].item, maxUse);
+   277→          this.itemsLeft[i] -= maxUse;
+   278→        }
+   279→      }
+   280→    }
+   281→
+   282→    return maxProgress;
+   283→  }
+   284→
+   285→  /** ConstructBuild.construct L278-333. */
+   286→  construct(amount: number): void {
+   287→    const plan = this.plan!;
+   288→    const block = plan.block!;
+   289→    const reqs = block.requirements;
+   290→    const core = this.core();
+   291→    const infinite = state.rules.infiniteResources || state.rules.editor;
+   292→
+   293→    // Java L279: accumulator == null → return (uninitialized site — acc stays
+   294→    // empty after a read with acsize -1).
+   295→    if (this.acc.length === 0 && reqs.length > 0) return;
+   296→
+   297→    // Java L290-292: re-init when the requirement arrays went stale.
+   298→    if (reqs.length !== this.acc.length || this.totalAcc.length !== reqs.length) {
+   299→      this.setConstruct(plan, block);
+   300→    }
+   301→
+   302→    let maxProgress = (core === null || infinite || core.items === null) ? amount : this.checkRequired(core.items, amount, false);
+   303→
+   304→    for (let i = 0; i < reqs.length; i++) {
+   305→      const reqamount = Math.round(state.rules.buildCostMultiplier * reqs[i].amount);
+   306→      this.acc[i] += Math.min(reqamount * maxProgress, reqamount - this.totalAcc[i]);
+   307→      this.totalAcc[i] = Math.min(this.totalAcc[i] + reqamount * maxProgress, reqamount);
+   308→    }
+   309→
+   310→    if (!(core === null || infinite || core.items === null)) {
+   311→      maxProgress = this.checkRequired(core.items, maxProgress, true);
+   312→    }
+   313→
+   314→    this.progressv = Mathf.clamp(this.progressv + maxProgress);
+   315→
+   316→    if (this.progressv >= 1 || infinite) {
+   317→      let canFinish = true;
+   318→
+   319→      // Java L312-324: look at leftover resources to consume, get them from
+   320→      // the core if necessary, delay building if not.
+   321→      if (!infinite && core !== null && core.items !== null) {
+   322→        for (let i = 0; i < this.itemsLeft.length; i++) {
+   323→          if (this.itemsLeft[i] > 0) {
+   324→            if (core.items.has(reqs[i].item, this.itemsLeft[i])) {
+   325→              core.items.remove(reqs[i].item, this.itemsLeft[i]);
+   326→              this.itemsLeft[i] = 0;
+   327→            } else {
+   328→              canFinish = false;
+   329→              break;
+   330→            }
+   331→          }
+   332→        }
+   333→      }
+   334→
+   335→      if (canFinish) {
+   336→        constructFinish(plan, this.team);
+   337→      }
+   338→    }
+   339→  }
+   340→
+   341→  /** ConstructBuild.deconstruct (renamed: the `deconstruct` boolean field
+   342→   *  shares the Java name — fields and methods cannot collide in TS). */
+   343→  deconstructAmount(amount: number): void {
+   344→    const block = this.previous ?? this.plan!.block!;
+   345→    const reqs = block.requirements;
+   346→    const core = this.core();
+   347→    const deconstructMultiplier = state.rules.deconstructRefundMultiplier;
+   348→
+   349→    // Java L337: accumulator == null → return.
+   350→    if (this.acc.length === 0 && reqs.length > 0) return;
+   351→
+   352→    const clampedAmount = Math.min(amount, this.progressv);
+   353→
+   354→    for (let i = 0; i < reqs.length; i++) {
+   355→      const reqamount = Math.round(state.rules.buildCostMultiplier * reqs[i].amount);
+   356→      this.acc[i] += Math.min(clampedAmount * deconstructMultiplier * reqamount, deconstructMultiplier * reqamount - this.totalAcc[i]);
+   357→      this.totalAcc[i] = Math.min(this.totalAcc[i] + reqamount * clampedAmount * deconstructMultiplier, reqamount);
+   358→
+   359→      const accumulated = Math.trunc(this.acc[i]);
+   360→
+   361→      if (clampedAmount > 0 && accumulated > 0) {
+   362→        if (core !== null && core.items !== null) {
+   363→          const accepting = Math.min(accumulated, core.getMaximumAccepted(reqs[i].item) - core.items.get(reqs[i].item));
+   364→          if (!state.rules.infiniteResources) core.items.add(reqs[i].item, accepting);
+   365→          this.itemsLeft[i] += accepting;
+   366→          this.acc[i] -= accepting;
+   367→        } else {
+   368→          this.acc[i] -= accumulated;
+   369→        }
+   370→      }
+   371→    }
+   372→
+   373→    this.progressv = Mathf.clamp(this.progressv - amount);
+   374→
+   375→    // Java L382: progress <= current.deconstructThreshold (the block being
+   376→    // removed's own threshold — Block.java default 0).
+   377→    if (this.progressv <= block.deconstructThreshold || state.rules.infiniteResources) {
+   378→      if (core !== null && core.items !== null && !state.rules.infiniteResources) {
+   379→        for (let i = 0; i < this.itemsLeft.length; i++) {
+   380→          const target = Math.round(reqs[i].amount * state.rules.buildCostMultiplier * deconstructMultiplier);
+   381→          const remaining = target - this.itemsLeft[i];
+   382→          core.items.add(reqs[i].item, Mathf.clamp(remaining, 0, core.getMaximumAccepted(reqs[i].item) - core.items.get(reqs[i].item)));
+   383→          this.itemsLeft[i] = target;
+   384→        }
+   385→      }
+   386→
+   387→      deconstructFinish(this.tile!.x, this.tile!.y, this.team);
+   388→    }
+   389→  }
+   390→
+   391→  // -- misc Building overrides -------------------------------------------------
+   392→
+   393→  /** Show the blockconfig requirements panel on tap (mission-mandated UX;
+   394→   *  Java ConstructBuild has no config UI — see the header DEVIATIONS). */
+   395→  override configTapped(): boolean {
+   396→    return this.plan !== null;
+   397→  }
+   398→
+   399→  /** Java ConstructBuild.getDisplayName L183-185: "Constructing <block>". */
+   400→  override getDisplayName(): string {
+   401→    const cur = this.current;
+   402→    if (cur === null) return this.block!.localizedName;
+   403→    const b = (globalThis as unknown as { __mindustryBundle?: { get(key: string): string; has(key: string): boolean } }).__mindustryBundle;
+   404→    const fmt = b != null && b.has('block.constructing') ? b.get('block.constructing') : 'Constructing {0}';
+   405→    return fmt.replace('{0}', cur.localizedName);
+   406→  }
+   407→
+   408→  /** Java ConstructBuild.tapped L203-211: re-queue the site's plan at the
+   409→   *  FRONT of the builder's queue (resumes construction after a reload or a
+   410→   *  Q clear; in Java this is how a stalled site is picked up again). */
+   411→  override tapped(): void {
+   412→    const cur = this.current;
+   413→    if (cur === null || !cur.isPlaceable() || this.deconstruct) return;
+   414→    onConstructTapped?.(this, cur);
+   415→  }
+   416→
+   417→  /** Java ConstructBuild.onDestroyed L231-237: smoke + rubble. */
+   418→  override onDestroyed(): void {
+   419→    // Java: Fx.blockExplosionSmoke.at(tile) — Effect.at(Position) → x/y.
+   420→    Fx.blockExplosionSmoke.at(this.x, this.y);
+   421→
+   422→    // Java: !tile.floor().solid && tile.floor().hasSurface() (Floor.java
+   423→    // L323-325: hasSurface = !isLiquid && !solid)
+   424→    const floor = this.tile !== null ? (this.tile.floor as { isLiquid?: boolean; solid?: boolean }) : null;
+   425→    if (floor !== null && floor.solid !== true && !floor.isLiquid) {
+   426→      Effect.rubble(this.x, this.y, this.block!.size);
+   427→    }
+   428→  }
+   429→
+   430→  /** Build sites are valid bullet targets (damage during construction). */
+   431→  override collide(_other: unknown): boolean {
+   432→    return true;
+   433→  }
+   434→
+   435→  // -- persistence (Java ConstructBuild.write/read L483-530) --------------------
+   436→
+   437→  /** Java ConstructBuild.version (L478-481) — revision 1 writes itemsLeft. */
+   438→  override version(): number {
+   439→    return 1;
+   440→  }
+   441→
+   442→  /** Exact Java ConstructBuild.write format (L483-500):
+   443→   *  f progress, s previous.id (air=0 when none), s current.id (air=0),
+   444→   *  b(-1|n), then per requirement f accumulator, f totalAccumulator,
+   445→   *  i itemsLeft. */
+   446→  override write(write: Writes): void {
+   447→    write.f(this.progressv);
+   448→    write.s(this.previous === null ? 0 : this.previous.id);
+   449→    const cur = this.current;
+   450→    write.s(cur === null ? 0 : cur.id);
+   451→
+   452→    if (cur === null || this.plan === null) {
+   453→      write.b(-1);
+   454→    } else {
+   455→      const n = this.acc.length;
+   456→      write.b(n);
+   457→      for (let i = 0; i < n; i++) {
+   458→        write.f(this.acc[i] ?? 0);
+   459→        write.f(this.totalAcc[i] ?? 0);
+   460→        write.i(this.itemsLeft[i] ?? 0);
+   461→      }
+   462→    }
+   463→  }
+   464→
+   465→  /** Exact Java ConstructBuild.read counterpart (L502-530). */
+   466→  override read(read: Reads, revision: number): void {
+   467→    this.progressv = read.f();
+   468→    const pid = read.s();
+   469→    const rid = read.s();
+   470→    const acsize = read.b();
+   471→
+   472→    // Java reads a SIGNED byte (write.b(-1) sentinel); our Reads.b() is unsigned
+   473→    // (getUint8), so the null-accumulator sentinel 0xFF reads as 255.
+   474→    // Java: ConstructBlock.java L514 (read.b() != -1); port: W11-R4 defect D1.
+   475→    if (acsize !== 255) {
+   476→      this.acc = new Array<number>(acsize);
+   477→      this.totalAcc = new Array<number>(acsize);
+   478→      this.itemsLeft = new Array<number>(acsize);
+   479→      for (let i = 0; i < acsize; i++) {
+   480→        this.acc[i] = read.f();
+   481→        this.totalAcc[i] = read.f();
+   482→        // revision 0 (pre-v6 saves) has no itemsLeft — zeros (documented;
+   483→        // the port only ever writes revision 1).
+   484→        this.itemsLeft[i] = revision >= 1 ? read.i() : 0;
+   485→      }
+   486→    }
+   487→
+   488→    const prevBlock = pid <= 0 ? null : content.get<Block>(ContentType.block, pid) ?? null;
+   489→    const cur = rid <= 0 ? null : content.get<Block>(ContentType.block, rid) ?? null;
+   490→    this.previous = prevBlock;
+   491→
+   492→    if (cur !== null) {
+   493→      // Java: a loaded site is mode-agnostic — it is continued by whatever
+   494→      // plan targets it (tapped() re-adds a PLACE plan; a saved decon site
+   495→      // finishes as construction when re-tapped — vanilla quirk, kept 1:1).
+   496→      // current == air (id 0) → plan stays null → updateTile auto-removes
+   497→      // (Java L242-243).
+   498→      const plan = new BuildPlan(this.tile!.x, this.tile!.y, this.rotation, cur);
+   499→      plan.progress = this.progressv;
+   500→      this.plan = plan;
+   501→      this.deconstruct = false;
+   502→      this.buildCost = cur.buildTime * state.rules.buildCostMultiplier;
+   503→    } else {
+   504→      this.plan = null;
+   505→    }
+   506→  }
+   507→
+   508→  // -- drawing (Java ConstructBuild.draw L251-276 + mission drawSelect) --------
+   509→
+   510→  /** Java constructColor L176/L246 — lerps toward 1 while deconstructing. */
+   511→  constructColor = 0;
+   512→
+   513→  override draw(): void {
+   514→    if (!canDraw() || Draw.batch === null) return;
+   515→
+   516→    const target = this.plan?.block ?? null;      // block being built
+   517→    const prev = this.previous;                   // block being replaced/removed
+   518→    // Java L260: Draw.color(Pal.accent, Pal.remove, constructColor) — the
+   519→    // shimmer/ring tint. Port deviation: the no-resources pause state also
+   520→    // ramps it toward Pal.remove (vanilla has no such visualization).
+   521→    const t = Math.max(this.constructColor, this.noItems ? 1 : 0);
+   522→    const tint = Pal.accent.cpy().lerp(Pal.remove, t);
+   523→
+   524→    if (this.deconstruct) {
+   525→      // draw the block being removed, erased by (shrinking) progress
+   526→      if (prev !== null) {
+   527→        this.drawConstructSprite(prev, this.progressv, tint);
+   528→      }
+   529→    } else {
+   530→      if (target === null) return;
+   531→      // Java L255-257: the previous block's full icon UNDER the construction,
+   532→      // at full alpha (only kept when it is the same size — Build.beginPlace L153)
+   533→      if (prev !== null && !prev.isAir()) {
+   534→        const region = findRegion(prev.icon());
+   535→        if (region !== null) {
+   536→          Draw.color(1, 1, 1, 1);
+   537→          Draw.rect(region, this.x, this.y,
+   538→            prev.size * tilesize, prev.size * tilesize,
+   539→            prev.rotate ? this.rotdeg() + prev.visualRotationOffset : 0);
+   540→          Draw.color();
+   541→        }
+   542→      }
+   543→      this.drawConstructSprite(target, this.progressv, tint);
+   544→    }
+   545→  }
+   546→
+   547→  /**
+   548→   * The construction reveal — CPU evaluation of Shaders.blockbuild
+   549→   * (public/assets/shaders/blockbuild.frag, case order 1→3):
+   550→   *   1. shimmer — mod(u_time/1.5 + x+y, 20) < 15, clipped to the sprite's
+   551→   *      ~3.5-texel boundary band (frag cont() — approximated as a 4-texel
+   552→   *      frame; block full-icons are full-bleed squares), drawn SOLID in the
+   553→   *      batch color (frag blend(color, v_color) with v_color.a == 1 → pure
+   554→   *      v_color — Shaders.java L240: "the provided batch color only changes
+   555→   *      the outline").
+   556→   *   2. reveal — dst > (1-progress)*center.x → the sprite itself, untinted
+   557→   *      (dst = (|x-cx| + |y-cy|)/2 in texel units).
+   558→   *   3. ring — dst+2 > (1-progress)*center.x → the 2-dst-unit band at the
+   559→   *      hole's edge, SOLID batch color (same blend).
+   560→   */
+   561→  private drawConstructSprite(block: Block, progress: number, tint: Color): void {
+   562→    const region: TextureRegion | null = findRegion(block.icon());
+   563→    if (region === null || region.texture === null) return;
+   564→
+   565→    const size = block.size * tilesize;
+   566→    const bx = this.x - size / 2;
+   567→    const by = this.y - size / 2;
+   568→    const rot = block.rotate ? this.rotdeg() + block.visualRotationOffset : 0;
+   569→
+   570→    const w = region.width;
+   571→    const h = region.height;
+   572→    if (w <= 0 || h <= 0) return;
+   573→    const cx = w / 2;
+   574→    // shader: hole where dst <= (1-progress)*center.x, dst = (|dx|+|dy|)/2
+   575→    const k = (1 - Mathf.clamp(progress, 0, 1)) * cx;
+   576→    const K = 2 * k; // hole radius in |dx|+|dy| texel units
+   577→    const cos = rot === 0 ? 1 : Mathf.cosDeg(rot);
+   578→    const sin = rot === 0 ? 0 : Mathf.sinDeg(rot);
+   579→    const batch = Draw.batch!;
+   580→
+   581→    // texel-space (origin bottom-left, y-up) → world-space, rotated about the
+   582→    // site center; UVs mapped exactly like batch.draw (bottom→v2, top→v).
+   583→    const px = (tx: number): number => bx + (tx / w) * size;
+   584→    const py = (ty: number): number => by + (ty / h) * size;
+   585→    const uvx = (tx: number): number => region.u + (tx / w) * (region.u2 - region.u);
+   586→    const uvy = (ty: number): number => region.v + ((h - ty) / h) * (region.v2 - region.v);
+   587→    const corner = (tx: number, ty: number): [number, number] => {
+   588→      const x = px(tx), y = py(ty);
+   589→      if (rot === 0) return [x, y];
+   590→      const dx = x - this.x, dy = y - this.y;
+   591→      return [this.x + cos * dx - sin * dy, this.y + sin * dx + cos * dy];
+   592→    };
+   593→    // textured quad (reveal — sprite pixels, untinted)
+   594→    const drawTex = (x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number): void => {
+   595→      const [ax, ay] = corner(x1, y1), [bX, bY] = corner(x2, y2), [cX, cY] = corner(x3, y3), [dX, dY] = corner(x4, y4);
+   596→      batch.quadTex(region.texture!, ax, ay, bX, bY, cX, cY, dX, dY,
+   597→        uvx(x1), uvy(y1), uvx(x2), uvy(y2), uvx(x3), uvy(y3), uvx(x4), uvy(y4));
+   598→    };
+   599→    // solid quad (shimmer/ring — pure batch color, frag blend())
+   600→    const drawSolid = (x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number): void => {
+   601→      const [ax, ay] = corner(x1, y1), [bX, bY] = corner(x2, y2), [cX, cY] = corner(x3, y3), [dX, dY] = corner(x4, y4);
+   602→      Fill.tri(ax, ay, bX, bY, cX, cY);
+   603→      Fill.tri(ax, ay, cX, cY, dX, dY);
+   604→    };
+   605→
+   606→    // case 2: revealed area = square minus the diamond hole = 4 corner
+   607→    // triangles (a triangle is a quad with a collapsed corner)
+   608→    Draw.color(1, 1, 1, 1);
+   609→    Draw.mixcol(null);
+   610→    if (K < w) {
+   611→      // top-right (x+y >= w+K)
+   612→      drawTex(w, h, w, K, K, h, K, h);
+   613→      // bottom-left (x+y <= w-K)
+   614→      drawTex(0, 0, 0, w - K, w - K, 0, w - K, 0);
+   615→      // south-east (x-y >= K)
+   616→      drawTex(w, 0, K, 0, w, w - K, w, w - K);
+   617→      // north-west (y-x >= K)
+   618→      drawTex(0, w, 0, K, w - K, w, w - K, w);
+   619→    }
+   620→
+   621→    Draw.color(tint);
+   622→
+   623→    // case 3: the ring — the 2-dst-unit band just outside the hole (dst+2 > k),
+   624→    // trapezoids between diamond radius K and K-4; skipped when K < 4
+   625→    // (degenerate near completion — visually negligible).
+   626→    if (K >= 4) {
+   627→      const K2 = K - 4;
+   628→      // top-right band (between x+y = w+K2 and x+y = w+K)
+   629→      drawSolid(w, K2, w, K, K, w, K2, w);
+   630→      // bottom-left band (between x+y = w-K and x+y = w-K2)
+   631→      drawSolid(0, w - K, w - K, 0, w - K2, 0, 0, w - K2);
+   632→      // south-east band (between x-y = K and x-y = K2)
+   633→      drawSolid(K, 0, K2, 0, w, w - K2, w, w - K);
+   634→      // north-west band (between y-x = K and y-x = K2)
+   635→      drawSolid(0, K, 0, K2, w - K2, w, w - K, w);
+   636→    }
+   637→
+   638→    // case 1: the shimmer — moving diagonal stripes (mod(t/1.5+x+y, 20) < 15)
+   639→    // over the sprite's boundary band (frag cont(): opaque pixels within
+   640→    // 3.5 texels of transparency/outside — the 4-texel frame here).
+   641→    const phase = ((Time.time / 1.5) % 20 + 20) % 20;
+   642→    const mod20 = (v: number): number => ((v % 20) + 20) % 20;
+   643→    for (const run of shimmerBandRuns(w, h)) {
+   644→      const { y, x0, x1 } = run;
+   645→      let x = x0;
+   646→      while (x <= x1) {
+   647→        const m = mod20(phase + x + y);
+   648→        if (m >= 15) {
+   649→          // OFF stripe — jump to the next ON start
+   650→          x += 20 - m;
+   651→          continue;
+   652→        }
+   653→        const end = Math.min(x + (15 - m) - 1, x1);
+   654→        drawSolid(x, y, end + 1, y, end + 1, y + 1, x, y + 1);
+   655→        x = end + 1 + 5; // skip the 5-texel OFF stripe
+   656→      }
+   657→    }
+   658→
+   659→    Draw.color();
+   660→  }
+   661→
+   662→  /** Mission-mandated requirements display (hover): a row of item icons with
+   663→   *  their remaining counts above the site (see the header DEVIATIONS). */
+   664→  override drawSelect(): void {
+   665→    if (!canDraw() || Draw.batch === null) return;
+   666→    const plan = this.plan;
+   667→    if (plan === null || this.deconstruct) return;
+   668→    const block = plan.block;
+   669→    if (block === null || block.requirements.length === 0) return;
+   670→
+   671→    const font = Core.fonts?.get('outline');
+   672→    const y = this.y + (block.size * tilesize) / 2 + 4;
+   673→    let totalWidth = 0;
+   674→    const drawn: { region: TextureRegion; text: string; width: number }[] = [];
+   675→
+   676→    for (let i = 0; i < block.requirements.length; i++) {
+   677→      const stack = block.requirements[i];
+   678→      const region = findRegion(stack.item.icon());
+   679→      if (region === null) continue;
+   680→      const text = `${this.itemsLeft[i] ?? 0}`;
+   681→      const tw = font !== undefined ? font.getWidth(text) : 0;
+   682→      drawn.push({ region, text, width: tw });
+   683→      totalWidth += region.width * Draw.scl + 2 + tw + 8;
+   684→    }
+   685→    if (drawn.length === 0) return;
+   686→    totalWidth -= 8;
+   687→
+   688→    let x = this.x - totalWidth / 2;
+   689→    for (const d of drawn) {
+   690→      const size = d.region.width * Draw.scl;
+   691→      Draw.color(1, 1, 1, 1);
+   692→      Draw.rect(d.region, x + size / 2, y);
+   693→      if (font !== undefined && d.text.length > 0) {
+   694→        font.draw(d.text, x + size + 2, y + font.capHeight / 2, Color.white, Align.left);
+   695→      }
+   696→      x += size + 2 + d.width + 8;
+   697→    }
+   698→    Draw.color();
+   699→  }
+   700→}
+   701→
+   702→/** A merged horizontal run of the sprite's shimmer boundary band (texel rows). */
+   703→interface ShimmerRun { y: number; x0: number; x1: number }
+   704→
+   705→/** Cached boundary-band runs per sprite size (the band geometry is static;
+   706→ *  only the stripe phase moves). */
+   707→const shimmerRunCache = new Map<string, ShimmerRun[]>();
+   708→
+   709→/** blockbuild.frag cont(): opaque pixels within 3.5 texels of the region
+   710→ *  border (or transparency — not tracked; block full-icons are full-bleed
+   711→ *  squares). Returns per-row merged runs of the 4-texel frame. */
+   712→function shimmerBandRuns(w: number, h: number): ShimmerRun[] {
+   713→  const key = `${w}x${h}`;
+   714→  const cached = shimmerRunCache.get(key);
+   715→  if (cached !== undefined) return cached;
+   716→
+   717→  const runs: ShimmerRun[] = [];
+   718→  const band = 4;
+   719→  for (let y = 0; y < h; y++) {
+   720→    if (y < band || y >= h - band) {
+   721→      runs.push({ y, x0: 0, x1: w - 1 });
+   722→    } else if (w > band * 2) {
+   723→      runs.push({ y, x0: 0, x1: band - 1 });
+   724→      runs.push({ y, x0: w - band, x1: w - 1 });
+   725→    } else {
+   726→      runs.push({ y, x0: 0, x1: w - 1 });
+   727→    }
+   728→  }
+   729→  shimmerRunCache.set(key, runs);
+   730→  return runs;
+   731→}
+   732→
+   733→// ===========================================================================
+   734→// completion (Java ConstructBlock.constructFinish L72-121 / deconstructFinish
+   735→// L59-69 — Call.constructFinish / Call.deconstructFinish)
+   736→// ===========================================================================
+   737→
+   738→/** inputhandler.ts registers this to re-queue a tapped site's plan (Java
+   739→ *  ConstructBuild.tapped L203-211 — the hook avoids a control import cycle). */
+   740→export type ConstructTapFn = (site: ConstructBuild, block: Block) => void;
+   741→let onConstructTapped: ConstructTapFn | null = null;
+   742→
+   743→/** Registers the ConstructBuild.tapped handler (inputhandler.ts). */
+   744→export function setConstructTapHandler(fn: ConstructTapFn | null): void {
+   745→  onConstructTapped = fn;
+   746→}
+   747→
+   748→/** ConstructBlock.constructFinish: place the real block + events/FX/stats. */
+   749→export function constructFinish(plan: BuildPlan, team: Team): void {
+   750→  const block = plan.block!;
+   751→  const tile = world.tile(plan.x, plan.y);
+   752→  if (tile === null) return;
+   753→
+   754→  // Java L75: the finished block inherits the SITE's health fraction
+   755→  // (a damaged construction site yields a damaged building).
+   756→  const site = tile.build;
+   757→  const healthf = site === null ? 1 : site.healthf();
+   758→
+   759→  tile.setBlock(block, team, plan.rotation);
+   760→
+   761→  // Java L89-111: configured(builder, config) then placed()/playerPlaced()
+   762→  // (the port's placed() drives PowerNode auto-linking, core registration,
+   763→  // etc.) — only when the real block actually landed.
+   764→  if (tile.build !== null && tile.build.block === block) {
+   765→    tile.build.health = block.health * healthf;
+   766→    if (plan.config !== null && plan.config !== undefined) {
+   767→      tile.build.configured(null, plan.config);
+   768→    }
+   769→    tile.build.placed();
+   770→    tile.build.playerPlaced(plan.config);
+   771→  }
+   772→
+   773→  Events.fire(new BlockBuildEndEvent(tile, null, team, false, plan.config));
+   774→  state.stats.placedBlockCount[block.name] = (state.stats.placedBlockCount[block.name] ?? 0) + 1;
+   775→  state.stats.buildingsBuilt++;
+   776→
+   777→  // Java L113-116: block.placeEffect.at(drawx, drawy, size) + placeSound.
+   778→  Fx.placeBlock.at(tile.drawx(), tile.drawy(), block.size);
+   779→  if (block.placeSound != null) getSound(block.placeSound).play(0.8);
+   780→}
+   781→
+   782→/** ConstructBlock.deconstructFinish: remove the block + events/FX/stats. */
+   783→export function deconstructFinish(x: number, y: number, team: Team): void {
+   784→  const tile = world.tileBuilding(x, y);
+   785→  if (tile === null) return;
+   786→  const block = tile.block;
+   787→
+   788→  // Java L63-68: break effect/sound → BlockBuildEndEvent → tile.remove().
+   789→  Fx.breakBlock.at(tile.drawx(), tile.drawy(), block.size);
+   790→  if (block.breakSound != null) getSound(block.breakSound).play(0.8);
+   791→  Events.fire(new BlockBuildEndEvent(tile, null, team, true, null));
+   792→  state.stats.buildingsDeconstructed++;
+   793→  tile.remove();
+   794→}
+   795→
+   796→// ===========================================================================
+   797→// build site creation (Java Build.beginPlace L71-160 / beginBreak L25-67)
+   798→// ===========================================================================
+   799→
+   800→/** Look up an Fx effect by the block's string effect name (behavior-bridge
+   801→ *  convention — see effects.ts registerEffectRunner). */
+   802→function fxByName(name: string): Effect | null {
+   803→  const fx = (Fx as unknown as Record<string, unknown>)[name];
+   804→  return fx instanceof Effect ? fx : null;
+   805→}
+   806→
+   807→/**
+   808→ * Java Build.beginPlace: turn a (validated) place plan into a construction
+   809→ * site at its tile (called lazily by the builder when in range — BuilderComp
+   810→ * L163-189). Returns the site (or null when impossible).
+   811→ */
+   812→export function placeBlockSite(plan: BuildPlan, team: Team): ConstructBuild | null {
+   813→  const block = plan.block;
+   814→  if (block === null) return null;
+   815→  const tile = world.tile(plan.x, plan.y);
+   816→  const construct = getConstructBlock(block.size);
+   817→  if (tile === null || construct === null) return null;
+   818→
+   819→  const previous = tile.block;
+   820→
+   821→  // Java L121-126: break all props in the way (alwaysReplace) with their
+   822→  // break effects.
+   823→  tile.getLinkedTilesAsCons(block, (t) => {
+   824→    if (!t.block.isAir() && t.block.alwaysReplace) {
+   825→      if (t.block.breakEffect !== null) {
+   826→        const brk = fxByName(t.block.breakEffect);
+   827→        if (brk !== null) brk.at(t.drawx(), t.drawy(), t.block.size);
+   828→      }
+   829→      t.remove();
+   830→    }
+   831→  });
+   832→
+   833→  Events.fire(new BlockBuildBeginEvent(tile, team, null, false));
+   834→
+   835→  tile.setBlock(construct, team, plan.rotation, () => new ConstructBuild().setConstruct(plan, block));
+   836→  const site = tile.build;
+   837→  if (site instanceof ConstructBuild) {
+   838→    // Java L153: setConstruct(previous.size == sub.size ? previous : Blocks.air,
+   839→    // result) — the replaced block is only kept (drawn under / refunded on
+   840→    // undo) when it fills the same footprint.
+   841→    site.previous = !previous.isAir() && previous.size === construct.size ? previous : null;
+   842→    return site;
+   843→  }
+   844→  return null;
+   845→}
+   846→
+   847→/**
+   848→ * Java Build.beginBreak: turn a break plan into a deconstruction site over
+   849→ * the existing building. Returns the site (or null).
+   850→ */
+   851→export function deconstructSite(x: number, y: number, team: Team): ConstructBuild | null {
+   852→  const tile = world.tileBuilding(x, y);
+   853→  if (tile === null) return null;
+   854→  const block = tile.block;
+   855→  if (block.isAir()) return null;
+   856→  const construct = getConstructBlock(block.size);
+   857→  if (construct === null) return null;
+   858→
+   859→  // Java L30-36: the site inherits the removed building's health FRACTION.
+   860→  const prevPercent = tile.build !== null ? tile.build.healthf() : 1;
+   861→  const rotation = tile.build !== null ? tile.build.rotation : 0;
+   862→
+   863→  // Java L42-45: instantly deconstruct (no refund) when the block says so.
+   864→  if (block.instantDeconstruct) {
+   865→    deconstructFinish(tile.x, tile.y, team);
+   866→    return null;
+   867→  }
+   868→
+   869→  Events.fire(new BlockBuildBeginEvent(tile, team, null, true));
+   870→
+   871→  if (tile.build !== null) tile.build.onDeconstructed(null);
+   872→
+   873→  tile.setBlock(construct, team, rotation, () => new ConstructBuild().setDeconstruct(block, block, tile.x, tile.y));
+   874→  const site = tile.build;
+   875→  if (site instanceof ConstructBuild) {
+   876→    // Java L60: tile.build.health = tile.build.maxHealth * prevPercent
+   877→    // (maxHealth = the buildN block's own 10 HP).
+   878→    site.health = site.maxHealth * prevPercent;
+   879→    return site;
+   880→  }
+   881→  return null;
+   882→}
+   883→
+   884→/**
+   885→ * Breaking an existing build SITE (Java: the site is driven by a BREAK plan —
+   886→ * BuilderComp L196-218 → ConstructBuild.deconstruct resets the accumulators
+   887→ * via the wasConstructing branch L339-343): the site's own progress reverses,
+   888→ * refunding what was consumed.
+   889→ */
+   890→export function flipSiteToDeconstruct(site: ConstructBuild): void {
+   891→  const block = site.plan?.block ?? site.previous;
+   892→  if (block === null) return;
+   893→  const reqs = block.requirements;
+   894→
+   895→  Events.fire(new BlockBuildBeginEvent(site.tile!, site.team, null, true));
+   896→
+   897→  site.deconstruct = true;
+   898→  site.previous = block;
+   899→  site.plan = new BuildPlan(site.tile!.x, site.tile!.y);
+   900→  site.plan.block = block;
+   901→  site.plan.progress = site.progressv;
+   902→  // Java L339-343: switching construct→deconstruct resets the accumulators
+   903→  // (itemsLeft KEEPS its value: the deconstruct accounting tops it back up to
+   904→  // the requirement as progress reverses, so the refund equals exactly what
+   905→  // was consumed).
+   906→  site.acc = new Array<number>(reqs.length).fill(0);
+   907→  site.totalAcc = new Array<number>(reqs.length).fill(0);
+   908→  site.buildCost = block.buildTime * state.rules.buildCostMultiplier;
+   909→  site.noItems = false;
+   910→}
+   911→
+   912→/**
+   913→ * Wires the registered build1..build16 content blocks (content/blocks.ts rows)
+   914→ * to this class: Java ConstructBlock.init does `consBlocks[size-1] = this`
+   915→ * (deconstructThreshold stays the Block default 0 — the deconstruct finish
+   916→ * check reads the TARGET block's threshold, ConstructBlock.java L382).
+   917→ * Called once after content load.
+   918→ */
+   919→export function initConstructBlocks(): void {
+   920→  for (let size = 1; size <= Vars.maxBlockSize; size++) {
+   921→    const block = content.getByName<Block>(ContentType.block, 'build' + size);
+   922→    if (block === null) continue;
+   923→    block.buildType = () => new ConstructBuild();
+   924→    constructBlocks[size - 1] = block;
+   925→  }
+   926→}
+   927→
+   928→// ===========================================================================
+   929→// build beam (Java BuilderComp.drawBuilding → Shaders.buildbeam; the port's
+   930→// Drawf.buildBeam triangle variant is already established in defense.ts)
+   931→// ===========================================================================
+   932→
+   933→/** Drawf.buildBeam (Drawf.java L131-157) — beam quad from a builder to a site. */
+   934→export function drawBuildBeam(x: number, y: number, tx: number, ty: number, radius: number, color: Color): void {
+   935→  if (Draw.batch === null) return;
+   936→  const ang = Mathf.angleDeg(tx - x, ty - y);
+   937→
+   938→  // four target corners, sorted by descending angle distance; the two closest
+   939→  // to the beam direction form the beam edge (Java Arrays.sort + findClosest)
+   940→  const corners: [number, number][] = [
+   941→    [tx - radius, ty - radius], [tx + radius, ty - radius],
+   942→    [tx - radius, ty + radius], [tx + radius, ty + radius],
+   943→  ];
+   944→  const angDist = (a: number, b: number): number => {
+   945→    const d = Math.abs(a - b) % 360;
+   946→    return d > 180 ? 360 - d : d;
+   947→  };
+   948→  const cornerAng = (c: [number, number]): number => Mathf.angleDeg(c[0] - x, c[1] - y);
+   949→  corners.sort((a, b) => angDist(cornerAng(b), ang) - angDist(cornerAng(a), ang));
+   950→
+   951→  let close = corners[0];
+   952→  let best = Infinity;
+   953→  for (const c of corners) {
+   954→    const d = (c[0] - x) * (c[0] - x) + (c[1] - y) * (c[1] - y);
+   955→    if (d < best) {
+   956→      best = d;
+   957→      close = c;
+   958→    }
+   959→  }
+   960→
+   961→  const x1 = corners[0][0], y1 = corners[0][1];
+   962→  const x3 = corners[1][0], y3 = corners[1][1];
+   963→
+   964→  const pz = Draw.z();
+   965→  Draw.z(Layer.buildBeam);
+   966→  Draw.color(color, 0.3 + 0.07 * Math.abs(Math.sin(Time.time / 15))); // buildbeam.frag pulse
+   967→  if (close !== corners[0] && close !== corners[1]) {
+   968→    Fill.tri(x, y, x1, y1, close[0], close[1]);
+   969→    Fill.tri(x, y, x3, y3, close[0], close[1]);
+   970→  } else {
+   971→    Fill.tri(x, y, x1, y1, x3, y3);
+   972→  }
+   973→  Draw.z(pz);
+   974→  Draw.color();
+   975→}
+   976→

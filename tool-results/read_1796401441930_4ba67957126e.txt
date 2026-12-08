@@ -1,0 +1,702 @@
+    44→    44→    private Seq<Building> tileWithConsumerView = new Seq<>(false, initialRequests, Building.class);
+    45→    45→    private Seq<Tile> lightview = new Seq<>(false, initialRequests, Tile.class);
+    46→    46→    //TODO I don't like this system
+    47→    47→    private Seq<UpdateRenderState> updateFloors = new Seq<>(UpdateRenderState.class);
+    48→    48→
+    49→    49→    private boolean hadMapLimit;
+    50→    50→    private int lastCamX, lastCamY, lastRangeX, lastRangeY;
+    51→    51→    private Team lastTeam;
+    52→    52→    private float brokenFade = 0f;
+    53→    53→    private FrameBuffer shadows = new FrameBuffer();
+    54→    54→    private FrameBuffer dark = new FrameBuffer();
+    55→    55→    private Seq<Building> outArray2 = new Seq<>();
+    56→    56→    private Seq<Tile> shadowEvents = new Seq<>();
+    57→    57→    private IntSet darkEvents = new IntSet();
+    58→    58→    private IntSet procLinks = new IntSet(), procLights = new IntSet();
+    59→    59→
+    60→    60→    private BlockQuadtree blockTree = new BlockQuadtree(new Rect(0, 0, 1, 1));
+    61→    61→    private BlockQuadtree blockCachedTree = new BlockQuadtree(new Rect(0, 0, 1, 1));
+    62→    62→    private BlockLightQuadtree blockLightTree = new BlockLightQuadtree(new Rect(0, 0, 1, 1));
+    63→    63→    private OverlayQuadtree overlayTree = new OverlayQuadtree(new Rect(0, 0, 1, 1));
+    64→    64→    private FloorQuadtree floorTree = new FloorQuadtree(new Rect(0, 0, 1, 1));
+    65→    65→
+    66→    66→    private CacheChunk[][] cacheChunks;
+    67→    67→    private CacheBatch cbatch = new CacheBatch(null);
+    68→    68→
+    69→    69→    private Seq<SpriteCache>[] caches = new Seq[BuildingCacheLayer.amount];
+    70→    70→    private Seq<IntSeq>[] queuedCacheDraws = new Seq[BuildingCacheLayer.amount];
+    71→    71→    private IntSeq[] queuedCacheIndices = new IntSeq[BuildingCacheLayer.amount];
+    72→    72→    private IntSet dirtyChunks = new IntSet();
+    73→    73→
+    74→    74→    //only used when blockDrawCountDebug = true
+    75→    75→    private ObjectIntMap<Block> blockDrawSprites = new ObjectIntMap<>();
+    76→    76→    private ObjectIntMap<Block> blockDrawTotal = new ObjectIntMap<>();
+    77→    77→
+    78→    78→    public BlockRenderer(){
+    79→    79→        for(int i = 0; i < BuildingCacheLayer.amount; i++){
+    80→    80→            caches[i] = new Seq<>();
+    81→    81→            queuedCacheDraws[i] = new Seq<>();
+    82→    82→            queuedCacheIndices[i] = new IntSeq();
+    83→    83→        }
+    84→    84→
+    85→    85→        Events.on(ClientLoadEvent.class, e -> {
+    86→    86→            cracks = new TextureRegion[maxCrackSize][crackRegions];
+    87→    87→            for(int size = 1; size <= maxCrackSize; size++){
+    88→    88→                for(int i = 0; i < crackRegions; i++){
+    89→    89→                    cracks[size - 1][i] = Core.atlas.find("cracks-" + size + "-" + i);
+    90→    90→                }
+    91→    91→            }
+    92→    92→        });
+    93→    93→
+    94→    94→        Events.on(WorldLoadEvent.class, event -> {
+    95→    95→            reload();
+    96→    96→        });
+    97→    97→
+    98→    98→        //sometimes darkness gets disabled.
+    99→    99→        Events.run(Trigger.newGame, () -> {
+   100→   100→            if(hadMapLimit && !state.rules.limitMapArea){
+   101→   101→                updateDarkness();
+   102→   102→                renderer.minimap.updateAll();
+   103→   103→            }
+   104→   104→        });
+   105→   105→
+   106→   106→        Events.on(TilePreChangeEvent.class, event -> {
+   107→   107→            if(blockTree == null || floorTree == null || overlayTree == null) return;
+   108→   108→
+   109→   109→            if(event.tile.block().drawCached){
+   110→   110→                recacheBuilding(event.tile.block().buildingCacheLayer, event.tile);
+   111→   111→            }
+   112→   112→
+   113→   113→            if(indexBlock(event.tile)){
+   114→   114→                blockTree.remove(event.tile);
+   115→   115→                blockLightTree.remove(event.tile);
+   116→   116→            }
+   117→   117→            if(indexBlockCached(event.tile)){
+   118→   118→                blockCachedTree.remove(event.tile);
+   119→   119→            }
+   120→   120→            if(indexFloor(event.tile)) floorTree.remove(event.tile);
+   121→   121→            if(indexOverlay(event.tile)) overlayTree.remove(event.tile);
+   122→   122→        });
+   123→   123→
+   124→   124→        Events.on(TileChangeEvent.class, event -> {
+   125→   125→            boolean visible = event.tile.build == null || !event.tile.build.inFogTo(Vars.player.team());
+   126→   126→            if(event.tile.build != null){
+   127→   127→                event.tile.build.wasVisible = visible;
+   128→   128→            }
+   129→   129→
+   130→   130→            if(event.tile.block().drawCached){
+   131→   131→                recacheBuilding(event.tile.block().buildingCacheLayer, event.tile);
+   132→   132→            }
+   133→   133→
+   134→   134→            if(visible){
+   135→   135→                shadowEvents.add(event.tile);
+   136→   136→            }
+   137→   137→
+   138→   138→            int avgx = (int)(camera.position.x / tilesize);
+   139→   139→            int avgy = (int)(camera.position.y / tilesize);
+   140→   140→            int rangex = (int)(camera.width / tilesize / 2) + 2;
+   141→   141→            int rangey = (int)(camera.height / tilesize / 2) + 2;
+   142→   142→
+   143→   143→            if(Math.abs(avgx - event.tile.x) <= rangex && Math.abs(avgy - event.tile.y) <= rangey){
+   144→   144→                lastCamY = lastCamX = -99; //invalidate camera position so blocks get updated
+   145→   145→            }
+   146→   146→
+   147→   147→            invalidateTile(event.tile);
+   148→   148→            recordIndex(event.tile);
+   149→   149→        });
+   150→   150→    }
+   151→   151→
+   152→   152→    public void recacheBuilding(BuildingCacheLayer layer, Tile tile){
+   153→   153→        if(cacheChunks == null) return;
+   154→   154→
+   155→   155→        int cx = tile.x / chunkSize, cy = tile.y / chunkSize;
+   156→   156→
+   157→   157→        if(cx < 0 || cy < 0 || cx >= cacheChunks.length || cy >= cacheChunks[0].length) return;
+   158→   158→
+   159→   159→        CacheChunk chunk = cacheChunks[cx][cy];
+   160→   160→
+   161→   161→        if(chunk == null) return;
+   162→   162→
+   163→   163→        chunk.dirty[layer.ordinal()] = true;
+   164→   164→        int packed = Point2.pack(cx, cy);
+   165→   165→        //don't re-cache the chunk unless it was in view
+   166→   166→        if(chunksToDrawSet.contains(packed)){
+   167→   167→            dirtyChunks.add(packed);
+   168→   168→        }
+   169→   169→    }
+   170→   170→
+   171→   171→    public void cacheChunk(int layer, int cx, int cy){
+   172→   172→        int required = chunkSize * chunkSize * maxSpritesPerCacheTile;
+   173→   173→
+   174→   174→        CacheChunk chunk = cacheChunks[cx][cy];
+   175→   175→        if(chunk == null){
+   176→   176→            chunk = cacheChunks[cx][cy] = new CacheChunk();
+   177→   177→        }
+   178→   178→
+   179→   179→        SpriteCache cache = chunk.caches[layer];
+   180→   180→        if(cache == null){
+   181→   181→            var cacheArr = caches[layer];
+   182→   182→            if(cacheArr.isEmpty() || cacheArr.peek().getSpritesUsed() + required > cacheArr.peek().getSpriteCapacity()){
+   183→   183→                //there's no sense adding leftover space, since it will never be used
+   184→   184→                cacheArr.add(new SpriteCache(16382 - (16382 % required), true));
+   185→   185→                queuedCacheDraws[layer].add(new IntSeq());
+   186→   186→            }
+   187→   187→            cache = chunk.caches[layer] = cacheArr.peek();
+   188→   188→            chunk.spriteCacheIndices[layer] = cacheArr.size - 1;
+   189→   189→            cache.beginCache();
+   190→   190→        }else{
+   191→   191→            cache = chunk.caches[layer];
+   192→   192→            cache.beginCache(chunk.cacheIds[layer]);
+   193→   193→        }
+   194→   194→
+   195→   195→        cbatch.cache = cache;
+   196→   196→        Batch lastBatch = Core.batch;
+   197→   197→        try{
+   198→   198→            Draw.flush();
+   199→   199→            batch = cbatch;
+   200→   200→            Team pteam = player.team();
+   201→   201→            chunk.lastSeenTeam = pteam;
+   202→   202→            int x1 = cx * chunkSize, y1 = cy * chunkSize, x2 = x1 + chunkSize, y2 = y1 + chunkSize;
+   203→   203→
+   204→   204→            blockCachedTree.intersect(cx * chunkSize * tilesize, cy * chunkSize * tilesize, chunkSize * tilesize, chunkSize * tilesize, tile -> {
+   205→   205→                //only draw blocks strictly inside the chunk
+   206→   206→                if(!(tile.x >= x1 && tile.x < x2 && tile.y >= y1 && tile.y < y2) || !tile.block().drawCached || tile.block().buildingCacheLayer.ordinal() != layer) return;
+   207→   207→
+   208→   208→                Block block = tile.block();
+   209→   209→                Building build = tile.build;
+   210→   210→
+   211→   211→                boolean visible = (build == null || !build.inFogTo(pteam));
+   212→   212→
+   213→   213→                if(visible || build.wasVisible){
+   214→   214→                    block.drawBaseCached(tile);
+   215→   215→                    Draw.reset();
+   216→   216→                    Draw.z(Layer.block);
+   217→   217→
+   218→   218→                    if(build != null && build.team != pteam && build.block.drawTeamOverlay){
+   219→   219→                        build.drawTeam();
+   220→   220→                        Draw.z(Layer.block);
+   221→   221→                    }
+   222→   222→                    Draw.reset();
+   223→   223→                }
+   224→   224→            });
+   225→   225→        }finally{
+   226→   226→            Draw.flush();
+   227→   227→            batch = lastBatch;
+   228→   228→        }
+   229→   229→
+   230→   230→        chunk.dirty[layer] = false;
+   231→   231→        cache.reserve(required);
+   232→   232→        chunk.cacheIds[layer] = cache.endCache();
+   233→   233→    }
+   234→   234→
+   235→   235→    public void reload(){
+   236→   236→        blockTree = new BlockQuadtree(new Rect(0, 0, world.unitWidth(), world.unitHeight()));
+   237→   237→        blockCachedTree = new BlockQuadtree(new Rect(0, 0, world.unitWidth(), world.unitHeight()));
+   238→   238→        blockLightTree = new BlockLightQuadtree(new Rect(0, 0, world.unitWidth(), world.unitHeight()));
+   239→   239→        overlayTree = new OverlayQuadtree(new Rect(0, 0, world.unitWidth(), world.unitHeight()));
+   240→   240→        floorTree = new FloorQuadtree(new Rect(0, 0, world.unitWidth(), world.unitHeight()));
+   241→   241→
+   242→   242→        for(var arr : caches){
+   243→   243→            for(SpriteCache cache : arr){
+   244→   244→                cache.dispose();
+   245→   245→            }
+   246→   246→            arr.clear();
+   247→   247→        }
+   248→   248→        int chunksx = Mathf.ceil((float)(world.width()) / chunkSize), chunksy = Mathf.ceil((float)(world.height()) / chunkSize);
+   249→   249→        cacheChunks = new CacheChunk[chunksx][chunksy];
+   250→   250→
+   251→   251→        shadowEvents.clear();
+   252→   252→        updateFloors.clear();
+   253→   253→        lastCamY = lastCamX = -99; //invalidate camera position so blocks get updated
+   254→   254→        hadMapLimit = state.rules.limitMapArea;
+   255→   255→
+   256→   256→        shadows.getTexture().setFilter(TextureFilter.linear, TextureFilter.linear);
+   257→   257→        shadows.resize(world.width(), world.height());
+   258→   258→        shadows.begin(Color.white);
+   259→   259→        Draw.proj().setOrtho(0, 0, shadows.getWidth(), shadows.getHeight());
+   260→   260→
+   261→   261→        Draw.color(blendShadowColor);
+   262→   262→
+   263→   263→        for(Tile tile : world.tiles){
+   264→   264→            recordIndex(tile);
+   265→   265→
+   266→   266→            if(tile.floor().updateRender(tile)){
+   267→   267→                updateFloors.add(new UpdateRenderState(tile, tile.floor()));
+   268→   268→            }
+   269→   269→
+   270→   270→            if(tile.overlay().updateRender(tile)){
+   271→   271→                updateFloors.add(new UpdateRenderState(tile, tile.overlay()));
+   272→   272→            }
+   273→   273→
+   274→   274→            if(tile.build != null && (tile.team() == player.team() || !state.rules.fog || (tile.build.visibleFlags & (1L << player.team().id)) != 0)){
+   275→   275→                tile.build.wasVisible = true;
+   276→   276→            }
+   277→   277→
+   278→   278→            if(tile.block().displayShadow(tile) && (tile.build == null || tile.build.wasVisible)){
+   279→   279→                Fill.rect(tile.x + 0.5f, tile.y + 0.5f, 1, 1);
+   280→   280→            }
+   281→   281→        }
+   282→   282→
+   283→   283→        Draw.flush();
+   284→   284→        Draw.color();
+   285→   285→        shadows.end();
+   286→   286→
+   287→   287→        updateDarkness();
+   288→   288→    }
+   289→   289→
+   290→   290→    public void updateShadows(boolean ignoreBuildings, boolean ignoreTerrain){
+   291→   291→        shadows.getTexture().setFilter(TextureFilter.linear, TextureFilter.linear);
+   292→   292→        shadows.resize(world.width(), world.height());
+   293→   293→        shadows.begin(Color.white);
+   294→   294→        Draw.proj().setOrtho(0, 0, shadows.getWidth(), shadows.getHeight());
+   295→   295→
+   296→   296→        Draw.color(blendShadowColor);
+   297→   297→
+   298→   298→        for(Tile tile : world.tiles){
+   299→   299→            if(tile.block().displayShadow(tile) && (tile.build == null || tile.build.wasVisible) && !(ignoreBuildings && !tile.block().isStatic()) && !(ignoreTerrain && tile.block().isStatic())){
+   300→   300→                Fill.rect(tile.x + 0.5f, tile.y + 0.5f, 1, 1);
+   301→   301→            }
+   302→   302→        }
+   303→   303→
+   304→   304→        Draw.flush();
+   305→   305→        Draw.color();
+   306→   306→        shadows.end();
+   307→   307→    }
+   308→   308→
+   309→   309→    public void updateDarkness(){
+   310→   310→        darkEvents.clear();
+   311→   311→        dark.getTexture().setFilter(TextureFilter.linear);
+   312→   312→        dark.resize(world.width(), world.height());
+   313→   313→        //fill darkness with black when map area is limited
+   314→   314→        dark.begin(state.rules.limitMapArea ? Color.black : Color.white);
+   315→   315→
+   316→   316→        Draw.proj().setOrtho(0, 0, dark.getWidth(), dark.getHeight());
+   317→   317→
+   318→   318→        //clear out initial starting area
+   319→   319→        if(state.rules.limitMapArea){
+   320→   320→            Draw.color(Color.white);
+   321→   321→            Fill.crect(state.rules.limitX, state.rules.limitY, state.rules.limitWidth, state.rules.limitHeight);
+   322→   322→        }
+   323→   323→
+   324→   324→        for(Tile tile : world.tiles){
+   325→   325→            //skip lighting outside rect
+   326→   326→            if(state.rules.limitMapArea && !Rect.contains(state.rules.limitX, state.rules.limitY, state.rules.limitWidth - 1, state.rules.limitHeight - 1, tile.x, tile.y)){
+   327→   327→                continue;
+   328→   328→            }
+   329→   329→
+   330→   330→            float darkness = world.getDarkness(tile.x, tile.y);
+   331→   331→
+   332→   332→            if(darkness > 0){
+   333→   333→                float dark = 1f - Math.min((darkness + 0.5f) / 4f, 1f);
+   334→   334→                Draw.colorl(dark);
+   335→   335→                Fill.rect(tile.x + 0.5f, tile.y + 0.5f, 1, 1);
+   336→   336→            }
+   337→   337→        }
+   338→   338→
+   339→   339→        Draw.flush();
+   340→   340→        Draw.color();
+   341→   341→        dark.end();
+   342→   342→    }
+   343→   343→
+   344→   344→    public void invalidateTile(Tile tile){
+   345→   345→        int avgx = (int)(camera.position.x / tilesize);
+   346→   346→        int avgy = (int)(camera.position.y / tilesize);
+   347→   347→        int rangex = (int)(camera.width / tilesize / 2) + 3;
+   348→   348→        int rangey = (int)(camera.height / tilesize / 2) + 3;
+   349→   349→
+   350→   350→        if(Math.abs(avgx - tile.x) <= rangex && Math.abs(avgy - tile.y) <= rangey){
+   351→   351→            lastCamY = lastCamX = -99; //invalidate camera position so blocks get updated
+   352→   352→        }
+   353→   353→    }
+   354→   354→
+   355→   355→    public FrameBuffer getShadowBuffer(){
+   356→   356→        return shadows;
+   357→   357→    }
+   358→   358→
+   359→   359→    public void removeFloorIndex(Tile tile){
+   360→   360→        if(indexFloor(tile)) floorTree.remove(tile);
+   361→   361→    }
+   362→   362→
+   363→   363→    public void addFloorIndex(Tile tile){
+   364→   364→        if(indexFloor(tile)) floorTree.insert(tile);
+   365→   365→    }
+   366→   366→
+   367→   367→    public void removeOverlayIndex(Tile tile){
+   368→   368→        if(indexOverlay(tile)) overlayTree.remove(tile);
+   369→   369→    }
+   370→   370→
+   371→   371→    public void addOverlayIndex(Tile tile){
+   372→   372→        if(indexOverlay(tile)) overlayTree.insert(tile);
+   373→   373→    }
+   374→   374→
+   375→   375→    boolean indexBlock(Tile tile){
+   376→   376→        var block = tile.block();
+   377→   377→        return tile.isCenter() && block != Blocks.air && block.cacheLayer == CacheLayer.normal;
+   378→   378→    }
+   379→   379→
+   380→   380→    boolean indexBlockCached(Tile tile){
+   381→   381→        return tile.isCenter() && tile.block().drawCached;
+   382→   382→    }
+   383→   383→
+   384→   384→    boolean indexOverlay(Tile tile){
+   385→   385→        return !tile.block().obstructsLight && tile.overlay().emitLight && world.getDarkness(tile.x, tile.y) < 3;
+   386→   386→    }
+   387→   387→
+   388→   388→    boolean indexFloor(Tile tile){
+   389→   389→        return !tile.block().obstructsLight && tile.floor().emitLight && world.getDarkness(tile.x, tile.y) < 3;
+   390→   390→    }
+   391→   391→
+   392→   392→    void recordIndex(Tile tile){
+   393→   393→        if(indexBlock(tile)){
+   394→   394→            blockTree.insert(tile);
+   395→   395→            blockLightTree.insert(tile);
+   396→   396→        }
+   397→   397→
+   398→   398→        if(indexBlockCached(tile)) blockCachedTree.insert(tile);
+   399→   399→        if(indexOverlay(tile)) overlayTree.insert(tile);
+   400→   400→        if(indexFloor(tile)) floorTree.insert(tile);
+   401→   401→    }
+   402→   402→
+   403→   403→    public void recacheWall(Tile tile){
+   404→   404→        for(int cx = tile.x - darkRadius; cx <= tile.x + darkRadius; cx++){
+   405→   405→            for(int cy = tile.y - darkRadius; cy <= tile.y + darkRadius; cy++){
+   406→   406→                Tile other = world.tile(cx, cy);
+   407→   407→                if(other != null){
+   408→   408→                    darkEvents.add(other.pos());
+   409→   409→                    floor.recacheTile(other);
+   410→   410→                    renderer.minimap.updatePixel(other);
+   411→   411→                }
+   412→   412→            }
+   413→   413→        }
+   414→   414→    }
+   415→   415→
+   416→   416→    public void checkChanges(){
+   417→   417→        darkEvents.each(pos -> {
+   418→   418→            var tile = world.tile(pos);
+   419→   419→            if(tile != null && tile.block().fillsTile){
+   420→   420→                tile.data = world.getWallDarkness(tile);
+   421→   421→            }
+   422→   422→        });
+   423→   423→    }
+   424→   424→
+   425→   425→    public void drawDarkness(){
+   426→   426→        if(!darkEvents.isEmpty()){
+   427→   427→            Draw.flush();
+   428→   428→
+   429→   429→            dark.begin();
+   430→   430→            Draw.proj().setOrtho(0, 0, dark.getWidth(), dark.getHeight());
+   431→   431→
+   432→   432→            darkEvents.each(pos -> {
+   433→   433→                var tile = world.tile(pos);
+   434→   434→                if(tile == null) return;
+   435→   435→                float darkness = world.getDarkness(tile.x, tile.y);
+   436→   436→                //then draw the shadow
+   437→   437→                Draw.colorl(darkness <= 0f ? 1f : 1f - Math.min((darkness + 0.5f) / 4f, 1f));
+   438→   438→                Fill.rect(tile.x + 0.5f, tile.y + 0.5f, 1, 1);
+   439→   439→            });
+   440→   440→
+   441→   441→            Draw.flush();
+   442→   442→            Draw.color();
+   443→   443→            dark.end();
+   444→   444→            darkEvents.clear();
+   445→   445→
+   446→   446→            Draw.proj(camera);
+   447→   447→        }
+   448→   448→
+   449→   449→        Draw.shader(Shaders.darkness);
+   450→   450→        Draw.fbo(dark.getTexture(), world.width(), world.height(), tilesize, tilesize/2f);
+   451→   451→        Draw.shader();
+   452→   452→    }
+   453→   453→
+   454→   454→    public void drawDestroyed(){
+   455→   455→        if(!Core.settings.getBool("destroyedblocks")) return;
+   456→   456→
+   457→   457→        if(control.input.isPlacing() || control.input.isBreaking() || (control.input.isRebuildSelecting() && !scene.hasKeyboard())){
+   458→   458→            brokenFade = Mathf.lerpDelta(brokenFade, 1f, 0.1f);
+   459→   459→        }else{
+   460→   460→            brokenFade = Mathf.lerpDelta(brokenFade, 0f, 0.1f);
+   461→   461→        }
+   462→   462→
+   463→   463→        if(brokenFade > 0.001f){
+   464→   464→            for(BlockPlan plan : player.team().data().plans){
+   465→   465→                Block b = plan.block;
+   466→   466→                if(!camera.bounds(Tmp.r1).grow(tilesize * 2f).overlaps(Tmp.r2.setSize(b.size * tilesize).setCenter(plan.x * tilesize + b.offset, plan.y * tilesize + b.offset))) continue;
+   467→   467→
+   468→   468→                Draw.alpha(0.33f * brokenFade);
+   469→   469→                Draw.mixcol(Color.white, 0.2f + Mathf.absin(Time.globalTime, 6f, 0.2f));
+   470→   470→                Draw.rect(b.fullIcon, plan.x * tilesize + b.offset, plan.y * tilesize + b.offset, b.rotate ? plan.rotation * 90 + plan.block.visualRotationOffset : 0f);
+   471→   471→            }
+   472→   472→            Draw.reset();
+   473→   473→        }
+   474→   474→    }
+   475→   475→
+   476→   476→    public void processShadows(){
+   477→   477→        processShadows(false, false);
+   478→   478→    }
+   479→   479→
+   480→   480→    public void processShadows(boolean ignoreBuildings, boolean ignoreTerrain){
+   481→   481→        if(!shadowEvents.isEmpty()){
+   482→   482→            Draw.flush();
+   483→   483→
+   484→   484→            shadows.begin();
+   485→   485→            Draw.proj().setOrtho(0, 0, shadows.getWidth(), shadows.getHeight());
+   486→   486→
+   487→   487→            for(Tile tile : shadowEvents){
+   488→   488→                if(tile == null) continue;
+   489→   489→                //draw white/shadow color depending on blend
+   490→   490→                Draw.color((!tile.block().displayShadow(tile) || (state.rules.fog && tile.build != null && !tile.build.wasVisible) || (ignoreBuildings && !tile.block().isStatic()) || (ignoreTerrain && tile.block().isStatic())) ? Color.white : blendShadowColor);
+   491→   491→                Fill.rect(tile.x + 0.5f, tile.y + 0.5f, 1, 1);
+   492→   492→            }
+   493→   493→
+   494→   494→            Draw.flush();
+   495→   495→            Draw.color();
+   496→   496→            shadows.end();
+   497→   497→            shadowEvents.clear();
+   498→   498→
+   499→   499→            Draw.proj(camera);
+   500→   500→        }
+   501→   501→    }
+   502→   502→
+   503→   503→    public void drawShadows(){
+   504→   504→        processShadows();
+   505→   505→
+   506→   506→        float ww = world.width() * tilesize, wh = world.height() * tilesize;
+   507→   507→        float x = camera.position.x + tilesize / 2f, y = camera.position.y + tilesize / 2f;
+   508→   508→        float u = (x - camera.width / 2f) / ww,
+   509→   509→        v = (y - camera.height / 2f) / wh,
+   510→   510→        u2 = (x + camera.width / 2f) / ww,
+   511→   511→        v2 = (y + camera.height / 2f) / wh;
+   512→   512→
+   513→   513→        Tmp.tr1.set(shadows.getTexture());
+   514→   514→        Tmp.tr1.set(u, v2, u2, v);
+   515→   515→
+   516→   516→        Draw.shader(Shaders.darkness);
+   517→   517→        Draw.rect(Tmp.tr1, camera.position.x, camera.position.y, camera.width, camera.height);
+   518→   518→        Draw.shader();
+   519→   519→    }
+   520→   520→
+   521→   521→    /** Process all blocks to draw. */
+   522→   522→    public void processBlocks(){
+   523→   523→        int avgx = (int)(camera.position.x / tilesize);
+   524→   524→        int avgy = (int)(camera.position.y / tilesize);
+   525→   525→
+   526→   526→        int rangex = (int)(camera.width / tilesize / 2);
+   527→   527→        int rangey = (int)(camera.height / tilesize / 2);
+   528→   528→
+   529→   529→        if(!state.isPaused()){
+   530→   530→            int updates = updateFloors.size;
+   531→   531→            var uitems = updateFloors.items;
+   532→   532→            for(int i = 0; i < updates; i++){
+   533→   533→                var tile = uitems[i];
+   534→   534→                tile.floor.renderUpdate(tile);
+   535→   535→            }
+   536→   536→        }
+   537→   537→
+   538→   538→
+   539→   539→        if(avgx == lastCamX && avgy == lastCamY && lastRangeX == rangex && lastRangeY == rangey && lastTeam == player.team()){
+   540→   540→            return;
+   541→   541→        }
+   542→   542→
+   543→   543→        chunksToDraw.clear();
+   544→   544→        chunksToDrawSet.clear();
+   545→   545→        lastTeam = player.team();
+   546→   546→        tileview.clear();
+   547→   547→        tileExtraCachedView.clear();
+   548→   548→        tileWithConsumerView.clear();
+   549→   549→        lightview.clear();
+   550→   550→        procLinks.clear();
+   551→   551→        procLights.clear();
+   552→   552→        dirtyChunks.clear();
+   553→   553→
+   554→   554→        var bounds = camera.bounds(Tmp.r3).grow(tilesize * 2f);
+   555→   555→
+   556→   556→        //draw floor lights
+   557→   557→        floorTree.intersect(bounds, lightview::add);
+   558→   558→        overlayTree.intersect(bounds, lightview::add);
+   559→   559→
+   560→   560→        blockLightTree.intersect(bounds, tile -> {
+   561→   561→            if(tile.block().emitLight && (tile.build == null || procLights.add(tile.build.pos()))){
+   562→   562→                lightview.add(tile);
+   563→   563→            }
+   564→   564→        });
+   565→   565→
+   566→   566→        Team pteam = player.team();
+   567→   567→
+   568→   568→        blockTree.intersect(bounds, tile -> {
+   569→   569→            var build = tile.build;
+   570→   570→            var block = tile.block();
+   571→   571→
+   572→   572→            if(block.drawCached){
+   573→   573→                int coords = Point2.pack(tile.x / chunkSize, tile.y / chunkSize);
+   574→   574→                if(chunksToDrawSet.add(coords)){
+   575→   575→                    chunksToDraw.add(coords);
+   576→   576→                }
+   577→   577→            }
+   578→   578→
+   579→   579→            if(build != null && block.hasConsumers && build.team == pteam){
+   580→   580→                tileWithConsumerView.add(build);
+   581→   581→            }
+   582→   582→
+   583→   583→            if(!block.drawDynamic){
+   584→   584→                if(build != null) tileExtraCachedView.add(build);
+   585→   585→                return;
+   586→   586→            }
+   587→   587→
+   588→   588→            if(build == null || procLinks.add(build.id)){
+   589→   589→                tileview.add(tile);
+   590→   590→            }
+   591→   591→
+   592→   592→            if(build != null && build.power != null && build.power.links.size > 0){
+   593→   593→                for(Building other : build.getPowerConnections(outArray2)){
+   594→   594→                    if(other.block instanceof PowerNode && procLinks.add(other.id)){ //TODO need a generic way to render connections!
+   595→   595→                        tileview.add(other.tile);
+   596→   596→                    }
+   597→   597→                }
+   598→   598→            }
+   599→   599→        });
+   600→   600→
+   601→   601→        for(var seq : queuedCacheIndices){
+   602→   602→            seq.clear();
+   603→   603→        }
+   604→   604→
+   605→   605→        for(var arr : queuedCacheDraws){
+   606→   606→            for(var seq : arr){
+   607→   607→                seq.clear();
+   608→   608→            }
+   609→   609→        }
+   610→   610→
+   611→   611→        //begin by checking any stale/uncached chunks, and caching them if necessary
+   612→   612→        chunksToDraw.each(xy -> {
+   613→   613→            int cx = Point2.x(xy);
+   614→   614→            int cy = Point2.y(xy);
+   615→   615→            CacheChunk chunk = cacheChunks[cx][cy];
+   616→   616→            if(chunk == null || chunk.lastSeenTeam != pteam){
+   617→   617→                for(int i = 0; i < BuildingCacheLayer.amount; i++){
+   618→   618→                    cacheChunk(i, cx, cy);
+   619→   619→                }
+   620→   620→            }else{
+   621→   621→                for(int i = 0; i < BuildingCacheLayer.amount; i++){
+   622→   622→                    if(chunk.dirty[i]){
+   623→   623→                        cacheChunk(i, cx, cy);
+   624→   624→                    }
+   625→   625→                }
+   626→   626→            }
+   627→   627→            //in case it was null (it can never be null after caching)
+   628→   628→            chunk = cacheChunks[cx][cy];
+   629→   629→
+   630→   630→            for(int layer = 0; layer < BuildingCacheLayer.amount; layer++){
+   631→   631→                //record the sprite cache IDs that will be drawn in queuedCacheIndices, and record the actual cache IDs of the respective sprite caches in queuedCacheDraws
+   632→   632→                IntSeq cacheIDsToDraw = queuedCacheDraws[layer].get(chunk.spriteCacheIndices[layer]);
+   633→   633→                if(cacheIDsToDraw.isEmpty()){
+   634→   634→                    queuedCacheIndices[layer].add(chunk.spriteCacheIndices[layer]);
+   635→   635→                }
+   636→   636→                cacheIDsToDraw.add(chunk.cacheIds[layer]);
+   637→   637→            }
+   638→   638→        });
+   639→   639→
+   640→   640→        lastCamX = avgx;
+   641→   641→        lastCamY = avgy;
+   642→   642→        lastRangeX = rangex;
+   643→   643→        lastRangeY = rangey;
+   644→   644→    }
+   645→   645→
+   646→   646→    //debug method for drawing block bounds
+   647→   647→    void drawTree(QuadTree<Tile> tree){
+   648→   648→        Draw.color(Color.blue);
+   649→   649→        Lines.rect(tree.bounds);
+   650→   650→
+   651→   651→        Draw.color(Color.green);
+   652→   652→        for(var tile : tree.objects){
+   653→   653→            var block = tile.block();
+   654→   654→            Tmp.r1.setCentered(tile.worldx() + block.offset, tile.worldy() + block.offset, block.clipSize, block.clipSize);
+   655→   655→            Lines.rect(Tmp.r1);
+   656→   656→        }
+   657→   657→
+   658→   658→        if(!tree.leaf){
+   659→   659→            drawTree(tree.botLeft);
+   660→   660→            drawTree(tree.botRight);
+   661→   661→            drawTree(tree.topLeft);
+   662→   662→            drawTree(tree.topRight);
+   663→   663→        }
+   664→   664→        Draw.reset();
+   665→   665→    }
+   666→   666→
+   667→   667→    public void drawBlocks(){
+   668→   668→        Team pteam = player.team();
+   669→   669→
+   670→   670→        drawDestroyed();
+   671→   671→
+   672→   672→        if(chunksToDraw.size > 0){
+   673→   673→
+   674→   674→            for(int mlayer = 0; mlayer < BuildingCacheLayer.amount; mlayer++){
+   675→   675→                int layer = mlayer;
+   676→   676→                float z = BuildingCacheLayer.layers[layer];
+   677→   677→
+   678→   678→                Draw.draw(z, () -> {
+   679→   679→                    if(layer == 0){
+   680→   680→                        dirtyChunks.each(c -> {
+   681→   681→                            int cx = Point2.x(c), cy = Point2.y(c);
+   682→   682→                            var chunk = cacheChunks[cx][cy];
+   683→   683→
+   684→   684→                            for(int l = 0; l < BuildingCacheLayer.amount; l++){
+   685→   685→                                if(chunk == null || chunk.dirty[l]){
+   686→   686→                                    cacheChunk(l, Point2.x(c), Point2.y(c));
+   687→   687→                                }
+   688→   688→                            }
+   689→   689→                        });
+   690→   690→                        dirtyChunks.clear();
+   691→   691→
+   692→   692→                        //minor optimization: don't transfer the matrix every time
+   693→   693→                        SpriteCache.getDefaultShader().bind();
+   694→   694→                        SpriteCache.getDefaultShader().setUniformMatrix4("u_projectionViewMatrix", camera.mat);
+   695→   695→                    }
+   696→   696→
+   697→   697→                    queuedCacheIndices[layer].each(spriteCacheIndex -> {
+   698→   698→                        Draw.flush();
+   699→   699→                        SpriteCache sprites = caches[layer].get(spriteCacheIndex);
+   700→   700→                        IntSeq cachesToDraw = queuedCacheDraws[layer].get(spriteCacheIndex);
+   701→   701→                        sprites.begin(false);
+   702→   702→                        cachesToDraw.each(sprites::draw);
+   703→   703→                        sprites.end();
+   704→   704→                    });
+   705→   705→                });
+   706→   706→            }
+   707→   707→        }
+   708→   708→
+   709→   709→        if(blockDrawCountDebug){
+   710→   710→            blockDrawTotal.clear();
+   711→   711→            blockDrawSprites.clear();
+   712→   712→        }
+   713→   713→
+   714→   714→        //draw most tile stuff
+   715→   715→        for(int i = 0; i < tileview.size; i++){
+   716→   716→            Tile tile = tileview.items[i];
+   717→   717→            Block block = tile.block();
+   718→   718→
+   719→   719→            Building build = tile.build;
+   720→   720→
+   721→   721→            Draw.z(Layer.block);
+   722→   722→
+   723→   723→            boolean visible = (build == null || !build.inFogTo(pteam));
+   724→   724→
+   725→   725→            if(block != Blocks.air && (visible || build.wasVisible)){
+   726→   726→                SpriteBatch.totalDrawCalls = 0;
+   727→   727→                block.drawBase(tile);
+   728→   728→                Draw.reset();
+   729→   729→                Draw.z(Layer.block);
+   730→   730→
+   731→   731→                if(block.customShadow){
+   732→   732→                    Draw.z(Layer.block - 1);
+   733→   733→                    block.drawShadow(tile);
+   734→   734→                    Draw.z(Layer.block);
+   735→   735→                }
+   736→   736→
+   737→   737→                if(build != null){
+   738→   738→                    if(visible){
+   739→   739→                        build.visibleFlags |= (1L << pteam.id);
+   740→   740→                        if(!build.wasVisible){
+   741→   741→                            build.wasVisible = true;
+   742→   742→                            updateShadow(build);
+   743→   743→                            renderer.minimap.update(tile);
+
+[showing lines 44-743 of 974; use offset=744 with limit to continue reading]

@@ -13,47 +13,57 @@
  *                        type/{UnitType,Item,Liquid,StatusEffect}.java,
  *                        entities/abilities/*.java (Ability.display/addStats)
  *
- * Web-port layout (task spec): one full-screen database dialog — LEFT category
- * tab list, MIDDLE scrollable icon grid (grouped by Java's database-tag
- * sub-headers). Clicking a content icon opens the ContentInfoDialog popup
- * (Java: ui.content.show(content)) — a separate full-screen dialog — and also
- * fills the RIGHT detail pane (kept for the W7-3 database layout rework).
+ * Layout (W14-A6, 1:1 with DatabaseDialog.java v159.7): ONE full-screen
+ * dialog — search field on top, then a single vertical scroll pane whose
+ * first row is the PLANET tab strip (Icon.eyeSmall "all" + every planet
+ * referenced by some content's databaseTabs — sun/erekir/serpulo — as 50px
+ * icon buttons tinted with the planet's iconColor), followed by every
+ * content category section ("@database-category.<type>" accent headers in
+ * ContentType order: item, block, liquid, status, unit, sector) with
+ * "@database-tag.<name>" gray sub-headers and the 32px icon grid. Clicking
+ * an icon opens the ContentInfoDialog popup (ui.content.show) — there is no
+ * right-hand detail pane in vanilla.
  *
  * Documented deviations from Java:
- * - Java tabs the dialog by PLANET (Planets.sun = "all content") and stacks
- *   every category in one scroll pane; the web port has no campaign/planet
- *   state, so the categories are tabs on the left instead.
  * - Java gates the grid on unlocked(content) = (!isCampaign && !isMenu) ||
- *   content.unlocked() — in the main menu only researched content is
- *   clickable. The web port has no campaign/unlock persistence, so the menu
- *   database behaves like a Java non-campaign custom game: everything is
- *   browsable (lock icons appear automatically once state.isCampaign).
+ *   content.unlocked() — implemented 1:1 now that the port persists research
+ *   unlocks (W13); a fresh profile sees lock icons in the menu exactly like
+ *   a fresh vanilla install.
+ * - databaseTabs is computed per open (computeDatabaseTabs) from the tech
+ *   trees + Block.shownPlanets instead of living on the content classes
+ *   (Java Planet.init → techTree.addDatabaseTab + UnlockableContent.postInit
+ *   → databaseTabs.addAll(shownPlanets)) — identical result for vanilla.
+ * - drill Stat.drillTier (in-game block info) lists every matching ore —
+ *   Java additionally filters on indexer.isBlockPresent(f) in-game; the port
+ *   has no block indexer (menu state is 1:1: state.isMenu() short-circuits).
  * - ContentInfoDialog's mod-patch notice / credit / console-only view-fields
- *   button have no equivalents (no mods/console on web) and are omitted.
- *   `content.displayExtra(table)` has no override in vanilla and is omitted.
- * - The keyDown(Binding.blockInfo) close binding is omitted (no keybind
- *   framework yet); ESC/Back (closeOnBack) behaves like Java's default.
+ *   button / keyDown(Binding.blockInfo) close binding have no equivalents
+ *   (no mods/console/keybind framework) and are omitted; content.displayExtra
+ *   has no vanilla override for port content (TeamEntry only) and is omitted.
  * - StatValues.ammo interval/frag/spawn-bullet sub-tables (Java Collapser
  *   toggles) are omitted — only the base ammo stat lines are rendered.
  * - Weapon preview sprites use Scaling.fit instead of Java's Scaling.bounded
  *   (identical for ≤60px sprites; the port has no bounded scaler).
- * - The right detail pane (not in Java) renders the same content at the pane
- *   width instead of Java's fixed 500f/400f label widths, top-aligned.
  */
 import { Core } from '@/game/core';
 import { Table, Stack } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
 import { BaseDialog } from '@/game/arc/scene/dialog';
-import { Label, Image, TextField, ScrollPane, TextButton } from '@/game/arc/scene/widgets';
-import type { TextButtonStyle } from '@/game/arc/scene/widgets';
-import { ClickListener } from '@/game/arc/scene/element';
+import { Label, Image, TextField, ScrollPane, ImageButton } from '@/game/arc/scene/widgets';
+import type { ImageButtonStyle } from '@/game/arc/scene/widgets';
+import { ClickListener, InputListener } from '@/game/arc/scene/element';
+import type { InputEvent } from '@/game/arc/scene/element';
+import { SystemCursor, cursor as setCursor, restoreCursor } from '@/game/arc/graphics/cursor';
+import { KeyCode } from '@/game/arc/input/input';
+import { Time } from '@/game/arc/util/time';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
-import { content, ContentType, UnlockableContent } from '@/game/mindustry/core/content';
+import { content, ContentType, ContentTypeAll, UnlockableContent } from '@/game/mindustry/core/content';
 import { Item, Liquid, StatusEffect, SectorPreset, Planet, Weather, ItemStack } from '@/game/mindustry/type/types';
 import type { LiquidStack } from '@/game/mindustry/content/blocks-def';
 import type { Element as SceneElement } from '@/game/arc/scene/element';
+import { formatAmount } from '@/game/mindustry/ui/format'; // W12-R9 C2: canonical UI.formatAmount
 import {
   Block, Category, BuildVisibility, Consume, ConsumeItems, ConsumePower,
   ConsumeLiquid, ConsumeLiquidBase,
@@ -65,20 +75,31 @@ import {
   RegenProjectorBlock, ForceProjectorBlock, ShockMineBlock, PowerGeneratorBlock,
   ConsumeGeneratorBlock, ThermalGeneratorBlock, PowerNodeBlock, LogicBlockDef,
   MemoryBlockDef, BaseTurretBlock, ReloadTurretBlock, TurretBlock, ItemTurretBlock,
-  LiquidTurretBlock, PowerTurretBlock, ContinuousTurretBlock, UnitFactoryBlock,
+  LiquidTurretBlock, PowerTurretBlock, LaserTurretBlock, ContinuousTurretBlock,
+  ContinuousLiquidTurretBlock, UnitFactoryBlock,
   ReconstructorBlock, UnitAssemblerBlock, RepairTowerBlock, LaunchPadBlock,
-  FloorBlock, SeparatorBlock, ConsumeItemFilterDef, ConsumeItemFlammableDef, ConsumeItemRadioactiveDef,
+  FloorBlock, StaticWallBlock, SeparatorBlock, ConsumeItemFilterDef, ConsumeItemFlammableDef, ConsumeItemRadioactiveDef,
   ConsumeItemExplodeDef, ConsumeLiquidFilterDef, ConsumeCoolantDef, ConsumeLiquidsDef,
+  HeatProducerBlock, HeatCrafter, WallCrafterBlock, BeamNodeBlock, MassDriverBlock,
+  StackConveyorBlock, DuctBlock, DuctRouterBlock, OverflowDuctBlock, DuctBridgeBlock,
+  RepairTurretBlock, ShockwaveTowerBlock, ShieldWallBlock, VariableReactorBlock,
+  ImpactReactorBlock, LandingPadBlock, ConstructorBlockDef, PayloadConveyorBlock,
 } from '@/game/mindustry/content/blocks-def';
 import type { AmmoData } from '@/game/mindustry/content/blocks-def';
 import { normalizeAmmoTypes, normalizeLiquidAmmoTypes, bulletFromAmmoData } from '@/game/mindustry/world/blocks/turrets';
 import type { TextureRegion } from '@/game/arc/graphics/region';
-import { UnitType } from '@/game/mindustry/content/units';
+import { UnitType, ForceFieldAbility, ShieldRegenFieldAbility, RepairFieldAbility, StatusFieldAbility,
+  EnergyFieldAbility, SuppressionFieldAbility, MoveEffectAbility, SpawnDeathAbility, ShieldArcAbility,
+  RegenAbility, LiquidExplodeAbility, LiquidRegenAbility } from '@/game/mindustry/content/units';
 import type { Weapon, Ability } from '@/game/mindustry/content/units';
 import type { BulletType, LaserBulletType, EmpBulletType } from '@/game/mindustry/entities/bullets';
-import { state } from '@/game/mindustry/core/state';
+import { state, State } from '@/game/mindustry/core/state';
 import { Vars } from '@/game/mindustry/core/vars';
+import { world } from '@/game/mindustry/world/world';
+import { Planets } from '@/game/mindustry/content/planets';
+import { TechTree } from '@/game/mindustry/game/research';
 import { Styles, Pal } from './styles';
+import { UI } from './ui';
 import { Icon, Iconc, getUnicodeStr, hasUnicodeStr, formatIcons } from './icons';
 import { bundleGet } from './dialogs';
 
@@ -103,11 +124,18 @@ const TYPE_KEYS: Partial<Record<ContentType, string>> = {
   [ContentType.sector]: 'sector',
 };
 
-/** UnlockableContent.localizedName — '<type>.<name>.name' (Java ctor). */
+/**
+ * UnlockableContent.localizedName — '<type>.<name>.name' (Java ctor).
+ * Delegates to the content model's `localizedName` getter so class-specific
+ * overrides apply: Java OreBlock (world/blocks/environment/OreBlock.java
+ * L22-24 + setup() L36-39) REPLACES its localized name with the dropped
+ * ITEM's name (+ " wallore" for wall ores) — ore blocks have no
+ * `block.<name>.name` bundle keys, so a plain bundle lookup would show the
+ * raw internal name ("ore-copper"). This is the drill Stat.drillTier name
+ * source (StatValues.drillables → block.localizedName, W14-A6 item 12).
+ */
 export function contentName(c: UnlockableContent): string {
-  const t = TYPE_KEYS[c.contentType];
-  if (t == null) return c.name;
-  return bundleGet(`${t}.${c.name}.name`, c.name);
+  return c.localizedName;
 }
 
 /** UnlockableContent.description — '<type>.<name>.description' (getOrNull). */
@@ -185,11 +213,15 @@ function contentUnlocked(c: UnlockableContent): boolean {
 }
 
 /**
- * DatabaseDialog.unlocked() gating. Deviation: the menu database behaves
- * like a Java non-campaign game (see header) — everything browsable.
+ * DatabaseDialog.unlocked(content) — Java L241-243:
+ * `(!state.isCampaign() && !state.isMenu()) || content.unlocked()`.
+ * In a custom (non-campaign) game everything is browsable; in the MENU and
+ * in campaign only researched/always-unlocked content is clickable (the
+ * rest shows Icon.lock) — the port has had unlock persistence since W13
+ * (research.ts "<name>-unlocked" settings), so this is now 1:1.
  */
 function unlockedForDatabase(c: UnlockableContent): boolean {
-  return !state.isCampaign || c.unlocked || alwaysUnlocked(c);
+  return (!state.isCampaign && !state.isMenu) || c.unlocked || alwaysUnlocked(c);
 }
 
 // ---------------------------------------------------------------------------
@@ -231,16 +263,8 @@ function num(v: number): string {
   return autoFixed(v, 3);
 }
 
-/** UI.formatAmount — local copy (ui.ts import would cycle; 1:1 with Java). */
-function formatAmount(number: number): string {
-  if (!Number.isFinite(number)) return number > 0 ? '∞' : '-∞';
-  const mag = Math.abs(number);
-  const sign = number < 0 ? '-' : '';
-  if (mag >= 1_000_000_000) return `${sign}${fixedStr(mag / 1_000_000_000, 1)}[gray]${bundleGet('unit.billions', 'b')}[]`;
-  if (mag >= 1_000_000) return `${sign}${fixedStr(mag / 1_000_000, 1)}[gray]${bundleGet('unit.millions', 'mil')}[]`;
-  if (mag >= 10_000) return `${Math.trunc(number / 1000)}[gray]${bundleGet('unit.thousands', 'k')}[]`;
-  return `${Math.trunc(number)}`;
-}
+// (UI.formatAmount lives in ui/format.ts since W12-R9 C2 — the old local copy
+//  missed Java's ≥1000 tier, UI.java L804-805.)
 
 /** arc bundleFormat — {0} placeholders (Core.bundle.format). */
 function bundleFormatStr(pattern: string, args: (string | number)[]): string {
@@ -533,7 +557,17 @@ function svBool(value: boolean): StatValue {
  */
 function svNumber(value: number, unit = 'none', merge = false): StatValue {
   const l1 = unitValueText(value, unit);
-  const l2 = unitSuffix(unit);
+  // Java StatValues.number L61: l2 = (unit.space ? " " : "") + unit.localized()
+  // — the icon belongs to l1 ONLY (unitSuffix would duplicate it) and `none`
+  // is a SINGLE-SPACE cell (StatUnit.none: space=true, localized() == ""),
+  // not "" (R3-24).
+  let l2: string;
+  if (unit === 'none') {
+    l2 = ' ';
+  } else {
+    const localized = bundleGet(`unit.${unit.toLowerCase()}`, '');
+    l2 = localized.length === 0 ? '' : `${UNIT_META[unit]?.space ?? true ? ' ' : ''}${localized}`;
+  }
   return {
     display: (t) => {
       if (merge) {
@@ -584,11 +618,13 @@ function ammoStat(val: number): string {
 /**
  * StatValues.withTooltip — a content image that opens ContentInfoDialog on
  * click (Java: Vars.ui.content.show(content)) with a name tooltip.
+ * Java StatValues.java L206-216: tooltip + hand cursor listeners are added
+ * ONLY on desktop (`if(!mobile)`); mobile keeps the plain click-to-info.
  */
 function contentImageCell(c: UnlockableContent, tooltip = true): Image {
   const img = new Image(contentIcon(c), 'fit');
   img.setColor(Color.lightGray.cpy());
-  if (tooltip) img.tooltipText = contentName(c);
+  if (tooltip && !Vars.mobile) img.tooltipText = contentName(c);
   if (!isHiddenContent(c)) {
     img.clicked(() => showContentInfo(c));
   }
@@ -611,8 +647,31 @@ function itemStackElement(stack: ItemStack, tooltip = true): Stack {
     overlay.pack();
     stackEl.add(overlay);
   }
-  if (tooltip) stackEl.tooltipText = contentName(stack.item);
+  if (tooltip && !Vars.mobile) stackEl.tooltipText = contentName(stack.item);
   if (!isHiddenContent(stack.item)) stackEl.clicked(() => showContentInfo(stack.item));
+  return stackEl;
+}
+
+/** StatValues.stack(UnlockableContent, amount) — payload stack icon + amount
+ *  overlay (StatValues.java L260-262 → private stack L230-250; same layout as
+ *  itemStackElement — used by UnitAssembler payload requirements). */
+function payloadStackElement(c: UnlockableContent, amount: number, tooltip = true): Stack {
+  const stackEl = new Stack();
+  const iconTable = new Table();
+  iconTable.left();
+  iconTable.add(new Image(contentIcon(c), 'fit')).size(32);
+  stackEl.add(iconTable);
+  if (amount !== 0) {
+    const overlay = new Table();
+    overlay.left().bottom();
+    overlay.add(amount >= 1000 ? formatAmount(amount) : `${amount}`)
+      .name('stack amount');
+    (overlay.getCells()[0]!.element as Label).setStyle(Styles.outlineLabel);
+    overlay.pack();
+    stackEl.add(overlay);
+  }
+  if (tooltip && !Vars.mobile) stackEl.tooltipText = contentName(c);
+  if (!isHiddenContent(c)) stackEl.clicked(() => showContentInfo(c));
   return stackEl;
 }
 
@@ -704,6 +763,14 @@ function filterItems(filter: (item: Item) => boolean): Item[] {
 function filterLiquids(filter: (liquid: Liquid) => boolean): Liquid[] {
   return (content.byType(ContentType.liquid) as Liquid[]).filter(
     (l) => filter(l) && contentUnlocked(l) && !isHiddenContent(l));
+}
+
+/** ALL liquids passing `filter` (NO unlock/hidden gate) — Java StatValues
+ *  boosters/speedBoosters iterate content.liquids() with the filter only
+ *  (StatValues.java L443-445 / L510-512); hidden coolant liquids must still
+ *  show their reload-boost panel. */
+function allLiquids(filter: (liquid: Liquid) => boolean): Liquid[] {
+  return (content.byType(ContentType.liquid) as Liquid[]).filter(filter);
 }
 
 /** StatValues.items(timePeriod, filter) — icon list joined by "/". */
@@ -801,7 +868,9 @@ function svBoosters(
     display: (table) => {
       table.row();
       table.table((c) => {
-        for (const liquid of filterLiquids(filter)) {
+        // Java: content.liquids() with the filter only — no unlocked/hidden
+        // gate (StatValues.java L443-445).
+        for (const liquid of allLiquids(filter)) {
           c.table(Styles.grayPanel, (b) => {
             b.add(contentImageCell(liquid, false)).size(40).pad(10).left();
             b.table((info) => {
@@ -903,7 +972,9 @@ function svSpeedBoosters(
     display: (table) => {
       table.row();
       table.table((c) => {
-        for (const liquid of filterLiquids(filter)) {
+        // Java: content.liquids() with the filter only — no unlocked/hidden
+        // gate (StatValues.java L510-512).
+        for (const liquid of allLiquids(filter)) {
           c.table(Styles.grayPanel, (b) => {
             b.add(contentImageCell(liquid, false)).size(40).pad(10).left();
             b.table((info) => {
@@ -954,7 +1025,8 @@ function svItemBoosters(
               bt.add(`[lightgray]+[stat]${autoFixed(rangeBoost / tilesize, 2)}[lightgray] ${bundleGet('unit.blocks', 'blocks')}`).row();
             }
             if (speedBoost !== 0) {
-              bt.add(unitText.split('{0}').join(`[stat]${autoFixed(speedBoost, 2)}[lightgray]`));
+              // Java StatValues.java L550 — "[lightgray]" + unit.replace(...)
+              bt.add(`[lightgray]${unitText.split('{0}').join(`[stat]${autoFixed(speedBoost, 2)}[lightgray]`)}`);
             }
           }).right().top().grow().pad(10).padRight(15);
         }).growX().pad(5).padBottom(-5).row();
@@ -964,23 +1036,89 @@ function svItemBoosters(
   };
 }
 
-/** StatValues.blocks(attr, ...) — attribute tiles; menu state shows @stat.showinmap. */
+/** StatValues.blockEfficiency (StatValues.java L313-317) — block icon with a
+ *  percentage overlay (top-right, outlineLabel, sign by startZero). */
+function svBlockEfficiency(block: Block, multiplier: number, startZero: boolean): StatValue {
+  return {
+    display: (t) => {
+      t.stack(
+        new Image(contentIcon(block), 'fit'),
+        new Table((ot) => {
+          ot.top().right();
+          const cell = ot.add(`${multiplier < 0 ? '[scarlet]' : startZero ? '[accent]' : '[accent]+'}${Math.trunc(multiplier * 100)}%`);
+          (cell.element as Label).setStyle(Styles.outlineLabel);
+        }),
+      ).maxSize(64);
+    },
+  };
+}
+
+/** StatValues.blocks(attr, floating, scale, startZero, checkFloors=true)
+ *  (StatValues.java L321-368): in-game renders the present attribute tiles
+ *  (blockEfficiency stacks sorted by attribute, 5 per row; "@none.inmap" when
+ *  none present); in menus shows "@stat.showinmap". Rebuilds on map change. */
 function svTiles(
   attr: string,
   floating: boolean,
   scale: number,
   startZero: boolean,
+  checkFloors = true,
 ): StatValue {
-  void attr; void floating; void scale; void startZero;
   return {
     display: (table) => {
       table.table((c) => {
-        c.left();
-        if (state.isGame) {
-          c.add(bundleGet('none.inmap', '<none in map>'));
-        } else {
-          c.add(bundleGet('stat.showinmap', '<load map to show>'));
-        }
+        let lastMap: unknown = null;
+        const rebuild = () => {
+          c.clearChildren();
+          c.left();
+
+          if (state.isGame) {
+            // Java indexer.isBlockPresent (BlockIndexer.java L276-278) marks
+            // floorID + overlayID + blockID for every tile (L637-643) — no port
+            // indexer, so scan the tile array directly (same result set).
+            const present = new Set<number>();
+            for (const tile of world.tiles.array) {
+              if (tile === null) continue;
+              present.add(tile.floorID);
+              present.add(tile.overlayID);
+              present.add(tile.blockID);
+            }
+
+            // Java L337-339: (!checkFloors || Floor) && present && attr != 0 &&
+            // !(deep && !floating) — deep = drownTime > 0 (Floor.java L328-330).
+            const blocks = (content.byType(ContentType.block) as Block[])
+              .filter((block) => (!checkFloors || block instanceof FloorBlock)
+                && present.has(block.id)
+                && block.attributes.get(attr) !== 0
+                && !((block instanceof FloorBlock && block.drownTime > 0) && !floating))
+              .sort((f, g) => f.attributes.get(attr) - g.attributes.get(attr));
+
+            if (blocks.length > 0) {
+              let i = 0;
+              for (const block of blocks) {
+                svBlockEfficiency(block, block.attributes.get(attr) * scale, startZero).display(c);
+                if (++i % 5 === 0) {
+                  c.row();
+                }
+              }
+            } else {
+              c.add('@none.inmap');
+            }
+          } else {
+            c.add(bundleGet('stat.showinmap', '<load map to show>'));
+          }
+        };
+
+        rebuild();
+
+        // Java L361-367: rebuild when the map changes.
+        c.update(() => {
+          const current = state.isGame ? state.map : null;
+          if (current !== lastMap) {
+            rebuild();
+            lastMap = current;
+          }
+        });
       });
     },
     text: bundleGet('stat.showinmap', '<load map to show>'),
@@ -994,8 +1132,10 @@ function svTiles(
 /**
  * The per-bullet stat lines of StatValues.ammo() (compact = unit weapons:
  * no icon title row / multiplier / range change / reload).
+ * `turretMultiplierShown` is the Java L692 guard tail for turret-keyed
+ * panels: `(!(t instanceof Turret turret) || turret.displayAmmoMultiplier)`.
  */
-function ammoStatLines(bt: Table, type: BulletType, compact: boolean): void {
+function ammoStatLines(bt: Table, type: BulletType, compact: boolean, turretMultiplierShown = true): void {
   // sep() = row() + add(text)
   const sep = (text: string): Cell<SceneElement> => {
     bt.row();
@@ -1024,7 +1164,9 @@ function ammoStatLines(bt: Table, type: BulletType, compact: boolean): void {
     sep(bundleF('bullet.splashdamage', [Math.trunc(type.splashDamage), fixedStr(type.splashDamageRadius / tilesize, 1)]));
   }
 
-  if (!compact && !nearlyEqual(type.ammoMultiplier, 1) && type.displayAmmoMultiplier) {
+  // Java StatValues.java L692 — statLiquidConsumed <= 0 && !compact &&
+  // ammoMultiplier != 1 && type.displayAmmoMultiplier && turret guard
+  if (type.statLiquidConsumed <= 0 && !compact && !nearlyEqual(type.ammoMultiplier, 1) && type.displayAmmoMultiplier && turretMultiplierShown) {
     sep(bundleF('bullet.multiplier', [Math.trunc(type.ammoMultiplier)]));
   }
 
@@ -1166,6 +1308,11 @@ function svAmmo(entries: [UnlockableContent, AmmoData][], blockName?: string): S
           bt.table((title) => {
             title.add(contentImageCell(item, false)).size(iconSmall).padRight(4).right().top();
             title.add(contentName(item)).padRight(10).left().top();
+            // Java StatValues.java L648-651 — liquid-consumed "/sec" title
+            // suffix (fixValue = Strings.autoFixed(v, 3))
+            if (type.displayAmmoMultiplier && type.statLiquidConsumed > 0) {
+              title.add(`[stat]${autoFixed(type.statLiquidConsumed / type.ammoMultiplier * 60, 3)} [lightgray]${unitSuffix('perSecond')}`);
+            }
           });
           bt.row();
           if (blockName != null) {
@@ -1193,7 +1340,7 @@ function svAmmo(entries: [UnlockableContent, AmmoData][], blockName?: string): S
  * ammo(ObjectMap.of(turret, shootType))) — non-compact panel, no title row
  * (the key is a Turret).
  */
-function svAmmoTurret(data: AmmoData | null | undefined): StatValue {
+function svAmmoTurret(data: AmmoData | null | undefined, turretMultiplierShown = true): StatValue {
   return {
     display: (table) => {
       const type = bulletFromAmmoData((data ?? null) as AmmoData);
@@ -1201,7 +1348,7 @@ function svAmmoTurret(data: AmmoData | null | undefined): StatValue {
       table.row();
       table.table(Styles.grayPanel, (bt) => {
         bt.left().top().defaults().padRight(3).left();
-        ammoStatLines(bt, type, false);
+        ammoStatLines(bt, type, false, turretMultiplierShown);
       }).padLeft(5).padTop(5).padBottom(5).growX().margin(10);
       table.row();
     },
@@ -1245,7 +1392,8 @@ function weaponAddStats(t: Table, weapon: Weapon): void {
   }
   if (!weapon.alwaysContinuous && weapon.reload > 0 && !weapon.bullet.killShooter) {
     t.row();
-    t.add(`[lightgray]${statLabel('reload')}: ${weapon.mirror ? '2x ' : ''}[white]${autoFixed((60 / weapon.reload) * weapon.shoot.shots, 2)}${unitSuffix('perSecond')}`);
+    // Java Weapon.java L186 — "... autoFixed(...) + " " + perSecond"
+    t.add(`[lightgray]${statLabel('reload')}: ${weapon.mirror ? '2x ' : ''}[white]${autoFixed((60 / weapon.reload) * weapon.shoot.shots, 2)} ${unitSuffix('perSecond')}`);
   }
 
   // StatValues.ammo(ObjectMap.of(unit, bullet)) — compact nested panel
@@ -1417,7 +1565,10 @@ function unitSetStats(stats: Stats, u: UnitType): void {
   stats.addNumber(Stat.speed, (u.speed * 60) / tilesize, 'tilesSecond');
   stats.add(Stat.size, svSquared(u.hitSize / tilesize, 'blocks'));
   stats.addNumber(Stat.itemCapacity, u.itemCapacity);
-  stats.addString(Stat.range, `${autoFixed(u.maxRange / tilesize, 1)}${unitSuffix('blocks')}`);
+  // Java UnitType.java L792 — add(Stat.range, autoFixed(...), StatUnit.blocks)
+  // → StatValues.string → arc Strings.format ('@'-only substitution) DROPS the
+  // unit arg: vanilla shows the bare number, no "blocks" suffix.
+  stats.addString(Stat.range, autoFixed(u.maxRange / tilesize, 1));
 
   if (u.crushDamage > 0) {
     stats.addNumber(Stat.crushDamage, u.crushDamage * 60 * 5, 'perSecond');
@@ -1530,6 +1681,11 @@ function blockSetStats(stats: Stats, b: Block): void {
 
 /** Java Consume.display(stats) for every consumer type the port models. */
 function consumerDisplay(stats: Stats, cons: Consume): void {
+  // Java LiquidTurret.java L53-55 / ContinuousLiquidTurret.java L50-52: the
+  // liquid-ammo consumers override display() with an EMPTY body — no input
+  // row in the database (Consume.noStatDisplay flag, set by
+  // ConsumeLiquidAmmoDef — W14-F6).
+  if (cons.noStatDisplay) return;
   if (cons instanceof ConsumePower) {
     if (cons.buffered) {
       stats.addNumber(Stat.powerCapacity, cons.capacity);
@@ -1562,6 +1718,18 @@ function blockConsumesLiquid(b: Block, liquid: Liquid): boolean {
   return b.consumers.some((c) => c instanceof ConsumeLiquidBase && c.consumes(liquid));
 }
 
+/**
+ * Java Drill.init L93-95 merges the single `blockedItem` into `blockedItems`
+ * (`Seq.with(blockedItem)`); the setStats filters then check
+ * `blockedItems == null || !blockedItems.contains(item)`. The port keeps both
+ * fields unmerged (blocks-def GenericDrill), so both are checked here.
+ */
+function blockedItemsHas(drill: Block, item: Item): boolean {
+  const d = drill as unknown as { blockedItem?: Item | null; blockedItems?: readonly Item[] | null };
+  if (d.blockedItem === item) return true;
+  return Array.isArray(d.blockedItems) && d.blockedItems.includes(item);
+}
+
 /** Per-block-subclass setStats() additions (Java world/blocks/**). */
 function blockClassStats(stats: Stats, b: Block): void {
   if (b instanceof GenericCrafter) {
@@ -1581,11 +1749,34 @@ function blockClassStats(stats: Stats, b: Block): void {
           ((b as unknown as { boostScale?: number }).boostScale ?? 1) * b.size * b.size,
           (b as unknown as { displayEfficiency?: boolean }).displayEfficiency !== true));
     }
+    if (b instanceof HeatProducerBlock) {
+      // Java HeatProducer.setStats (HeatProducer.java L30-34): output heat.
+      stats.addNumber(Stat.output, b.heatOutput, 'heatUnits');
+    } else if (b instanceof HeatCrafter) {
+      // Java HeatCrafter.setStats (HeatCrafter.java L36-41): heat input +
+      // max efficiency as an int-cast percent.
+      stats.addNumber(Stat.input, b.heatRequirement, 'heatUnits');
+      stats.addPercent(Stat.maxEfficiency, b.maxEfficiency);
+    }
     return; // crafter subclasses (HeatCrafter etc.) add nothing more here
   }
 
   if (b instanceof GenericDrill) {
-    // BurstDrill shows only the booster variant (no drillTier/drillSpeed)
+    // Java Drill.setStats L178-181 — drillTier lists the mineable floor ores
+    // (filter: Floor && !wallOre && itemDrop && hardness <= tier && !blocked;
+    // Java also gates on indexer.isBlockPresent(f) in-game — no block indexer
+    // in the port, so in-game lists every matching ore; the menu state matches
+    // vanilla exactly, state.isMenu() short-circuits the indexer check).
+    stats.add(Stat.drillTier, svDrillables(b.drillTime, (b as unknown as { hardnessDrillMultiplier?: number }).hardnessDrillMultiplier ?? 1,
+      b.size * b.size, (b as unknown as { drillMultipliers?: Map<Item, number> }).drillMultipliers ?? null,
+      (blk) => blk instanceof FloorBlock && !(blk as FloorBlock).wallOre && blk.itemDrop != null
+        && blk.itemDrop.hardness <= b.tier
+        && !blockedItemsHas(b, blk.itemDrop)));
+    stats.addNumber(Stat.drillSpeed, (60 / b.drillTime) * b.size * b.size, 'itemsSecond');
+
+    // Java BurstDrill.setStats L58-67: super.setStats() runs FIRST (drillTier +
+    // drillSpeed above), then the booster stat is replaced with the UNSQUARED
+    // intensity (Drill.setStats squares it for the standard drills).
     if (b instanceof BurstDrillBlock) {
       const consBase = b.consumers.find((f) => f instanceof ConsumeLiquidBase && f.booster) as ConsumeLiquidBase | undefined;
       if (consBase != null && b.liquidBoostIntensity !== 1) {
@@ -1596,12 +1787,7 @@ function blockClassStats(stats: Stats, b: Block): void {
       }
       return;
     }
-    stats.add(Stat.drillTier, svDrillables(b.drillTime, (b as unknown as { hardnessDrillMultiplier?: number }).hardnessDrillMultiplier ?? 1,
-      b.size * b.size, (b as unknown as { drillMultipliers?: Map<Item, number> }).drillMultipliers ?? null,
-      (blk) => blk instanceof FloorBlock && !(blk as FloorBlock).wallOre && blk.itemDrop != null
-        && blk.itemDrop.hardness <= b.tier
-        && !((b as unknown as { blockedItems?: Set<Item> }).blockedItems?.has(blk.itemDrop) === true)));
-    stats.addNumber(Stat.drillSpeed, (60 / b.drillTime) * b.size * b.size, 'itemsSecond');
+
     if (b.liquidBoostIntensity !== 1) {
       const consBase = b.consumers.find((f) => f instanceof ConsumeLiquidBase && f.booster) as ConsumeLiquidBase | undefined;
       if (consBase != null) {
@@ -1615,12 +1801,27 @@ function blockClassStats(stats: Stats, b: Block): void {
   }
 
   if (b instanceof BeamDrillBlock) {
+    // Java BeamDrill.setStats L122-125 — wall ores + StaticWall drops (e.g.
+    // graphitic-wall), with the blockedItems check on both branches.
     stats.add(Stat.drillTier, svDrillables(b.drillTime, 0, b.size,
       (b as unknown as { drillMultipliers?: Map<Item, number> }).drillMultipliers ?? null,
       (blk) => (blk instanceof FloorBlock && (blk as FloorBlock).wallOre && blk.itemDrop != null
-        && blk.itemDrop.hardness <= b.tier)
-        || (!(blk instanceof FloorBlock) && blk.itemDrop != null && blk.itemDrop.hardness <= b.tier)));
+        && blk.itemDrop.hardness <= b.tier && !blockedItemsHas(b, blk.itemDrop))
+        || (blk instanceof StaticWallBlock && blk.itemDrop != null
+          && blk.itemDrop.hardness <= b.tier && !blockedItemsHas(b, blk.itemDrop))));
     stats.addNumber(Stat.drillSpeed, (60 / b.drillTime) * b.size, 'itemsSecond');
+
+    // Java BeamDrill.setStats L133-138: the generic booster row is REPLACED
+    // with per-liquid speed panels at the UNSQUARED optionalBoostIntensity
+    // (default 2.5 — BeamDrill.java L44).
+    if (b.optionalBoostIntensity !== 1) {
+      const consBase = b.consumers.find((f) => f instanceof ConsumeLiquidBase && f.booster) as ConsumeLiquidBase | undefined;
+      if (consBase != null) {
+        stats.replace(Stat.booster, svSpeedBoosters(
+          `{0}${unitSuffix('timesSpeed')}`, consBase.amount, b.optionalBoostIntensity, false,
+          (l) => consBase.consumes(l)));
+      }
+    }
     return;
   }
 
@@ -1673,12 +1874,50 @@ function blockClassStats(stats: Stats, b: Block): void {
     return;
   }
 
+  if (b instanceof WallCrafterBlock) {
+    // Java WallCrafter.setStats (WallCrafter.java L76-98).
+    if (b.output != null) {
+      stats.add(Stat.output, svItems([new ItemStack(b.output, 1)])); // L79 (Stats.add(Item) → items(stack))
+    }
+    stats.add(Stat.tiles, svTiles(b.attribute, b.floating === true, 1, true, false)); // L80 — blocks(attr, floating, 1f, true, false) — checkFloors=false (wall attributes)
+    stats.addNumber(Stat.drillSpeed, (60 / b.drillTime) * b.size, 'itemsSecond'); // L81
+    const consItems = b.itemConsumer != null; // L83
+    if (consItems) stats.timePeriod = b.boostItemUseTime; // L85
+    if (consItems && b.itemConsumer instanceof ConsumeItems) {
+      stats.remove(Stat.booster); // L88
+      stats.add(Stat.booster, svItemBoosters(`{0}${unitSuffix('timesSpeed')}`, stats.timePeriod, b.itemBoostIntensity, 0, b.itemConsumer.items)); // L89
+    }
+    if (b.liquidBoostIntensity !== 1) {
+      const consBase = b.consumers.find((f) => f instanceof ConsumeLiquidBase && f.booster) as ConsumeLiquidBase | undefined;
+      if (consBase != null) {
+        stats.remove(Stat.booster); // L93
+        stats.add(Stat.booster, svSpeedBoosters(
+          `{0}${unitSuffix('timesSpeed')}`, consBase.amount, b.liquidBoostIntensity, false,
+          (l) => consBase.consumes(l))); // L94-97
+      }
+    }
+    return;
+  }
+
   if (b instanceof WallBlock) {
     if (b.chanceDeflect > 0) stats.addNumber(Stat.baseDeflectChance, b.chanceDeflect);
     if (b.lightningChance > 0) {
       stats.addNumber(Stat.lightningChance, b.lightningChance * 100, 'percent');
       stats.addNumber(Stat.lightningDamage, b.lightningDamage);
     }
+    if (b instanceof ShieldWallBlock) {
+      // Java ShieldWall.setStats (ShieldWall.java L31-35): super (Wall rows above)
+      // + shieldHealth.
+      stats.addNumber(Stat.shieldHealth, b.shieldHealth);
+    }
+    return;
+  }
+
+  if (b instanceof ShockwaveTowerBlock) {
+    // Java ShockwaveTower.setStats (ShockwaveTower.java L51-57).
+    stats.addNumber(Stat.damage, b.bulletDamage); // L54 (StatUnit.none)
+    stats.addNumber(Stat.range, b.range / tilesize, 'blocks'); // L55
+    stats.addNumber(Stat.reload, 60 / b.reload, 'perSecond'); // L56
     return;
   }
 
@@ -1699,9 +1938,54 @@ function blockClassStats(stats: Stats, b: Block): void {
     return;
   }
 
+  if (b instanceof DuctBridgeBlock) {
+    // Java DuctBridge.setStats (DuctBridge.java L21-24): 60/speed — ItemBridge's
+    // transportTime row never fires (transportTime stays 0).
+    stats.addNumber(Stat.itemsMoved, 60 / b.speed, 'itemsSecond');
+    return;
+  }
+
   if (b instanceof ItemBridgeBlock) {
     const transportTime = (b as unknown as { transportTime?: number }).transportTime ?? 0;
     if (transportTime !== 0) stats.addNumber(Stat.itemsMoved, 60 / transportTime, 'itemsSecond');
+    return;
+  }
+
+  if (b instanceof DuctBlock) {
+    // Java Duct.setStats (Duct.java L58-62): 60/speed.
+    stats.addNumber(Stat.itemsMoved, 60 / b.speed, 'itemsSecond');
+    return;
+  }
+
+  if (b instanceof DuctRouterBlock) {
+    // Java DuctRouter.setStats (DuctRouter.java L48-52) — 60/speed * itemCapacity;
+    // StackRouter (surge-router) inherits this branch.
+    stats.addNumber(Stat.itemsMoved, (60 / b.speed) * b.itemCapacity, 'itemsSecond');
+    return;
+  }
+
+  if (b instanceof OverflowDuctBlock) {
+    // Java OverflowDuct.setStats (OverflowDuct.java L41-45) — underflow inherits.
+    stats.addNumber(Stat.itemsMoved, 60 / b.speed, 'itemsSecond');
+    return;
+  }
+
+  if (b instanceof StackConveyorBlock) {
+    // Java StackConveyor.setStats (StackConveyor.java L64-68): round(capacity * speed * 60).
+    stats.addNumber(Stat.itemsMoved, Math.round(b.itemCapacity * b.speed * 60), 'itemsSecond');
+    return;
+  }
+
+  if (b instanceof MassDriverBlock) {
+    // Java MassDriver.setStats (MassDriver.java L63-72).
+    stats.addNumber(Stat.shootRange, b.range / tilesize, 'blocks'); // L66
+    stats.add(Stat.reload, { // L67-70 — two-rate reload string
+      display: (t) => {
+        t.add(`${autoFixed(60 / b.reload, 2)}${unitSuffix('perSecond')} ~ ${autoFixed(b.itemCapacity * (60 / b.reload), 2)}${unitSuffix('itemsSecond')}`);
+      },
+      text: `${autoFixed(60 / b.reload, 2)}${unitSuffix('perSecond')} ~ ${autoFixed(b.itemCapacity * (60 / b.reload), 2)}${unitSuffix('itemsSecond')}`,
+    });
+    stats.addNumber(Stat.receiveRate, 60, 'itemsSecond'); // L71
     return;
   }
 
@@ -1716,6 +2000,10 @@ function blockClassStats(stats: Stats, b: Block): void {
             bt.table((info) => {
               info.add(contentName(unitType)).left();
             });
+            // Java CoreBlock.setStats L138 — '?' opens the core unit's info;
+            // visible only when the unit is unlockedNow().
+            bt.button('?', Styles.flatBordert, () => showContentInfo(unitType)).size(40).pad(10).right().grow()
+              .visible(() => contentUnlocked(unitType));
           }).growX().pad(5).row();
         },
         text: contentName(unitType),
@@ -1821,6 +2109,9 @@ function blockClassStats(stats: Stats, b: Block): void {
   if (b instanceof PowerGeneratorBlock) {
     stats.addNumber(Stat.basePowerGeneration, b.powerProduction * 60, 'powerSecond');
     if (b instanceof ThermalGeneratorBlock) {
+      // Java ThermalGenerator.java L49 — tiles row BEFORE the generation replace
+      stats.add(Stat.tiles, svTiles(b.attribute, b.floating === true,
+        b.size * b.size * b.displayEfficiencyScale, !b.displayEfficiency));
       stats.remove(Stat.basePowerGeneration);
       stats.addNumber(Stat.basePowerGeneration, b.powerProduction * 60 / (b as unknown as { displayEfficiencyScale?: number }).displayEfficiencyScale!, 'powerSecond');
       const outputLiquid = (b as unknown as { outputLiquid?: LiquidStack | null }).outputLiquid;
@@ -1835,7 +2126,34 @@ function blockClassStats(stats: Stats, b: Block): void {
       if (outputLiquid != null) {
         stats.add(Stat.output, svLiquid(outputLiquid.liquid, outputLiquid.amount * 60, true));
       }
+    } else if (b instanceof ImpactReactorBlock) {
+      // Java ImpactReactor.setStats (ImpactReactor.java L56-73).
+      if (b.hasItems) {
+        stats.addNumber(Stat.productionTime, b.itemDuration / 60, 'seconds'); // L59-61
+      }
+      const consPower = b.consumers.find((c) => c instanceof ConsumePower) as ConsumePower | undefined;
+      if (consPower != null) {
+        // Java L65-66: exponential decay formula.
+        const max = -Math.log(0.001) / b.warmupSpeed / 60;
+        const equal = -Math.log(1 - Math.pow(consPower.usage / b.powerProduction, 1 / 5)) / b.warmupSpeed / 60;
+        stats.add(Stat.warmupTime, { // L67-70
+          display: (t) => {
+            t.add(`${autoFixed(max, 2)}${unitSuffix('seconds')} ~ ${autoFixed(equal, 2)}${unitSuffix('seconds')} ${bundleGet('unit.powerequilibrium', 'power equilibrium')}`);
+          },
+          text: `${autoFixed(max, 2)}${unitSuffix('seconds')} ~ ${autoFixed(equal, 2)}${unitSuffix('seconds')} ${bundleGet('unit.powerequilibrium', 'power equilibrium')}`,
+        });
+      }
+    } else if (b instanceof VariableReactorBlock) {
+      // Java VariableReactor.setStats (VariableReactor.java L67-71): input heat.
+      stats.addNumber(Stat.input, b.maxHeat, 'heatUnits');
     }
+    return;
+  }
+
+  if (b instanceof BeamNodeBlock) {
+    // Java BeamNode.setStats (BeamNode.java L58-62): extends PowerBlock (NOT
+    // PowerNode) — only powerRange, no connections row.
+    stats.addNumber(Stat.powerRange, b.range, 'blocks');
     return;
   }
 
@@ -1863,6 +2181,13 @@ function blockClassStats(stats: Stats, b: Block): void {
     return;
   }
 
+  if (b instanceof LandingPadBlock) {
+    // Java LandingPad.setStats (LandingPad.java L119-123).
+    stats.addNumber(Stat.cooldownTime, ((b as unknown as { cooldownTime?: number }).cooldownTime!
+      + (b as unknown as { arrivalDuration?: number }).arrivalDuration!) / 60, 'seconds');
+    return;
+  }
+
   if (b instanceof RepairTowerBlock) {
     stats.addNumber(Stat.range, b.range / tilesize, 'blocks');
     stats.addNumber(Stat.repairSpeed, b.healAmount * 60, 'perSecond');
@@ -1874,6 +2199,18 @@ function blockClassStats(stats: Stats, b: Block): void {
     stats.addNumber(Stat.shootRange, (b as unknown as { range?: number }).range! / tilesize, 'blocks');
     const activationTime = (b as unknown as { activationTime?: number }).activationTime ?? 0;
     if (activationTime > 0) stats.addNumber(Stat.activationTime, activationTime / 60, 'seconds');
+
+    if (b instanceof RepairTurretBlock) {
+      // Java RepairTurret.setStats (RepairTurret.java L71-80): super (shootRange/
+      // activationTime above) + repair rows + coolant strength panels.
+      stats.addNumber(Stat.range, b.repairRadius / tilesize, 'blocks'); // L73
+      stats.addNumber(Stat.repairSpeed, b.repairSpeed * 60, 'perSecond'); // L74
+      if (b.acceptCoolant) {
+        stats.remove(Stat.booster); // L77
+        stats.add(Stat.booster, svSpeedBoosters(bundleGet('bar.strength'), b.coolantUse, b.coolantMultiplier, true, (l) => blockConsumesLiquid(b, l))); // L78
+      }
+      return;
+    }
 
     if (b instanceof TurretBlock) {
       // Java Turret.setStats
@@ -1913,11 +2250,42 @@ function blockClassStats(stats: Stats, b: Block): void {
         stats.addNumber(Stat.ammoCapacity, b.maxAmmo / Math.max(b.ammoPerShot, 1), 'shots');
       } else if (b instanceof LiquidTurretBlock) {
         stats.add(Stat.ammo, svAmmo(normalizeLiquidAmmoTypes(b.ammoTypes), b.name));
+      } else if (b instanceof LaserTurretBlock) {
+        // Java LaserTurret.setStats L26-34 (meltdown): the PowerTurret ammo
+        // panel (added here — the port branches don't chain supers), booster
+        // removed, and the coolant re-added under "input" with baseReload
+        // FALSE (ReloadTurret used true) and this::consumesLiquid filtering.
+        stats.add(Stat.ammo, svAmmoTurret(b.shootType, b.displayAmmoMultiplier !== false));
+        stats.remove(Stat.booster);
+        const lc = b.coolant
+          ?? b.consumers.find((c) => c instanceof ConsumeLiquidBase) as ConsumeLiquidBase | undefined; // Java LaserTurret.init: coolant = findConsumer(ConsumeLiquidBase)
+        if (lc != null) {
+          stats.add(Stat.input, svBoosters(b.reload, lc.amount, b.coolantMultiplier, false, (l) => blockConsumesLiquid(b, l)));
+        }
       } else if (b instanceof PowerTurretBlock) {
-        stats.add(Stat.ammo, svAmmoTurret((b as unknown as { shootType?: AmmoData }).shootType));
-      } else if (b instanceof ContinuousTurretBlock) {
-        stats.add(Stat.ammo, svAmmoTurret((b as unknown as { shootType?: AmmoData }).shootType));
+        stats.add(Stat.ammo, svAmmoTurret(b.shootType, b.displayAmmoMultiplier !== false));
+      } else if (b instanceof ContinuousLiquidTurretBlock) {
+        // Java ContinuousLiquidTurret.setStats L32-38 (sublimate): the super
+        // chain (ContinuousTurret) adds the shootType panel and removes
+        // reload/inaccuracy, then the ammo stat is REPLACED with per-liquid
+        // panels. statLiquidConsumed is mirrored onto every bullet purely
+        // visually (Java L35) — it drives the title "/sec" suffix
+        // (StatValues.java L648-651) and hides the ammo-multiplier line (L692).
+        const liquidAmmo = normalizeLiquidAmmoTypes(b.ammoTypes);
+        for (const [, data] of liquidAmmo) {
+          const bullet = bulletFromAmmoData(data);
+          if (bullet != null) bullet.statLiquidConsumed = b.liquidConsumed;
+        }
+        stats.replace(Stat.ammo, svAmmo(liquidAmmo));
         stats.remove(Stat.reload);
+        stats.remove(Stat.inaccuracy);
+      } else if (b instanceof ContinuousTurretBlock) {
+        // Java ContinuousTurret.setStats L29-36 (lustre): turret-keyed ammo
+        // panel; reload AND inaccuracy removed; displayAmmoMultiplier=false
+        // (ctor) suppresses the bullet.multiplier line.
+        stats.add(Stat.ammo, svAmmoTurret(b.shootType, b.displayAmmoMultiplier !== false));
+        stats.remove(Stat.reload);
+        stats.remove(Stat.inaccuracy);
       }
     }
     return;
@@ -1952,6 +2320,75 @@ function blockClassStats(stats: Stats, b: Block): void {
       },
       text: b.plans.map((p) => contentName(content.getByName(ContentType.unit, p.unit) ?? ({ name: p.unit } as unknown as UnlockableContent))).join(', '),
     });
+    return;
+  }
+
+  if (b instanceof UnitAssemblerBlock) {
+    // Java UnitAssembler.setStats (UnitAssembler.java L202-273): per-plan gray
+    // panels — unit icon + name + build seconds + moduleTier line (plan index
+    // > 0) + payload stacks 6-per-row. Vanilla assemblers carry no itemReq/
+    // liquidReq (both null — Java L236/L255 skip them) and the port has no ban
+    // system (isBanned L213 always false).
+    stats.add(Stat.output, {
+      display: (table) => {
+        table.row();
+        let tier = 0;
+        for (const plan of b.plans) {
+          const ttier = tier;
+          const unit = content.getByName(ContentType.unit, plan.unit) as UnitType | null;
+          table.table(Styles.grayPanel, (t) => {
+            if (unit == null || !contentUnlocked(unit)) {
+              // Java L267: Icon.lock Pal.darkerGray when !unlockedNow.
+              t.add(new Image(Icon.lock ?? null, 'fit')).color(Pal.darkerGray.cpy()).size(40).pad(10);
+              return;
+            }
+            t.add(new Image(contentIcon(unit), 'fit')).size(40).pad(10).left(); // L219
+            t.table((info) => {
+              info.defaults().left();
+              info.add(contentName(unit)); // L222
+              info.row();
+              info.add(`${autoFixed(plan.time / 60, 1)} ${bundleGet('unit.seconds', 'seconds')}`).color(Color.lightGray.cpy()); // L224
+              if (ttier > 0) {
+                info.row();
+                info.add(`${statLabel('moduleTier')}: ${ttier}`).color(Color.lightGray.cpy()); // L227
+              }
+            }).left();
+            t.table((req) => {
+              req.add().grow(); // Java L232: "it refuses to go to the right unless I do this. please help."
+              req.table((solid) => {
+                let length = 0;
+                for (const stack of plan.requirements) {
+                  const c = (stack.unit != null
+                    ? content.getByName(ContentType.unit, stack.unit)
+                    : content.getByName(ContentType.block, stack.block ?? '')) as UnlockableContent | null;
+                  if (c == null) continue;
+                  if (length % 6 === 0) solid.row(); // L238-240
+                  solid.add(payloadStackElement(c, stack.amount)).pad(5); // L250 — StatValues.stack(PayloadStack)
+                  length++;
+                }
+              }).right();
+            }).grow().pad(10);
+          }).growX().pad(5);
+          table.row();
+          tier++; // L271
+        }
+      },
+      text: b.plans.map((p) => contentName(content.getByName(ContentType.unit, p.unit) ?? ({ name: p.unit } as unknown as UnlockableContent))).join(', '),
+    });
+    return;
+  }
+
+  if (b instanceof ConstructorBlockDef) {
+    // Java Constructor.setStats (Constructor.java L42-47).
+    stats.addString(Stat.output, `${b.minBlockSize}x${b.minBlockSize} ~ ${b.maxBlockSize}x${b.maxBlockSize}`); // L45 — "@x@ ~ @x@" @-substitution
+    stats.addPercent(Stat.buildSpeed, b.buildSpeed); // L46
+    return;
+  }
+
+  if (b instanceof PayloadConveyorBlock) {
+    // Java PayloadConveyor.setStats (PayloadConveyor.java L62-66): payload
+    // capacity shown squared ("3x3 blocks²").
+    stats.add(Stat.payloadCapacity, svSquared(b.payloadLimit, 'blocksSquared'));
     return;
   }
 
@@ -1993,10 +2430,31 @@ function blockClassStats(stats: Stats, b: Block): void {
 // Ability display (Java Ability.display + per-class addStats)
 // ---------------------------------------------------------------------------
 
+/**
+ * Explicit ability class→kind registry (D2b-P2). Java Ability.java L62-64:
+ * `"ability." + simpleName.replace("Ability", "").toLowerCase()` — we must NOT use
+ * `constructor.name` (production minifiers mangle class names → raw `ability.<mangled>`
+ * keys + dropped stat rows in minified builds).
+ */
+function abilityKind(a: Ability): string {
+  if (a instanceof ForceFieldAbility) return 'forcefield';
+  if (a instanceof ShieldRegenFieldAbility) return 'shieldregenfield';
+  if (a instanceof RepairFieldAbility) return 'repairfield';
+  if (a instanceof StatusFieldAbility) return 'statusfield';
+  if (a instanceof EnergyFieldAbility) return 'energyfield';
+  if (a instanceof SuppressionFieldAbility) return 'suppressionfield';
+  if (a instanceof RegenAbility) return 'regen';
+  if (a instanceof LiquidRegenAbility) return 'liquidregen';
+  if (a instanceof LiquidExplodeAbility) return 'liquidexplode';
+  if (a instanceof SpawnDeathAbility) return 'spawndeath';
+  if (a instanceof ShieldArcAbility) return 'shieldarc';
+  if (a instanceof MoveEffectAbility) return 'moveeffect';
+  return 'ability'; // unknown subclass (Java would use its own class name)
+}
+
 /** Ability.getBundle() — "ability." + className minus "Ability", lowercased. */
 function abilityBundle(a: Ability): string {
-  const derived = a.constructor.name.replace(/Ability$/, '').toLowerCase();
-  return `ability.${derived}`;
+  return `ability.${abilityKind(a)}`;
 }
 
 /** Ability.localized(). */
@@ -2032,11 +2490,15 @@ function abilityDisplay(a: Ability, t: Table): void {
 
 /** Per-ability addStats (Java entities/abilities/*.java). */
 function abilityAddStats(a: Ability, t: Table): void {
-  abilityDescription(a, t);
+  // Java: every ported ability's addStats calls super (the shared
+  // ".description" line) EXCEPT EnergyFieldAbility — it overrides addStats
+  // entirely and emits its own heal/normal description (L55-60). Skip the
+  // shared preamble there or the description renders twice.
+  if (abilityKind(a) !== 'energyfield') abilityDescription(a, t);
   const any = a as unknown as Record<string, unknown>;
 
-  switch (a.constructor.name) {
-    case 'ForceFieldAbility': {
+  switch (abilityKind(a)) {
+    case 'forcefield': {
       const radius = any.radius as number;
       const max = any.max as number;
       const regen = any.regen as number;
@@ -2050,7 +2512,7 @@ function abilityAddStats(a: Ability, t: Table): void {
       t.add(abilityStat('cooldown', autoFixed(cooldown / 60, 2)));
       break;
     }
-    case 'ShieldRegenFieldAbility': {
+    case 'shieldregenfield': {
       const range = any.range as number;
       const reload = any.reload as number;
       const amount = any.amount as number;
@@ -2064,7 +2526,7 @@ function abilityAddStats(a: Ability, t: Table): void {
       t.add(abilityStat('shield', autoFixed(max, 2)));
       break;
     }
-    case 'RepairFieldAbility': {
+    case 'repairfield': {
       const range = any.range as number;
       const reload = any.reload as number;
       const amount = any.amount as number;
@@ -2084,7 +2546,7 @@ function abilityAddStats(a: Ability, t: Table): void {
       }
       break;
     }
-    case 'StatusFieldAbility': {
+    case 'statusfield': {
       const range = any.range as number;
       const reload = any.reload as number;
       const effect = any.effect as StatusEffect | undefined;
@@ -2097,11 +2559,18 @@ function abilityAddStats(a: Ability, t: Table): void {
       }
       break;
     }
-    case 'EnergyFieldAbility': {
+    case 'energyfield': {
       const range = any.range as number;
       const reload = any.reload as number;
       const maxTargets = any.maxTargets as number;
-      const displayHeal = any.displayHeal === true;
+      const damage = any.damage as number;
+      const status = any.status as StatusEffect | null | undefined;
+      const healPercent = any.healPercent as number;
+      const sameTypeHealMult = any.sameTypeHealMult as number;
+      // Java EnergyFieldAbility.java L29: `displayHeal = true` by default — the
+      // port class omits the field, so undefined must read as true (only an
+      // explicit false disables the heal rows).
+      const displayHeal = any.displayHeal !== false;
       const key = displayHeal ? `${abilityBundle(a)}.healdescription` : `${abilityBundle(a)}.description`;
       if (Core.bundle != null && Core.bundle.has(key)) {
         const cell = t.add(Core.bundle.get(key)).wrap().width(350);
@@ -2115,9 +2584,26 @@ function abilityAddStats(a: Ability, t: Table): void {
       t.add(abilityStat('firingrate', autoFixed(60 / reload, 2)));
       t.row();
       t.add(abilityStat('maxtargets', maxTargets));
+      t.row();
+      t.add(bundleF('bullet.damage', [damage])); // Java L68
+      // Java L69-71: status line — click opens the status info dialog
+      // (StatValues.withTooltip → ui.content.show).
+      if (status != null && status.name !== 'none') {
+        t.row();
+        const cell = t.add(`${hasEmoji(status) ? emoji(status) : ''}[stat]${contentName(status)}`);
+        if (!isHiddenContent(status)) (cell.element as Label).clicked(() => showContentInfo(status));
+      }
+      // Java L72-77: displayHeal tail — healpercent + sametypehealmultiplier
+      // ([negstat] tint when the multiplier is below 1).
+      if (displayHeal) {
+        t.row();
+        t.add(bundleF('bullet.healpercent', [autoFixed(healPercent, 2)]));
+        t.row();
+        t.add(abilityStat('sametypehealmultiplier', `${sameTypeHealMult < 1 ? '[negstat]' : ''}${autoFixed(sameTypeHealMult * 100, 2)}`));
+      }
       break;
     }
-    case 'SuppressionFieldAbility': {
+    case 'suppressionfield': {
       const range = any.range as number;
       const reload = any.reload as number;
       t.add(bundleF('bullet.range', [autoFixed(range / tilesize, 2)]));
@@ -2125,7 +2611,7 @@ function abilityAddStats(a: Ability, t: Table): void {
       t.add(abilityStat('duration', autoFixed(reload / 60, 2)));
       break;
     }
-    case 'RegenAbility': {
+    case 'regen': {
       const amount = any.amount as number;
       const percentAmount = any.percentAmount as number;
       const flat = amount >= 0.001;
@@ -2137,7 +2623,7 @@ function abilityAddStats(a: Ability, t: Table): void {
       }
       break;
     }
-    case 'LiquidRegenAbility': {
+    case 'liquidregen': {
       const liquid = any.liquid as Liquid | undefined;
       const regenPerSlurp = any.regenPerSlurp as number;
       if (liquid != null) {
@@ -2147,12 +2633,12 @@ function abilityAddStats(a: Ability, t: Table): void {
       }
       break;
     }
-    case 'LiquidExplodeAbility': {
+    case 'liquidexplode': {
       const liquid = any.liquid as Liquid | undefined;
       if (liquid != null) t.add(`${hasEmoji(liquid) ? emoji(liquid) : ''}[stat]${contentName(liquid)}`);
       break;
     }
-    case 'SpawnDeathAbility': {
+    case 'spawndeath': {
       const amount = any.amount as number;
       const randAmount = any.randAmount as number;
       const unit = any.unit as UnitType | undefined;
@@ -2161,7 +2647,7 @@ function abilityAddStats(a: Ability, t: Table): void {
       }
       break;
     }
-    case 'ShieldArcAbility': {
+    case 'shieldarc': {
       const max = any.max as number;
       const regen = any.regen as number;
       const cooldown = any.cooldown as number;
@@ -2251,13 +2737,9 @@ export function isHiddenContent(c: UnlockableContent): boolean {
   return false;
 }
 
-/** DatabaseDialog grid filter — !isHidden() && !hideDatabase && search. */
-function visibleInDatabase(c: UnlockableContent, search: string): boolean {
-  if (isHiddenContent(c) || hideDatabase(c)) return false;
-  if (search.length === 0) return true;
-  // Java: u.localizedName.toLowerCase(Locale.ROOT).contains(text)
-  return contentName(c).toLowerCase().includes(search);
-}
+// The per-content database grid filter lives in DatabaseDialogImpl.rebuild
+// (Java DatabaseDialog.rebuild L134-137): !isHidden && !hideDatabase && planet
+// tab && search — a single select() over the sorted contents.
 
 // ===========================================================================
 // ContentInfoDialog — "@info.title" (mindustry/ui/dialogs/ContentInfoDialog)
@@ -2333,7 +2815,10 @@ function fillContentInfo(table: Table, content: UnlockableContent, width: number
 
   const details = contentDetails(content);
   if (details != null) {
-    const unlocked = contentUnlocked(content);
+    // Java ContentInfoDialog.java L104 — content.unlocked() (NOT the DB's
+    // (!isCampaign && !isMenu) short-circuit): unresearched content hides its
+    // details even inside a custom game.
+    const unlocked = content.unlocked || alwaysUnlocked(content);
     const hideDetails = (content as unknown as { hideDetails?: boolean }).hideDetails !== false;
     const text = unlocked || !hideDetails
       ? `[gray]${formatIcons(details)}[]`
@@ -2403,28 +2888,6 @@ export function showContentInfo(content: UnlockableContent): ContentInfoDialogIm
 // DatabaseDialog
 // ===========================================================================
 
-interface DbCategory {
-  type: ContentType;
-  /** bundle key of the tab label ("@database-category.<type>") */
-  labelKey: string;
-  labelFallback: string;
-}
-
-/**
- * The database categories (left tab list). Java orders categories by
- * ContentType registration (item, block, liquid, status, unit, ...); the
- * same order is used here. weather/planet are always hidden; team content
- * does not exist in the port; sector presets are included.
- */
-export const DATABASE_CATEGORIES: DbCategory[] = [
-  { type: ContentType.item, labelKey: 'database-category.item', labelFallback: 'Items' },
-  { type: ContentType.block, labelKey: 'database-category.block', labelFallback: 'Blocks' },
-  { type: ContentType.liquid, labelKey: 'database-category.liquid', labelFallback: 'Fluids' },
-  { type: ContentType.status, labelKey: 'database-category.status', labelFallback: 'Status Effects' },
-  { type: ContentType.unit, labelKey: 'database-category.unit', labelFallback: 'Units' },
-  { type: ContentType.sector, labelKey: 'database-category.sector', labelFallback: 'Sectors' },
-];
-
 /**
  * The database tag of a content item (Java UnlockableContent.databaseTag,
  * set by Block.postInit → Category name and UnitType.postInit → air/naval/
@@ -2436,183 +2899,348 @@ function databaseTag(c: UnlockableContent): string {
   return 'default';
 }
 
+/** Java UnlockableContent.allDatabaseTabs (vanilla sets it on StatusEffect + heatSource). */
+function allDatabaseTabs(c: UnlockableContent): boolean {
+  return (c as unknown as { allDatabaseTabs?: boolean }).allDatabaseTabs === true;
+}
+
+/** Java UnlockableContent.isBanned() — base false; Block checks the game rules. */
+function isBannedContent(c: UnlockableContent): boolean {
+  return c instanceof Block && c.isBanned();
+}
+
+/**
+ * arc HandCursorListener (arc/scene/event/HandCursorListener.java L22-39):
+ * mouse-only (pointer −1) hand cursor on enter, restore on exit. The port's
+ * Button builds this listener inline (widgets.ts); database icons need it
+ * too (Java DatabaseDialog L200 adds one per unlocked icon).
+ */
+class HandCursor extends InputListener {
+  enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: SceneElement | null): void {
+    if (pointer !== -1) return;
+    setCursor(SystemCursor.hand);
+  }
+
+  exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: SceneElement | null): void {
+    if (pointer === -1) restoreCursor();
+  }
+}
+
+/**
+ * Java UnlockableContent.databaseTabs, computed on demand (the port keeps no
+ * field on the content classes):
+ * - every content in a planet's tech tree gets that planet's tab — Java
+ *   Planet.init L456-459 → techTree.addDatabaseTab(this) (content/TechTree.java
+ *   L150-152); items/liquids/units only ever get tabs this way;
+ * - blocks also take their shownPlanets — Java UnlockableContent.postInit
+ *   L104 `databaseTabs.addAll(shownPlanets)` (the port fills Block.shownPlanets
+ *   from the trees, game/research.ts buildTree — same source as vanilla).
+ */
+function computeDatabaseTabs(): Map<UnlockableContent, Set<Planet>> {
+  const map = new Map<UnlockableContent, Set<Planet>>();
+  const add = (c: UnlockableContent, p: Planet): void => {
+    let set = map.get(c);
+    if (set === undefined) {
+      set = new Set();
+      map.set(c, set);
+    }
+    set.add(p);
+  };
+  for (const node of TechTree.all) {
+    if (node.planet != null) add(node.content, node.planet);
+  }
+  const planetByName = new Map<string, Planet>();
+  for (const p of content.byType(ContentType.planet) as Planet[]) planetByName.set(p.name, p);
+  for (const b of content.byType(ContentType.block) as Block[]) {
+    for (const name of b.shownPlanets) {
+      const p = planetByName.get(name);
+      if (p != null) add(b, p);
+    }
+  }
+  return map;
+}
+
 class DatabaseDialogImpl extends BaseDialog {
-  private tab: ContentType = ContentType.item;
-  private readonly grid = new Table();
-  private readonly detail = new Table();
+  /**
+   * Java: `private UnlockableContent tab = Planets.sun` (the "all content"
+   * tab). null ≡ sun — the dialog singleton may be constructed before planet
+   * content loads (Java builds its UI after content init).
+   */
+  private tab: UnlockableContent | null = null;
+  /** Java: `Table all` — the single scroll stack (tab row + every category). */
+  private readonly all = new Table();
   private search = '';
+  /** Java: `@Nullable Seq<UnlockableContent> allTabs` (null until checkTabList). */
+  private allTabs: UnlockableContent[] | null = null;
+  /** Java OrderedMap<category, OrderedMap<tag, Seq<content>>> sortedContents. */
+  private sortedContents: Array<[string, Map<string, UnlockableContent[]>]> = [];
+  /** content → planets whose tab lists it (Java databaseTabs). */
+  private tabPlanets = new Map<UnlockableContent, Set<Planet>>();
+  /** Java BaseDialog.wasPaused (BaseDialog.java L19) — see the pause wiring below. */
+  private wasPaused = false;
 
   constructor() {
     super(bundleGet('database', 'Database'), Styles.defaultDialog); // W8-R4: scene style registry empty at build time — pass explicitly
     this.addCloseButton();
 
-    // search row (DatabaseDialog: s.image(Icon.zoom) + field, "@players.search")
+    // Java DatabaseDialog.java L39 `shouldPause = true` + BaseDialog.java
+    // L27-39 — the in-game database PAUSES the game while open (an
+    // already-paused game is not resumed on close). Pattern:
+    // dialogs-techtree.ts (W12-R5 D2).
+    this.shown(() => {
+      if (state.isGame) {
+        this.wasPaused = state.isPaused;
+        state.set(State.paused);
+      }
+    });
+    this.hidden(() => {
+      if (state.isGame && !this.wasPaused) state.set(State.playing);
+    });
+
+    // Java L57-61 — search row: Icon.zoom + field("@players.search")
     const search = new Table();
     search.add(new Image(Icon.zoom ?? null)).padRight(8);
     const field = new TextField('');
     field.changed(() => {
-      this.search = field.getText().trim().toLowerCase();
-      this.rebuildGrid();
+      this.search = field.getText().toLowerCase(); // Java rebuild(): no trim
+      this.rebuild();
     });
-    field.setMaxLength(50);
     field.setMessageText(bundleGet('players.search', 'search'));
     search.add(field).growX();
     field.name = 'search';
+
+    // Java L54 — all.margin(20).marginTop(0).marginRight(30)
+    this.all.margin(20).marginTop(0).marginRight(30);
 
     this.cont.top();
     this.cont.add(search).fillX().padBottom(4);
     this.cont.row();
 
-    // three-pane body: tabs | grid | detail
-    this.cont.table((body) => {
-      body.top();
+    // Java L63 — cont.pane(all).scrollX(false): ONE vertical scroll pane
+    const pane = new ScrollPane(this.all);
+    pane.setFadeScrollBars(false);
+    pane.setScrollingDisabledX(true);
+    pane.name = 'db-pane';
+    this.cont.add(pane).grow();
 
-      // left: category tabs (checked = active, updated per-frame)
-      body.table(Styles.button, (tabs) => {
-        tabs.defaults().width(170).height(48).pad(3);
-        for (const cat of DATABASE_CATEGORIES) {
-          const btn = new TextButton(bundleGet(cat.labelKey, cat.labelFallback), Styles.flatToggleMenut as TextButtonStyle);
-          btn.clicked(() => {
-            this.tab = cat.type;
-            this.rebuildGrid();
-          });
-          btn.update(() => btn.setChecked(this.tab === cat.type));
-          btn.name = `tab-${ContentType[cat.type]}`;
-          tabs.add(btn).row();
-        }
-        tabs.add().growY(); // tabs pinned to the top
-      }).top().growY();
+    // Java L41-51 — shown(): refresh tabs/contents, follow the campaign
+    // planet (state.getPlanet()), rebuild. onResize → rebuild.
+    this.shown(() => {
+      this.checkTabList();
+      this.sortContents();
+      if (state.isCampaign || state.isGame) {
+        const planet = content.getByName<Planet>(ContentType.planet, state.getPlanet());
+        if (planet !== null && this.allTabs!.includes(planet)) this.tab = planet;
+      }
+      this.rebuild();
+    });
+    this.resized(() => this.rebuild());
+  }
 
-      // middle: scrollable icon grid (Java cont.pane(all).scrollX(false))
-      const gridPane = new ScrollPane(this.grid);
-      gridPane.setFadeScrollBars(false);
-      gridPane.setScrollingDisabledX(true);
-      gridPane.name = 'grid-pane';
-      body.add(gridPane).grow().padLeft(10).padRight(10);
-
-      // right: detail pane (ContentInfoDialog.show(content))
-      const detailPane = new ScrollPane(this.detail);
-      detailPane.setFadeScrollBars(false);
-      detailPane.name = 'detail-pane';
-      body.add(detailPane).growY().width(330).padRight(6);
-    }).grow();
-
-    // Java DatabaseDialog: shown(() -> rebuild()) + onResize(this::rebuild)
-    this.shown(() => this.rebuildGrid());
-    this.resized(() => this.rebuildGrid());
-
-    this.rebuildGrid();
+  /** Java DatabaseDialog.checkTabList L66-80 — cached tab list (sun + planets). */
+  private checkTabList(): void {
+    if (this.allTabs != null) return;
+    this.tabPlanets = computeDatabaseTabs();
+    const set = new Set<UnlockableContent>();
+    for (const planets of this.tabPlanets.values()) {
+      for (const p of planets) set.add(p);
+    }
+    // Java: all.toSeq().sort() (content id order), then insert(0, Planets.sun)
+    const tabs = [...set].sort((a, b) => a.id - b.id);
+    tabs.unshift(Planets.sun as UnlockableContent);
+    this.allTabs = tabs;
   }
 
   /**
-   * DatabaseDialog.rebuild() — the icon grid of the active category, grouped
-   * by database tag (Java's "database-tag.<name>" sub-headers).
+   * Java DatabaseDialog.sortContents L82-100 — category → tag → contents, in
+   * content-map order (ContentType enum order: item, block, liquid, status,
+   * unit, weather†, sector†, planet† — † hidden, filtered at rebuild).
    */
-  private rebuildGrid(): void {
-    this.grid.clearChildren();
-    this.grid.margin(10).marginTop(0).marginRight(20);
-    this.grid.left().top();
+  private sortContents(): void {
+    const byCategory = new Map<string, Map<string, UnlockableContent[]>>();
+    for (const type of ContentTypeAll) {
+      for (const c of content.byType(type)) {
+        if (!(c instanceof UnlockableContent)) continue;
+        // Java: u.databaseCategory ?? contentType.name() (no vanilla overrides)
+        const cat = ContentType[type];
+        const tag = databaseTag(c);
+        let byTag = byCategory.get(cat);
+        if (byTag === undefined) {
+          byTag = new Map();
+          byCategory.set(cat, byTag);
+        }
+        let arr = byTag.get(tag);
+        if (arr === undefined) {
+          arr = [];
+          byTag.set(tag, arr);
+        }
+        arr.push(c);
+      }
+    }
+    this.sortedContents = [...byCategory.entries()];
+  }
 
-    const list = this.listContent();
+  /** Java DatabaseDialog.rebuild L102-238 — tab row + every visible section. */
+  private rebuild(): void {
+    this.checkTabList();
+    this.all.clearChildren();
+    const text = this.search;
+    const sun = Planets.sun as UnlockableContent;
+    const tab = this.tab ?? sun;
+    const allTabs = this.allTabs!;
 
-    // Java: cols = clamp((graphics.width - 30) / (32 + 12), 1, 22)
+    // Java L108-120 — tab row (INSIDE the scroll pane): sun → Icon.eyeSmall,
+    // planets → Icon.icons.get(p.icon) tinted iconColor; 50px clearNoneTogglei
+    // buttons with iconMed images, row break every 10.
+    this.all.table((t) => {
+      let i = 0;
+      for (const c of allTabs) {
+        const drawable: Drawable | null = c === sun
+          ? Icon.eyeSmall ?? null
+          : c instanceof Planet
+            ? Icon.icons.get(c.iconName) ?? Icon.commandRally ?? null
+            : contentIcon(c);
+        const btn = new ImageButton(drawable, Styles.clearNoneTogglei);
+        btn.resizeImage(iconMed);
+        btn.clicked(() => {
+          this.tab = c;
+          this.rebuild();
+        });
+        btn.update(() => btn.setChecked(tab === c));
+        btn.tooltipText = c === sun ? bundleGet('all', 'All') : contentName(c);
+        // Java: but.getStyle().imageUpColor = planet ? p.iconColor : white
+        const style = btn.getStyle();
+        if (style != null) style.imageUpColor = c instanceof Planet ? c.iconColor.cpy() : Color.white.cpy();
+        t.add(btn).size(50);
+        if (++i % 10 === 0) t.row();
+      }
+    });
+    this.all.row();
+
+    let hasResult = false;
+
+    for (const [categoryName, categoryContents] of this.sortedContents) {
+      const tmpCategory: Array<[string, UnlockableContent[]]> = [];
+      let categoryHasResult = false;
+
+      for (const [tagName, contents] of categoryContents) {
+        // Java L134-137 — !isHidden && !hideDatabase && planet tab && search
+        const array = contents.filter((u) =>
+          !isHiddenContent(u) && !hideDatabase(u)
+          && (tab === sun || allDatabaseTabs(u) || this.tabPlanets.get(u)?.has(tab as Planet) === true)
+          && (text.length === 0 || contentName(u).toLowerCase().includes(text)));
+        if (array.length === 0) continue;
+
+        hasResult = true;
+        categoryHasResult = true;
+
+        // Java L144-146 — in-game only: banned last, then content id
+        if (state.isGame) {
+          array.sort((a, b) => Number(isBannedContent(a)) - Number(isBannedContent(b)) || a.id - b.id);
+        }
+
+        tmpCategory.push([tagName, array]);
+      }
+
+      if (tmpCategory.length === 0 || !categoryHasResult) continue;
+
+      // Java L153-156 — accent category header + 3px divider
+      this.all.add(bundleGet(`database-category.${categoryName}`, categoryName)).growX().left().color(Pal.accent.cpy());
+      this.all.row();
+      this.all.image(Styles.whiteui).pad(5).padLeft(0).padRight(0).height(3).color(Pal.accent.cpy()).growX();
+      this.all.row();
+
+      this.all.table((sub) => {
+        for (const [tagName, array] of tmpCategory) {
+          // Java L164-170 — tag sub-header (gray), skipped for "default"
+          if (tagName !== 'default') {
+            sub.table((tag) => {
+              tag.add(bundleGet(`database-tag.${tagName}`, tagName)).left().color(Pal.gray.cpy());
+              tag.image(Styles.whiteui).growX().pad(5).height(3).color(Pal.gray.cpy());
+              tag.name = `db-tag-${tagName}`;
+            }).pad(4, 8, 4, 8).growX();
+            sub.row();
+          }
+
+          // Java L172-226 — the icon grid
+          sub.table((list) => {
+            list.left();
+            this.addIconGrid(list, array);
+          });
+          sub.row();
+        }
+      }).growX().left().padBottom(10);
+      this.all.row();
+    }
+
+    if (!hasResult) {
+      this.all.add(bundleGet('none.found', '<none found>'));
+    }
+  }
+
+  /** Java DatabaseDialog.rebuild inner list table L172-226 — the icon grid. */
+  private addIconGrid(list: Table, array: UnlockableContent[]): void {
+    // Java L175: cols = clamp((graphics.width - scl(30)) / scl(32 + 12), 1, 22)
     const graphics = Core.graphics;
     const cols = graphics != null
       ? Math.max(1, Math.min(22, Math.floor((graphics.width - 30) / 44)))
       : 8;
+    let count = 0;
 
-    // group by database tag, preserving first-appearance order (Java OrderedMap)
-    const groups = new Map<string, UnlockableContent[]>();
-    for (const c of list) {
-      const tag = databaseTag(c);
-      const arr = groups.get(tag);
-      if (arr != null) arr.push(c);
-      else groups.set(tag, [c]);
-    }
+    for (const unlock of array) {
+      const unlocked = unlockedForDatabase(unlock);
+      // Java L179: unlocked ? Image(uiIcon, lightGray, Scaling.fit)
+      //                : Image(Icon.lock, Pal.gray)
+      const image = unlocked ? new Image(contentIcon(unlock), 'fit') : new Image(Icon.lock ?? null);
+      image.setColor(unlocked ? Color.lightGray.cpy() : Pal.gray.cpy());
+      image.name = `db-cell-${unlock.name}`;
 
-    let hasResult = false;
-
-    for (const [tag, group] of groups) {
-      if (group.length === 0) continue;
-      hasResult = true;
-
-      // tag sub-header (Java: "@database-tag.<tag>" + gray divider)
-      if (tag !== 'default') {
-        this.grid.table((sub) => {
-          sub.left();
-          sub.add(bundleGet(`database-tag.${tag}`, tag)).left().color(Pal.gray.cpy());
-          sub.image(Styles.whiteui).growX().pad(5).height(3).color(Pal.gray.cpy());
-          sub.name = `db-tag-${tag}`;
-        }).pad(4, 8, 4, 8).fillX();
-        this.grid.row();
+      // Java L182-195 — banned blocks (in-game only) get a scarlet cancel
+      // overlay in a stack; patched-mod notice has no port equivalent (no mods)
+      if (state.isGame && isBannedContent(unlock)) {
+        const cancel = new Image(Icon.cancel ?? null);
+        cancel.setColor(Color.scarlet.cpy());
+        cancel.touchable = 'disabled';
+        list.stack(image, cancel).size(8 * 4).pad(3);
+      } else {
+        list.add(image).size(8 * 4).pad(3);
       }
 
-      this.grid.table((listTable) => {
-        listTable.left();
-        this.addIconRow(listTable, group, cols);
-      }).fillX().left().padBottom(10);
-      this.grid.row();
-    }
-
-    if (!hasResult) {
-      this.grid.row();
-      this.grid.add(bundleGet('none.found', '<none found>'));
-    }
-  }
-
-  /** One icon grid row group (Java DatabaseDialog.rebuild inner list table). */
-  private addIconRow(listTable: Table, group: UnlockableContent[], cols: number): void {
-    let count = 0;
-    for (const c of group) {
-      // Java: unlocked ? Image(uiIcon, lightGray) : Image(Icon.lock, Pal.gray)
-      const unlocked = unlockedForDatabase(c);
-      const image = unlocked ? new Image(contentIcon(c), 'fit') : new Image(Icon.lock ?? null);
-      image.setColor(unlocked ? Color.lightGray.cpy() : Pal.gray.cpy());
-      image.name = `db-cell-${c.name}`;
-      listTable.add(image).size(32).pad(3);
+      const listener = new ClickListener();
+      image.addListener(listener);
 
       if (unlocked) {
-        // Java: clicking an icon opens ui.content.show(content)
-        image.clicked(() => {
-          showContentInfo(c);
-          this.showInfo(c);
-        });
-        image.tooltipText = contentName(c);
+        // Java L199-201 — hand cursor + hover color lerp (desktop, unlocked)
+        image.addListener(new HandCursor());
+        image.update(() => image.color.lerp(
+          listener.isOver() ? Color.white : Color.lightGray,
+          Math.min(Math.max(0.4 * Time.delta, 0), 1))); // Java: Mathf.clamp(0.4f * Time.delta)
 
-        // Java: hover lerp lightGray → white (desktop, ~0.4 * Time.delta)
-        const listener = new ClickListener();
-        image.addListener(listener);
-        image.update(() => image.color.lerp(listener.isOver() ? Color.white : Color.lightGray, 0.4));
+        // Java L204-214 — click opens ui.content.show(unlock); shift-click
+        // copies the icon glyph to the clipboard + "@copied" fade
+        image.clicked(() => {
+          const glyph = getUnicodeStr(unlock.name);
+          if (Core.input != null && Core.input.keyDown(KeyCode.shiftLeft) && glyph !== '') {
+            void navigator.clipboard?.writeText(glyph);
+            UI.showInfoFade(bundleGet('copied', 'Copied.'));
+          } else {
+            showContentInfo(unlock);
+          }
+        });
+        image.tooltipText = contentName(unlock);
       }
 
-      if (++count % cols === 0) listTable.row();
+      if (++count % cols === 0) list.row();
     }
 
-    // Java filler quirk: `for(k = 0; k < cols - count; k++)` only completes
-    // the row when the group did not reach the second row (cols - count <= 0
-    // afterwards), so partial rows past the first get no fillers there either.
+    // Java L221-225 — clear filler images completing the partial row
+    // (quirk: `cols - count`, NOT `cols - count % cols` — only a partial
+    // FIRST row can ever get fillers)
     for (let k = 0; k < cols - count; k++) {
       const filler = new Image();
       filler.setColor(Color.clear);
-      listTable.add(filler).size(32).pad(3);
+      list.add(filler).size(8 * 4).pad(3);
     }
-  }
-
-  /** Visible content of the active category, filtered by the search text. */
-  private listContent(): UnlockableContent[] {
-    const raw = content.byType(this.tab) as UnlockableContent[];
-    return raw.filter((c) => visibleInDatabase(c, this.search));
-  }
-
-  /**
-   * ContentInfoDialog.show(content) — fills the right detail panel with the
-   * 1:1 content info layout at the pane width (Java opens the popup instead;
-   * the pane is kept for the current three-pane layout).
-   */
-  showInfo(c: UnlockableContent): void {
-    this.detail.clearChildren();
-    this.detail.name = 'detail-content';
-    fillContentInfo(this.detail, c, 290);
   }
 }
 

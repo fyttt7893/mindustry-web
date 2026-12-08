@@ -38,10 +38,12 @@ import { Vec2 } from '../../arc/util/math';
 import { Time } from '../../arc/util/time';
 import { Reads, Writes } from '../../arc/util/io';
 import { world } from '../world/world';
-import { Point2, airBlock } from '../world/tile';
+import { Point2, airBlock, Geometry } from '../world/tile';
 import type { Tile } from '../world/tile';
 import type { Building } from '../world/building';
 import { Events, UnitDestroyEvent, UnitDrownEvent } from '../core/events';
+import { fogControl } from '../game/fogcontrol';
+import { Core } from '../../core';
 import { state } from '../core/state';
 import { Team } from '../core/teams';
 import { Vars } from '../core/vars';
@@ -419,6 +421,11 @@ export class Unit implements BulletOwner {
   spawnedByCore = false;
   flag = 0;
 
+  /** Java: UnitComp.lastFogPos (UnitComp.java L61, transient) — last tile
+   * position (tx + ty * width) a static fog event was pushed for; compared
+   * by FogControl.update each frame (FogControl.java L265-268). */
+  lastFogPos = 0;
+
   constructor(type: UnitType, team: Team) {
     this.type = type;
     this.team = team;
@@ -462,6 +469,28 @@ export class Unit implements BulletOwner {
   killable(): boolean { return this.type.killable; }
   targetable(_from: Team): boolean { return this.type.targetable; }
   isValid(): boolean { return !this.dead && this.added; }
+
+  /** Java: UnitComp.inFogTo (UnitComp.java L227-245, @Replace over TeamComp
+   * L22-24) — whether this unit is hidden to `viewer` by dynamic fog. Small
+   * units check their center tile; large hitboxes check a d8 ring at
+   * hitSize/2 (Geometry.d8 = arc Geometry.java L25-34). */
+  inFogTo(viewer: Team | null): boolean {
+    if (this.team === viewer || !state.rules.fog) return false;
+
+    if (this.hitSize <= 16) {
+      return !fogControl.isVisible(viewer, this.x, this.y);
+    }
+
+    // for large hitsizes, check around the unit instead
+    const trns = this.hitSize / 2;
+    for (const p of Geometry.d8) {
+      if (fogControl.isVisible(viewer, this.x + p.x * trns, this.y + p.y * trns)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
 
   hasWeapons(): boolean { return this.type.weapons.length > 0; }
   hasEffect(effect: StatusEffect): boolean {
@@ -920,6 +949,25 @@ export class Unit implements BulletOwner {
           }
         }
       }
+
+      // Java: StatusEffect.java L164-167 — chance-gated status particles
+      // (burning flames, melting drips, wet splashes, ...).
+      // `!headless && effect != Fx.none && Mathf.chanceDelta(effectChance)` —
+      // the Java inFogTo(player.team) gate is a fog-of-war render check this
+      // port does not have (everything renders); Tmp.v1.rnd(Mathf.range(
+      // hitSize/2)) is a random unit direction scaled by a signed random
+      // length — i.e. a random point in the hitSize/2 disc.
+      if (effect.effect != null && effect.effect !== 'none' && chanceDelta(effect.effectChance)) {
+        const fx = fxByName(effect.effect);
+        if (fx !== null) {
+          const len = rangeRand(this.type.hitSize / 2);
+          const ang = (Math.random() * 360 * Math.PI) / 180;
+          fx.at(
+            this.x + Math.cos(ang) * len, this.y + Math.sin(ang) * len,
+            0, effect.color, effect.parentizeEffect ? this : null
+          );
+        }
+      }
     }
   }
 
@@ -1065,11 +1113,23 @@ export class Unit implements BulletOwner {
     }
 
     // shake + death sound (Java: Effect.shake + type.deathSound.at)
+    // Java: UnitComp.java L879-881 — scorch decal on unit death (under every
+    // unit whose type sets createScorch; size = hitSize/5, clamped 0..9).
+    if (this.type.createScorch) {
+      Effect.scorch(this.x, this.y, Math.trunc(this.hitSize / 5));
+    }
     const shake = this.type.deathShake < 0 ? 3 + this.hitSize / 3 : this.type.deathShake;
     Effect.shake(shake, shake, this.x, this.y);
     playSound(this.type.deathSound, this.x, this.y, this.type.deathSoundVolume, 1);
 
     Events.fire(new UnitDestroyEvent(this));
+
+    // Java: Logic.java L218-221 — the UnitDestroyEvent listener in Logic.init
+    // increments the enemy kill counter (Onset DestroyUnits objective +
+    // game-over "enemies destroyed" stat read state.stats.enemyUnitsDestroyed).
+    if (this.team !== state.rules.defaultTeam) {
+      state.stats.enemyUnitsDestroyed++;
+    }
 
     // shootOnDeath weapons (suicide bombers)
     for (const mount of this.mounts) {
@@ -1084,6 +1144,21 @@ export class Unit implements BulletOwner {
     if (this.type.flying && !this.spawnedByCore && this.type.createWreck && state.rules.unitCrashDamage(this.team) > 0) {
       const crashDamage = Math.pow(this.hitSize, 0.75) * this.type.crashDamageMultiplier * 2.5 * state.rules.unitCrashDamage(this.team);
       Damage.damage(this.team, this.x, this.y, Math.pow(this.hitSize, 0.94) * 1.25, crashDamage, true, false, true);
+    }
+
+    // Java: UnitComp.java L912-920 — wreck decals around the death spot
+    // (createScorch gates wrecks too). UnitType.load fills wreckRegions with
+    // `<name>-wreck0..2`; Tmp.v1.rnd(range) is a random unit direction scaled
+    // by hitSize/4; decal rotation = unit rotation - 90 (sprite-space).
+    if (this.type.createScorch) {
+      const range = this.type.hitSize / 4;
+      for (let i = 0; i < 3; i++) {
+        const name = `${this.type.name}-wreck${i}`;
+        if (Core.atlas !== null && Core.atlas.has(name)) {
+          const ang = (Math.random() * 360 * Math.PI) / 180;
+          Effect.decal(name, this.x + Math.cos(ang) * range, this.y + Math.sin(ang) * range, this.rotation - 90);
+        }
+      }
     }
 
     // Java UnitComp.destroy L922-924: ability death behaviors
@@ -2002,9 +2077,18 @@ export class Unit implements BulletOwner {
   updateBounds(): void {
     if (!this.type.bounded) return;
 
-    const left = 0, bot = 0;
-    const right = world.unitWidth();
-    const top = world.unitHeight();
+    let left = 0, bot = 0;
+    let right = world.unitWidth();
+    let top = world.unitHeight();
+    // Java UnitComp.java L662-667: hidden map rules clamp non-AI teams to
+    // the limited map area (W12-A7c D4 — the player could walk into the
+    // pitch-black out-of-area region).
+    if (state.rules.limitMapArea && !this.team.isAI()) {
+      bot = state.rules.limitY * Vars.tilesize;
+      left = state.rules.limitX * Vars.tilesize;
+      top = state.rules.limitHeight * Vars.tilesize + bot;
+      right = state.rules.limitWidth * Vars.tilesize + left;
+    }
 
     // repel unit out of bounds (Java UnitComp L673-677; /warpDst binds to the
     // WHOLE subtraction — (x - (right - tilesize)) / warpDst)

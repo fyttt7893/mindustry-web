@@ -32,7 +32,8 @@ import { Team } from '@/game/mindustry/core/teams';
 import { world } from '@/game/mindustry/world/world';
 import type { Tile } from '@/game/mindustry/world/tile';
 import { DamageHooks, Damage } from '@/game/mindustry/entities/damage';
-import { Fx, ArcRand } from '@/game/mindustry/entities/effects';
+import { Fx, Effect, ArcRand } from '@/game/mindustry/entities/effects';
+import { BuildingFxHooks } from '@/game/mindustry/world/building-hooks';
 import { StatusEffects } from '@/game/mindustry/content/statuses';
 import { Vars } from '@/game/mindustry/core/vars';
 import { renderer } from '@/game/mindustry/graphics/renderer';
@@ -324,11 +325,41 @@ Events.on(ResetEvent, clearFires);
 Events.on(WorldLoadEvent, clearFires);
 Events.on(ClientLoadEvent, () => {
   renderer.drawOverlays.push(drawFires);
-});
 
-// wire the damage.ts hooks (entities/damage.ts L160-165 — placeholder hooks
-// designed for this module; assignment, not an edit of damage.ts).
-DamageHooks.createFire = (tile) => Fires.create(tile);
-DamageHooks.spawnFireball = (team, x, y, angle) => {
-  Bullets.fireball.create(null, team, x, y, angle);
-};
+  // wire the damage.ts hooks (entities/damage.ts L160-165 — placeholder hooks
+  // designed for this module; assignment, not an edit of damage.ts).
+  // Wired LAZILY at client-load: a top-level assignment here TDZ-crashes when
+  // damage.ts evaluates after fires.ts in the chunk graph (latent import cycle
+  // damage.ts → bullets.ts → fires.ts → damage.ts, exposed by inputhandler.ts's
+  // W11-A1b restructure — see agent-ctx/W11-D5b-PROGRESS.md 15:41-15:46).
+  // By ClientLoadEvent every module has finished evaluating, so the bindings
+  // are safe to touch.
+  DamageHooks.createFire = (tile) => Fires.create(tile);
+  DamageHooks.spawnFireball = (team, x, y, angle) => {
+    Bullets.fireball.create(null, team, x, y, angle);
+  };
+
+  // Wire building.ts's destroy-explosion hook (leaf world/building-hooks.ts).
+  // Java: BuildingComp.onDestroyed (BuildingComp.java L1519) —
+  //   Damage.dynamicExplosion(x, y, flammability·flammabilityScale,
+  //   explosiveness·3.5·explosivenessScale, power, tilesize·size/2,
+  //   state.rules.damageExplosions, block.destroyEffect, block.baseShake).
+  // Wired here (not in effects.ts): effects.ts must not statically import
+  // ./damage — that edge reorders the module graph and TDZ-crashes boot
+  // (bun-verified); fires.ts already imports both modules, so this adds ZERO
+  // new graph edges. Same lazy-at-ClientLoad timing as DamageHooks above.
+  BuildingFxHooks.exploded = (block, x, y, flammability, explosiveness, power) => {
+    const fxEntry = block.destroyEffect !== null
+      ? (Fx as unknown as Record<string, unknown>)[block.destroyEffect]
+      : undefined;
+    const explosionFx = fxEntry instanceof Effect ? fxEntry : Fx.dynamicExplosion;
+    Damage.dynamicExplosion(
+      x, y,
+      flammability * block.flammabilityScale,
+      explosiveness * 3.5 * block.explosivenessScale,
+      power,
+      Vars.tilesize * block.size / 2,
+      state.rules.damageExplosions, true, null, explosionFx, block.baseShake,
+    );
+  };
+});

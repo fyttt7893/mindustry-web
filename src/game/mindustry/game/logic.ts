@@ -14,27 +14,30 @@
  *   all/unit/build/bullet passes). The port's entity classes each have a
  *   single merged update(), so systems run ONCE per frame in the Mindustry
  *   order: buildings → power graphs → units → bullets → effects.
- * - Weather, fog, buildAi/rtsAi, world processors and campaign sector logic
- *   are not ported (later waves / no campaign).
+ * - Weather is not ported (later waves); fog-of-war data IS ported
+ *   (fogControl.update below, W14-FOG1); world processors run via
+ *   the LExecutor (W10); in-map objectives + campaign capture ARE ported
+ *   (objectivesRuntime / sectorCapture below).
  * - Per-entity update errors are caught + logged once instead of killing the
  *   frame loop (web-port robustness during parallel development).
  * - checkGameState fires the port's WinEvent/LoseEvent in addition to the
  *   faithful GameOverEvent (task contract).
  * - The minimap is updated by the renderer (renderer.update() already calls
  *   minimap.update()), not by the logic tick.
- * - beginRun forces `waveTimer = true` when waves are enabled: campaign-
- *   authored maps (e.g. serpulo/groundZero.msav) embed `waveTimer:false` in
- *   their rules tag. In vanilla, custom games on those maps only ever send
- *   waves when the player presses the skip-wave HUD button (Logic gates the
- *   countdown on `rules.waveTimer`, and the campaign re-enables it through
- *   planet/preset rules which this port does not have). The port's play
- *   dialog binds the wave timer to the "waves" checkbox — no separate
- *   waveTimer control exists — so survival runs here always tick the timer.
+ * - W11-A7d: the old W3-a deviation (beginRun forcing `waveTimer = true`
+ *   when waves are enabled) is REMOVED — it broke the vanilla campaign wave
+ *   pacing: campaign maps embed `waveTimer:false` deliberately, and the
+ *   TUTORIAL re-enables it (Ground Zero: Timer objectives fire spawnWave/
+ *   allowWaves flags → world processors run `setrule waveTimer true` —
+ *   processor #2 code in the groundZero msav; The Onset never enables it:
+ *   its spawns list is dormant, waves:false). Custom games get waveTimer
+ *   from the mode preset instead (dialogs.ts map.applyRules(mode) —
+ *   Java MapPlayDialog L52 / Map.applyRules L87-92, exact).
  */
 import { Time } from '@/game/arc/util/time';
 import { Log } from '@/game/arc/util/struct';
 import { state, State, GameRules, GameStats, GameMapInfo } from '@/game/mindustry/core/state';
-import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent } from '@/game/mindustry/core/events';
+import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent, WorldLoadEvent } from '@/game/mindustry/core/events';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from '@/game/mindustry/world/world';
@@ -44,9 +47,17 @@ import { Pathfinder } from '@/game/mindustry/ai/pathfinder';
 import { PowerGraph } from '@/game/mindustry/world/power';
 import type { Building } from '@/game/mindustry/world/building';
 import { waves, updateTeamUnitStats } from '@/game/mindustry/game/waves';
+import { fogControl } from '@/game/mindustry/game/fogcontrol';
 import { control } from '@/game/mindustry/input/inputhandler';
 import { content, ContentType } from '@/game/mindustry/core/content';
-import type { Item } from '@/game/mindustry/type/types';
+import type { Item, Planet, SectorPreset } from '@/game/mindustry/type/types';
+import { objectivesRuntime } from '@/game/mindustry/logic/mapobjectives';
+import { captureSector, parseSectorKey, hasSectorItems, loadSectorItems, bankOnRunEnd } from '@/game/mindustry/game/research';
+// W14-A3: core launch/landing cutscene system (Control.java Trigger.newGame
+// landing listener + PlanetDialog launch sequence live in launchanim.ts —
+// importing it registers the Trigger.newGame listener).
+import '@/game/mindustry/game/launchanim';
+import { renderer } from '@/game/mindustry/graphics/renderer';
 
 const failedEntities = new Set<number>();
 
@@ -69,6 +80,13 @@ class LogicImpl {
 
   update(): void {
     if (!state.isGame) return;
+
+    // Java Control.java L726-728: "cannot launch while paused" — a paused
+    // game auto-resumes while a launch/landing cutscene plays (the cutscene
+    // needs Time to advance; landTime only ticks unpaused).
+    if (state.isPaused && renderer.isCutscene()) {
+      state.set(State.playing);
+    }
 
     // Java Control.java L739-741: campaign sectors are always paused once the
     // game is in the afterGameOver state (GameOverDialog.show sets it) — the
@@ -96,6 +114,13 @@ class LogicImpl {
       state.teams.updateTeamStats();
       updateTeamUnitStats();
 
+      // Java: Logic.java L525-527 — `if(state.rules.fog){ fogControl.update(); }`
+      // right after team stats (the port's updateTeamStats + updateTeamUnitStats
+      // pair is Java's single Teams.updateTeamStats; fog sees fresh unit lists).
+      if (state.rules.fog) {
+        fogControl.update();
+      }
+
       // Java: Time.update() runs inside Logic.update before the entity passes
       // (the web launcher's rAF loop already advanced Time; headless tests call
       // Time.update() themselves).
@@ -107,6 +132,13 @@ class LogicImpl {
       // Java: Pathfinder runs on a dedicated thread with a per-update budget;
       // this port recomputes dirty flow fields synchronously, throttled.
       Pathfinder.update();
+
+      // Java Logic.java L581-583: objectives update after the team-AI pass
+      // and BEFORE updateEntities — so world processors (buildings, updated
+      // below) observe this tick's flagsAdded only next tick, like vanilla.
+      if (!state.isEditor) {
+        objectivesRuntime.update();
+      }
 
       this.updateEntities();
 
@@ -178,8 +210,33 @@ class LogicImpl {
   // -------------------------------------------------------------------------
 
   protected checkGameState(): void {
-    // campaign maps do not have a 'win' state — no campaign in this port, so
-    // only the non-campaign branch is active.
+    // Java Logic.checkGameState (L327-373): campaign maps do not have a
+    // 'win' state — killing the wave team CAPTURES the sector instead.
+    if (state.isCampaign) {
+      // gameover only when cores are dead (L330-333)
+      if (state.teams.playerCores().length === 0 && !state.gameOver) {
+        state.gameOver = true;
+        Events.fire(new GameOverEvent(state.rules.waveTeam));
+      }
+
+      // check if there are no enemy spawns (L335-339)
+      if (state.rules.waves &&
+        waves.getSpawns().length + state.teams.get(state.rules.waveTeam).cores.length <= 0) {
+        state.rules.waves = false;
+      }
+
+      // win wave finished, or attack-mode sector cleared (L341-358)
+      if (
+        (state.rules.waves && state.enemies === 0 && state.rules.winWave > 0 &&
+          state.wave >= state.rules.winWave && !waves.isSpawning()) ||
+        (state.rules.attackMode && !state.rules.waveTeam.isAlive())
+      ) {
+        // no preset with attackAfterWaves exists in the port's preset table
+        this.sectorCapture();
+      }
+      return;
+    }
+
     if (!state.rules.attackMode && state.teams.playerCores().length === 0 && !state.gameOver) {
       this.gameOver(state.rules.waveTeam);
     } else if (state.rules.attackMode) {
@@ -212,6 +269,40 @@ class LogicImpl {
     Events.fire(state.won ? new WinEvent() : new LoseEvent());
   }
 
+  /**
+   * Logic.sectorCapture (Logic.java L394-425, @Remote server): the sector has
+   * been conquered — waves get disabled, the capture is recorded (SectorCapture
+   * event → research auto-unlocks + the HUD "Sector Captured!" announce),
+   * attack mode ends, world processors are disabled and the in-map objectives
+   * are cleared. Java also re-saves the sector base here (control.saves
+   * .saveSector); the port's capture marking (markSectorBase) already covers
+   * the persistence-relevant part.
+   */
+  sectorCapture(): void {
+    // the sector has been conquered - waves get disabled
+    state.rules.waves = false;
+
+    if (state.rules.sector === null) {
+      // disable attack mode
+      state.rules.attackMode = false;
+      return;
+    }
+
+    const current = parseSectorKey(state.rules.sector);
+    // wasCaptured = true + Events.fire(SectorCaptureEvent) (research.ts
+    // captureSector — the port's Sector.info analog).
+    if (current !== null) captureSector(current.planet, current.id);
+
+    // disable attack mode
+    state.rules.attackMode = false;
+
+    // map is over, no more world processor objective stuff
+    state.rules.disableWorldProcessors = true;
+
+    // Call.clearObjectives (NetClient.java L452-455)
+    objectivesRuntime.clearObjectives();
+  }
+
   // -------------------------------------------------------------------------
   // run setup (Logic.play / Logic.reset / runWave)
   // -------------------------------------------------------------------------
@@ -227,18 +318,80 @@ class LogicImpl {
       (state.isCampaign ? state.campaignWaveTimeMultiplier : 1);
     state.stats = new GameStats();
     Events.fire(new PlayEvent());
+    // Java PlayEvent listener (Logic.java L91-102, fired above): weather
+    // cooldown shuffle (type/weather.ts) + "//tick resets on new save play"
+    // — the tag-loaded tick (e.g. GZ's saved 338.16) starts the run at 0.
+    state.tick = 0;
 
-    // add starting items (Java: skipped for campaign sectors with launch loadouts)
-    for (const data of state.teams.getActive()) {
-      if (data.hasCore()) {
-        const core = data.core() as Building;
-        if (core.items === null) continue;
+    // add starting items (Java Logic.java L276-289). Campaign skip gate
+    // (Logic.java L277):
+    //   !state.isCampaign() || !sector.planet.allowLaunchLoadout
+    //   || (sector.preset != null && sector.preset.addStartingItems)
+    // — serpulo (allowLaunchLoadout = true, Planets.java L140) does NOT get
+    // the default loadout (the launch dialog's chosen loadout is used there
+    // in vanilla) except for presets with addStartingItems (groundZero,
+    // SectorPresets.java L24); erekir (Planet default false) and custom games
+    // always get it. The port resolves planet/preset from the sector key
+    // ("planetName-sectorId") via the content tables, same convention as
+    // research.presetHasBase.
+    const sectorKey = parseSectorKey(state.rules.sector);
+    let addLoadout = true;
+    if (state.isCampaign && sectorKey !== null) {
+      const planet = content.getByName<Planet>(ContentType.planet, sectorKey.planet);
+      const preset = (content.byType(ContentType.sector) as SectorPreset[])
+        .find((p) => p.planet !== null && p.planet.name === sectorKey.planet && p.sector === sectorKey.id) ?? null;
+      addLoadout = !(planet !== null && planet.allowLaunchLoadout) || (preset !== null && preset.addStartingItems);
+    }
+    // W12-F7b C7 / W13-A1 re-entry gate: a banked item storage for this
+    // sector means it was played before (bank written on run end, research.ts
+    // ResetEvent listener). Java re-entry loads the sector SAVE instead of
+    // running the fresh-sector path — Control.playSector (Control.java
+    // L452-458) slot.load()s the save (buildings + core items) and never
+    // calls logic.play(), so the loadout is NOT re-applied. The gate MUST be
+    // bank-key existence (settings.has), NOT hasSectorBase — the PlayEvent
+    // listener above already marked the base BEFORE this block runs, so a
+    // hasSectorBase gate would skip the loadout on FIRST entry too and starve
+    // fresh sectors (F7b hazard #1).
+    const bankExists = state.isCampaign && sectorKey !== null && hasSectorItems(sectorKey.planet, sectorKey.id);
+    if (addLoadout && !bankExists) {
+      for (const data of state.teams.getActive()) {
+        if (data.hasCore()) {
+          const core = data.core() as Building;
+          if (core.items === null) continue;
+          core.items.clear();
+          for (const stack of state.rules.loadout) {
+            const item = content.getByName<Item>(ContentType.item, stack.item);
+            if (item == null) continue;
+            // make sure to cap storage
+            core.items.add(item, Math.min(stack.amount, core.getMaximumAccepted(item) - core.items.get(item)));
+          }
+        }
+      }
+    }
+
+    // Re-entry: restore the banked core items. The port re-loads the preset
+    // map instead of a sector save, so the bank (written when the previous
+    // run ended) is re-seeded here. Java equivalent = loading the save's core
+    // ItemModule / SectorInfo.updateState (SectorInfo.java L186-194):
+    // `entity.items.clear(); entity.items.add(items); clamp to
+    // storageCapacity` — clear first so the fresh map's authored core items
+    // never stack on top of the bank (F7b hazard #2: loadout skipped, or the
+    // items would double).
+    if (bankExists && sectorKey !== null) {
+      const bank = loadSectorItems(sectorKey.planet, sectorKey.id);
+      // Java reads state.rules.defaultTeam.core() (Team.items(), Team.java
+      // L83-85) — the ONE shared core module (CoreBuild.onProximityUpdate
+      // shares `items` across all the team's cores), which is also what the
+      // bank was snapshotted from.
+      const core = state.rules.defaultTeam.core() as Building | null;
+      if (core !== null && core.items !== null) {
+        const storageCapacity = (core as unknown as { storageCapacity?: number }).storageCapacity ?? 0;
         core.items.clear();
-        for (const stack of state.rules.loadout) {
-          const item = content.getByName<Item>(ContentType.item, stack.item);
+        for (const name of Object.keys(bank)) {
+          const item = content.getByName<Item>(ContentType.item, name);
           if (item == null) continue;
-          // make sure to cap storage
-          core.items.add(item, Math.min(stack.amount, core.getMaximumAccepted(item) - core.items.get(item)));
+          // Java: items.add clamped to storageCapacity (SectorInfo L193-194)
+          core.items.add(item, Math.max(Math.min(bank[name] ?? 0, storageCapacity - core.items.get(item)), 0));
         }
       }
     }
@@ -258,13 +411,16 @@ class LogicImpl {
    */
   beginRun(map: GameMapInfo | null = null, rules: GameRules | null = null): void {
     if (rules !== null) state.rules = rules;
+    // Java fires WorldLoadEvent (Logic.java L96-125 campaign overrides) with
+    // the sector already set; our event fires earlier, so run the body here
+    // where the FINAL rules are assigned (W12-R7 D2).
+    applyCampaignOverrides();
     if (map !== null) state.map = map;
-    // wave timer override — see the DEVIATIONS note in the header (W3-a):
-    // groundZero-style campaign maps embed waveTimer:false and would never
-    // auto-spawn enemy waves in a custom game.
-    if (state.rules.waves && !state.rules.editor) {
-      state.rules.waveTimer = true;
-    }
+    // NOTE: no waveTimer forcing here — Java Logic.play (L267-275) only sets
+    // the grace-period wavetime. Campaign maps keep their authored
+    // `waveTimer:false` (the tutorial's world processors enable it — see the
+    // header note); custom games already carry the mode preset's waveTimer
+    // (dialogs.ts applyRules).
     state.gameOver = false;
     state.won = false;
     state.wave = 1;
@@ -277,7 +433,26 @@ class LogicImpl {
     control.begin();
 
     // music switch (SoundControl-lite; soundctl owns the full manager)
-    Events.fireTrigger(Trigger.newGame);
+    //
+    // W15-F1 re-entry gate: Java fires Trigger.newGame ONLY on the fresh-sector
+    // / new-map paths — Control.playMap (L414: every custom game + editor
+    // playtest) and Control.playNewSector (L586: first arrival at a sector —
+    // L584 saves.saveSector creates the sector save right there). The sector
+    // RE-ENTRY path (Control.playSector L452-551, `slot != null` save-load
+    // branch) NEVER fires it — no landing cutscene, no prebuildBase fly-in, no
+    // respawn delay, game music starts immediately. The port has no sector
+    // saves; the research bank is the save-existence equivalent (bankOnRunEnd
+    // writes it at every run end, removes it on a LOST run so a lost sector
+    // re-enters fresh-with-cutscene — the same proxy logic.play's loadout
+    // gate uses, W13-A1), so a banked campaign sector = Java's save-load
+    // re-entry = do not fire newGame (launchanim's landing listener stays
+    // silent; prebuildBase blocks stand as-placed like a loaded save).
+    {
+      const sectorKey = parseSectorKey(state.rules.sector);
+      if (!(sectorKey !== null && hasSectorItems(sectorKey.planet, sectorKey.id))) {
+        Events.fireTrigger(Trigger.newGame);
+      }
+    }
   }
 
   /** Logic.runWave (state.runWave already routes to the WaveSpawner). */
@@ -294,6 +469,14 @@ class LogicImpl {
 
   /** Logic.reset: clear all entities + state, return to menu. */
   reset(): void {
+    // W13-A1 (C7): bank the campaign sector's core items BEFORE the world is
+    // cleared — world.clear() below unregisters the cores, so the ResetEvent
+    // that state.reset() fires at the end would snapshot an empty team. Java
+    // captures the sector save at every run end BEFORE Logic.reset runs
+    // (Control.playSector L437-440 saves the current sector first;
+    // Control.dispose saves on exit). Idempotent per run (run-key guard in
+    // research.bankOnRunEnd), so the later ResetEvent is a no-op here.
+    bankOnRunEnd();
     Groups.clear();
     Effect.clear();
     Pathfinder.clear();
@@ -310,5 +493,44 @@ export const logic = new LogicImpl();
 // Pathfinder needs the wave spawner's spawn tiles for the default-team
 // field (Java: spawner.getSpawns()); bound once at module load.
 Pathfinder.bindSpawns(() => waves.getSpawns());
+
+// Java Logic static initializer, Events.on(WorldLoadEvent) campaign
+// overrides (Logic.java L96-125): campaign sectors force the campaign rule
+// set (no editing, processors not player-linkable) and apply the planet's
+// enemy modifiers — erekir: waveTeam malis buildSpeedMultiplier ×= 0.4 +
+// infinite items/fill (enemyInfiniteItems default true; Planets.java L74-84).
+// W12-R7 D2: the port's world-load event fires BEFORE state.rules carries
+// the sector (map-tag rules only), so this body ALSO runs from beginRun
+// after the final rules assignment. Idempotent per Rules object — the
+// multiplicative planet modifiers must not double-apply.
+function applyCampaignOverrides(): void {
+  if (!state.isCampaign) return;
+  const rules = state.rules as GameRules & { __campaignOverridesApplied?: boolean };
+  if (rules.__campaignOverridesApplied) return;
+  rules.__campaignOverridesApplied = true;
+
+  // enable building AI on campaign unless the preset disables it
+  rules.coreIncinerates = true;
+  rules.infiniteResources = false;
+  rules.allowEditRules = false;
+  rules.allowEditWorldProcessors = false;
+  rules.worldProcessorPlayerLink = false;
+
+  const planet = content.getByName<Planet>(ContentType.planet, state.getPlanet());
+  if (planet != null) {
+    const wave = rules.teams.get(rules.waveTeam);
+    if (planet.enemyInfiniteItems) {
+      wave.infiniteResources = true;
+      wave.fillItems = true;
+    }
+    wave.buildSpeedMultiplier *= planet.enemyBuildSpeedMultiplier;
+
+    if (planet.enemyFactoryActivationDelay > 0 && wave.unitFactoryActivationDelay === 0) {
+      wave.unitFactoryActivationDelay = planet.enemyFactoryActivationDelay;
+    }
+  }
+}
+
+Events.on(WorldLoadEvent, applyCampaignOverrides);
 
 export default logic;

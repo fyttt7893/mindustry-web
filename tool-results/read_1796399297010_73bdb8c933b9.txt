@@ -1,0 +1,1338 @@
+     1→/**
+     2→ * dialogs-techtree.ts — ResearchDialog port (v159.7).
+     3→ *
+     4→ * Java reference (the task brief's "TechTreeDialog"; in v159.7 the file is):
+     5→ *   mindustry/ui/dialogs/ResearchDialog.java — FULL 1:1 port:
+     6→ *     - fullscreen BaseDialog (titleTable removed, margin(0).marginBottom(8))
+     7→ *     - titleTable = planet/tree selector button (root icon + [accent] name)
+     8→ *       opening the "@techtree.select" BaseDialog (flatTogglet root rows)
+     9→ *     - cont.stack(titleTable, View, ItemsDisplay).grow()
+    10→ *     - View (arc Group): pan/zoom node graph, Styles.nodei ImageButtons
+    11→ *       (60px, 32px fit icon) tinted by research state, hover info table,
+    12→ *       connection lines (Scl.scl(4) stroke, Pal.accent / Pal.gray, locked
+    13→ *       lines drawn under unlocked ones — ResearchDialog.java L786-812)
+    14→ *     - treeLayout(): BranchTreeLayout (mindustry/ui/layout/BranchTreeLayout,
+    15→ *       the abego treelayout algorithm) with the root's children split into
+    16→ *       halves — top layout for the left half, bottom layout for the right
+    17→ *       half (ResearchDialog.java L332-372)
+    18→ *     - ItemsDisplay (mindustry/ui/ItemsDisplay.java): collapsible
+    19→ *       "@globalitems" panel listing the current item pool
+    20→ *     - research flow: click a locked node → canSpend && locked → spend
+    21→ *       (game/research.ts spendNode against the campaign item pool)
+    22→ *     - unlock feedback toasts (Java Control.java L161-175 UnlockEvent
+    23→ *       listener UI half + HudFragment.showUnlock/showToast): "New content
+    24→ *       unlocked!" / "New research available!" slide-in toasts, wired into
+    25→ *       game/research.ts via setUnlockFeedback (see bottom of this file)
+    26→ *
+    27→ * Port-specific notes:
+    28→ * - Y AXIS: the port scene is y-DOWN, Java arc is y-UP. BranchTreeLayout
+    29→ *   computes graph coords where rootLocation=top branches have LARGER y
+    30→ *   (up on a y-up screen). Rendering those coords un-negated in a y-down
+    31→ *   scene mirrors the whole tree vertically (first-half children below the
+    32→ *   root instead of above) — NOT the Java picture. copyInfo() therefore
+    33→ *   negates y at the layout→view boundary (single flip point; buttons, lines,
+    34→ *   bounds and clamp all read TechTreeNode.x/y so stay consistent), and the
+    35→ *   initial pan flips with it: Java panY=-200 (y-up) → port panY=+200, which
+    36→ *   reproduces Java's exact framing (root 110px below the view center, panY
+    37→ *   -200 in Java = panY +200 here; screenY_port = -graphY + panY + h/2 ≡
+    38→ *   H - screenY_java through the view center). bounds.y gets
+    39→ *   -nodeSize*1.5: Java adds +90 to the y-up rect BOTTOM (reserves pan room
+    40→ *   under the bottom button row); the flipped rect's y is the TOP edge, so
+    41→ *   the same visual reservation is -= 90. Line shapes are mirror-invariant
+    42→ *   (|dy|, dstm, vertical tail at child.x), so W10-A2's painter is
+    43→ *   unaffected.
+    44→ * - Pan uses the Element.dragged() helper: its deltas are view-LOCAL
+    45→ *   (already divided by the view scale), so `panX += dx` matches Java's
+    46→ *   `panX += screenDelta / scale` (ResearchDialog.java L193-198).
+    47→ * - No ElementGestureListener in the port: pinch-zoom omitted, wheel zoom
+    48→ *   1:1 (`scale - amountY/10*scale`, clamp 0.25..1, origin center).
+    49→ * - ItemsDisplay Collapser → plain visibility toggle (no duration animation).
+    50→ * - The mobile-only "@research" button (Java L758-768) is not ported
+    51→ *   (desktop click = direct spend, Java L484-487).
+    52→ * - checkMargin() (Java L202-210) is portrait-only (Core.graphics.isPortrait()
+    53→ *   is always false on desktop → marginTop(0), a no-op) — not ported. The
+    54→ *   `research`-keybind dialog close (Java L145-149) waits on the input
+    55→ *   bindings port.
+    56→ */
+    57→import { Core } from '@/game/core';
+    58→import { Group, InputListener, InputEvent, Align } from '@/game/arc/scene/element';
+    59→import type { Element as SceneElement } from '@/game/arc/scene/element';
+    60→import { Table } from '@/game/arc/scene/table';
+    61→import type { Cell } from '@/game/arc/scene/table';
+    62→import { BaseDialog } from '@/game/arc/scene/dialog';
+    63→import type { Dialog } from '@/game/arc/scene/dialog';
+    64→import type { Scene } from '@/game/arc/scene/scene';
+    65→import { Label, Image, ImageButton, TextButton } from '@/game/arc/scene/widgets';
+    66→import type { ImageButtonStyle, TextButtonStyle } from '@/game/arc/scene/widgets';
+    67→import type { Drawable } from '@/game/arc/scene/drawable';
+    68→import { Color } from '@/game/arc/graphics/color';
+    69→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    70→import type { SpriteBatch } from '@/game/arc/graphics/batch';
+    71→import { Mathf, Rect, Scl } from '@/game/arc/util/math';
+    72→import { Time } from '@/game/arc/util/time';
+    73→import { getSound } from '@/game/arc/audio/audio';
+    74→import { content, ContentType } from '@/game/mindustry/core/content';
+    75→import type { UnlockableContent } from '@/game/mindustry/core/content';
+    76→import type { Item } from '@/game/mindustry/type/types';
+    77→import { state, State } from '@/game/mindustry/core/state';
+    78→import { Events, ResetEvent } from '@/game/mindustry/core/events';
+    79→import { bundle } from '@/game/mindustry/core/bundles';
+    80→import {
+    81→  TechTree, TechNode, selectableNode, lockedNode, canSpend, spendNode,
+    82→  campaignItemPool, contentUnlocked, researchProgress, parseSectorKey,
+    83→  setUnlockFeedback,
+    84→} from '@/game/mindustry/game/research';
+    85→import type { ItemPool } from '@/game/mindustry/game/research';
+    86→import { contentIcon, showContentInfo, showDatabase } from './dialogs-info';
+    87→import { Styles, Pal, atlasDrawable } from './styles';
+    88→import { Icon } from './icons';
+    89→
+    90→// ---------------------------------------------------------------------------
+    91→// localized text + number helpers (local copies — this module must not import
+    92→// ui.ts / dialogs.ts; dialogs-campaign.ts imports this file, see its header)
+    93→// ---------------------------------------------------------------------------
+    94→
+    95→/** Java Core.bundle.get("@key"). */
+    96→function bundleGet(key: string, def?: string): string {
+    97→  const b = Core.bundle;
+    98→  if (b == null) return def ?? key;
+    99→  return b.has(key) ? b.get(key) : (def ?? key);
+   100→}
+   101→
+   102→/**
+   103→ * Java UI.formatAmount (ui.ts UIImpl.formatAmount, 1:1 copy): fixed(x,1) per
+   104→ * tier with int division for the thousands tier; suffixes from the same
+   105→ * bundle keys UI.load reads (unit.billions / unit.millions / unit.thousands).
+   106→ */
+   107→function formatAmount(number: number): string {
+   108→  const suffix = (key: string, def: string): string => {
+   109→    const b = Core.bundle;
+   110→    return b != null && b.has(key) ? b.get(key) : def;
+   111→  };
+   112→  const billions = suffix('unit.billions', 'B');
+   113→  const millions = suffix('unit.millions', 'M');
+   114→  const thousands = suffix('unit.thousands', 'K');
+   115→  const neg = number < 0;
+   116→  number = Math.abs(number);
+   117→  const fixed1 = (v: number): string => {
+   118→    const s = (Math.trunc(v * 10) / 10).toFixed(1);
+   119→    return s.endsWith('.0') ? s.slice(0, -2) : s;
+   120→  };
+   121→  let out: string;
+   122→  if (number >= 1_000_000_000) out = `${fixed1(number / 100_000_000)}${billions}`;
+   123→  else if (number >= 1_000_000) out = `${fixed1(number / 100_000)}${millions}`;
+   124→  else if (number >= 10_000) out = `${Math.trunc(number / 1000)}${thousands}`;
+   125→  else if (number >= 1000) out = `${fixed1(number / 100)}${thousands}`;
+   126→  else out = String(Math.trunc(number));
+   127→  return neg ? `-${out}` : out;
+   128→}
+   129→
+   130→// Java: ResearchDialog.nodeSize = Scl.scl(60f) (port ui scale is 1)
+   131→const NODE_SIZE = 60;
+   132→// Java treeLayout(): float spacing = 20f
+   133→const TREE_SPACING = 20;
+   134→// Java: Lines.stroke(Scl.scl(4f), ...) — Scl-scaled per draw call in
+   135→// drawChildren (ResearchDialog.java L799)
+   136→const LINE_STROKE = 4;
+   137→// Java: clamp(scaleX - amountY/10*scaleX, 0.25f, 1f)
+   138→const ZOOM_MIN = 0.25;
+   139→const ZOOM_MAX = 1;
+   140→// Java Fonts.iconMed
+   141→const ICON_MED = 30;
+   142→
+   143→/**
+   144→ * arc Mathf.dstm — Manhattan distance |x1-x2| + |y1-y2| (arc/math/Mathf.java
+   145→ * L663-665). The port's arc/util/math.ts Mathf has dst/dst2 but no dstm, so
+   146→ * this local helper is used by View.drawChildren (Java ResearchDialog.java
+   147→ * L801). Do NOT confuse with Euclidean dst — the shortcut condition is
+   148→ * manhattan-based and the two disagree for diagonal pairs.
+   149→ */
+   150→function dstm(x1: number, y1: number, x2: number, y2: number): number {
+   151→  return Math.abs(x1 - x2) + Math.abs(y1 - y2);
+   152→}
+   153→
+   154→// ---------------------------------------------------------------------------
+   155→// BranchTreeLayout — mindustry/ui/layout/BranchTreeLayout.java (abego
+   156→// treelayout algorithm) + mindustry/ui/layout/TreeLayout.TreeNode
+   157→// ---------------------------------------------------------------------------
+   158→
+   159→/** mindustry.ui.layout.TreeNode — layout graph node with internals. */
+   160→class LayoutNode {
+   161→  node: TechTreeNode;
+   162→  parent: LayoutNode | null;
+   163→  children: LayoutNode[] | null;
+   164→  width = NODE_SIZE;
+   165→  height = NODE_SIZE;
+   166→  // TreeNode internals
+   167→  x = 0;
+   168→  y = 0;
+   169→  prelim = 0;
+   170→  mode = 0;
+   171→  change = 0;
+   172→  shift = 0;
+   173→  cachedWidth = -1;
+   174→  number = -1;
+   175→  thread: LayoutNode | null = null;
+   176→  ancestor: LayoutNode | null = null;
+   177→
+   178→  constructor(node: TechTreeNode, parent: LayoutNode | null) {
+   179→    this.node = node;
+   180→    this.parent = parent;
+   181→    // Java LayoutNode ctor: children built only when node.children != null
+   182→    // (TechTreeNode always has an array; empty array → leaf)
+   183→    this.children = node.children.length > 0
+   184→      ? node.children.map((t) => new LayoutNode(t, this))
+   185→      : null;
+   186→  }
+   187→
+   188→  isLeaf(): boolean { return this.children === null || this.children.length === 0; }
+   189→
+   190→  /** TreeNode.calcWidth — cached subtree width. */
+   191→  calcWidth(): number {
+   192→    if (this.children === null) return this.width;
+   193→    if (this.cachedWidth > 0) return this.cachedWidth;
+   194→    let cWidth = 0;
+   195→    for (const n of this.children) cWidth += n.calcWidth();
+   196→    this.cachedWidth = Math.max(this.width, cWidth);
+   197→    return this.cachedWidth;
+   198→  }
+   199→}
+   200→
+   201→type TreeLocation = 'top' | 'bottom';
+   202→
+   203→/** BranchTreeLayout.java 1:1 (alignment fixed to awayFromRoot, as used). */
+   204→class BranchTreeLayout {
+   205→  private sizeOfLevel: number[] = [];
+   206→
+   207→  constructor(
+   208→    public rootLocation: TreeLocation,
+   209→    public gapBetweenLevels = 10,
+   210→    public gapBetweenNodes = 10,
+   211→  ) {}
+   212→
+   213→  layout(root: LayoutNode): void {
+   214→    this.firstWalk(root, null);
+   215→    this.calcSizeOfLevels(root, 0);
+   216→    this.secondWalk(root, -root.prelim, 0, 0);
+   217→  }
+   218→
+   219→  private isLevelChangeInYAxis(): boolean {
+   220→    return this.rootLocation === 'top' || this.rootLocation === 'bottom';
+   221→  }
+   222→
+   223→  private getLevelChangeSign(): number {
+   224→    return this.rootLocation === 'bottom' ? -1 : 1;
+   225→  }
+   226→
+   227→  private getNodeThickness(node: LayoutNode): number {
+   228→    // getWidthOrHeightOfNode(node, !isLevelChangeInYAxis())
+   229→    return this.isLevelChangeInYAxis() ? node.height : node.calcWidth();
+   230→  }
+   231→
+   232→  private getNodeSize(node: LayoutNode): number {
+   233→    return this.isLevelChangeInYAxis() ? node.calcWidth() : node.height;
+   234→  }
+   235→
+   236→  private calcSizeOfLevels(node: LayoutNode, level: number): void {
+   237→    let oldSize = 0;
+   238→    if (this.sizeOfLevel.length <= level) {
+   239→      this.sizeOfLevel.push(0);
+   240→    } else {
+   241→      oldSize = this.sizeOfLevel[level];
+   242→    }
+   243→    const size = this.getNodeThickness(node);
+   244→    if (oldSize < size) this.sizeOfLevel[level] = size;
+   245→    if (!node.isLeaf()) {
+   246→      for (const child of node.children!) this.calcSizeOfLevels(child, level + 1);
+   247→    }
+   248→  }
+   249→
+   250→  private getDistance(v: LayoutNode, w: LayoutNode): number {
+   251→    const sizeOfNodes = this.getNodeSize(v) + this.getNodeSize(w);
+   252→    return sizeOfNodes / 2 + this.gapBetweenNodes;
+   253→  }
+   254→
+   255→  private nextLeft(v: LayoutNode): LayoutNode | null {
+   256→    return v.isLeaf() ? v.thread : v.children![0];
+   257→  }
+   258→
+   259→  private nextRight(v: LayoutNode): LayoutNode | null {
+   260→    return v.isLeaf() ? v.thread : v.children![v.children!.length - 1];
+   261→  }
+   262→
+   263→  private getNumber(node: LayoutNode, parentNode: LayoutNode): number {
+   264→    if (node.number === -1) {
+   265→      let number = 1;
+   266→      for (const child of parentNode.children!) child.number = number++;
+   267→    }
+   268→    return node.number;
+   269→  }
+   270→
+   271→  private getAncestor(node: LayoutNode): LayoutNode {
+   272→    return node.ancestor ?? node;
+   273→  }
+   274→
+   275→  private moveSubtree(wMinus: LayoutNode, wPlus: LayoutNode, parent: LayoutNode, shift: number): void {
+   276→    const subtrees = this.getNumber(wPlus, parent) - this.getNumber(wMinus, parent);
+   277→    wPlus.change -= shift / subtrees;
+   278→    wPlus.shift += shift;
+   279→    wMinus.change += shift / subtrees;
+   280→    wPlus.prelim += shift;
+   281→    wPlus.mode += shift;
+   282→  }
+   283→
+   284→  private apportion(v: LayoutNode, defaultAncestor: LayoutNode, leftSibling: LayoutNode | null,
+   285→    parentOfV: LayoutNode): LayoutNode {
+   286→    if (leftSibling === null) return defaultAncestor;
+   287→
+   288→    let vOPlus: LayoutNode = v;
+   289→    let vIPlus: LayoutNode = v;
+   290→    let vIMinus: LayoutNode = leftSibling;
+   291→    let vOMinus: LayoutNode = parentOfV.children![0];
+   292→
+   293→    let sIPlus = vIPlus.mode;
+   294→    let sOPlus = vOPlus.mode;
+   295→    let sIMinus = vIMinus.mode;
+   296→    let sOMinus = vOMinus.mode;
+   297→
+   298→    let nextRightVIMinus = this.nextRight(vIMinus);
+   299→    let nextLeftVIPlus = this.nextLeft(vIPlus);
+   300→
+   301→    while (nextRightVIMinus != null && nextLeftVIPlus != null) {
+   302→      vIMinus = nextRightVIMinus;
+   303→      vIPlus = nextLeftVIPlus;
+   304→      vOMinus = this.nextLeft(vOMinus)!;
+   305→      vOPlus = this.nextRight(vOPlus)!;
+   306→      vOPlus.ancestor = v;
+   307→      const shift = (vIMinus.prelim + sIMinus) - (vIPlus.prelim + sIPlus) + this.getDistance(vIMinus, vIPlus);
+   308→
+   309→      if (shift > 0) {
+   310→        this.moveSubtree(this.ancestorOf(vIMinus, parentOfV, defaultAncestor), v, parentOfV, shift);
+   311→        sIPlus += shift;
+   312→        sOPlus += shift;
+   313→      }
+   314→      sIMinus += vIMinus.mode;
+   315→      sIPlus += vIPlus.mode;
+   316→      sOMinus += vOMinus.mode;
+   317→      sOPlus += vOPlus.mode;
+   318→
+   319→      nextRightVIMinus = this.nextRight(vIMinus);
+   320→      nextLeftVIPlus = this.nextLeft(vIPlus);
+   321→    }
+   322→
+   323→    if (nextRightVIMinus != null && this.nextRight(vOPlus) === null) {
+   324→      vOPlus.thread = nextRightVIMinus;
+   325→      vOPlus.mode += sIMinus - sOPlus;
+   326→    }
+   327→    if (nextLeftVIPlus != null && this.nextLeft(vOMinus) === null) {
+   328→      vOMinus.thread = nextLeftVIPlus;
+   329→      vOMinus.mode += sIPlus - sOMinus;
+   330→      defaultAncestor = v;
+   331→    }
+   332→    return defaultAncestor;
+   333→  }
+   334→
+   335→  private ancestorOf(vIMinus: LayoutNode, parentOfV: LayoutNode, defaultAncestor: LayoutNode): LayoutNode {
+   336→    const ancestor = this.getAncestor(vIMinus);
+   337→    return ancestor.parent === parentOfV ? ancestor : defaultAncestor;
+   338→  }
+   339→
+   340→  private executeShifts(v: LayoutNode): void {
+   341→    let shift = 0;
+   342→    let change = 0;
+   343→    for (let i = v.children!.length - 1; i >= 0; i--) {
+   344→      const w = v.children![i];
+   345→      change += w.change;
+   346→      w.prelim += shift;
+   347→      w.mode += shift;
+   348→      shift += w.shift + change;
+   349→    }
+   350→  }
+   351→
+   352→  private firstWalk(v: LayoutNode, leftSibling: LayoutNode | null): void {
+   353→    if (v.isLeaf()) {
+   354→      if (leftSibling != null) {
+   355→        v.prelim = leftSibling.prelim + this.getDistance(v, leftSibling);
+   356→      }
+   357→    } else {
+   358→      let defaultAncestor = v.children![0];
+   359→      let previousChild: LayoutNode | null = null;
+   360→      for (const w of v.children!) {
+   361→        this.firstWalk(w, previousChild);
+   362→        defaultAncestor = this.apportion(w, defaultAncestor, previousChild, v);
+   363→        previousChild = w;
+   364→      }
+   365→      this.executeShifts(v);
+   366→      const midpoint = (v.children![0].prelim + v.children![v.children!.length - 1].prelim) / 2;
+   367→      if (leftSibling != null) {
+   368→        v.prelim = leftSibling.prelim + this.getDistance(v, leftSibling);
+   369→        v.mode = v.prelim - midpoint;
+   370→      } else {
+   371→        v.prelim = midpoint;
+   372→      }
+   373→    }
+   374→  }
+   375→
+   376→  private secondWalk(v: LayoutNode, m: number, level: number, levelStart: number): void {
+   377→    const levelChangeSign = this.getLevelChangeSign();
+   378→    const levelChangeOnYAxis = this.isLevelChangeInYAxis();
+   379→    const levelSize = this.sizeOfLevel[level];
+   380→
+   381→    let x = v.prelim + m;
+   382→
+   383→    // alignment = awayFromRoot (Java default)
+   384→    let y = levelStart + levelSize - levelChangeSign * (this.getNodeThickness(v) / 2);
+   385→
+   386→    if (!levelChangeOnYAxis) {
+   387→      // swap x/y for left/right root locations (Java: temp variable swap)
+   388→      [x, y] = [y, x];
+   389→    }
+   390→
+   391→    v.x = x;
+   392→    v.y = y;
+   393→
+   394→    if (!v.isLeaf()) {
+   395→      const nextLevelStart = levelStart + (levelSize + this.gapBetweenLevels) * levelChangeSign;
+   396→      for (const w of v.children!) {
+   397→        this.secondWalk(w, m + v.mode, level + 1, nextLevelStart);
+   398→      }
+   399→    }
+   400→  }
+   401→}
+   402→
+   403→// ---------------------------------------------------------------------------
+   404→// TechTreeNode — Java ResearchDialog.TechTreeNode
+   405→// ---------------------------------------------------------------------------
+   406→
+   407→/** Java ResearchDialog.TechTreeNode (visibility/selectable + layout pos). */
+   408→class TechTreeNode {
+   409→  readonly node: TechNode;
+   410→  readonly parent: TechTreeNode | null;
+   411→  readonly children: TechTreeNode[];
+   412→  readonly width = NODE_SIZE;
+   413→  readonly height = NODE_SIZE;
+   414→  visible = true;
+   415→  selectable = true;
+   416→  x = 0;
+   417→  y = 0;
+   418→
+   419→  constructor(node: TechNode, parent: TechTreeNode | null, registry: TechTreeNode[]) {
+   420→    this.node = node;
+   421→    this.parent = parent;
+   422→    this.children = node.children.map((c) => new TechTreeNode(c, this, registry));
+   423→    registry.push(this);
+   424→  }
+   425→}
+   426→
+   427→// ---------------------------------------------------------------------------
+   428→// ItemsDisplay — mindustry/ui/ItemsDisplay.java
+   429→// ---------------------------------------------------------------------------
+   430→
+   431→/** An ItemPool reading as empty (Java: rebuild(new ItemSeq()) in the ctor). */
+   432→const EMPTY_POOL: ItemPool = {
+   433→  get: () => 0,
+   434→  remove: () => { /* nothing */ },
+   435→};
+   436→
+   437→/**
+   438→ * Java `label.setColor(Pal.accent); label.actions(Actions.color(target, 0.75f,
+   439→ * Interp.fade))` — the port has no actions framework, so the fade runs on the
+   440→ * label's per-frame update (ResearchDialog L699-704/L726-731, ItemsDisplay).
+   441→ */
+   442→function accentFade(label: Label, target: Color): void {
+   443→  const start = performance.now();
+   444→  const from = Pal.accent.cpy();
+   445→  const to = target.cpy();
+   446→  label.setColor(from.cpy());
+   447→  label.update(() => {
+   448→    const f = Math.min((performance.now() - start) / 750, 1);
+   449→    label.setColor(from.cpy().lerp(to, f));
+   450→    if (f >= 1) label.update(() => { /* fade complete */ });
+   451→  });
+   452→}
+   453→
+   454→/** Collapsible "@globalitems" panel (Java ItemsDisplay; Collapser → toggle). */
+   455→class ItemsDisplay extends Table {
+   456→  private collapsed = false;
+   457→  private listTable: Table | null = null;
+   458→
+   459→  constructor() {
+   460→    super();
+   461→    this.rebuild(EMPTY_POOL);
+   462→  }
+   463→
+   464→  /** Java ItemsDisplay.rebuild(items, shine) — one row per item with count > 0. */
+   465→  rebuild(pool: ItemPool, shine?: Set<Item>): void {
+   466→    this.clear();
+   467→    this.top().left();
+   468→    this.margin(0);
+   469→
+   470→    this.table(Styles.button, (c) => {
+   471→      // Java L36-37: margin(10) then marginLeft(12) + marginTop(15) +
+   472→      // marginRight(12) → top=15, left=12, bottom=10, right=12 (port margin
+   473→      // order: top, left, bottom, right).
+   474→      c.margin(15, 12, 10, 12).left();
+   475→
+   476→      // Java: Collapser + toggle button (flatTogglet, Icon.downOpen/upOpen);
+   477→      // the port toggles list visibility directly (no 0.3s Collapser anim).
+   478→      const toggleCell = c.button(bundleGet('globalitems'), Icon.downOpen, () => {
+   479→        this.collapsed = !this.collapsed;
+   480→        if (this.listTable !== null) this.listTable.setVisible(!this.collapsed);
+   481→      });
+   482→      (toggleCell.get() as TextButton).setStyle(Styles.flatTogglet as TextButtonStyle);
+   483→      toggleCell.update((b) => {
+   484→        b.setChecked(this.collapsed);
+   485→        // Java L63: swap the toggle image with the collapsed state —
+   486→        // children[1] is the icon Image (added after the label by the
+   487→        // button(text, image, clicked) factory, widgets.ts L3046-3057).
+   488→        const img = b.getChildren()[1];
+   489→        if (img instanceof Image) img.setDrawable(this.collapsed ? Icon.upOpen : Icon.downOpen);
+   490→      });
+   491→      toggleCell.padBottom(4).left().fillX().margin(12).minWidth(200);
+   492→      c.row();
+   493→
+   494→      const items = content.byType(ContentType.item) as Item[];
+   495→      this.listTable = c.table((t) => {
+   496→        t.marginRight(30).left();
+   497→        for (const item of items) {
+   498→          const amount = pool.get(item);
+   499→          if (amount <= 0) continue;
+   500→          // Java: label(formatAmount) | icon(8*3) | name(lightGray), accent
+   501→          // shine on just-spent items (accentFade = Actions.color fade).
+   502→          const label = t.add(formatAmount(amount)).left().get() as Label;
+   503→          t.image(contentIcon(item) ?? Icon.cancel).size(8 * 3).padLeft(4).padRight(4);
+   504→          t.add(item.localizedName).color(Color.lightGray.cpy()).left();
+   505→          t.row();
+   506→          if (shine !== undefined && shine.has(item)) accentFade(label, Color.white);
+   507→        }
+   508→      }).visible(!this.collapsed).left().get() as Table;
+   509→    });
+   510→  }
+   511→}
+   512→
+   513→// ---------------------------------------------------------------------------
+   514→// ResearchView — Java ResearchDialog.View (Group with pan/zoom graph)
+   515→// ---------------------------------------------------------------------------
+   516→
+   517→/** Java ResearchDialog.View. */
+   518→class ResearchView extends Group {
+   519→  panX = 0;
+   520→  // Java: panY = -200 with arc's y-up axis. The port scene is y-down and the
+   521→  // graph y is negated in copyInfo(), so the identical framing is +200
+   522→  // (ResearchDialog.java L442 / L320-321).
+   523→  panY = 200;
+   524→  moved = false;
+   525→  hoverNode: ImageButton | null = null;
+   526→  readonly infoTable = new Table();
+   527→
+   528→  constructor(private readonly dialog: ResearchDialogImpl) {
+   529→    super();
+   530→    this.touchable = 'enabled';
+   531→    this.rebuildAll();
+   532→
+   533→    // Java rebuildAll tail: setOrigin(center); setTransform(true);
+   534→    // released(moved = false) — registered once here (Java re-adds on every
+   535→    // rebuildAll; idempotent either way).
+   536→    this.setOrigin(Align.center);
+   537→    this.setTransform(true);
+   538→    this.released(() => { this.moved = false; });
+   539→
+   540→    // Java addCaptureListener(ElementGestureListener.pan): panX += screenDelta
+   541→    // / scale — the port's dragged() deltas are already view-local (screen
+   542→    // delta / scale), so the division is not repeated.
+   543→    this.dragged((deltaX, deltaY) => {
+   544→      this.panX += deltaX;
+   545→      this.panY += deltaY;
+   546→      this.moved = true;
+   547→      this.clamp();
+   548→    });
+   549→  }
+   550→
+   551→  // -- node buttons -------------------------------------------------------------
+   552→
+   553→  /** Java View.rebuildAll(). */
+   554→  rebuildAll(): void {
+   555→    this.clearChildren();
+   556→    this.hoverNode = null;
+   557→    this.infoTable.clear();
+   558→    this.infoTable.touchable = 'enabled';
+   559→
+   560→    for (const node of this.dialog.treeNodes) {
+   561→      // Java: new ImageButton(node.node.content.uiIcon, Styles.nodei)
+   562→      const button = new ImageButton(contentIcon(node.node.content), Styles.nodei as ImageButtonStyle);
+   563→      button.resizeImage(32);
+   564→      button.getImage().setScaling('fit');
+   565→      button.setVisible(() => node.visible);
+   566→      button.clicked(() => {
+   567→        // Java L463-487: if(moved) return; desktop → canSpend && locked → spend
+   568→        if (this.moved) return;
+   569→        if (canSpend(node.node, this.dialog.pool) && lockedNode(node.node)) {
+   570→          this.dialog.spendClick(node.node);
+   571→        }
+   572→      });
+   573→      button.hovered(() => {
+   574→        if (this.hoverNode !== button && node.visible) {
+   575→          this.hoverNode = button;
+   576→          this.rebuild();
+   577→        }
+   578→      });
+   579→      button.exited(() => {
+   580→        if (this.hoverNode === button && !this.infoTable.hasMouse() && !button.hasMouse()) {
+   581→          this.hoverNode = null;
+   582→          this.rebuild();
+   583→        }
+   584→      });
+   585→      button.userObject = node.node;
+   586→      button.setSize(NODE_SIZE);
+   587→      button.update(() => {
+   588→        // Java L505-514
+   589→        const offset = ((Core.graphics?.height ?? 0) % 2) / 2;
+   590→        button.setPosition(
+   591→          node.x + this.panX + this.width / 2,
+   592→          node.y + this.panY + this.height / 2 + offset,
+   593→          Align.center,
+   594→        );
+   595→        const locked = lockedNode(node.node);
+   596→        const style = button.getStyle()!;
+   597→        // up: unlocked → buttonOver; (!selectable || !canSpend) → buttonRed;
+   598→        // else button (Java L509)
+   599→        let up: Drawable = Styles.button;
+   600→        if (!locked) up = Styles.buttonOver;
+   601→        else if (!node.selectable || !canSpend(node.node, this.dialog.pool)) up = this.dialog.buttonRed;
+   602→        style.up = up;
+   603→        style.imageUp = node.selectable
+   604→          ? contentIcon(node.node.content) ?? Icon.lock
+   605→          : Icon.lock;
+   606→        // Java L512: white / Color.gray / Pal.gray
+   607→        button.getImage().setColor(
+   608→          !locked ? Color.white.cpy() : node.selectable ? Color.gray.cpy() : Pal.gray.cpy());
+   609→        button.touchable = node.visible ? 'enabled' : 'disabled';
+   610→      });
+   611→      this.addChild(button);
+   612→    }
+   613→  }
+   614→
+   615→  // -- clamping / drawing ---------------------------------------------------------
+   616→
+   617→  /** Java View.clamp() (ResearchDialog.java L537-549) — keeps the graph bounds on screen. */
+   618→  clamp(): void {
+   619→    const pad = NODE_SIZE;
+   620→    const bounds = this.dialog.bounds;
+   621→
+   622→    const ox = this.width / 2, oy = this.height / 2;
+   623→    let rx = bounds.x + this.panX + ox;
+   624→    let ry = this.panY + oy + bounds.y;
+   625→    const rw = bounds.width, rh = bounds.height;
+   626→    // Java L545-546 clamps against the full SCREEN (Core.graphics.getWidth()
+   627→    // / getHeight()), not this view's own size — the view is smaller than the
+   628→    // screen (dialog button row), so Java allows panning slightly further.
+   629→    const screenW = Core.graphics !== null ? Core.graphics.width : this.width;
+   630→    const screenH = Core.graphics !== null ? Core.graphics.height : this.height;
+   631→    rx = Mathf.clamp(rx, -rw + pad, screenW - pad);
+   632→    ry = Mathf.clamp(ry, -rh + pad, screenH - pad);
+   633→    this.panX = rx - bounds.x - ox;
+   634→    this.panY = ry - bounds.y - oy;
+   635→  }
+   636→
+   637→  /**
+   638→   * Java View.drawChildren() (ResearchDialog.java L786-812) — connection
+   639→   * lines under everything, then the children.
+   640→   *
+   641→   * Endpoints are node CENTER-to-CENTER: Java TechTreeNode.x/y hold the
+   642→   * BranchTreeLayout center positions (copyInfo, Java L397-406) and the node
+   643→   * buttons are placed with Align.center at the same node.x+panX+width/2
+   644→   * coordinates (Java L505-514), so lines and buttons share offsets.
+   645→   */
+   646→  drawChildren(batch: SpriteBatch): void {
+   647→    // Java L788: clamp() before drawing
+   648→    this.clamp();
+   649→    // Java L789: float offsetX = panX + width/2f, offsetY = panY + height/2f
+   650→    const offsetX = this.panX + this.width / 2;
+   651→    const offsetY = this.panY + this.height / 2;
+   652→
+   653→    // Java L790 Draw.sort(true) + L797 Draw.z(lock ? 1f : 2f): every line quad
+   654→    // is buffered and flushed stable-sorted by z (arc SpriteBatch counting
+   655→    // sort keeps submission order within one z), so ALL locked lines (z=1)
+   656→    // render under ALL unlocked lines (z=2). The port batch has no sort mode
+   657→    // (Draw.z is only a layer hint, batch.ts "sorting is the caller's job"),
+   658→    // so the identical stable z-order is produced with two passes: locked
+   659→    // (z=1) first, unlocked (z=2) second, node/child iteration order kept.
+   660→    for (let pass = 0; pass < 2; pass++) {
+   661→      const lockedPass = pass === 0;
+   662→      // Java L797: Draw.z(lock ? 1f : 2f) — constant within the pass; arc's
+   663→      // z() early-outs when unchanged.
+   664→      Draw.z(lockedPass ? 1 : 2);
+   665→
+   666→      for (const node of this.dialog.treeNodes) {
+   667→        if (!node.visible) continue;
+   668→        for (const child of node.children) {
+   669→          if (!child.visible) continue;
+   670→          const lock = lockedNode(node.node) || lockedNode(child.node);
+   671→          if (lock !== lockedPass) continue;
+   672→
+   673→          // Java L799: Lines.stroke(Scl.scl(4f), lock ? Pal.gray : Pal.accent)
+   674→          Lines.stroke(Scl.sclx(LINE_STROKE), lock ? Pal.gray : Pal.accent);
+   675→          // Java L800: Draw.alpha(parentAlpha)
+   676→          Draw.alpha(this.parentAlpha);
+   677→
+   678→          const x1 = node.x + offsetX, y1 = node.y + offsetY;
+   679→          const x2 = child.x + offsetX, y2 = child.y + offsetY;
+   680→          // Java L801: Mathf.equal(|dy|, |dx|, 1f) && Mathf.dstm(...) <=
+   681→          // node.width*3 — dstm is MANHATTAN distance (arc Mathf.java
+   682→          // L663-665), NOT Euclidean dst.
+   683→          if (Mathf.equal(Math.abs(node.y - child.y), Math.abs(node.x - child.x), 1)
+   684→            && dstm(node.x, node.y, child.x, child.y) <= node.width * 3) {
+   685→            // diagonal + close: single straight line (Java L802)
+   686→            Lines.line(x1, y1, x2, y2);
+   687→          } else {
+   688→            // Java L804-805: HORIZONTAL segment (node.x,node.y)→(child.x,
+   689→            // NODE.y) then VERTICAL tail (child.x,node.y)→(child.x,child.y).
+   690→            // The first segment ends at node.y + offsetY — NOT child.y (an
+   691→            // earlier port misread this as a diagonal; vanilla renders an
+   692→            // L-shaped elbow: horizontal first, then vertical).
+   693→            Lines.line(x1, y1, x2, y1);
+   694→            Lines.line(x2, y1, x2, y2);
+   695→          }
+   696→        }
+   697→      }
+   698→    }
+   699→
+   700→    // Java L810-811: Draw.sort(false); Draw.reset();
+   701→    Draw.reset();
+   702→    // Java L812: children (node buttons, info table) on top of every line
+   703→    super.drawChildren(batch);
+   704→  }
+   705→
+   706→  // -- hover info table (Java View.rebuild L627-784) -------------------------------
+   707→
+   708→  /** Java ResearchDialog.View.rebuild() — info table next to the hovered node button. */
+   709→  rebuild(shine?: boolean[]): void {
+   710→    const button = this.hoverNode;
+   711→
+   712→    this.infoTable.remove();
+   713→    this.infoTable.clear();
+   714→    this.infoTable.touchable = 'enabled';
+   715→
+   716→    if (button === null) return;
+   717→
+   718→    const node = button.userObject as TechNode;
+   719→    const dialog = this.dialog;
+   720→    // eslint-disable-next-line @typescript-eslint/no-this-alias
+   721→    const view = this;
+   722→
+   723→    // Java L644-654: exit closes the table when the pointer leaves both the
+   724→    // table and the hovered button.
+   725→    this.infoTable.addListener(new class extends InputListener {
+   726→      override exit(_event: InputEvent, _x: number, _y: number, _pointer: number, _from: SceneElement | null): void {
+   727→        const hit = Core.scene?.hit(Core.input?.mouseX ?? 0, Core.input?.mouseY ?? 0, true) ?? null;
+   728→        const inside = hit !== null
+   729→          && (hit === view.infoTable || hit.isDescendantOf(view.infoTable)
+   730→            || hit === button || hit.isDescendantOf(button));
+   731→        if (view.hoverNode === button && !inside) {
+   732→          view.hoverNode = null;
+   733→          view.rebuild();
+   734→        }
+   735→      }
+   736→    }());
+   737→
+   738→    // Java L656: setPosition(button.x + width, button.y + height, topLeft) —
+   739→    // arc is y-up so that anchors the table at the button's top-right corner;
+   740→    // the port is y-down where the button's top edge is `button.y`.
+   741→    this.infoTable.update(() => {
+   742→      this.infoTable.setPosition(button.x + button.getWidth(), button.y, Align.topLeft);
+   743→    });
+   744→
+   745→    this.infoTable.left();
+   746→    this.infoTable.background(Styles.button).margin(8);
+   747→
+   748→    const selectable = selectableNode(node);
+   749→
+   750→    this.infoTable.table((b) => {
+   751→      b.left();
+   752→      b.margin(0).left().defaults().left();
+   753→
+   754→      if (selectable) {
+   755→        // Java: b.button(Icon.info, Styles.flati, () -> ui.content.show(...))
+   756→        b.button(Icon.info, Styles.flati as ImageButtonStyle, () => showContentInfo(node.content))
+   757→          .growY().width(50);
+   758→      }
+   759→      b.add().grow();
+   760→      b.table((desc) => {
+   761→        desc.left().defaults().left();
+   762→        desc.add(selectable ? node.content.localizedName : '[accent]???');
+   763→        desc.row();
+   764→
+   765→        if (lockedNode(node)) {
+   766→          desc.table((t) => {
+   767→            t.left();
+   768→            if (selectable) {
+   769→              // research progress text when partially finished (Java L685-705)
+   770→              if (node.finishedRequirements.some((f) => f > 0)) {
+   771→                const p = researchProgress(node);
+   772→                const pl = t.add(bundle.format('research.progress', [Math.min(Math.trunc(p.pct * 100), 99)]))
+   773→                  .left().color(Color.lightGray.cpy()).get() as Label;
+   774→                // Java: any shiny stack → accent, fading back to lightGray
+   775→                if (shine !== undefined && shine.some(Boolean)) accentFade(pl, Color.lightGray);
+   776→                t.row();
+   777→              }
+   778→              // requirement rows (Java L707-736)
+   779→              for (let i = 0; i < node.requirements.length; i++) {
+   780→                const req = node.requirements[i];
+   781→                const completed = node.finishedRequirements[i];
+   782→                if (req.amount <= completed) continue; // skip finished stacks
+   783→
+   784→                t.table((list) => {
+   785→                  const reqAmount = req.amount - completed;
+   786→                  list.left();
+   787→                  list.image(contentIcon(req.item) ?? Icon.cancel).size(8 * 3).padRight(3);
+   788→                  list.add(req.item.localizedName).color(Color.lightGray.cpy());
+   789→                  const has = dialog.pool !== null && dialog.pool.get(req.item) > 0;
+   790→                  const target = has ? Color.lightGray.cpy() : Color.scarlet.cpy();
+   791→                  const label = list.label(() => {
+   792→                    const have = dialog.pool !== null ? dialog.pool.get(req.item) : 0;
+   793→                    return ` ${formatAmount(Math.min(have, reqAmount))} / ${formatAmount(reqAmount)}`;
+   794→                  }).get() as Label;
+   795→                  label.setColor(target);
+   796→                  // Java L726-731: shiny (just-spent) rows flash accent, fading
+   797→                  // back to the target color over 0.75s
+   798→                  if (shine !== undefined && shine[i]) accentFade(label, target);
+   799→                }).fillX().left();
+   800→                t.row();
+   801→              }
+   802→            } else if (node.objectives.length > 0) {
+   803→              // objectives list (Java L737-750)
+   804→              t.table((r) => {
+   805→                r.add(bundleGet('complete', '[lightgray]Complete:')).colspan(2).left();
+   806→                r.row();
+   807→                for (const o of node.objectives) {
+   808→                  if (o.complete()) continue;
+   809→                  r.add(`> ${o.display(node)}`).color(Color.lightGray.cpy()).left();
+   810→                  r.image(Icon.cancel, Color.scarlet.cpy()).padLeft(3);
+   811→                  r.row();
+   812→                }
+   813→              });
+   814→              t.row();
+   815→            }
+   816→          });
+   817→        } else {
+   818→          desc.add(bundleGet('completed', '[accent]Researched'));
+   819→        }
+   820→      }).pad(9).left().growX();
+   821→    }).growX().left();
+   822→
+   823→    this.infoTable.row();
+   824→    // description (Java L772-775; inlineDescription defaults true, no vanilla
+   825→    // content sets it false)
+   826→    const description = node.content.description;
+   827→    if (description !== null && selectable) {
+   828→      this.infoTable.table((t) => {
+   829→        t.margin(3).left();
+   830→        const cell = t.add(description).color(Color.lightGray.cpy());
+   831→        // Java: labelWrap(...).minWidth(len > 20 ? 270f : 0f).growX() — the
+   832→        // wrap needs an explicit width in the port's Label implementation.
+   833→        if (description.length > 20) cell.minWidth(270).width(270);
+   834→        cell.growX();
+   835→        (cell.get() as Label).setWrap(true);
+   836→      }).fillX();
+   837→    }
+   838→
+   839→    this.addChild(this.infoTable);
+   840→    this.infoTable.pack();
+   841→  }
+   842→}
+   843→
+   844→// ---------------------------------------------------------------------------
+   845→// ResearchDialog — Java ResearchDialog extends BaseDialog
+   846→// ---------------------------------------------------------------------------
+   847→
+   848→class ResearchDialogImpl extends BaseDialog {
+   849→  treeNodes: TechTreeNode[] = [];
+   850→  root: TechTreeNode;
+   851→  /** Java lastNode — the root TechNode of the displayed tree. */
+   852→  lastNode: TechNode;
+   853→  bounds = new Rect();
+   854→  readonly view: ResearchView;
+   855→  readonly itemDisplay = new ItemsDisplay();
+   856→
+   857→  /** Java items (ItemSeq of sector storages) — port: live core-item pool. */
+   858→  pool: ItemPool | null = null;
+   859→
+   860→  /** Tex.buttonRed (atlas "button-red" ninepatch). */
+   861→  readonly buttonRed: Drawable;
+   862→
+   863→  /** Planet the caller (planet dialog) wants shown; consumed on show(). */
+   864→  pendingPlanetName: string | null = null;
+   865→
+   866→  /**
+   867→   * The pendingPlanetName captured by the current show() call (one-shot).
+   868→   * Java reads `ui.planet.isShown() ? ui.planet.state.planet : …` LIVE in
+   869→   * shown()/getPrefRoot(); the port approximates "the planet dialog is the
+   870→   * caller" with a request that is valid for exactly ONE show — a stale
+   871→   * request must not hijack a later direct show() (e.g. the in-game
+   872→   * ui.research.show() tree button on a different planet's sector).
+   873→   */
+   874→  private planetRequest: string | null = null;
+   875→
+   876→  constructor() {
+   877→    super(''); // Java: super("")
+   878→
+   879→    this.buttonRed = atlasDrawable('button-red') ?? Styles.button;
+   880→
+   881→    Events.on(ResetEvent, () => this.hide());
+   882→
+   883→    // Java L40-42: root = new TechTreeNode(TechTree.roots.first(), null)
+   884→    this.lastNode = TechTree.roots[0];
+   885→    this.root = new TechTreeNode(this.lastNode, null, this.treeNodes);
+   886→
+   887→    // -- title table: planet selector button (Java L75-108) ---------------------
+   888→    this.titleTable.remove();
+   889→    this.titleTable.clear();
+   890→    this.titleTable.top();
+   891→    this.titleTable.button((b) => {
+   892→      const img = b.image(contentIcon(this.root.node.content)).padRight(8).size(ICON_MED).get() as Image;
+   893→      img.update(() => {
+   894→        img.setDrawable(contentIcon(this.root.node.content) ?? Icon.cancel);
+   895→      });
+   896→      b.add().growX();
+   897→      b.label(() => this.root.node.localizedName()).color(Pal.accent.cpy());
+   898→      b.add().growX();
+   899→      b.add().size(ICON_MED);
+   900→    }, () => this.showTechSelect())
+   901→      .minWidth(300)
+   902→      .visible(() => TechTree.roots
+   903→        .filter((r) => !(r.requiresUnlock && !contentUnlocked(r.content))).length > 1);
+   904→
+   905→    this.margin(0, 0, 8, 0); // Java: margin(0).marginBottom(8)
+   906→    this.cont.stack(this.titleTable, this.view = new ResearchView(this), this.itemDisplay).grow();
+   907→    this.titleTable.toFront();
+   908→
+   909→    // Java shouldPause = true
+   910→    this.shown(() => {
+   911→      if (state.isPlaying) state.set(State.paused);
+   912→    });
+   913→    this.hidden(() => {
+   914→      if (state.isPaused) state.set(State.playing);
+   915→    });
+   916→
+   917→    // Java shown() (L120-139)
+   918→    this.shown(() => {
+   919→      // Java: planet from ui.planet (open) or the campaign sector
+   920→      const planetName = this.planetRequest ?? this.campaignPlanetName();
+   921→      if (planetName !== null) {
+   922→        const root = TechTree.rootForPlanet(planetName);
+   923→        if (root !== null) this.switchTree(root);
+   924→      }
+   925→      this.rebuildItems();
+   926→      this.checkNodes(this.root);
+   927→      this.treeLayout();
+   928→      this.view.hoverNode = null;
+   929→      this.view.infoTable.remove();
+   930→      this.view.infoTable.clear();
+   931→    });
+   932→
+   933→    // Java hidden(ui.planet::setup) — rebuild the planet dialog under this one
+   934→    // (dynamic import: dialogs-campaign imports this module, no static cycle)
+   935→    this.hidden(() => {
+   936→      void (async () => {
+   937→        const mod = await import('./dialogs-campaign');
+   938→        const planet = mod.campaignDialog() as unknown as { isShown(): boolean; setup(): void };
+   939→        if (planet.isShown()) planet.setup();
+   940→      })();
+   941→    });
+   942→
+   943→    this.addCloseButton();
+   944→    // Java buttons: "@database" (210x64, Icon.book)
+   945→    this.buttons.button(bundleGet('database'), Icon.book, () => {
+   946→      this.hide();
+   947→      showDatabase();
+   948→    }).size(210, 64).name('database');
+   949→
+   950→    // -- zoom on scroll + scroll focus (Java L156-171) ----------------------------
+   951→    const view = this.view;
+   952→    this.addListener(new class extends InputListener {
+   953→      override scrolled(_event: InputEvent, _x: number, _y: number, _ax: number, amountY: number): boolean {
+   954→        // Java L160: clamp(scaleX - amountY/10*scaleX, 0.25f, 1f)
+   955→        view.setScale(Mathf.clamp(view.scaleX - (amountY / 10) * view.scaleX, ZOOM_MIN, ZOOM_MAX));
+   956→        view.setOrigin(Align.center);
+   957→        view.setTransform(true);
+   958→        return true;
+   959→      }
+   960→
+   961→      override mouseMoved(): boolean {
+   962→        // Java L167-170: view.requestScroll()
+   963→        view.requestScroll();
+   964→        return false;
+   965→      }
+   966→    }());
+   967→
+   968→    this.touchable = 'enabled';
+   969→  }
+   970→
+   971→  /**
+   972→   * Captures the pending planet request for this show only (see planetRequest)
+   973→   * and shows the dialog.
+   974→   */
+   975→  show(stage?: Scene): Dialog {
+   976→    this.planetRequest = this.pendingPlanetName;
+   977→    this.pendingPlanetName = null;
+   978→    return super.show(stage);
+   979→  }
+   980→
+   981→  // -- helpers ---------------------------------------------------------------------
+   982→
+   983→  /** Current campaign planet name (Java state.rules.sector.planet). */
+   984→  private campaignPlanetName(): string | null {
+   985→    if (!state.isCampaign) return null;
+   986→    const parsed = parseSectorKey(state.rules.sector);
+   987→    return parsed?.planet ?? null;
+   988→  }
+   989→
+   990→  /** Java getPrefRoot() — the tree the planet dialog / campaign would show. */
+   991→  private prefRoot(): TechNode | null {
+   992→    const name = this.planetRequest ?? this.campaignPlanetName();
+   993→    return name !== null ? TechTree.rootForPlanet(name) : null;
+   994→  }
+   995→
+   996→  // -- tree switching / layout (Java L301-401) ---------------------------------------
+   997→
+   998→  /** Java switchTree(node). */
+   999→  switchTree(node: TechNode): void {
+  1000→    if (this.lastNode === node || node === null) return;
+  1001→    this.treeNodes = [];
+  1002→    this.root = new TechTreeNode(node, null, this.treeNodes);
+  1003→    this.lastNode = node;
+  1004→    this.view.rebuildAll();
+  1005→    this.rebuildItems();
+  1006→  }
+  1007→
+  1008→  /** Java rebuildTree(node) — switchTree + reset pan/zoom. */
+  1009→  rebuildTree(node: TechNode): void {
+  1010→    this.switchTree(node);
+  1011→    this.view.panX = 0;
+  1012→    // Java L320-321: panY = -200f (arc y-up); flipped axis here → +200
+  1013→    // (see copyInfo note).
+  1014→    this.view.panY = 200;
+  1015→    this.view.setScale(1);
+  1016→    this.view.hoverNode = null;
+  1017→    this.view.infoTable.remove();
+  1018→    this.view.infoTable.clear();
+  1019→    this.checkNodes(this.root);
+  1020→    this.treeLayout();
+  1021→  }
+  1022→
+  1023→  /** Java treeLayout() — BranchTreeLayout halves + bounds. */
+  1024→  treeLayout(): void {
+  1025→    const node = new LayoutNode(this.root, null);
+  1026→    const children = node.children ?? [];
+  1027→    const half = Math.ceil(children.length / 2);
+  1028→    const leftHalf = children.slice(0, half);
+  1029→    const rightHalf = children.slice(half);
+  1030→
+  1031→    node.children = leftHalf;
+  1032→    new BranchTreeLayout('top', TREE_SPACING, TREE_SPACING).layout(node);
+  1033→
+  1034→    const lastY = node.y;
+  1035→
+  1036→    if (rightHalf.length > 0) {
+  1037→      node.children = rightHalf;
+  1038→      new BranchTreeLayout('bottom', TREE_SPACING, TREE_SPACING).layout(node);
+  1039→      this.shiftLayout(leftHalf, node.y - lastY);
+  1040→    }
+  1041→
+  1042→    node.children = children;
+  1043→
+  1044→    let minx = 0, miny = 0, maxx = 0, maxy = 0;
+  1045→    this.copyInfo(node);
+  1046→
+  1047→    for (const n of this.treeNodes) {
+  1048→      if (!n.visible) continue;
+  1049→      minx = Math.min(n.x - n.width / 2, minx);
+  1050→      maxx = Math.max(n.x + n.width / 2, maxx);
+  1051→      miny = Math.min(n.y - n.height / 2, miny);
+  1052→      maxy = Math.max(n.y + n.height / 2, maxy);
+  1053→    }
+  1054→    this.bounds = new Rect(minx, miny, maxx - minx, maxy - miny);
+  1055→    // Java L371: bounds.y += nodeSize*1.5f — adds 90 to the y-up rect's
+  1056→    // BOTTOM edge (reserves pan room under the dialog's bottom button row).
+  1057→    // After the copyInfo y-flip the port rect's y is the TOP edge; the same
+  1058→    // visual reservation (tree may sink 90px further down the screen) is a
+  1059→    // subtraction here.
+  1060→    this.bounds.y -= NODE_SIZE * 1.5;
+  1061→  }
+  1062→
+  1063→  /** Java shift(children, amount). */
+  1064→  private shiftLayout(children: LayoutNode[], amount: number): void {
+  1065→    for (const node of children) {
+  1066→      node.y += amount;
+  1067→      if (node.children !== null && node.children.length > 0) this.shiftLayout(node.children, amount);
+  1068→    }
+  1069→  }
+  1070→
+  1071→  /**
+  1072→   * Java copyInfo (ResearchDialog.java L381-389): node.node.x = node.x,
+  1073→   * node.node.y = node.y. The port negates y: arc renders the graph in a
+  1074→   * y-UP scene (rootLocation=top branches appear ABOVE the root); the port
+  1075→   * scene is y-DOWN, so passing the graph y through un-negated mirrors the
+  1076→   * whole tree vertically. Negating here — the single layout→view boundary —
+  1077→   * reproduces the Java picture exactly (see header). All consumers (button
+  1078→   * positions L578-582, line endpoints L666-679, bounds L1030-1038, clamp)
+  1079→   * read these flipped values, and |dy|/dstm line-shape math is symmetric
+  1080→   * under the flip, so W10-A2's verified painter is unaffected.
+  1081→   */
+  1082→  private copyInfo(node: LayoutNode): void {
+  1083→    node.node.x = node.x;
+  1084→    node.node.y = -node.y;
+  1085→    for (const child of node.children ?? []) this.copyInfo(child);
+  1086→  }
+  1087→
+  1088→  /** Java checkNodes(node). */
+  1089→  checkNodes(node: TechTreeNode): void {
+  1090→    const locked = lockedNode(node.node);
+  1091→    if (!locked && (node.parent === null || node.parent.visible)) node.visible = true;
+  1092→    node.selectable = selectableNode(node.node);
+  1093→    for (const l of node.children) {
+  1094→      // children always have a parent (they are node's children) — Java L1056
+  1095→      // would NPE otherwise; the assertion documents that invariant
+  1096→      l.visible = !locked && l.parent!.visible;
+  1097→      this.checkNodes(l);
+  1098→    }
+  1099→  }
+  1100→
+  1101→  // -- items (Java rebuildItems L212-299) ---------------------------------------------
+  1102→
+  1103→  /** Java rebuildItems() — port pool = campaign core items (null in menu). */
+  1104→  rebuildItems(): void {
+  1105→    this.pool = campaignItemPool();
+  1106→    this.itemDisplay.rebuild(this.pool ?? EMPTY_POOL);
+  1107→  }
+  1108→
+  1109→  // -- research (Java spend L567-606 + unlock L608-625) -------------------------------
+  1110→
+  1111→  /** Java View.spend(node) + unlock() tail. */
+  1112→  spendClick(node: TechNode): void {
+  1113→    const result = spendNode(node, this.pool);
+  1114→    if (result.complete) {
+  1115→      // Java unlock(): checkNodes, hoverNode = null, treeLayout, rebuild
+  1116→      this.checkNodes(this.root);
+  1117→      this.view.hoverNode = null;
+  1118→      this.treeLayout();
+  1119→      getSound('uiUnlock').play();
+  1120→    }
+  1121→    // Java spend L567-597: shine[i] per requirement stack that had items taken
+  1122→    const shine = node.requirements.map(
+  1123→      (req) => result.used.some((u) => u.item === req.item && u.amount > 0));
+  1124→    this.view.rebuild(shine);
+  1125→    this.itemDisplay.rebuild(this.pool ?? EMPTY_POOL, new Set(result.used.map((u) => u.item)));
+  1126→  }
+  1127→
+  1128→  // -- planet selector (Java titleTable button → "@techtree.select") ------------------
+  1129→
+  1130→  /** Java "@techtree.select" BaseDialog with the root list. */
+  1131→  private showTechSelect(): void {
+  1132→    const select = new BaseDialog(bundleGet('techtree.select', 'Tech Tree Selection'));
+  1133→    select.cont.pane((t) => {
+  1134→      t.table(Styles.button, (inn) => {
+  1135→        inn.defaults().width(300).height(60);
+  1136→        for (const node of TechTree.roots) {
+  1137→          // Java L91: skip locked requiresUnlock roots unless pref root
+  1138→          if (node.requiresUnlock && !contentUnlocked(node.content) && node !== this.prefRoot()) continue;
+  1139→          const cell = inn.button(node.localizedName(), contentIcon(node.content) ?? Icon.cancel, ICON_MED, () => {
+  1140→            if (node === this.lastNode) return;
+  1141→            this.rebuildTree(node);
+  1142→            select.hide();
+  1143→          }).marginLeft(12);
+  1144→          const tb = cell.get() as TextButton;
+  1145→          tb.setStyle(Styles.flatTogglet as TextButtonStyle);
+  1146→          cell.checked(node === this.lastNode);
+  1147→          cell.row();
+  1148→        }
+  1149→      });
+  1150→    });
+  1151→    select.addCloseButton();
+  1152→    select.show();
+  1153→  }
+  1154→}
+  1155→
+  1156→// ---------------------------------------------------------------------------
+  1157→// Unlock feedback toasts — Java Control.java L161-175 (UnlockEvent listener,
+  1158→// UI half) + HudFragment.showUnlock / showToast (HudFragment.java L744-872)
+  1159→// ---------------------------------------------------------------------------
+  1160→
+  1161→/**
+  1162→ * These are HudFragment methods in Java (ui.hudfrag.showUnlock / showToast,
+  1163→ * called from Control's UnlockEvent handler). They are implemented here
+  1164→ * because (a) the W10 file-ownership matrix assigns hud.ts to other agents
+  1165→ * and (b) importing hud.ts from this module would create a cycle
+  1166→ * (hud.ts → ui.ts → dialogs-techtree.ts). The visuals use the exact
+  1167→ * container idiom of hud.ts's HudFragment.showToast port, plus Java's
+  1168→ * scheduleToast 3.5s spacing (HudFragment.java L728-738).
+  1169→ *
+  1170→ * Java's `!ui.hudfrag.shown` removal guard (L760) is approximated with the
+  1171→ * menu check alone — the HUD can only be hidden via the C toggle in-game.
+  1172→ */
+  1173→
+  1174→/** Java HudFragment lastUnlockLayout — the live toast's icon-grid table. */
+  1175→let lastUnlockLayout: Table | null = null;
+  1176→/** Java HudFragment lastUnlockTable — the live toast's container. */
+  1177→let lastUnlockTable: Table | null = null;
+  1178→/** Java HudFragment lastToast (millis timestamp of the last shown toast). */
+  1179→let lastToastAt = 0;
+  1180→
+  1181→/**
+  1182→ * Java HudFragment.scheduleToast (HudFragment.java L728-738): toasts are
+  1183→ * spaced ≥3.5s apart — a toast arriving too soon is postponed by the
+  1184→ * remaining time (and the next slot is reserved immediately).
+  1185→ */
+  1186→function scheduleToast(run: () => void): void {
+  1187→  const duration = 3500;
+  1188→  const since = performance.now() - lastToastAt;
+  1189→  if (since > duration) {
+  1190→    lastToastAt = performance.now();
+  1191→    run();
+  1192→  } else {
+  1193→    setTimeout(run, duration - since);
+  1194→    lastToastAt += duration;
+  1195→  }
+  1196→}
+  1197→
+  1198→/**
+  1199→ * Top slide-in toast container (the hud.ts showToastIcon idiom): Java
+  1200→ * translates the container in over 1s, holds 2.5s, translates out over 1s —
+  1201→ * the port approximates the slide with a life timer + final-second fade.
+  1202→ */
+  1203→function toastContainer(table: Table, lifeSecs: number, onRemove: () => void): Table {
+  1204→  const container = new Table();
+  1205→  container.setFillParent(true);
+  1206→  container.top();
+  1207→  container.touchable = 'disabled';
+  1208→  let life = lifeSecs;
+  1209→  container.update(() => {
+  1210→    life -= Time.delta / 60;
+  1211→    if (life <= 0 || state.isMenu) {
+  1212→      container.remove();
+  1213→      onRemove();
+  1214→    } else if (life < 1) {
+  1215→      container.color.a = life;
+  1216→    }
+  1217→  });
+  1218→  container.add(table).padTop(10);
+  1219→  Core.scene?.add(container);
+  1220→  return container;
+  1221→}
+  1222→
+  1223→/**
+  1224→ * Java HudFragment.showToast(icon, iconLarge, text) (HudFragment.java
+  1225→ * L752-777) as called by Control.java L171: the node's content icon at
+  1226→ * iconLarge (Vars.java L139: 8*5 = 40) + bundle "available" ("New research
+  1227→ * available!"), wrapped to 280 and centered.
+  1228→ */
+  1229→function showAvailableToast(c: UnlockableContent): void {
+  1230→  if (state.isMenu) return; // Java L753
+  1231→
+  1232→  // Java L755: scheduleToast(() -> { sound; build; show; })
+  1233→  scheduleToast(() => {
+  1234→    getSound('uiNotify').play(0.6); // Java L756
+  1235→
+  1236→    const table = new Table(Styles.button); // Java L758 (Tex.button)
+  1237→    table.margin(12); // Java L764
+  1238→    table.add(new Image(contentIcon(c) ?? Icon.cancel)).pad(3).size(8 * 5); // Java L765-766
+  1239→    const cell = table.add(bundleGet('available')).wrap().width(280); // Java L767
+  1240→    (cell.get() as Label).setAlignment(Align.center, Align.center);
+  1241→    table.pack();
+  1242→
+  1243→    toastContainer(table, 4, () => { /* no bookkeeping */ }); // Java L770-776
+  1244→  });
+  1245→}
+  1246→
+  1247→/**
+  1248→ * Java HudFragment.showUnlock(content) (HudFragment.java L785-872): the
+  1249→ * "New content unlocked!" toast — content icon at 8*6 = 48 (pad 2) next to
+  1250→ * the "@unlocked" text (bundle "unlocked"). Unlocks arriving while the toast
+  1251→ * is still up accumulate icons in a 3-wide grid, capped at 8 elements after
+  1252→ * which an Icon.add "and more" marker is shown instead (Java L832-871).
+  1253→ */
+  1254→function showUnlockToast(c: UnlockableContent): void {
+  1255→  if (state.isMenu) return; // Java L788
+  1256→
+  1257→  getSound('uiNotify').play(0.6); // Java L790 — played immediately, before
+  1258→  // the schedule check (Java plays it outside scheduleToast)
+  1259→
+  1260→  if (lastUnlockLayout !== null && lastUnlockTable !== null && lastUnlockTable.hasParent()) {
+  1261→    // Java L832-871: append to the live toast's icon grid (immediate, not
+  1262→    // scheduled).
+  1263→    const col = 3; // Java L834: max column size
+  1264→    const cap = col * col - 1; // Java L836: max elements minus the '+' slot
+  1265→    const elements = [...lastUnlockLayout.getChildren()];
+  1266→    const esize = elements.length;
+  1267→    if (esize > cap) return; // Java L843: grid already full
+  1268→
+  1269→    // Java L846: 48 / min(count+1, col)
+  1270→    const size = 48 / Math.min(elements.length + 1, col);
+  1271→
+  1272→    lastUnlockLayout.clearChildren();
+  1273→    for (let i = 0; i < esize; i++) {
+  1274→      lastUnlockLayout.add(elements[i]).size(size).pad(2);
+  1275→      if (i % col === col - 1) lastUnlockLayout.row(); // Java L854-856
+  1276→    }
+  1277→    if (esize < cap) {
+  1278→      lastUnlockLayout.add(new Image(contentIcon(c) ?? Icon.cancel)).size(size).pad(2);
+  1279→    } else {
+  1280→      lastUnlockLayout.image(Icon.add).size(size).pad(2); // Java L867
+  1281→    }
+  1282→    lastUnlockLayout.pack(); // Java L870
+  1283→  } else {
+  1284→    // Java L793-831: scheduleToast(create the toast).
+  1285→    scheduleToast(() => {
+  1286→      const table = new Table(Styles.button); // Java L795 (Tex.button)
+  1287→      table.margin(12); // Java L803
+  1288→
+  1289→      const inTable = new Table();
+  1290→      inTable.add(new Image(contentIcon(c) ?? Icon.cancel)).size(8 * 6).pad(2); // Java L811
+  1291→
+  1292→      table.add(inTable).padRight(8); // Java L814
+  1293→      table.add(bundleGet('unlocked')); // Java L815 ("@unlocked")
+  1294→      table.pack();
+  1295→
+  1296→      // Java L770-776/L819-827: slide in, hold 2.5s, slide out.
+  1297→      lastUnlockTable = toastContainer(table, 4.5, () => {
+  1298→        lastUnlockTable = null;
+  1299→        lastUnlockLayout = null;
+  1300→      });
+  1301→      lastUnlockLayout = inTable;
+  1302→    });
+  1303→  }
+  1304→}
+  1305→
+  1306→// Wire the unlock-toast UI half into the research event flow (Java
+  1307→// Control.java L161-175 listener; game/research.ts UnlockEvent handler).
+  1308→// Registered at module load — before initTechTree()/any UnlockEvent can fire.
+  1309→setUnlockFeedback({
+  1310→  showUnlock: showUnlockToast,
+  1311→  showAvailable: showAvailableToast,
+  1312→});
+  1313→
+  1314→// ---------------------------------------------------------------------------
+  1315→// Singleton + entry point
+  1316→// ---------------------------------------------------------------------------
+  1317→
+  1318→let researchDialogInstance: ResearchDialogImpl | null = null;
+  1319→
+  1320→/** The ResearchDialog singleton (Java ui.research). */
+  1321→export function researchDialog(): BaseDialog {
+  1322→  if (researchDialogInstance === null) researchDialogInstance = new ResearchDialogImpl();
+  1323→  return researchDialogInstance;
+  1324→}
+  1325→
+  1326→/**
+  1327→ * Java ui.research.show() entry. `planetName` is the calling planet dialog's
+  1328→ * planet (Java reads ui.planet.state.planet when the planet dialog is shown);
+  1329→ * null → the campaign sector's planet, else the last browsed tree.
+  1330→ */
+  1331→export function showResearchDialog(planetName?: string | null): void {
+  1332→  const dialog = researchDialog() as ResearchDialogImpl;
+  1333→  dialog.pendingPlanetName = planetName ?? null;
+  1334→  dialog.show();
+  1335→}
+  1336→
+  1337→
+  1338→

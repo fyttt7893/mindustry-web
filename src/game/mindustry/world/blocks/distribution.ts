@@ -2,13 +2,23 @@
  * distribution.ts — behavior classes for item/liquid transport blocks
  * (W3-N). Java sources:
  *   world/blocks/distribution/{Conveyor,Router,Junction,Sorter,OverflowGate,
- *   ItemBridge,Duct,DuctRouter,OverflowDuct}.java
- *   world/blocks/liquid/{LiquidBlock,Conduit,LiquidRouter,LiquidJunction}.java
+ *   ItemBridge,Duct,DuctRouter,OverflowDuct,DirectionBridge,DuctBridge,
+ *   DirectionLiquidBridge}.java
+ *   world/blocks/liquid/{LiquidBlock,Conduit,ArmoredConduit,LiquidRouter,
+ *   LiquidJunction,LiquidBridge}.java
  *   world/DirectionalItemBuffer.java
+ *   world/blocks/Autotiler.java (W11-A2: duct/conduit autotiled rendering)
  *
  * The update/accept/handle logic is ported 1:1; draw() methods issue
  * Draw/Fill/Lines calls guarded by the behavior-bridge (no-op headless, real
  * atlas regions once the renderer wave registers the region provider).
+ *
+ * W11-A2: ducts/conduits now render 1:1 — Autotiler.buildBlending blendbits,
+ * duct-top/bottom-0..4 + conduit-top/bottom-0..4 autotile sprites with sliced
+ * half-sprite joins, smoothed fluid frames (rotateRegions), conduit caps,
+ * duct-bridge/reinforced-bridge-conduit bridge spans, and liquid-router
+ * tiled liquid frames. NOTE: there is no plain "duct"/"conduit" atlas region
+ * (vanilla never draws block.region for these families).
  *
  * Stats are read through the structural `*Stats` interfaces — the content
  * wave (blocks-def.ts) populates these fields with the original values.
@@ -18,22 +28,30 @@ import { Time } from '@/game/arc/util/time';
 import { Reads, Writes } from '@/game/arc/util/io';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+import { Color } from '@/game/arc/graphics/color';
+import { TextureRegion } from '@/game/arc/graphics/region';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Building } from '../building';
 import type { Block } from '../block';
 import { Edges, Geometry, Point2, Tile } from '../tile';
 import { world } from '../world';
-import type { Item, Liquid } from '../../type/types';
+import type { Item } from '../../type/types';
+import { Liquid } from '../../type/types';
+import { Layer } from '../../graphics/layer';
+import { renderer } from '../../graphics/renderer';
+import { drawTiledFrames } from './drawers';
 import {
-  BehaviorBuild,
   Timers,
+  angleTo,
   approachDelta,
   canDraw,
   ensureTimers,
   findRegion,
+  lerpDelta,
   playSound,
   runEffect,
   st,
+  BehaviorBuild,
 } from './behavior-bridge';
 
 const tilesize = Vars.tilesize;
@@ -65,14 +83,25 @@ export interface JunctionStats {
 export interface DuctStats {
   /** Duct.speed — ticks for an item to cross (Java default 5; Blocks.java sets 4). */
   speed?: number;
+  /** Duct.armored — armored-duct blends/accept rules (Duct.java L28). */
+  armored?: boolean;
 }
 
-/** ItemBridge.java fields. */
+/** ItemBridge.java fields (L27-38). */
 export interface ItemBridgeStats {
   range?: number;
   transportTime?: number;
   arrowOffset?: number;
   fadeIn?: boolean;
+  /** ItemBridge.pulse — phase-conduit black/white pulse (L35). */
+  pulse?: boolean;
+  /** ItemBridge.moveArrows (L34). */
+  moveArrows?: boolean;
+  /** ItemBridge.arrowSpacing/arrowPeriod/arrowTimeScl/bridgeWidth (L36-38). */
+  arrowSpacing?: number;
+  arrowPeriod?: number;
+  arrowTimeScl?: number;
+  bridgeWidth?: number;
 }
 
 /** LiquidBlock/Conduit/LiquidRouter fields. */
@@ -81,14 +110,34 @@ export interface LiquidConduitStats {
   leaks?: boolean;
   /** Conduit rotate -> forward flow; router dumps all directions */
   isRouter?: boolean;
+  /** Conduit.botColor — under-pass tint (Conduit.java L32, default #565656). */
+  botColor?: Color;
+  /** Conduit.padCorners — pad liquid at corner tiles (Conduit.java L42). */
+  padCorners?: boolean;
 }
 
 // ===========================================================================
 // shared helpers
 // ===========================================================================
 
-/** Item tile size in world units (Mindustry Build.itemSize = 0.5 * tilesize). */
-const itemSize = tilesize / 2;
+/** Java Vars.itemSize = 5f (Vars.java L115) — world-unit size for items in transit. */
+const itemSize = 5;
+
+/**
+ * Memoized atlas lookup for per-frame draw regions (R5-D7 perf): Java preloads
+ * every @Load region once at load() time; the port re-built the key string and
+ * re-queried the provider on every draw call (6-16 lookups per block per
+ * frame). Only successful lookups are cached, so regions registered later
+ * (renderer boot) still resolve; misses keep querying exactly as before.
+ */
+const cachedRegionCache = new Map<string, TextureRegion>();
+function cachedRegion(name: string): TextureRegion | null {
+  const hit = cachedRegionCache.get(name);
+  if (hit !== undefined) return hit;
+  const region = findRegion(name);
+  if (region !== null) cachedRegionCache.set(name, region);
+  return region;
+}
 
 // ---------------------------------------------------------------------------
 // float <-> raw bits helpers (Java Float.floatToIntBits / intBitsToFloat)
@@ -264,9 +313,19 @@ export class ConveyorBuild extends BehaviorBuild {
     if (this.len >= conveyorCapacity) return false;
     const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
     const direction = Math.abs(this.facingRel(facing.x, facing.y) - this.rotation);
-    return (
+    // Java ConveyorBuild.acceptItem (Conveyor.java L353-359)
+    const base =
       ((direction === 0 && this.minitem >= itemSpace) || (direction % 2 === 1 && this.minitem > 0.7)) &&
-      !(source.block!.rotate && this.next === source)
+      !(source.block!.rotate && this.next === source);
+    if (!base) return false;
+    if (this.block.name !== 'armored-conveyor') return true;
+    // Java ArmoredConveyorBuild.acceptItem (ArmoredConveyor.java L30-33):
+    // super.acceptItem(...) && (source.block instanceof Conveyor ||
+    //   Edges.getFacingEdge(source.tile, tile).relativeTo(tile) == rotation)
+    // — armored conveyors take side input only from other Conveyor-family blocks.
+    return (
+      conveyorFamilyNames.has(source.block!.name) ||
+      Tile.relativeToCoords(facing.x, facing.y, this.tile!.x, this.tile!.y) === this.rotation
     );
   }
 
@@ -323,11 +382,14 @@ export class ConveyorBuild extends BehaviorBuild {
   onProximityUpdate(): void {
     super.onProximityUpdate();
 
+    // Java ConveyorBuild.onProximityUpdate (Conveyor.java L212-224) —
+    // buildBlending(tile, rotation, null, true); blending = bits[4]
+    // (non-square-sprite blend mask), NOT bits[3].
     const bits = this.buildBlending(this.rotation);
     this.blendbits = bits[0];
     this.blendsclx = bits[1];
     this.blendscly = bits[2];
-    this.blending = bits[3];
+    this.blending = bits[4];
 
     this.next = this.front();
     this.nextc = this.next instanceof ConveyorBuild && this.next.team === this.team ? this.next : null;
@@ -335,54 +397,64 @@ export class ConveyorBuild extends BehaviorBuild {
   }
 
   /**
-   * Autotiler-ish blend calc (simplified buildBlending): 0 = straight, 1 = corner,
-   * 2/3 = sides used only for scale. Renderer wave refines with true autotiling.
+   * Autotiler.buildBlending (Autotiler.java L101-138), world form
+   * (directional = null, checkWorld = true) with the Conveyor/ArmoredConveyor
+   * blends predicate — [0] connection type, [1] X scale, [2] Y scale,
+   * [3] 4-bit blend mask, [4] non-square-sprite blend mask.
    */
   protected buildBlending(rotation: number): number[] {
-    let blendbits = 0;
-    const blending = 0;
-    let sclx = 1;
-    let scly = 1;
-
-    const facing = (rot: number): Building | null => this.nearbyRot(rot);
-    const front = facing(rotation);
-    const back = facing(rotation + 2);
-
-    const outputs = (b: Building | null): boolean => b !== null && b.block!.outputsItems();
-    const looks = (b: Building | null): boolean => b !== null && b.block!.hasItems && (b.block!.rotate ? b.relativeTo(this) === ((rotation + 2) % 4) : true);
-
-    if (outputs(front) || (looks(front) && front !== null && this.relativeTo(front) === ((rotation + 2) % 4))) {
-      // forward is connected: straight
-      blendbits = 0;
-    }
-    if (back !== null && this.relativeTo(back) === rotation && (outputs(back) || back.block!.hasItems)) {
-      blendbits = blendbits === 0 ? 1 : 2; // corner or cross
-    }
-    // side input makes it a side-blend (scale flip)
-    const left = facing(rotation + 1);
-    const right = facing(rotation + 3);
-    const side = (b: Building | null, dir: number): boolean => b !== null && (outputs(b) || b.block!.hasItems) && this.relativeTo(b) === dir;
-    if (side(left, rotation + 1) || side(right, rotation + 3)) {
-      if (blendbits === 0) {
-        blendbits = 3;
-        sclx = -1;
-      }
-    }
-    return [blendbits, sclx, scly, blending];
+    const armored = this.block.name === 'armored-conveyor';
+    return buildBlending(this.tile!, rotation, (tile, rot, ox, oy, orot, oblock) =>
+      conveyorBlends(tile, rot, ox, oy, orot, oblock, armored));
   }
 
   draw(): void {
     if (!canDraw()) return;
-    const frame = this.enabled && this.clogHeat <= 0.5 ? Math.trunc(((Time.time * this.speed * 8 * this.timeScaleValue() * this.efficiency) % 4 + 4) % 4) : 0;
+    // Java ConveyorBuild.draw (Conveyor.java L144-178):
+    // frame = enabled && clogHeat <= 0.5f ? (int)((Time.time * speed * 8f *
+    // timeScale * efficiency) % 4) : 0
+    const frame = this.enabled && this.clogHeat <= 0.5
+      ? Math.trunc((Time.time * this.speed * 8 * this.timeScaleValue() * this.efficiency) % 4)
+      : 0;
 
-    const region = findRegion(`${this.block.name}-${this.blendbits}-${frame}`);
+    // draw extra conveyors facing this one for non-square tiling purposes
+    // (Conveyor.java L147-156) — the `blending` mask bits (Autotiler bits[4]).
+    Draw.z(Layer.blockUnder);
+    for (let i = 0; i < 4; i++) {
+      if ((this.blending & (1 << i)) !== 0) {
+        const dir = this.rotation - i;
+        const rot = i === 0 ? this.rotation * 90 : dir * 90;
+        // sliced(regions[0][frame], i != 0 ? SliceMode.bottom : SliceMode.top)
+        const region = sliced(
+          cachedRegion(`${this.block.name}-0-${frame}`),
+          i !== 0 ? SliceMode.bottom : SliceMode.top,
+        );
+        if (region !== null) {
+          Draw.rect(
+            region,
+            this.x + Geometry.d4xi(dir) * tilesize * 0.75,
+            this.y + Geometry.d4yi(dir) * tilesize * 0.75,
+            rot,
+          );
+        }
+      }
+    }
+
+    // Conveyor.java L158-160 — Draw.z(Layer.block - 0.2f) + the blend-scaled
+    // belt body (negative scale flips the sprite, arc Draw.rect semantics).
+    Draw.z(Layer.block - 0.2);
+    const region = cachedRegion(`${this.block.name}-${this.blendbits}-${frame}`);
     if (region !== null) {
       Draw.rect(region, this.x, this.y, tilesize * this.blendsclx, tilesize * this.blendscly, this.rotation * 90);
     }
 
-    // draw the items on top (Java ConveyorBuild.draw: Tmp.v1.trns(rot*90, tilesize, 0),
-    // Tmp.v2.trns(rot*90, -tilesize/2, xs[i]*tilesize/2) — Vec2.trns rotates the
-    // (x, y) vector: v = (x·cos − y·sin, x·sin + y·cos))
+    // items (Conveyor.java L162-177) — Draw.z(Layer.block - 0.1f);
+    // Tmp.v1.trns(rot*90, tilesize, 0) and Tmp.v2.trns(rot*90, -tilesize/2,
+    // xs[i]*tilesize/2): Vec2.trns rotates (x,y) → (x·cos−y·sin, x·sin+y·cos).
+    // Java draws item.fullIcon; in this port's atlas the item world sprite is
+    // the 'item-<name>' region (Item.icon()) — the bare '<name>' regions are
+    // not shipped in sprites.aatls.
+    Draw.z(Layer.block - 0.1);
     for (let i = 0; i < this.len; i++) {
       const item = this.ids[i];
       if (item === null) continue;
@@ -395,7 +467,7 @@ export class ConveyorBuild extends BehaviorBuild {
       const v2y = (-tilesize / 2) * sa + (this.xs[i] * (tilesize / 2)) * ca;
       const ix = this.x + v1x * this.ys[i] + v2x;
       const iy = this.y + v1y * this.ys[i] + v2y;
-      const itemRegion = findRegion(item.name);
+      const itemRegion = cachedRegion(item.icon());
       if (itemRegion !== null) Draw.rect(itemRegion, ix, iy, itemSize, itemSize);
     }
   }
@@ -457,14 +529,6 @@ export class ConveyorBuild extends BehaviorBuild {
       }
     }
   }
-}
-
-/** small local rotation-vector helpers (avoid importing full Angles here) */
-function trnsX(angle: number, len: number): number {
-  return Math.cos((angle * Math.PI) / 180) * len;
-}
-function trnsY(angle: number, len: number): number {
-  return Math.sin((angle * Math.PI) / 180) * len;
 }
 
 // ===========================================================================
@@ -546,12 +610,11 @@ export class RouterBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
+    // Java Router has NO draw override (Router.java) — the base
+    // BuildingComp.draw draws only block.region; routers never display the
+    // item inside them.
+    const region = cachedRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
-    if (this.lastItem !== null) {
-      const r = findRegion(this.lastItem.name);
-      if (r !== null) Draw.rect(r, this.x, this.y, itemSize, itemSize);
-    }
   }
 }
 
@@ -777,17 +840,19 @@ export class SorterBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
+    // Java SorterBuild.draw (Sorter.java L105-114): the @Load("@-cross",
+    // fallback "cross-full") cross when unconfigured, else the sort item's
+    // color as a full-tile square; then super.draw() = the base region.
+    // (No item sprite is drawn on top — vanilla sorters show only the tint.)
     if (this.sortItem === null) {
-      const cross = findRegion('cross-full');
+      const cross = cachedRegion(`${this.block.name}-cross`) ?? cachedRegion('cross-full');
       if (cross !== null) Draw.rect(cross, this.x, this.y);
     } else {
       Draw.color(this.sortItem.color);
       Fill.square(this.x, this.y, tilesize / 2 - 0.00001);
       Draw.color();
-      const r = findRegion(this.sortItem.name);
-      if (r !== null) Draw.rect(r, this.x, this.y, itemSize, itemSize);
     }
-    const base = findRegion(this.block.name);
+    const base = cachedRegion(this.block.name);
     if (base !== null) Draw.rect(base, this.x, this.y);
   }
 
@@ -829,7 +894,7 @@ export class OverflowGateBuild extends BehaviorBuild {
   }
 
   getTileTarget(item: Item, src: Building, flip: boolean): Building | null {
-    const from = this.relativeToEdge(src.tile!);
+    const from = relativeToEdgeOf(this, src.tile!);
     if (from === -1) return null;
     let to = this.nearbyRot((from + 2) % 4);
     const fromInst = this.instantTransferOf(src);
@@ -879,9 +944,477 @@ export class OverflowGateBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
+    const region = cachedRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
   }
+}
+
+// ===========================================================================
+// Autotiler — 1:1 port of the pieces used by ducts/conduits
+// (world/blocks/Autotiler.java; W11-A2)
+// ===========================================================================
+
+/** Autotiler.SliceMode (Autotiler.java L44-48). */
+const SliceMode = { none: 0, bottom: 1, top: 2 } as const;
+
+/** Block-specific blends(tile, rotation, otherx, othery, otherrot, otherblock). */
+type BlendFn = (
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+) => boolean;
+
+/** Autotiler.blendresult scratch (Autotiler.java L20). */
+const blendresult = [0, 1, 1, 0, 0];
+
+// ---------------------------------------------------------------------------
+// squareSprite — ContentLoader.loadColors (ContentLoader.java L141-155)
+// ---------------------------------------------------------------------------
+
+/**
+ * Java computes `block.squareSprite` at startup from
+ * sprites/block_colors.png: every non-0/255 pixel applies
+ * `block.mapColor.rgba8888(color); block.squareSprite = block.mapColor.a > 0.5f`
+ * (partial-alpha pixels flag a NON-square sprite; DuctJunction.load() then
+ * forces itself back to true, and it is never registered in v159.7 anyway).
+ * block.ts defaults squareSprite=true and nothing assigns it, so this is the
+ * decoded alpha<=127 name list (block_colors.png pixel index == Java
+ * registration order, mirrored 1:1 by content/blocks.ts load()).
+ * Consumers: Autotiler.buildBlending bits[4] (non-square blend mask → the
+ * 0.75-tile duct/conveyor slices toward big output buildings) and
+ * StackConveyor.draw input stubs (StackConveyor.java L138/L144).
+ */
+const NON_SQUARE_SPRITES = new Set([
+  'spawn', 'remove-wall', 'remove-ore', 'cliff', 'rhyolite-vent', 'carbon-vent', 'arkyic-vent',
+  'yellow-stone-vent', 'red-stone-vent', 'crystalline-vent', 'stone-vent', 'basalt-vent',
+  'red-diamond-wall', 'spore-pine', 'snow-pine', 'pine', 'white-tree-dead', 'white-tree',
+  'spore-cluster', 'redweed', 'pur-bush', 'yellowcoral', 'boulder', 'snow-boulder',
+  'shale-boulder', 'sand-boulder', 'dacite-boulder', 'basalt-boulder', 'carbon-boulder',
+  'ferric-boulder', 'beryllic-boulder', 'yellow-stone-boulder', 'arkyic-boulder',
+  'crystal-cluster', 'vibrant-crystal-cluster', 'crystal-blocks', 'crystal-orbs',
+  'crystalline-boulder', 'red-ice-boulder', 'rhyolite-boulder', 'red-stone-boulder',
+  'character-overlay', 'character-overlay-white', 'rune-overlay', 'rune-overlay-crux',
+  'pebbles', 'tendrils', 'silicon-arc-furnace', 'electrolyzer', 'slag-centrifuge',
+  'scrap-wall', 'scrap-wall-large', 'shock-mine', 'radar', 'build-tower', 'regen-projector',
+  'shockwave-tower', 'shield-projector', 'large-shield-projector', 'overflow-duct',
+  'underflow-duct', 'duct-unloader', 'unit-cargo-loader', 'unit-cargo-unload-point',
+  'mechanical-pump', 'rotary-pump', 'impulse-pump', 'reinforced-pump',
+  'reinforced-bridge-conduit', 'reinforced-liquid-router', 'reinforced-liquid-container',
+  'reinforced-liquid-tank', 'power-node', 'power-node-large', 'beam-node', 'beam-tower',
+  'beam-link', 'turbine-condenser', 'chemical-combustion-chamber', 'pyrolysis-generator',
+  'neoplasia-reactor', 'vent-condenser', 'impact-drill', 'eruption-drill', 'core-bastion',
+  'core-citadel', 'core-acropolis', 'reinforced-container', 'reinforced-vault', 'breach',
+  'diffuse', 'sublimate', 'titan', 'disperse', 'afflict', 'lustre', 'scathe', 'smite',
+  'malign', 'unit-repair-tower', 'power-source', 'power-void', 'illuminator',
+  'advanced-launch-pad', 'landing-pad', 'interplanetary-accelerator', 'micro-processor',
+  'logic-processor', 'hyper-processor', 'world-processor',
+]);
+
+/**
+ * Java `block.squareSprite` as of ContentLoader.loadColors — used by
+ * Autotiler.buildBlending bits[4] and StackConveyor stub checks.
+ */
+export function blockSquareSprite(block: Block): boolean {
+  return block.squareSprite && !NON_SQUARE_SPRITES.has(block.name);
+}
+
+/**
+ * Java Block.rotatedOutput(fromX, fromY, destination) (Block.java L619-621)
+ * delegates to rotatedOutput(x, y) (= `rotate`); StackConveyor OVERRIDES the
+ * 2-arg form with build state (StackConveyor.java L106-112:
+ * `s.state != stateUnload`), which the port's StackConveyorBuild exposes as
+ * rotatedOutputNow() (transport2.ts L517-520). Duck-typed to avoid a
+ * distribution↔transport2 import cycle.
+ */
+function blockRotatedOutputAt(oblock: Block, ox: number, oy: number): boolean {
+  const build = world.build(ox, oy);
+  const now = build === null ? undefined : (build as Building & { rotatedOutputNow?: () => boolean }).rotatedOutputNow;
+  if (typeof now === 'function') return now.call(build);
+  return oblock.rotatedOutput(ox, oy);
+}
+
+/** Java Tmp.tr1 — shared scratch region (Autotiler.java L61/L67). */
+const tmpTr1 = new TextureRegion();
+/** Java Tmp.c1. */
+const tmpC1 = new Color();
+
+/** Autotiler.facing (Autotiler.java L175-177): Point2.equals(x+d4(rot), x2). */
+function atFacing(x: number, y: number, rotation: number, x2: number, y2: number): boolean {
+  return x + Geometry.d4xi(rotation) === x2 && y + Geometry.d4yi(rotation) === y2;
+}
+
+/**
+ * Java Building.relativeToEdge (BuildingComp.java L547-549): direction from this
+ * build's tile toward the SOURCE's nearest facing edge (Edges.java L57-60 —
+ * edge of the *source* block, not this one). The port's Building.relativeToEdge
+ * computes the edge of THIS block instead, which is the build's own tile for
+ * every 1×1 block (returns -1) — ducts, gates and bridges all use this local
+ * copy instead. Reported to the orchestrator as a building.ts patch.
+ */
+function relativeToEdgeOf(build: Building, other: Tile): number {
+  const edge = Edges.getFacingEdge(other.block!, other.x, other.y, build.tile!);
+  // Java Building.relativeTo(Tile) → tile.absoluteRelativeTo (BuildingComp.java L551-553)
+  return build.tile!.absoluteRelativeTo(edge.x, edge.y);
+}
+
+/** Autotiler.lookingAt (Autotiler.java L230-234). */
+function lookingAt(tile: Tile, rotation: number, otherx: number, othery: number, otherblock: Block): boolean {
+  const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  return facing !== null && atFacing(tile.x, tile.y, rotation, facing.x, facing.y);
+}
+
+/** Autotiler.lookingAtEither (Autotiler.java L211-219) — rotatedOutput is
+ * the 3-arg Block form (→ StackConveyor build state via blockRotatedOutputAt). */
+function lookingAtEither(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  return (
+    atFacing(tile.x, tile.y, rotation, otherx, othery) ||
+    !blockRotatedOutputAt(otherblock, otherx, othery) ||
+    atFacing(otherx, othery, otherrot, tile.x, tile.y)
+  );
+}
+
+/** Autotiler.blendsArmored (Autotiler.java L197-202) — used by ArmoredConduit. */
+function blendsArmoredBase(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  const rotated = blockRotatedOutputAt(otherblock, otherx, othery);
+  return (
+    atFacing(tile.x, tile.y, rotation, otherx, othery) ||
+    ((!rotated && facing !== null &&
+      // Java: facing.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
+      Tile.relativeToCoords(facing.x, facing.y, tile.x, tile.y) === rotation) ||
+      (rotated &&
+        atFacing(otherx, othery, otherrot, tile.x, tile.y)))
+  );
+}
+
+/** Duct.blendsArmored (Duct.java L87-93) — Autotiler base + isDuct gate on the rotated clause. */
+function blendsArmoredDuct(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  const rotated = blockRotatedOutputAt(otherblock, otherx, othery);
+  return (
+    atFacing(tile.x, tile.y, rotation, otherx, othery) ||
+    ((!rotated && facing !== null &&
+      // Java: facing.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
+      Tile.relativeToCoords(facing.x, facing.y, tile.x, tile.y) === rotation) ||
+      (rotated && otherblock.isDuct &&
+        atFacing(otherx, othery, otherrot, tile.x, tile.y)))
+  );
+}
+
+/** Java `otherblock instanceof Conveyor` (Conveyor family only — StackConveyor
+ * is a separate class; Junction/Duct are not Conveyors). */
+const conveyorFamilyNames = new Set(['conveyor', 'titanium-conveyor', 'armored-conveyor']);
+
+/** ArmoredConveyor.blendsArmored (ArmoredConveyor.java L22-27) — Autotiler base
+ * with the rotated clause gated on `otherblock instanceof Conveyor`. */
+function blendsArmoredConveyor(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  const facing = Edges.getFacingEdge(otherblock, otherx, othery, tile);
+  const rotated = blockRotatedOutputAt(otherblock, otherx, othery);
+  return (
+    atFacing(tile.x, tile.y, rotation, otherx, othery) ||
+    ((!rotated && facing !== null &&
+      // Java: facing.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
+      Tile.relativeToCoords(facing.x, facing.y, tile.x, tile.y) === rotation) ||
+      (conveyorFamilyNames.has(otherblock.name) && rotated &&
+        atFacing(otherx, othery, otherrot, tile.x, tile.y)))
+  );
+}
+
+/**
+ * Conveyor.blends (Conveyor.java L82-85) / ArmoredConveyor.blends
+ * (ArmoredConveyor.java L16-19) — `armored` selects the ArmoredConveyor form
+ * (the port reuses ConveyorBuild for all three conveyor blocks).
+ */
+function conveyorBlends(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+  armored: boolean,
+): boolean {
+  if (!armored) {
+    return (
+      (otherblock.outputsItems() || (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasItems)) &&
+      lookingAtEither(tile, rotation, otherx, othery, otherrot, otherblock)
+    );
+  }
+  return (
+    (otherblock.outputsItems() && blendsArmoredConveyor(tile, rotation, otherx, othery, otherrot, otherblock)) ||
+    (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasItems)
+  );
+}
+
+/** Duct.blends (Duct.java L96-103) — `armored` from DuctStats. */
+function ductBlends(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+  armored: boolean,
+): boolean {
+  if (!armored) {
+    return (
+      (otherblock.outputsItems() || (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasItems)) &&
+      lookingAtEither(tile, rotation, otherx, othery, otherrot, otherblock)
+    );
+  } else {
+    return (
+      (otherblock.outputsItems() && blendsArmoredDuct(tile, rotation, otherx, othery, otherrot, otherblock)) ||
+      (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasItems)
+    );
+  }
+}
+
+/** Java `otherblock instanceof LiquidJunction`. */
+const liquidJunctionNames = new Set(['liquid-junction', 'reinforced-liquid-junction']);
+
+/** Conduit.blends (Conduit.java L135-137). */
+function conduitBlends(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  return (
+    otherblock.hasLiquids &&
+    (otherblock.outputsLiquid || lookingAt(tile, rotation, otherx, othery, otherblock)) &&
+    lookingAtEither(tile, rotation, otherx, othery, otherrot, otherblock)
+  );
+}
+
+/** Java `block instanceof ArmoredConduit` (plated-conduit, reinforced-conduit). */
+const armoredConduitNames = new Set(['plated-conduit', 'reinforced-conduit']);
+
+/** ArmoredConduit.blends (ArmoredConduit.java L16-19). */
+function armoredConduitBlends(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  return (
+    (otherblock.outputsLiquid && blendsArmoredBase(tile, rotation, otherx, othery, otherrot, otherblock)) ||
+    (lookingAt(tile, rotation, otherx, othery, otherblock) && otherblock.hasLiquids) ||
+    liquidJunctionNames.has(otherblock.name)
+  );
+}
+
+/** Autotiler.blends(tile, rotation, direction) (Autotiler.java L192-195) — world variant. */
+function blendsDir(tile: Tile, rotation: number, direction: number, blendsFn: BlendFn): boolean {
+  const other = tile.nearbyBuild(Mathf.mod(rotation - direction, 4));
+  return (
+    other !== null && other.team === tile.team() &&
+    blendsFn(tile, rotation, other.tileX, other.tileY, other.rotation, other.block!)
+  );
+}
+
+/** Autotiler.transformCase (Autotiler.java L146-161). */
+function transformCase(num: number, bits: number[]): void {
+  switch (num) {
+    case 0: bits[0] = 3; break;
+    case 1: bits[0] = 4; break;
+    case 2: bits[0] = 2; break;
+    case 3: bits[0] = 2; bits[2] = -1; break;
+    case 4: bits[0] = 1; bits[2] = -1; break;
+    case 5: bits[0] = 1; break;
+  }
+}
+
+/**
+ * Autotiler.buildBlending (Autotiler.java L101-138), fixed to the world form
+ * used by Duct/Conduit (directional = null, checkWorld = true):
+ * [0] connection type, [1] X scale, [2] Y scale, [3] 4-bit blend mask,
+ * [4] non-square-sprite blend mask.
+ */
+function buildBlending(tile: Tile, rotation: number, blendsFn: BlendFn): number[] {
+  blendresult[0] = 0;
+  blendresult[1] = 1;
+  blendresult[2] = 1;
+
+  const num =
+    (blendsDir(tile, rotation, 2, blendsFn) && blendsDir(tile, rotation, 1, blendsFn) && blendsDir(tile, rotation, 3, blendsFn)) ? 0 :
+      (blendsDir(tile, rotation, 1, blendsFn) && blendsDir(tile, rotation, 3, blendsFn)) ? 1 :
+        (blendsDir(tile, rotation, 1, blendsFn) && blendsDir(tile, rotation, 2, blendsFn)) ? 2 :
+          (blendsDir(tile, rotation, 3, blendsFn) && blendsDir(tile, rotation, 2, blendsFn)) ? 3 :
+            blendsDir(tile, rotation, 1, blendsFn) ? 4 :
+              blendsDir(tile, rotation, 3, blendsFn) ? 5 :
+                -1;
+  transformCase(num, blendresult);
+
+  // Calculate bitmask for direction. (Autotiler.java L118-124)
+  blendresult[3] = 0;
+  for (let i = 0; i < 4; i++) {
+    if (blendsDir(tile, rotation, i, blendsFn)) {
+      blendresult[3] |= 1 << i;
+    }
+  }
+
+  // Calculate direction for non-square sprites. (Autotiler.java L128-135)
+  // squareSprite is loadColors-derived — see blockSquareSprite above.
+  blendresult[4] = 0;
+  for (let i = 0; i < 4; i++) {
+    const realDir = Mathf.mod(rotation - i, 4);
+    const nb = tile.nearbyBuild(realDir);
+    if (blendsDir(tile, rotation, i, blendsFn) && nb !== null && !blockSquareSprite(nb.block!)) {
+      blendresult[4] |= 1 << i;
+    }
+  }
+
+  return blendresult;
+}
+
+// ---------------------------------------------------------------------------
+// sprite slicing — Autotiler.sliced/topHalf/botHalf (Autotiler.java L55-75)
+// (top half = LEFT half of the region; bottom half = mirrored RIGHT half —
+// arc setX only moves u, so u > u2 inverts the quad horizontally)
+// ---------------------------------------------------------------------------
+
+function topHalf(input: TextureRegion): TextureRegion {
+  tmpTr1.set(input);
+  const half = Math.trunc(tmpTr1.width / 2);
+  tmpTr1.u2 = tmpTr1.u + half / (tmpTr1.texture?.width ?? 1);
+  tmpTr1.width = half;
+  return tmpTr1;
+}
+
+function botHalf(input: TextureRegion): TextureRegion {
+  tmpTr1.set(input);
+  const texW = tmpTr1.texture?.width ?? 1;
+  const width = tmpTr1.width;
+  const half = Math.trunc(width / 2);
+  const x = Math.round(tmpTr1.u * texW);
+  tmpTr1.u2 = tmpTr1.u + half / texW;
+  tmpTr1.u = (x + width) / texW;
+  tmpTr1.width = half;
+  return tmpTr1;
+}
+
+function sliced(input: TextureRegion | null, mode: number): TextureRegion | null {
+  if (input === null) return null;
+  return mode === SliceMode.none ? input : mode === SliceMode.bottom ? botHalf(input) : topHalf(input);
+}
+
+// ---------------------------------------------------------------------------
+// region tables — Java @Load("@-top-#"/"@-bottom-#", length 5, fallback)
+// (Duct.java L30-31, Conduit.java L34-36)
+// ---------------------------------------------------------------------------
+
+function ductTopRegion(name: string, bits: number): TextureRegion | null {
+  return cachedRegion(`${name}-top-${bits}`);
+}
+
+function ductBotRegion(name: string, bits: number): TextureRegion | null {
+  const r = cachedRegion(`${name}-bottom-${bits}`);
+  return r !== null ? r : cachedRegion(`duct-bottom-${bits}`);
+}
+
+function conduitTopRegion(name: string, bits: number): TextureRegion | null {
+  return cachedRegion(`${name}-top-${bits}`);
+}
+
+function conduitBotRegion(name: string, bits: number): TextureRegion | null {
+  const r = cachedRegion(`${name}-bottom-${bits}`);
+  return r !== null ? r : cachedRegion(`conduit-bottom-${bits}`);
+}
+
+// ---------------------------------------------------------------------------
+// conduit fluid frames — Conduit.rotateRegions (Conduit.java L27-28, L69-104)
+// built from `fluid-{liquid|gas}-<frame>` (Renderer.java L132-141); the pad
+// math is identical for every conduit block, so one shared table suffices.
+// ---------------------------------------------------------------------------
+
+const conduitRotatePad = 6; // Conduit.rotatePad
+const conduitHpad = conduitRotatePad / 2 / 4; // Conduit.hpad = 0.75
+const conduitRotateOffsets = [
+  [conduitHpad, conduitHpad], [-conduitHpad, conduitHpad],
+  [-conduitHpad, -conduitHpad], [conduitHpad, -conduitHpad],
+];
+
+/** arc TextureRegion pixel setters bridged to this port's flipped-v UVs. */
+function trSetXpx(reg: TextureRegion, x: number): void {
+  reg.u = x / (reg.texture?.width ?? 1);
+}
+function trSetYpx(reg: TextureRegion, y: number): void {
+  // arc setY: v = y/texH (top-down) → port v2 = 1 - y/texH
+  reg.v2 = 1 - y / (reg.texture?.height ?? 1);
+}
+function trSetWidthPx(reg: TextureRegion, w: number): void {
+  reg.u2 = reg.u + w / (reg.texture?.width ?? 1);
+  reg.width = w;
+}
+function trSetHeightPx(reg: TextureRegion, h: number): void {
+  // arc setHeight: v2 = v + h/texH → port v = port.v2 - h/texH
+  reg.v = reg.v2 - h / (reg.texture?.height ?? 1);
+  reg.height = h;
+}
+
+let conduitRotateRegions: (TextureRegion | null)[][][] | null = null;
+
+function buildConduitRotateRegions(): (TextureRegion | null)[][][] {
+  const out: (TextureRegion | null)[][][] = [];
+  for (let rot = 0; rot < 4; rot++) {
+    out[rot] = [];
+    for (let fluid = 0; fluid < 2; fluid++) {
+      out[rot][fluid] = [];
+      for (let frame = 0; frame < Liquid.animationFrames; frame++) {
+        const base = cachedRegion(`fluid-${fluid === 1 ? 'gas' : 'liquid'}-${frame}`);
+        if (base === null) {
+          out[rot][fluid][frame] = null;
+          continue;
+        }
+        const r = new TextureRegion();
+        r.set(base);
+        // Conduit.load() padding (Conduit.java L85-97)
+        const tex = r.texture!;
+        const px = Math.round(r.u * tex.width); // getX()
+        const py = Math.round((1 - r.v2) * tex.height); // arc getY(): image-top row
+        if (rot === 0) {
+          trSetXpx(r, px + conduitRotatePad);
+          trSetHeightPx(r, r.height - conduitRotatePad);
+        } else if (rot === 1) {
+          trSetWidthPx(r, r.width - conduitRotatePad);
+          trSetHeightPx(r, r.height - conduitRotatePad);
+        } else if (rot === 2) {
+          trSetWidthPx(r, r.width - conduitRotatePad);
+          trSetYpx(r, py + conduitRotatePad);
+        } else {
+          trSetXpx(r, px + conduitRotatePad);
+          trSetYpx(r, py + conduitRotatePad);
+        }
+        out[rot][fluid][frame] = r;
+      }
+    }
+  }
+  return out;
+}
+
+function conduitRotateRegion(rot: number, gas: number, frame: number): TextureRegion | null {
+  if (conduitRotateRegions === null) conduitRotateRegions = buildConduitRotateRegions();
+  return conduitRotateRegions[rot][gas][frame];
+}
+
+/** Drawf.liquid (Drawf.java L391-396). */
+function drawfLiquid(region: TextureRegion | null, x: number, y: number, alpha: number, color: Color): void {
+  if (region === null || alpha < 1 / 255) return;
+  Draw.color(color, alpha * color.a);
+  Draw.rect(region, x, y);
+  Draw.color();
+}
+
+/** arc Draw.scl(x, y) / Draw.scl() (Draw.java) — port keeps scl as a field. */
+function drawScl(x: number, y: number): void {
+  Draw.xscl = x;
+  Draw.yscl = y;
+}
+
+/** Java Conduit default botColor (Conduit.java L32: #565656). */
+const defaultConduitBotColor = new Color().setHex('565656');
+
+function conduitBotColor(block: Block): Color {
+  return st<LiquidConduitStats>(block).botColor ?? defaultConduitBotColor;
 }
 
 // ===========================================================================
@@ -893,18 +1426,37 @@ export class DuctBuild extends BehaviorBuild {
   progressv = 0;
   current: Item | null = null;
   recDir = 0;
+  /** DuctBuild blend state (Duct.java L134). */
+  blendbits = 0;
+  xscl = 1;
+  yscl = 1;
+  blending = 0;
   next: Building | null = null;
+  nextc: DuctBuild | null = null;
 
   get speed(): number {
     return st<DuctStats>(this.block).speed ?? 5;
   }
 
+  get armored(): boolean {
+    return st<DuctStats>(this.block).armored === true;
+  }
+
   onProximityUpdate(): void {
+    // Java DuctBuild.onProximityUpdate (Duct.java L246-257)
     super.onProximityUpdate();
+    const bits = buildBlending(this.tile!, this.rotation, (tile, rotation, ox, oy, orot, oblock) =>
+      ductBlends(tile, rotation, ox, oy, orot, oblock, this.armored));
+    this.blendbits = bits[0];
+    this.xscl = bits[1];
+    this.yscl = bits[2];
+    this.blending = bits[4];
     this.next = this.front();
+    this.nextc = this.next instanceof DuctBuild ? this.next : null;
   }
 
   updateTile(): void {
+    // Java DuctBuild.updateTile (Duct.java L193-209)
     this.progressv += (this.edelta() / this.speed) * 2;
 
     if (this.current !== null && this.next !== null) {
@@ -923,27 +1475,102 @@ export class DuctBuild extends BehaviorBuild {
   }
 
   acceptItem(source: Building, item: Item): boolean {
-    const to = this.next;
-    return this.team === source.team && this.items!.total === 0 && to !== null && to.acceptItem(this, item);
+    // Java DuctBuild.acceptItem (Duct.java L212-221)
+    void item;
+    const facingEdge = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
+    // Java: facingEdge.relativeTo(tile) — direction FROM the facing edge TOWARD this tile
+    const rel = Tile.relativeToCoords(facingEdge.x, facingEdge.y, this.tile!.x, this.tile!.y);
+    if (this.armored) {
+      //armored acceptance
+      return this.current === null && this.items!.total === 0 &&
+        ((source.block!.rotate && source.front() === this && source.block!.hasItems && source.block!.isDuct) ||
+          rel === this.rotation);
+    }
+    //standard acceptance - do not accept from front
+    return this.current === null && this.items!.total === 0 &&
+      !(source.block!.rotate && this.next === source) && facingEdge !== null &&
+      Math.abs(rel - this.rotation) !== 2;
   }
 
   handleItem(source: Building, item: Item): void {
-    this.recDir = this.relativeTo(source);
-    this.items!.add(item, 1);
+    // Java DuctBuild.handleItem (Duct.java L237-243)
     this.current = item;
+    this.progressv = -1;
+    this.recDir = relativeToEdgeOf(this, source.tile!);
+    this.items!.add(item, 1);
     this.noSleep();
+  }
+
+  removeStack(item: Item, amount: number): number {
+    // Java DuctBuild.removeStack (Duct.java L223-228)
+    const removed = super.removeStack(item, amount);
+    if (item === this.current) this.current = null;
+    return removed;
+  }
+
+  handleStack(item: Item, amount: number, source: unknown): void {
+    // Java DuctBuild.handleStack (Duct.java L230-234)
+    super.handleStack(item, amount, source);
+    this.current = item;
   }
 
   draw(): void {
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
-    if (region !== null) Draw.rect(region, this.x, this.y, this.rotdeg());
-    if (this.current !== null) {
-      const r = findRegion(this.current.name);
+    // Java splits this into the cached under pass (drawCached → draw(true),
+    // botRegions) and the dynamic pass (draw → draw(false), topRegions + item);
+    // the port renders everything dynamically, so paint under first.
+    this.drawDuct(true);
+    this.drawDuct(false);
+  }
+
+  /** Java DuctBuild.draw(boolean under) (Duct.java L148-177). */
+  protected drawDuct(under: boolean): void {
+    const rotation = this.rotdeg();
+    const r = this.rotation;
+    const name = this.block.name;
+
+    Draw.z(Layer.blockUnder + 0.2);
+
+    //draw extra ducts facing this one for tiling purposes (Duct.java L154-161)
+    for (let i = 0; i < 4; i++) {
+      if ((this.blending & (1 << i)) !== 0) {
+        const dir = r - i;
+        const rot = i === 0 ? rotation : dir * 90;
+        this.drawAt(
+          this.x + Geometry.d4xi(dir) * tilesize * 0.75,
+          this.y + Geometry.d4yi(dir) * tilesize * 0.75,
+          0, rot, i !== 0 ? SliceMode.bottom : SliceMode.top, under,
+        );
+      }
+    }
+
+    //draw item (Duct.java L163-171): Tmp.v1.set(recDir edge).lerp(rot edge, clamp((progress+1)/(2-1/speed)))
+    if (!under && this.current !== null) {
+      Draw.z(Layer.blockUnder + 0.1);
       const f = Mathf.clamp((this.progressv + 1) / (2 - 1 / this.speed));
-      const fx = this.x + trnsX(this.recDir * 90, tilesize / 2) * (1 - f) + trnsX(this.rotation * 90, tilesize / 2) * f;
-      const fy = this.y + trnsY(this.recDir * 90, tilesize / 2) * (1 - f) + trnsY(this.rotation * 90, tilesize / 2) * f;
-      if (r !== null) Draw.rect(r, fx, fy, itemSize, itemSize);
+      const fromX = Geometry.d4xi(this.recDir) * tilesize / 2;
+      const fromY = Geometry.d4yi(this.recDir) * tilesize / 2;
+      const toX = Geometry.d4xi(r) * tilesize / 2;
+      const toY = Geometry.d4yi(r) * tilesize / 2;
+      const ir = cachedRegion(this.current.icon());
+      if (ir !== null) Draw.rect(ir, this.x + fromX + (toX - fromX) * f, this.y + fromY + (toY - fromY) * f, itemSize, itemSize);
+    }
+
+    drawScl(this.xscl, this.yscl);
+    Draw.z(Layer.blockUnder + 0.2);
+    this.drawAt(this.x, this.y, this.blendbits, rotation, SliceMode.none, under);
+    Draw.reset();
+  }
+
+  /** Java DuctBuild.drawAt (Duct.java L184-190). */
+  protected drawAt(x: number, y: number, bits: number, rotation: number, slice: number, under: boolean): void {
+    const name = this.block.name;
+    if (under) {
+      const r = sliced(ductBotRegion(name, bits), slice);
+      if (r !== null) Draw.rect(r, x, y, rotation);
+    } else {
+      const r = sliced(ductTopRegion(name, bits), slice);
+      if (r !== null) Draw.rect(r, x, y, rotation);
     }
   }
 
@@ -1034,16 +1661,76 @@ export class DirectionBridgeBuild extends BehaviorBuild {
   }
 
   acceptItem(source: Building, item: Item): boolean {
+    // Java DuctBridgeBuild.acceptItem (DuctBridge.java L61-67) — duct-bridge is
+    // the only item-carrying DirectionBridge in vanilla, so the port carries
+    // the override here.
     void item;
-    return this.team === source.team && this.items!.total < this.block.itemCapacity;
+    //only accept if there's an output point.
+    if (this.findLink() === null) return false;
+
+    const rel = relativeToEdgeOf(this, source.tile!);
+    return this.items!.total < this.block.itemCapacity && rel !== this.rotation &&
+      this.occupied[(rel + 2) % 4] === null;
   }
 
   draw(): void {
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
+    // Java: the base sprites (region + dir) come from the cache layer
+    // (DirectionBridgeBuild.drawCached, DirectionBridge.java L213-216); the
+    // dynamic draw below only draws the bridge (L219-225). The port renders
+    // everything dynamically, so paint the base first.
+    const region = cachedRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
-    const dir = findRegion(`${this.block.name}-dir`);
+    const dir = cachedRegion(`${this.block.name}-dir`);
     if (dir !== null) Draw.rect(dir, this.x, this.y, this.rotdeg());
+
+    const link = this.findLink();
+    if (link !== null) {
+      Draw.z(Layer.power - 1);
+      this.drawBridge(this.rotation, this.x, this.y, link.x, link.y, null);
+    }
+  }
+
+  /** Java DirectionBridge.drawBridge (DirectionBridge.java L166-196). */
+  drawBridge(rotation: number, x1: number, y1: number, x2: number, y2: number, liquidColor: Color | null): void {
+    const name = this.block.name;
+    Draw.alpha(renderer.bridgeOpacity);
+    const angle = angleTo(x1, y1, x2, y2);
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    const len = Math.max(Math.abs(x1 - x2), Math.abs(y1 - y2)) - this.block.size * tilesize;
+
+    const bridge = cachedRegion(`${name}-bridge`);
+    if (bridge !== null) Draw.rect(bridge, cx, cy, len, bridge.height * Draw.scl, angle);
+    if (liquidColor !== null) {
+      // Java L175-180 — liquid variant (DirectionLiquidBridge)
+      const liquidr = cachedRegion(`${name}-bridge-liquid`);
+      if (liquidr !== null) {
+        Draw.color(liquidColor, liquidColor.a * renderer.bridgeOpacity);
+        Draw.rect(liquidr, cx, cy, len, liquidr.height * Draw.scl, angle);
+        Draw.color();
+        Draw.alpha(renderer.bridgeOpacity);
+      }
+    }
+    const bridgeBot = cachedRegion(`${name}-bridge-bottom`);
+    if (bridgeBot !== null) {
+      Draw.color(0.4, 0.4, 0.4, 0.4 * renderer.bridgeOpacity);
+      Draw.rect(bridgeBot, cx, cy, len, bridgeBot.height * Draw.scl, angle);
+      Draw.reset();
+    }
+    Draw.alpha(renderer.bridgeOpacity);
+
+    // Java L188-193: arrows under Lod.l1 — active at every normal zoom level
+    // (Lod.threshold1 = 1.4 px/world unit ≈ 170 tiles across the screen), so
+    // the port draws them unconditionally.
+    const arrow = cachedRegion(`${name}-arrow`);
+    if (arrow !== null) {
+      for (let i = 6; i <= len + this.block.size * tilesize - 5; i += 5) {
+        Draw.rect(arrow, x1 + Geometry.d4xi(rotation) * i, y1 + Geometry.d4yi(rotation) * i, angle);
+      }
+    }
+
+    Draw.reset();
   }
 }
 
@@ -1056,8 +1743,241 @@ export interface DuctBridgeStats {
 }
 
 // ===========================================================================
+// DirectionLiquidBridge — reinforced-bridge-conduit (liquid duct bridge)
+// ===========================================================================
+
+/**
+ * DirectionLiquidBridge.DuctBridgeBuild (DirectionLiquidBridge.java L36-93) —
+ * forwards liquid to the linked bridge and draws the liquid-tinted bridge.
+ */
+export class DirectionLiquidBridgeBuild extends DirectionBridgeBuild {
+  get liquidPadding(): number {
+    // Java DirectionLiquidBridge.liquidPadding (L16, default 1)
+    return st<{ liquidPadding?: number }>(this.block).liquidPadding ?? 1;
+  }
+
+  updateTile(): void {
+    // Java DuctBridgeBuild.updateTile (DirectionLiquidBridge.java L60-78)
+    const link = (this.lastLink = this.findLink());
+    if (link !== null) {
+      this.moveLiquid(link, this.liquids!.current());
+      link.occupied[this.rotation % 4] = this;
+    }
+
+    if (link === null) {
+      if (this.liquids!.currentAmount() > 0.0001 && this.timer(1, 1)) { // Java timerFlow (DirectionLiquidBridge.java L13: timers++ → 1, after Block.timerDump=0); no other timer on this build in the port
+        this.moveLiquidForward(false, this.liquids!.current());
+      }
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const occ = this.occupied[i];
+      if (occ === null || occ.rotation !== i || !occ.isValid() || occ.lastLink !== this) {
+        this.occupied[i] = null;
+      }
+    }
+  }
+
+  acceptItem(_source: Building, _item: Item): boolean {
+    // R5-D3: this block carries no items. Java never overrides acceptItem here
+    // (DirectionLiquidBridge.java has none), so the BuildingComp base runs
+    // (BuildingComp.java L870-872): `block.consumesItem(item)` is false (no
+    // item consumers) and it returns false WITHOUT touching the null items
+    // module. The inherited DuctBridge override dereferences `items!` and
+    // crashed when a duct facing a linked reinforced-bridge-conduit called
+    // moveForward → acceptItem.
+    return false;
+  }
+
+  acceptLiquid(source: Building, liquid: Liquid): boolean {
+    // Java DuctBridgeBuild.acceptLiquid (DirectionLiquidBridge.java L81-92)
+    const link = this.findLink();
+    //only accept if there's an output point, or it comes from a link
+    if (link === null && !(source instanceof DirectionBridgeBuild && source.findLink() === this)) return false;
+
+    const rel = relativeToEdgeOf(this, source.tile!);
+
+    return (
+      this.block.hasLiquids && this.team === source.team &&
+      (this.liquids!.current() === liquid || this.liquids!.get(this.liquids!.current()) < 0.2) && rel !== this.rotation &&
+      (this.occupied[(rel + 2) % 4] === null || this.occupied[(rel + 2) % 4] === source)
+    );
+  }
+
+  draw(): void {
+    // Java DuctBridgeBuild.draw (DirectionLiquidBridge.java L44-57); the bottom
+    // region comes from drawCached (L39-41: Draw.rect(bottomRegion, x, y)) —
+    // the port renders dynamically, so paint it first.
+    if (!canDraw()) return;
+    const bottom = cachedRegion(`${this.block.name}-bottom`);
+    if (bottom !== null) Draw.rect(bottom, this.x, this.y);
+
+    if (this.liquids!.currentAmount() > 0.001) {
+      const pad = this.liquidPadding;
+      drawTiledFrames(this.block.size, this.x, this.y, pad, pad, pad, pad,
+        this.liquids!.current(), this.liquids!.currentAmount() / this.block.liquidCapacity);
+    }
+
+    const region = cachedRegion(this.block.name);
+    if (region !== null) Draw.rect(region, this.x, this.y);
+    const dir = cachedRegion(`${this.block.name}-dir`);
+    if (dir !== null) Draw.rect(dir, this.x, this.y, this.rotdeg());
+
+    const link = this.findLink();
+    if (link !== null) {
+      Draw.z(Layer.power - 1);
+      const liquid = this.liquids!.current();
+      // Java L55: Tmp.c1.set(color).a(amount / capacity * color.a)
+      const color = tmpC1.setc(liquid.color).aof(
+        Math.min(1, this.liquids!.currentAmount() / this.block.liquidCapacity) * liquid.color.a,
+      );
+      this.drawBridge(this.rotation, this.x, this.y, link.x, link.y, color);
+    }
+  }
+}
+
+// ===========================================================================
+// LiquidBridge — bridge-conduit, phase-conduit (liquid ItemBridge)
+// (class body placed after ItemBridgeBuild below — it extends that class)
+// ===========================================================================
+
+// ===========================================================================
+// OverflowDuct — overflow-duct, underflow-duct
+// ===========================================================================
+
+/** OverflowDuct.OverflowDuctBuild (OverflowDuct.java L63-160). */
+export class OverflowDuctBuild extends BehaviorBuild {
+  /** Java field `progress` (renamed). */
+  progressv = 0;
+  current: Item | null = null;
+
+  get speed(): number {
+    return st<DuctStats>(this.block).speed ?? 5;
+  }
+
+  get invert(): boolean {
+    return st<{ invert?: boolean }>(this.block).invert === true;
+  }
+
+  updateTile(): void {
+    // Java OverflowDuctBuild.updateTile (OverflowDuct.java L74-95)
+    this.progressv += (this.edelta() / this.speed) * 2;
+
+    if (this.current !== null) {
+      if (this.progressv >= 1 - 1 / this.speed) {
+        const target = this.target();
+        if (target !== null) {
+          target.handleItem(this, this.current);
+          this.cdump = this.cdump === 0 ? 2 : 0;
+          this.items!.remove(this.current, 1);
+          this.current = null;
+          this.progressv %= 1 - 1 / this.speed;
+        }
+      }
+    } else {
+      this.progressv = 0;
+    }
+
+    if (this.current === null && this.items!.total > 0) {
+      this.current = this.items!.first();
+    }
+  }
+
+  target(): Building | null {
+    // Java OverflowDuctBuild.target (OverflowDuct.java L98-132)
+    if (this.current === null) return null;
+
+    if (this.invert) { //Lots of extra code. Make separate UnderflowDuct class?
+      const l = this.left();
+      const r = this.right();
+      const lc = l !== null && l.team === this.team && l.acceptItem(this, this.current);
+      const rc = r !== null && r.team === this.team && r.acceptItem(this, this.current);
+
+      if (lc && !rc) {
+        return l;
+      } else if (rc && !lc) {
+        return r;
+      } else if (lc && rc) {
+        return this.cdump === 0 ? l : r;
+      }
+    }
+
+    const front = this.front();
+    if (front !== null && front.team === this.team && front.acceptItem(this, this.current)) {
+      return front;
+    }
+
+    if (this.invert) return null;
+
+    for (let i = -1; i <= 1; i++) {
+      const dir = Mathf.mod(this.rotation + (((i + this.cdump + 1) % 3) - 1), 4);
+      if (dir === this.rotation) continue;
+      const other = this.nearbyRot(dir);
+      if (other !== null && other.team === this.team && other.acceptItem(this, this.current)) {
+        return other;
+      }
+    }
+
+    return null;
+  }
+
+  acceptItem(source: Building, item: Item): boolean {
+    // Java OverflowDuctBuild.acceptItem (OverflowDuct.java L134-138):
+    // Edges.getFacingEdge(source.tile, tile).relativeTo(tile) == rotation
+    void item;
+    if (this.current !== null || this.items!.total !== 0) return false;
+    const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
+    return Tile.relativeToCoords(facing.x, facing.y, this.tile!.x, this.tile!.y) === this.rotation;
+  }
+
+  handleItem(_source: Building, item: Item): void {
+    // Java OverflowDuctBuild.handleItem (OverflowDuct.java L154-159)
+    this.current = item;
+    this.progressv = -1;
+    this.items!.add(item, 1);
+    this.noSleep();
+  }
+
+  removeStack(item: Item, amount: number): number {
+    // Java OverflowDuctBuild.removeStack (OverflowDuct.java L141-145)
+    const removed = super.removeStack(item, amount);
+    if (item === this.current) this.current = null;
+    return removed;
+  }
+
+  handleStack(item: Item, amount: number, source: unknown): void {
+    // Java OverflowDuctBuild.handleStack (OverflowDuct.java L148-151)
+    super.handleStack(item, amount, source);
+    this.current = item;
+  }
+
+  draw(): void {
+    // Java OverflowDuctBuild.draw (OverflowDuct.java L68-71)
+    if (!canDraw()) return;
+    const region = cachedRegion(this.block.name);
+    if (region !== null) Draw.rect(region, this.x, this.y);
+    const top = cachedRegion(`${this.block.name}-top`);
+    if (top !== null) Draw.rect(top, this.x, this.y, this.rotdeg());
+  }
+}
+
+// ===========================================================================
 // ItemBridge (item-bridge, phase-conveyor)
 // ===========================================================================
+
+/**
+ * Java ItemBridge.lastBuild (ItemBridge.java L41) — the most recently
+ * player-placed bridge per block type; findLink auto-links to it while it has
+ * no link of its own. Keyed by block name == Java's per-block-instance field.
+ */
+const lastItemBridgeByBlock = new Map<string, ItemBridgeBuild>();
+
+/** Java ItemBridge.lastBuild (ItemBridge.java L41) — block-level read for
+ *  drawPlace (production.ts itemBridgeDrawPlace, W13-F1 P1): the most
+ *  recently player-placed build of this exact block type. */
+export function lastPlacedItemBridge(block: Block): ItemBridgeBuild | null {
+  return lastItemBridgeByBlock.get(block.name) ?? null;
+}
 
 export class ItemBridgeBuild extends BehaviorBuild {
   link = -1;
@@ -1084,24 +2004,27 @@ export class ItemBridgeBuild extends BehaviorBuild {
   }
 
   playerPlaced(_config: unknown): void {
+    // Java ItemBridgeBuild.playerPlaced (ItemBridge.java L211-220)
     const link = this.findLink(this.tile!.x, this.tile!.y);
     if (this.linkValid(this.tile, link) && this.link !== link!.pos() && !this.proximity.includes(link!.build!)) {
       (link!.build as ItemBridgeBuild).configure(this.tile!.pos());
     }
+    // Java L219: lastBuild = this (feeds the next placement's findLink).
+    lastItemBridgeByBlock.set(this.block.name, this);
   }
 
-  /** Java ItemBridge.findLink — scans outward in 4 directions. */
+  /**
+   * Java ItemBridge.findLink (ItemBridge.java L167-173) — NOT a radial scan:
+   * returns the last player-placed bridge of this exact type when it is in
+   * line/range, valid, not this tile, and still unlinked; otherwise null.
+   * (The old 4-direction scan auto-linked to ANY bridge in range and could
+   * overwrite an existing link — R5-D4.)
+   */
   findLink(x: number, y: number): Tile | null {
     const tile = world.tile(x, y);
-    if (tile !== null) {
-      for (let i = 0; i < 4; i++) {
-        const d = [1, 0, -1, 0][i];
-        const dy = [0, 1, 0, -1][i];
-        for (let j = 1; j <= this.range; j++) {
-          const other = world.tile(x + d * j, y + dy * j);
-          if (this.linkValid(tile, other)) return other;
-        }
-      }
+    const lastBuild = lastItemBridgeByBlock.get(this.block.name) ?? null;
+    if (tile !== null && lastBuild !== null && this.linkValid(tile, lastBuild.tile) && lastBuild.tile !== tile && lastBuild.link === -1) {
+      return lastBuild.tile;
     }
     return null;
   }
@@ -1109,8 +2032,14 @@ export class ItemBridgeBuild extends BehaviorBuild {
   linkValid(tile: Tile | null, other: Tile | null, checkDouble = true): boolean {
     if (other === null || tile === null || !this.positionsValid(tile.x, tile.y, other.x, other.y)) return false;
 
+    // Java ItemBridge.linkValid (ItemBridge.java L149-155). The second clause
+    // covers tiles that are not themselves ItemBridges (e.g. drawPlace
+    // previews): then `other` only needs to be this block type. `tile.build
+    // instanceof ItemBridgeBuild` == `tile.block() instanceof ItemBridge`
+    // (bridge/phase-conveyor/bridge-conveyor/bridge-conduit/phase-conduit).
     return (
-      (other.block === tile.block && tile.block === this.block) &&
+      ((other.block === tile.block && tile.block === this.block) ||
+        (!(tile.build instanceof ItemBridgeBuild) && other.block === this.block)) &&
       (other.team() === tile.team() || tile.block !== this.block) &&
       (!checkDouble || (other.build as ItemBridgeBuild).link !== tile.pos())
     );
@@ -1205,6 +2134,17 @@ export class ItemBridgeBuild extends BehaviorBuild {
     return this.checkDump(to);
   }
 
+  acceptLiquid(source: Building, liquid: Liquid): boolean {
+    // Java ItemBridgeBuild.acceptLiquid (ItemBridge.java L434-439) — defined on
+    // the item-bridge base and inherited by LiquidBridgeBuild
+    // (bridge-conduit/phase-conduit): a linked bridge accepts only matching /
+    // nearly-empty liquid, never from the side it outputs to (checkAccept);
+    // an unlinked bridge accepts nothing (checkAccept → false).
+    return this.block.hasLiquids && this.team === source.team &&
+      (this.liquids!.current() === liquid || this.liquids!.get(this.liquids!.current()) < 0.2) &&
+      this.checkAccept(source, world.tile(this.link));
+  }
+
   protected checkAccept(source: Building, link: Tile | null): boolean {
     if (this.tile === null || this.linked(source)) return true;
 
@@ -1244,26 +2184,80 @@ export class ItemBridgeBuild extends BehaviorBuild {
     return true;
   }
 
+  shouldConsume(): boolean {
+    // Java ItemBridgeBuild.shouldConsume (ItemBridge.java L495-497) — bridges
+    // (phase-conveyor/phase-conduit) only draw power with a valid link.
+    return this.hadValidLink && this.enabled;
+  }
+
   draw(): void {
+    // Java ItemBridgeBuild.draw (ItemBridge.java L371-421).
     if (!canDraw()) return;
-    const base = findRegion(this.block.name);
+    const base = cachedRegion(this.block.name);
     if (base !== null) Draw.rect(base, this.x, this.y);
+
+    Draw.z(Layer.power);
 
     const other = world.tile(this.link);
     if (!this.linkValid(this.tile, other)) return;
+    if (renderer.bridgeOpacity === 0) return;
 
-    const end = findRegion(`${this.block.name}-end`);
     const i = this.relativeTo(other!.x, other!.y);
+    const stats = st<ItemBridgeStats>(this.block);
+
+    if (stats.pulse === true) {
+      Draw.colorLerp(Color.white, Color.black, Mathf.absin(Time.time, 6, 0.07));
+    }
+
+    const warmup = this.block.hasPower ? this.warmup() : 1;
+
+    Draw.alpha((stats.fadeIn !== false ? Math.max(warmup, 0.25) : 1) * renderer.bridgeOpacity);
+
+    const end = cachedRegion(`${this.block.name}-end`);
     if (end !== null) {
       Draw.rect(end, this.x, this.y, i * 90 + 90);
       Draw.rect(end, other!.drawx(), other!.drawy(), i * 90 + 270);
     }
-    Lines.stroke(1);
-    Lines.line(this.x, this.y, other!.worldx(), other!.worldy());
-    const arrow = findRegion('bridge-arrow');
-    if (arrow !== null) {
-      Draw.rect(arrow, (this.x + other!.worldx()) / 2, (this.y + other!.worldy()) / 2, i * 90);
+
+    // Java L394-402: textured bridge line between half-tile insets. The port
+    // has no textured Lines, but links are always axis-aligned, so the span is
+    // a stretched quad (same approach as DirectionBridge.drawBridge).
+    const bridge = cachedRegion(`${this.block.name}-bridge`);
+    const bridgeWidth = stats.bridgeWidth ?? 6.5;
+    const dx = Geometry.d4xi(i), dy = Geometry.d4yi(i);
+    const x1 = this.x + dx * (tilesize / 2), y1 = this.y + dy * (tilesize / 2);
+    const x2 = other!.worldx() - dx * (tilesize / 2), y2 = other!.worldy() - dy * (tilesize / 2);
+    if (bridge !== null) {
+      Draw.rect(bridge, (x1 + x2) / 2, (y1 + y2) / 2, Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1)), bridgeWidth, i * 90);
+    } else {
+      Lines.stroke(bridgeWidth);
+      Lines.line(x1, y1, x2, y2);
     }
+
+    const dist = Math.max(Math.abs(other!.x - this.tile!.x), Math.abs(other!.y - this.tile!.y)) - 1;
+
+    Draw.color();
+
+    // Java L408-418: moving arrows. Lod.l1 is active at every normal zoom
+    // (Lod.java: alpha1 = 1 at >= 1.6 px/world unit), so drawn unconditionally
+    // (same call as DirectionBridge.drawBridge).
+    const arrow = cachedRegion(`${this.block.name}-arrow`);
+    if (arrow !== null) {
+      const arrowSpacing = stats.arrowSpacing ?? 4;
+      const arrowOffset = stats.arrowOffset ?? 2;
+      const arrowPeriod = stats.arrowPeriod ?? 0.4;
+      const arrowTimeScl = stats.arrowTimeScl ?? 6.2;
+      const arrows = Math.trunc(dist * tilesize / arrowSpacing);
+      for (let a = 0; a < arrows; a++) {
+        Draw.alpha(Mathf.absin(a - this.time / arrowTimeScl, arrowPeriod, 1) * warmup * renderer.bridgeOpacity);
+        Draw.rect(arrow,
+          this.x + dx * (tilesize / 2 + a * arrowSpacing + arrowOffset),
+          this.y + dy * (tilesize / 2 + a * arrowSpacing + arrowOffset),
+          i * 90);
+      }
+    }
+
+    Draw.reset();
   }
 
   version(): number {
@@ -1392,16 +2386,138 @@ export class BufferedItemBridgeBuild extends ItemBridgeBuild {
   }
 }
 
+/** LiquidBridge.LiquidBridgeBuild (LiquidBridge.java L19-32) — bridge-conduit, phase-conduit. */
+export class LiquidBridgeBuild extends ItemBridgeBuild {
+  override updateTransport(other: Building): void {
+    // Java L23-26: if(warmup >= 0.25f){ moved |= moveLiquid(other, current) > 0.05f; }
+    if (this.warmupv >= 0.25) {
+      this.moved = this.moveLiquid(other, this.liquids!.current()) > 0.05 || this.moved;
+    }
+  }
+
+  override doDump(): void {
+    // Java L29-31
+    this.dumpLiquid(this.liquids!.current(), 1);
+  }
+}
+
 // ===========================================================================
 // DuctRouter (duct-router) — sorter-config router, persists sortItem
 // ===========================================================================
 
-/** mindustry DuctRouter.DuctRouterBuild — version 1, s(sortItem). */
-export class DuctRouterBuild extends RouterBuild {
+/**
+ * mindustry DuctRouter.DuctRouterBuild — version 1, s(sortItem).
+ * Java DuctRouter extends Block (NOT Router): the whole body is its own
+ * progress/current/target logic (DuctRouter.java L76-208), so this port extends
+ * BehaviorBuild directly instead of reusing RouterBuild.
+ */
+export class DuctRouterBuild extends BehaviorBuild {
   sortItem: Item | null = null;
+  /** Java field `progress` (renamed). */
+  progressv = 0;
+  current: Item | null = null;
+
+  get speed(): number {
+    // Java DuctRouter.speed = 5f; Blocks.java sets 4 (duct-router).
+    return st<{ speed?: number }>(this.block).speed ?? 5;
+  }
 
   config(): Item | null {
     return this.sortItem;
+  }
+
+  updateTile(): void {
+    // Java DuctRouterBuild.updateTile (DuctRouter.java L101-121)
+    this.progressv += (this.edelta() / this.speed) * 2;
+
+    if (this.current !== null) {
+      if (this.progressv >= 1 - 1 / this.speed) {
+        const target = this.target();
+        if (target !== null) {
+          target.handleItem(this, this.current);
+          this.items!.remove(this.current, 1);
+          this.current = null;
+          this.progressv %= 1 - 1 / this.speed;
+        }
+      }
+    } else {
+      this.progressv = 0;
+    }
+
+    if (this.current === null && this.items!.total > 0) {
+      this.current = this.items!.first();
+    }
+  }
+
+  target(): Building | null {
+    // Java DuctRouterBuild.target (DuctRouter.java L138-157) — sort-aware
+    // round-robin: when sortItem is set, matching items go front, others sideways.
+    if (this.current === null) return null;
+
+    const dump = this.cdump;
+
+    for (let i = 0; i < this.proximity.length; i++) {
+      const other = this.proximity[(i + dump) % this.proximity.length];
+      const rel = this.relativeTo(other);
+
+      if (
+        !(this.sortItem !== null && (this.current === this.sortItem) !== (rel === this.rotation)) &&
+        !(rel === (this.rotation + 2) % 4) && other.team === this.team && other.acceptItem(this, this.current)
+      ) {
+        this.incrementDump(this.proximity.length);
+        return other;
+      }
+
+      this.incrementDump(this.proximity.length);
+    }
+
+    return null;
+  }
+
+  acceptItem(source: Building, item: Item): boolean {
+    // Java DuctRouterBuild.acceptItem (DuctRouter.java L159-163): back-only.
+    void item;
+    if (this.current !== null || this.items!.total !== 0) return false;
+    const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile!);
+    return Tile.relativeToCoords(facing.x, facing.y, this.tile!.x, this.tile!.y) === this.rotation;
+  }
+
+  removeStack(item: Item, amount: number): number {
+    // Java DuctRouterBuild.removeStack (DuctRouter.java L165-170)
+    const removed = super.removeStack(item, amount);
+    if (item === this.current) this.current = null;
+    return removed;
+  }
+
+  handleStack(item: Item, amount: number, source: unknown): void {
+    // Java DuctRouterBuild.handleStack (DuctRouter.java L172-176)
+    super.handleStack(item, amount, source);
+    this.current = item;
+  }
+
+  handleItem(_source: Building, item: Item): void {
+    // Java DuctRouterBuild.handleItem (DuctRouter.java L178-184)
+    this.current = item;
+    this.progressv = -1;
+    this.items!.add(item, 1);
+    this.noSleep();
+  }
+
+  draw(): void {
+    // Java DuctRouterBuild.draw (DuctRouter.java L83-92): base region, then
+    // either the sort item's colored center square or the rotated top sprite.
+    // (No in-transit item is drawn — unlike Router.Building.draw.)
+    if (!canDraw()) return;
+    const region = cachedRegion(this.block.name);
+    if (region !== null) Draw.rect(region, this.x, this.y);
+    if (this.sortItem !== null) {
+      Draw.color(this.sortItem.color);
+      Draw.rect('center', this.x, this.y);
+      Draw.color();
+    } else {
+      const top = cachedRegion(`${this.block.name}-top`);
+      if (top !== null) Draw.rect(top, this.x, this.y, this.rotdeg());
+    }
   }
 
   version(): number {
@@ -1559,37 +2675,195 @@ export class LiquidBlockBuild extends BehaviorBuild {
   }
 }
 
-/** Conduit.ConduitBuild — forwards current liquid to the facing tile. */
+/** Conduit.ConduitBuild — autotiled conduit with smoothed liquid (Conduit.java L155-268). */
 export class ConduitBuild extends LiquidBlockBuild {
+  /** Java ConduitBuild fields (Conduit.java L156-158). */
   smoothLiquid = 0;
+  blendbits = 0;
+  xscl = 1;
+  yscl = 1;
+  blending = 0;
+  capped = false;
+  backCapped = false;
 
   get leaks(): boolean {
     return st<LiquidConduitStats>(this.block).leaks !== false;
   }
 
-  updateTile(): void {
-    const leaks = this.leaks && !this.nextLiquidSolid();
-    this.moveLiquidForward(leaks, this.liquids!.current());
-    this.smoothLiquid = lerpD(this.smoothLiquid, this.liquids!.currentAmount() > 0.001 ? 1 : 0, 0.08);
+  /** Java `block instanceof ArmoredConduit` (plated-conduit, reinforced-conduit). */
+  get armored(): boolean {
+    return armoredConduitNames.has(this.block.name);
   }
 
-  protected nextLiquidSolid(): boolean {
-    const next = this.tile!.nearbyRot(this.rotation);
-    return next !== null && next.block.hasLiquids;
+  get padCorners(): boolean {
+    // Conduit.padCorners (Conduit.java L42)
+    return st<LiquidConduitStats>(this.block).padCorners !== false;
+  }
+
+  updateTile(): void {
+    // Java ConduitBuild.updateTile (Conduit.java L248-257)
+    this.smoothLiquid = lerpDelta(this.smoothLiquid, this.liquids!.currentAmount() / this.block.liquidCapacity, 0.05);
+
+    if (this.liquids!.currentAmount() > 0.0001 && this.timer(1, 1)) { // Java timerFlow (Conduit.java L30: timers++ → 1, after Block.timerDump=0); conduit builds use no other timer in the port
+      this.moveLiquidForward(this.leaks, this.liquids!.current());
+      this.noSleep();
+    } else {
+      this.sleep();
+    }
+  }
+
+  onProximityUpdate(): void {
+    // Java ConduitBuild.onProximityUpdate (Conduit.java L225-238)
+    super.onProximityUpdate();
+
+    const bits = buildBlending(this.tile!, this.rotation, (tile, rotation, ox, oy, orot, oblock) =>
+      this.armored
+        ? armoredConduitBlends(tile, rotation, ox, oy, orot, oblock)
+        : conduitBlends(tile, rotation, ox, oy, orot, oblock));
+    this.blendbits = bits[0];
+    this.xscl = bits[1];
+    this.yscl = bits[2];
+    this.blending = bits[4];
+
+    const next = this.front();
+    const prev = this.back();
+    this.capped = next === null || next.team !== this.team || !next.block!.hasLiquids;
+    this.backCapped = this.blendbits === 0 && (prev === null || prev.team !== this.team || !prev.block!.hasLiquids);
+  }
+
+  acceptLiquid(source: Building, liquid: Liquid): boolean {
+    // Java ConduitBuild.acceptLiquid (Conduit.java L241-245): no liquid mixing
+    // unless nearly empty, no back-flow from the block this conduit outputs
+    // to, and wake the conduit so it can flow this tick (noSleep).
+    this.noSleep();
+    const base =
+      (this.liquids!.current() === liquid || this.liquids!.currentAmount() < 0.2) &&
+      (this.tile === null || source === this || (source.relativeTo(this.tile.x, this.tile.y) + 2) % 4 !== this.rotation);
+    if (!this.armored) return base;
+    // Java ArmoredConduitBuild.acceptLiquid (ArmoredConduit.java L23-27) —
+    // armored conduits (plated/reinforced) additionally only take liquid from
+    // conduits, reinforced bridge-conduits and liquid junctions, or from their
+    // back side, or from non-adjacent sources. Java's `source.block instanceof
+    // Conduit | DirectionLiquidBridge | LiquidJunction` maps to the port's
+    // build classes (conduit/pulse-conduit/plated-conduit/reinforced-conduit →
+    // ConduitBuild; reinforced-bridge-conduit → DirectionLiquidBridgeBuild;
+    // liquid-junction/reinforced-liquid-junction → LiquidJunctionBuild).
+    return base && (
+      this.tile === null ||
+      source instanceof ConduitBuild ||
+      source instanceof DirectionLiquidBridgeBuild ||
+      source instanceof LiquidJunctionBuild ||
+      source.tile!.absoluteRelativeTo(this.tile.x, this.tile.y) === this.rotation ||
+      !source.proximity.includes(this)
+    );
   }
 
   draw(): void {
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
-    if (region !== null) Draw.rect(region, this.x, this.y, this.rotdeg());
+    // Java splits this into drawCached (under pass: botRegions + caps) and
+    // draw (top pass: liquid + topRegions); the port paints under first.
+    this.drawConduit(true);
+    this.drawConduit(false);
+  }
+
+  /** Java ConduitBuild.draw(boolean under) (Conduit.java L170-194). */
+  protected drawConduit(under: boolean): void {
+    const r = this.rotation;
+    const name = this.block.name;
+
+    if (under) Draw.color(conduitBotColor(this.block));
+
+    //draw extra conduits facing this one for tiling purposes (Conduit.java L177-182)
+    Draw.z(Layer.blockUnder);
+    for (let i = 0; i < 4; i++) {
+      if ((this.blending & (1 << i)) !== 0) {
+        const dir = r - i;
+        this.drawAt(
+          this.x + Geometry.d4xi(dir) * tilesize * 0.75,
+          this.y + Geometry.d4yi(dir) * tilesize * 0.75,
+          0, i === 0 ? r : dir, i !== 0 ? SliceMode.bottom : SliceMode.top, under,
+        );
+      }
+    }
+
+    Draw.z(Layer.block);
+
+    drawScl(this.xscl, this.yscl);
+    this.drawAt(this.x, this.y, this.blendbits, r, SliceMode.none, under);
+    Draw.reset();
+
+    if (!under) return;
+
+    // caps (Conduit.java L192-193) — under pass only
+    const cap = cachedRegion(`${name}-cap`);
+    if (cap !== null) {
+      if (this.capped) Draw.rect(cap, this.x, this.y, this.rotdeg());
+      if (this.backCapped) Draw.rect(cap, this.x, this.y, this.rotdeg() + 180);
+    }
+  }
+
+  /** Java ConduitBuild.drawAt (Conduit.java L196-222). */
+  protected drawAt(x: number, y: number, bits: number, rotation: number, slice: number, under: boolean): void {
+    const name = this.block.name;
+    const angle = rotation * 90;
+    if (under) {
+      const r = sliced(conduitBotRegion(name, bits), slice);
+      if (r !== null) Draw.rect(r, x, y, angle);
+    } else {
+      const offset = this.yscl === -1 ? 3 : 0;
+
+      const liquid = this.liquids!.current();
+      const frame = liquid.getAnimationFrame();
+      const gas = liquid.gas ? 1 : 0;
+      let ox = 0;
+      let oy = 0;
+      const wrapRot = (rotation + offset) % 4;
+      let liquidr: TextureRegion | null = cachedRegion(`fluid-${gas === 1 ? 'gas' : 'liquid'}-${frame}`);
+      if (bits === 1 && this.padCorners) {
+        const padded = conduitRotateRegion(wrapRot, gas, frame);
+        if (padded !== null) liquidr = padded;
+        ox = conduitRotateOffsets[wrapRot][0];
+        oy = conduitRotateOffsets[wrapRot][1];
+      }
+
+      //the drawing state machine sure was a great design choice with no
+      //downsides or hidden behavior!!! (Conduit.java L214-218)
+      const xscl = Draw.xscl, yscl = Draw.yscl;
+      drawScl(1, 1);
+      drawfLiquid(sliced(liquidr, slice), x + ox, y + oy, this.smoothLiquid, tmpC1.setc(liquid.color).aof(1));
+      drawScl(xscl, yscl);
+
+      const r = sliced(conduitTopRegion(name, bits), slice);
+      if (r !== null) Draw.rect(r, x, y, angle);
+    }
   }
 }
 
-/** LiquidRouter / liquid containers — dumps all directions (liquid router). */
+/** LiquidRouter / liquid containers — dumps all directions (LiquidRouter.java L23-44). */
 export class LiquidRouterBuild extends LiquidBlockBuild {
+  get liquidPadding(): number {
+    // LiquidRouter.liquidPadding (LiquidRouter.java L8)
+    return st<{ liquidPadding?: number }>(this.block).liquidPadding ?? 0;
+  }
+
+  updateTile(): void {
+    // Java LiquidRouterBuild.updateTile (LiquidRouter.java L25-27)
+    this.dumpLiquid(this.liquids!.current());
+  }
+
   draw(): void {
+    // Java LiquidRouterBuild.draw (LiquidRouter.java L30-38)
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
+    const bottom = cachedRegion(`${this.block.name}-bottom`);
+    if (bottom !== null) Draw.rect(bottom, this.x, this.y);
+
+    if (this.liquids!.currentAmount() > 0.001) {
+      const pad = this.liquidPadding;
+      drawTiledFrames(this.block.size, this.x, this.y, pad, pad, pad, pad,
+        this.liquids!.current(), this.liquids!.currentAmount() / this.block.liquidCapacity);
+    }
+
+    const region = cachedRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
   }
 }
@@ -1614,13 +2888,9 @@ export class LiquidJunctionBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
-    const region = findRegion(this.block.name);
+    const region = cachedRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
   }
-}
-
-function lerpD(from: number, to: number, frac: number): number {
-  return from + (to - from) * Math.min(1, frac * Time.delta);
 }
 
 // ===========================================================================

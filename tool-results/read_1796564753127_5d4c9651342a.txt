@@ -1,0 +1,819 @@
+     1→package mindustry.core;
+     2→
+     3→import arc.*;
+     4→import arc.audio.*;
+     5→import arc.func.*;
+     6→import arc.graphics.*;
+     7→import arc.math.*;
+     8→import arc.struct.*;
+     9→import arc.util.*;
+    10→import arc.util.CommandHandler.*;
+    11→import arc.util.io.*;
+    12→import arc.util.serialization.*;
+    13→import arc.util.serialization.JsonValue.*;
+    14→import mindustry.*;
+    15→import mindustry.annotations.Annotations.*;
+    16→import mindustry.audio.*;
+    17→import mindustry.core.GameState.*;
+    18→import mindustry.entities.*;
+    19→import mindustry.entities.units.*;
+    20→import mindustry.game.EventType.*;
+    21→import mindustry.game.*;
+    22→import mindustry.game.Teams.*;
+    23→import mindustry.gen.*;
+    24→import mindustry.io.*;
+    25→import mindustry.io.TypeIO.*;
+    26→import mindustry.logic.*;
+    27→import mindustry.net.Administration.*;
+    28→import mindustry.net.*;
+    29→import mindustry.net.Packets.*;
+    30→import mindustry.world.*;
+    31→import mindustry.world.modules.*;
+    32→
+    33→import java.io.*;
+    34→import java.util.*;
+    35→import java.util.zip.*;
+    36→
+    37→import static mindustry.Vars.*;
+    38→
+    39→public class NetClient implements ApplicationListener{
+    40→    private static final long entitySnapshotTimeout = 1000 * 20;
+    41→    private static final float dataTimeout = 60 * 30;
+    42→    private static final Timekeeper
+    43→        playerSyncTime = Timekeeper.ofMillis(66),
+    44→        planSyncTime = Timekeeper.ofSeconds(0.5f),
+    45→        pingTime = Timekeeper.ofSeconds(1f);
+    46→    private static final Reads dataReads = new Reads(null);
+    47→    private static final JsonValue tmpJsonMap = new JsonValue(ValueType.object);
+    48→
+    49→    private long ping;
+    50→    //private Interval timer = new Interval(5);
+    51→    /** Whether the client is currently connecting. */
+    52→    private boolean connecting = false;
+    53→    /** If true, no message will be shown on disconnect. */
+    54→    private boolean quiet = false;
+    55→    /** Whether to suppress disconnect events completely.*/
+    56→    private boolean quietReset = false;
+    57→    /** Counter for data timeout. */
+    58→    private float timeoutTime = 0f;
+    59→    /** Timestamp for last UDP state snapshot received. */
+    60→    private long lastSnapshotTimestamp;
+    61→    /** Last sent client snapshot ID. */
+    62→    private int lastSent;
+    63→
+    64→    /** List of entities that were removed, and need not be added while syncing. */
+    65→    private IntSet removed = new IntSet();
+    66→    /** Byte stream for reading in snapshots. */
+    67→    private ReusableByteInStream byteStream = new ReusableByteInStream();
+    68→    private DataInputStream dataStream = new DataInputStream(byteStream);
+    69→    private Reads dataStreamReads = new Reads(dataStream);
+    70→    /** Packet handlers for custom types of messages. */
+    71→    private ObjectMap<String, Seq<Cons<String>>> customPacketHandlers = new ObjectMap<>();
+    72→    /** Packet handlers for custom types of messages, in binary. */
+    73→    private ObjectMap<String, Seq<Cons<byte[]>>> customBinaryPacketHandlers = new ObjectMap<>();
+    74→    private static final ClientBuildPlans plansOut = new ClientBuildPlans();
+    75→
+    76→    public NetClient(){
+    77→
+    78→        net.handleClient(Connect.class, packet -> {
+    79→            Log.info("Connecting to server: @", packet.addressTCP);
+    80→
+    81→            player.admin = false;
+    82→
+    83→            reset();
+    84→
+    85→            //connection after reset
+    86→            if(!net.client()){
+    87→                Log.info("Connection canceled.");
+    88→                disconnectQuietly();
+    89→                return;
+    90→            }
+    91→
+    92→            ui.loadfrag.hide();
+    93→            ui.loadfrag.show("@connecting.establish");
+    94→
+    95→            ui.loadfrag.setButton(() -> {
+    96→                ui.loadfrag.hide();
+    97→                disconnectQuietly();
+    98→            });
+    99→
+   100→            String locale = Core.settings.getString("locale");
+   101→            if(locale.equals("default")){
+   102→                locale = Locale.getDefault().toString();
+   103→            }
+   104→
+   105→            var c = new ConnectPacket();
+   106→            c.name = player.name;
+   107→            c.locale = locale;
+   108→            c.mods = mods.getModStrings();
+   109→            c.mobile = mobile;
+   110→            c.versionType = Version.type;
+   111→            c.color = player.color.rgba();
+   112→            c.usid = getUsid(packet.addressTCP);
+   113→            c.uuid = platform.getUUID();
+   114→
+   115→            if(c.uuid == null){
+   116→                ui.showErrorMessage("@invalidid");
+   117→                ui.loadfrag.hide();
+   118→                disconnectQuietly();
+   119→                return;
+   120→            }
+   121→
+   122→            net.send(c, true);
+   123→        });
+   124→
+   125→        net.handleClient(Disconnect.class, packet -> {
+   126→            if(quietReset) return;
+   127→
+   128→            connecting = false;
+   129→            logic.reset();
+   130→            platform.updateRPC();
+   131→            player.name = Core.settings.getString("name");
+   132→            player.color.set(Core.settings.getInt("color-0"));
+   133→
+   134→            if(quiet) return;
+   135→
+   136→            Time.runTask(3f, ui.loadfrag::hide);
+   137→
+   138→            if(packet.reason != null){
+   139→                ui.showSmall(switch(packet.reason){
+   140→                    case "closed" -> "@disconnect.closed";
+   141→                    case "timeout" -> "@disconnect.timeout";
+   142→                    default -> "@disconnect.error";
+   143→                }, "@disconnect.closed");
+   144→            }else{
+   145→                ui.showErrorMessage("@disconnect");
+   146→            }
+   147→        });
+   148→
+   149→        net.handleClient(WorldStream.class, data -> {
+   150→            Log.info("Received world data: @", Strings.formatByteCount(data.stream.available()));
+   151→            NetworkIO.loadWorld(new InflaterInputStream(data.stream));
+   152→
+   153→            finishConnecting();
+   154→        });
+   155→
+   156→        net.handleClient(AssetRequirementStream.class, data -> {
+   157→            Seq<String> required = NetworkIO.readRequiredAssets(new InflaterInputStream(data.stream));
+   158→            ShortSeq missing = new ShortSeq();
+   159→            for(int i = 0; i < required.size; i++){
+   160→                if(!assetCache.has(required.get(i))){
+   161→                    missing.add((short)i);
+   162→                }
+   163→            }
+   164→            Log.info("Requesting @ asset(s) from the server.", missing.size);
+   165→            Call.requestAssets(missing.toArray());
+   166→        });
+   167→
+   168→        net.handleClient(StreamBegin.class, data -> {
+   169→            boolean isWorld = data.type == Net.packetIdWorldStream, isAssets = data.type == Net.packetIdAssetStream;
+   170→
+   171→            if(isWorld || isAssets){
+   172→                ui.loadfrag.showProgressBar();
+   173→                ui.loadfrag.setProgress(0f);
+   174→                ui.loadfrag.snapProgress();
+   175→                ui.loadfrag.setText(Core.bundle.format(isWorld ? "receiving.world" : "receiving.assets", Strings.formatByteCount(data.total)));
+   176→            }
+   177→
+   178→            if(isAssets){
+   179→                //make this new thread block as it loads the assets
+   180→                Threads.daemon(() -> {
+   181→                    Log.info("Receiving asset data: @", Strings.formatByteCount(data.total));
+   182→
+   183→                    try{
+   184→                        NetworkIO.loadAssets(data.incrementalStream);
+   185→
+   186→                        //after receiving assets, tell the server that the client is ready to handle the world
+   187→                        Core.app.post(Call::requestWorld);
+   188→                    }catch(Exception e){
+   189→                        Core.app.post(() -> {
+   190→                            ui.showException("@receiving.assets.fail", e);
+   191→                            disconnectQuietly();
+   192→                        });
+   193→                    }
+   194→                });
+   195→            }
+   196→        });
+   197→    }
+   198→
+   199→    public void addPacketHandler(String type, Cons<String> handler){
+   200→        customPacketHandlers.get(type, Seq::new).add(handler);
+   201→    }
+   202→
+   203→    public Seq<Cons<String>> getPacketHandlers(String type){
+   204→        return customPacketHandlers.get(type, Seq::new);
+   205→    }
+   206→
+   207→    public void addBinaryPacketHandler(String type, Cons<byte[]> handler){
+   208→        customBinaryPacketHandlers.get(type, Seq::new).add(handler);
+   209→    }
+   210→
+   211→    public Seq<Cons<byte[]>> getBinaryPacketHandlers(String type){
+   212→        return customBinaryPacketHandlers.get(type, Seq::new);
+   213→    }
+   214→
+   215→    @Remote(targets = Loc.server, variants = Variant.both)
+   216→    public static void clientBinaryPacketReliable(String type, byte[] contents){
+   217→        var arr = netClient.customBinaryPacketHandlers.get(type);
+   218→        if(arr != null){
+   219→            for(var c : arr){
+   220→                c.get(contents);
+   221→            }
+   222→        }
+   223→    }
+   224→
+   225→    @Remote(targets = Loc.server, variants = Variant.both, unreliable = true)
+   226→    public static void clientBinaryPacketUnreliable(String type, byte[] contents){
+   227→        clientBinaryPacketReliable(type, contents);
+   228→    }
+   229→
+   230→    @Remote(targets = Loc.server, variants = Variant.both)
+   231→    public static void clientPacketReliable(String type, String contents){
+   232→        var arr = netClient.customPacketHandlers.get(type);
+   233→        if(arr != null){
+   234→            for(Cons<String> c : arr){
+   235→                c.get(contents);
+   236→            }
+   237→        }
+   238→    }
+   239→
+   240→    @Remote(targets = Loc.server, variants = Variant.both, unreliable = true)
+   241→    public static void clientPacketUnreliable(String type, String contents){
+   242→        clientPacketReliable(type, contents);
+   243→    }
+   244→
+   245→    @Remote(variants = Variant.both)
+   246→    public static void playMusic(String musicName, boolean interrupt){
+   247→        if(musicName == null || headless) return;
+   248→
+   249→        //play null = stop music
+   250→        Music music = SoundControl.findMusic(musicName);
+   251→        control.sound.playMusic(music, interrupt);
+   252→    }
+   253→
+   254→    @Remote(variants = Variant.both, unreliable = true, called = Loc.server)
+   255→    public static void sound(Sound sound, float volume, float pitch, float pan){
+   256→        if(sound == null || headless) return;
+   257→
+   258→        sound.play(Mathf.clamp(volume, 0, 8f) * Core.audio.sfxVolume, Mathf.clamp(pitch, 0f, 20f), pan, false, false);
+   259→    }
+   260→
+   261→    @Remote(variants = Variant.both, unreliable = true, called = Loc.server)
+   262→    public static void soundAt(Sound sound, float x, float y, float volume, float pitch){
+   263→        if(sound == null || headless) return;
+   264→
+   265→        sound.at(x, y, Mathf.clamp(pitch, 0f, 20f), Mathf.clamp(volume, 0, 4f));
+   266→    }
+   267→
+   268→    @Remote(variants = Variant.both, unreliable = true)
+   269→    public static void effect(Effect effect, float x, float y, float rotation, Color color){
+   270→        if(effect == null) return;
+   271→
+   272→        effect.at(x, y, rotation, color);
+   273→    }
+   274→
+   275→    @Remote(variants = Variant.both, unreliable = true)
+   276→    public static void effect(Effect effect, float x, float y, float rotation, Color color, Object data){
+   277→        if(effect == null) return;
+   278→
+   279→        effect.at(x, y, rotation, color, data);
+   280→    }
+   281→
+   282→    @Remote(variants = Variant.both)
+   283→    public static void effectReliable(Effect effect, float x, float y, float rotation, Color color){
+   284→        effect(effect, x, y, rotation, color);
+   285→    }
+   286→
+   287→    @Remote(targets = Loc.server, variants = Variant.both)
+   288→    public static void sendMessage(String message, @Nullable String unformatted, @Nullable Player playersender){
+   289→        if(Vars.ui != null){
+   290→            Vars.ui.chatfrag.addMessage(message);
+   291→            Sounds.uiChat.play();
+   292→        }
+   293→
+   294→        if(playersender != null && unformatted != null){
+   295→            //display raw unformatted text above player head
+   296→            playersender.lastText(unformatted);
+   297→            playersender.textFadeTime(1f);
+   298→
+   299→            Events.fire(new PlayerChatEvent(playersender, unformatted));
+   300→        }
+   301→    }
+   302→
+   303→    //equivalent to above method but there's no sender and no console log
+   304→    @Remote(called = Loc.server, targets = Loc.server)
+   305→    public static void sendMessage(String message){
+   306→        if(Vars.ui != null){
+   307→            Vars.ui.chatfrag.addMessage(message);
+   308→            Sounds.uiChat.play();
+   309→        }
+   310→    }
+   311→
+   312→    //called when a server receives a chat message from a player
+   313→    @Remote(called = Loc.server, targets = Loc.client)
+   314→    public static void sendChatMessage(Player player, String message){
+   315→
+   316→        //do not receive chat messages from clients that are too young or not registered
+   317→        if(net.server() && player != null && player.con != null && (Time.timeSinceMillis(player.con.connectTime) < 500 || !player.con.hasConnected || !player.isAdded())) return;
+   318→
+   319→        //detect and kick for foul play
+   320→        if(player != null && player.con != null && !player.con.chatRate.allow(2000, Config.chatSpamLimit.num())){
+   321→            player.con.kick(KickReason.kick);
+   322→            player.con.blacklist();
+   323→            return;
+   324→        }
+   325→
+   326→        if(message == null) return;
+   327→
+   328→        if(message.length() > maxTextLength){
+   329→            throw new ValidateException(player, "Player has sent a message above the text limit.");
+   330→        }
+   331→
+   332→        message = message.replace("\n", "");
+   333→
+   334→        Events.fire(new PlayerChatEvent(player, message));
+   335→
+   336→        //log commands before they are handled
+   337→        if(message.startsWith(netServer.clientCommands.getPrefix()) && Config.logCommands.bool()){
+   338→            //log with brackets
+   339→            Log.info("<&fi@: @&fr>", "&lk" + player.plainName(), "&lw" + message);
+   340→        }
+   341→
+   342→        //check if it's a command
+   343→        CommandResponse response = netServer.clientCommands.handleMessage(message, player);
+   344→        if(response.type == ResponseType.noCommand){ //no command to handle
+   345→            message = netServer.admins.filterMessage(player, message);
+   346→            //suppress chat message if it's filtered out
+   347→            if(message == null){
+   348→                return;
+   349→            }
+   350→
+   351→            //special case; graphical server needs to see its message
+   352→            if(!headless){
+   353→                sendMessage(netServer.chatFormatter.format(player, message), message, player);
+   354→            }
+   355→
+   356→            //server console logging
+   357→            Log.info("&fi@: @", "&lc" + player.plainName(), "&lw" + message);
+   358→
+   359→            //invoke event for all clients but also locally
+   360→            //this is required so other clients get the correct name even if they don't know who's sending it yet
+   361→            Call.sendMessage(netServer.chatFormatter.format(player, message), message, player);
+   362→        }else{
+   363→
+   364→            //a command was sent, now get the output
+   365→            if(response.type != ResponseType.valid){
+   366→                String text = netServer.invalidHandler.handle(player, response);
+   367→                if(text != null){
+   368→                    player.sendMessage(text);
+   369→                }
+   370→            }
+   371→        }
+   372→    }
+   373→
+   374→    @Remote(called = Loc.client, variants = Variant.one)
+   375→    public static void connect(String ip, int port){
+   376→        if(!steam && (ip.startsWith("steam:") || ip.startsWith("steamserver:"))) return;
+   377→        netClient.disconnectQuietly();
+   378→        logic.reset();
+   379→
+   380→        ui.join.connect(ip, port);
+   381→    }
+   382→
+   383→    @Remote(targets = Loc.client, priority = PacketPriority.high)
+   384→    public static void ping(Player player, long time){
+   385→        Call.pingResponse(player.con, time);
+   386→    }
+   387→
+   388→    @Remote(variants = Variant.one)
+   389→    public static void pingResponse(long time){
+   390→        netClient.ping = Time.timeSinceMillis(time);
+   391→    }
+   392→
+   393→    @Remote(variants = Variant.one)
+   394→    public static void traceInfo(Player player, TraceInfo info){
+   395→        if(player != null){
+   396→            ui.traces.show(player, info);
+   397→        }
+   398→    }
+   399→
+   400→    @Remote(variants = Variant.one, priority = PacketPriority.high)
+   401→    public static void kick(KickReason reason){
+   402→        netClient.disconnectQuietly();
+   403→        logic.reset();
+   404→
+   405→        if(reason == KickReason.serverRestarting){
+   406→            ui.join.reconnect();
+   407→            return;
+   408→        }
+   409→
+   410→        if(!reason.quiet){
+   411→            if(reason.extraText() != null){
+   412→                ui.showText(reason.toString(), reason.extraText());
+   413→            }else{
+   414→                ui.showText("@disconnect", reason.toString());
+   415→            }
+   416→        }
+   417→        ui.loadfrag.hide();
+   418→    }
+   419→
+   420→    @Remote(variants = Variant.one, priority = PacketPriority.high)
+   421→    public static void kick(String reason){
+   422→        netClient.disconnectQuietly();
+   423→        logic.reset();
+   424→        ui.showText("@disconnect", reason, Align.left);
+   425→        ui.loadfrag.hide();
+   426→    }
+   427→
+   428→    @Remote(variants = Variant.both)
+   429→    public static void setRules(Rules rules){
+   430→        state.rules = rules;
+   431→    }
+   432→
+   433→    @Remote(variants = Variant.both)
+   434→    public static void setRule(String rule, String jsonData){
+   435→        try{
+   436→            //readField searches for the specified value, so create a fake parent for it.
+   437→            tmpJsonMap.child = null;
+   438→            tmpJsonMap.addChild(rule, new JsonReader().parse(jsonData));
+   439→            JsonIO.json.readField(state.rules, rule, tmpJsonMap);
+   440→        }catch(Throwable error){
+   441→            Log.err("Failed to read rule", error);
+   442→        }
+   443→    }
+   444→
+   445→    //NOTE: avoid using this, runs into packet/buffer size limitations
+   446→    @Remote(variants = Variant.both)
+   447→    public static void setObjectives(MapObjectives executor){
+   448→        state.rules.objectives = executor;
+   449→    }
+   450→
+   451→    @Remote(variants = Variant.both, called = Loc.server)
+   452→    public static void clearObjectives(){
+   453→        state.rules.objectives.clear();
+   454→    }
+   455→
+   456→    @Remote(variants = Variant.both, called = Loc.server)
+   457→    public static void completeObjective(int index){
+   458→        var obj = state.rules.objectives.get(index);
+   459→        if(obj != null){
+   460→            obj.done();
+   461→        }
+   462→    }
+   463→
+   464→    @Remote(variants = Variant.both)
+   465→    public static void worldDataBegin(){
+   466→        Groups.clear();
+   467→        netClient.removed.clear();
+   468→        logic.reset();
+   469→        netClient.connecting = true;
+   470→
+   471→        net.setClientLoaded(false);
+   472→
+   473→        ui.loadfrag.show("@connecting.establish");
+   474→
+   475→        ui.loadfrag.setButton(() -> {
+   476→            ui.loadfrag.hide();
+   477→
+   478→            netClient.disconnectQuietly();
+   479→        });
+   480→    }
+   481→
+   482→    @Remote(variants = Variant.one)
+   483→    public static void setPosition(float x, float y){
+   484→        if(player.dead()) return;
+   485→        player.unit().set(x, y);
+   486→        player.set(x, y);
+   487→    }
+   488→
+   489→    @Remote(variants = Variant.both, unreliable = true)
+   490→    public static void setCameraPosition(float x, float y){
+   491→        if(Core.camera != null){
+   492→            Core.camera.position.set(x, y);
+   493→        }
+   494→    }
+   495→
+   496→    @Remote
+   497→    public static void playerDisconnect(int playerid){
+   498→        if(netClient != null){
+   499→            netClient.addRemovedEntity(playerid);
+   500→        }
+   501→        Groups.player.removeByID(playerid);
+   502→    }
+   503→
+   504→    public static void readSyncEntity(DataInputStream input, Reads read) throws IOException{
+   505→        int id = input.readInt();
+   506→        byte typeID = input.readByte();
+   507→
+   508→        Syncc entity = Groups.sync.getByID(id);
+   509→        boolean add = false, created = false;
+   510→
+   511→        if(entity == null && id == player.id()){
+   512→            entity = player;
+   513→            add = true;
+   514→        }
+   515→
+   516→        //entity must not be added yet, so create it
+   517→        if(entity == null){
+   518→            entity = (Syncc)EntityMapping.map(typeID & 0xFF).get();
+   519→            entity.id(id);
+   520→            if(!netClient.isEntityUsed(entity.id())){
+   521→                add = true;
+   522→            }
+   523→            created = true;
+   524→        }
+   525→
+   526→        //read the entity
+   527→        entity.readSync(read);
+   528→
+   529→        if(created){
+   530→            //snap initial starting position
+   531→            entity.snapSync();
+   532→        }
+   533→
+   534→        if(add){
+   535→            entity.add();
+   536→            netClient.addRemovedEntity(entity.id());
+   537→        }
+   538→    }
+   539→
+   540→    @Remote(variants = Variant.both, priority = PacketPriority.low, unreliable = true)
+   541→    public static void entitySnapshot(short amount, byte[] data){
+   542→        try{
+   543→            netClient.lastSnapshotTimestamp = Time.millis();
+   544→            netClient.byteStream.setBytes(data);
+   545→            DataInputStream input = netClient.dataStream;
+   546→            Reads reads = netClient.dataStreamReads;
+   547→
+   548→            for(int j = 0; j < amount; j++){
+   549→                readSyncEntity(input, reads);
+   550→            }
+   551→        }catch(Exception e){
+   552→            //don't disconnect, just log it
+   553→            Log.err("Error reading entity snapshot", e);
+   554→        }
+   555→    }
+   556→
+   557→    @Remote(variants = Variant.one, priority = PacketPriority.low, unreliable = true)
+   558→    public static void hiddenSnapshot(IntSeq ids){
+   559→        for(int i = 0; i < ids.size; i++){
+   560→            int id = ids.items[i];
+   561→            var entity = Groups.sync.getByID(id);
+   562→            if(entity != null){
+   563→                entity.handleSyncHidden();
+   564→            }
+   565→        }
+   566→    }
+   567→
+   568→    @Remote(variants = Variant.both, priority = PacketPriority.low, unreliable = true)
+   569→    public static void blockSnapshot(short amount, byte[] data){
+   570→        try{
+   571→            netClient.byteStream.setBytes(data);
+   572→            DataInputStream input = netClient.dataStream;
+   573→            Reads reads = netClient.dataStreamReads;
+   574→
+   575→            for(int i = 0; i < amount; i++){
+   576→                int pos = input.readInt();
+   577→                short block = input.readShort();
+   578→                Tile tile = world.tile(pos);
+   579→                if(tile == null || tile.build == null){
+   580→                    Log.warn("Missing entity at @. Skipping block snapshot.", tile);
+   581→                    break;
+   582→                }
+   583→                if(tile.build.block.id != block){
+   584→                    Log.warn("Block ID mismatch at @: @ != @. Skipping block snapshot.", tile, tile.build.block.id, block);
+   585→                    break;
+   586→                }
+   587→                tile.build.readSync(reads, tile.build.version());
+   588→            }
+   589→        }catch(Exception e){
+   590→            Log.err(e);
+   591→        }
+   592→    }
+   593→
+   594→    @Remote(priority = PacketPriority.low, unreliable = true)
+   595→    public static void stateSnapshot(float waveTime, int wave, int enemies, boolean paused, boolean gameOver, int timeData, byte tps, long rand0, long rand1, byte[] coreData){
+   596→        try{
+   597→            if(wave > state.wave){
+   598→                state.wave = wave;
+   599→                Events.fire(new WaveEvent());
+   600→            }
+   601→
+   602→            state.gameOver = gameOver;
+   603→            state.wavetime = waveTime;
+   604→            state.wave = wave;
+   605→            state.enemies = enemies;
+   606→            if(!state.isMenu()){
+   607→                state.set(paused ? State.paused : State.playing);
+   608→            }
+   609→            state.serverTps = tps & 0xff;
+   610→
+   611→            //note that this is far from a guarantee that random state is synced - tiny changes in delta and ping can throw everything off again.
+   612→            //syncing will only make much of a difference when rand() is called infrequently
+   613→            GlobalVars.rand.seed0 = rand0;
+   614→            GlobalVars.rand.seed1 = rand1;
+   615→
+   616→            universe.updateNetSeconds(timeData);
+   617→
+   618→            netClient.byteStream.setBytes(coreData);
+   619→            DataInputStream input = netClient.dataStream;
+   620→            dataReads.input = input;
+   621→
+   622→            int teams = input.readUnsignedByte();
+   623→            for(int i = 0; i < teams; i++){
+   624→                int team = input.readUnsignedByte();
+   625→                TeamData data = Team.all[team].data();
+   626→                if(data.cores.any()){
+   627→                    data.cores.first().items.read(dataReads);
+   628→                }else{
+   629→                    new ItemModule().read(dataReads);
+   630→                }
+   631→            }
+   632→
+   633→        }catch(IOException e){
+   634→            throw new RuntimeException(e);
+   635→        }
+   636→    }
+   637→
+   638→    @Override
+   639→    public void update(){
+   640→        if(!net.client()) return;
+   641→
+   642→        if(state.isGame()){
+   643→            if(!connecting){
+   644→                sync();
+   645→
+   646→                //timeout if UDP snapshot packets are not received for a while
+   647→                if(lastSnapshotTimestamp > 0 && Time.timeSinceMillis(lastSnapshotTimestamp) > entitySnapshotTimeout){
+   648→                    Log.err("Timed out after not received UDP snapshots.");
+   649→                    quiet = true;
+   650→                    ui.showErrorMessage("@disconnect.snapshottimeout");
+   651→                    net.disconnect();
+   652→                    lastSnapshotTimestamp = 0;
+   653→                }
+   654→            }
+   655→        }else if(!connecting){
+   656→            net.disconnect();
+   657→        }else{ //...must be connecting
+   658→            timeoutTime += Time.delta;
+   659→            if(timeoutTime > dataTimeout){
+   660→                Log.err("Failed to load data!");
+   661→                ui.loadfrag.hide();
+   662→                quiet = true;
+   663→                ui.showErrorMessage("@disconnect.data");
+   664→                net.disconnect();
+   665→                timeoutTime = 0f;
+   666→            }
+   667→        }
+   668→    }
+   669→
+   670→    /** Resets the world data timeout counter. */
+   671→    public void resetTimeout(){
+   672→        timeoutTime = 0f;
+   673→    }
+   674→
+   675→    public boolean isConnecting(){
+   676→        return connecting;
+   677→    }
+   678→
+   679→    public int getPing(){
+   680→        return (int)ping;
+   681→    }
+   682→
+   683→    private void finishConnecting(){
+   684→        state.set(State.playing);
+   685→        connecting = false;
+   686→        ui.join.hide();
+   687→        net.setClientLoaded(true);
+   688→        Core.app.post(Call::connectConfirm);
+   689→        Time.runTask(40f, platform::updateRPC);
+   690→        Core.app.post(ui.loadfrag::hide);
+   691→        lastSnapshotTimestamp = Time.millis();
+   692→    }
+   693→
+   694→    private void reset(){
+   695→        net.setClientLoaded(false);
+   696→        removed.clear();
+   697→        timeoutTime = 0f;
+   698→        connecting = true;
+   699→        quietReset = false;
+   700→        quiet = false;
+   701→        lastSent = 0;
+   702→        lastSnapshotTimestamp = 0;
+   703→
+   704→        Groups.clear();
+   705→        ui.chatfrag.clearMessages();
+   706→    }
+   707→
+   708→    public void beginConnecting(){
+   709→        connecting = true;
+   710→    }
+   711→
+   712→    /** Disconnects, resetting state to the menu. */
+   713→    public void disconnectQuietly(){
+   714→        quiet = true;
+   715→        connecting = false;
+   716→        net.disconnect();
+   717→    }
+   718→
+   719→    /** Disconnects, causing no further changes or reset.*/
+   720→    public void disconnectNoReset(){
+   721→        quiet = quietReset = true;
+   722→        net.disconnect();
+   723→    }
+   724→
+   725→    /** When set, any disconnects will be ignored and no dialogs will be shown. */
+   726→    public void setQuiet(){
+   727→        quiet = true;
+   728→    }
+   729→
+   730→    public void clearRemovedEntity(int id){
+   731→        removed.remove(id);
+   732→    }
+   733→
+   734→    public void addRemovedEntity(int id){
+   735→        removed.add(id);
+   736→    }
+   737→
+   738→    public boolean isEntityUsed(int id){
+   739→        return removed.contains(id);
+   740→    }
+   741→
+   742→    void sync(){
+   743→        if(playerSyncTime.poll()){
+   744→            boolean dead = player.dead();
+   745→            Unit unit = dead ? null : player.unit();
+   746→            int uid = dead || unit == null ? -1 : unit.id;
+   747→
+   748→            Call.clientSnapshot(
+   749→            lastSent++,
+   750→            uid,
+   751→            dead,
+   752→            dead ? player.x : unit.x, dead ? player.y : unit.y,
+   753→            dead ? 0f : unit.aimX(), dead ? 0f : unit.aimY(),
+   754→            unit == null ? 0f : unit.rotation,
+   755→            unit instanceof Mechc m ? m.baseRotation() : 0,
+   756→            unit == null ? 0f : unit.vel.x, unit == null ? 0f : unit.vel.y,
+   757→            dead ? null : unit.mineTile,
+   758→            player.boosting, player.shooting, ui.chatfrag.shown(), control.input.isBuilding,
+   759→            player.selectedBlock, player.selectedRotation, player.isBuilder() && unit != null ? unit.plans : null,
+   760→            Core.camera.position.x, Core.camera.position.y,
+   761→            Core.camera.width, Core.camera.height
+   762→            );
+   763→        }
+   764→
+   765→        if(pingTime.poll()){
+   766→            Call.ping(Time.millis());
+   767→        }
+   768→
+   769→        if(planSyncTime.poll()){
+   770→            int id = ++player.lastPreviewPlanGroup;
+   771→
+   772→            plansOut.clear();
+   773→            control.input.getSyncedPlans(plansOut);
+   774→            plansOut.truncate(maxPlayerPreviewPlans);
+   775→
+   776→            if(plansOut.isEmpty()){
+   777→                Call.clientPlanSnapshot(id, null);
+   778→            }else{
+   779→                BuildPlan[] items = plansOut.items;
+   780→                int size = plansOut.size;
+   781→                //max snapshot size = 800
+   782→                //max reasonable plan size = 12
+   783→                //divide the two to get the size of plan batches
+   784→                final int chunkSize = 900 / 12;
+   785→
+   786→                if(size < chunkSize){
+   787→                    Call.clientPlanSnapshot(id, plansOut);
+   788→                }else{
+   789→                    for(int i = 0; i < size; i += chunkSize){
+   790→                        int len = Math.min(i + chunkSize, size) - i;
+   791→                        ClientBuildPlans cb = new ClientBuildPlans(len);
+   792→                        System.arraycopy(items, i, cb.items, 0, len);
+   793→                        cb.size = len;
+   794→
+   795→                        Call.clientPlanSnapshot(id, cb);
+   796→                    }
+   797→                }
+   798→            }
+   799→        }
+   800→    }
+   801→
+   802→    String getUsid(String ip){
+   803→        //consistently use the latter part of an IP, if possible
+   804→        if(ip.contains("/")){
+   805→            ip = ip.substring(ip.indexOf("/") + 1);
+   806→        }
+   807→
+   808→        if(Core.settings.getString("usid-" + ip, null) != null){
+   809→            return Core.settings.getString("usid-" + ip, null);
+   810→        }else{
+   811→            byte[] bytes = new byte[8];
+   812→            new Rand().nextBytes(bytes);
+   813→            String result = new String(Base64Coder.encode(bytes));
+   814→            Core.settings.put("usid-" + ip, result);
+   815→            return result;
+   816→        }
+   817→    }
+   818→}
+   819→

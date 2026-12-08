@@ -47,10 +47,14 @@
  *    pan): zoomBy/setZoom/getZoom, getRegion, getFullRegion,
  *    clickWorldPosition.
  *
- * Not ported (documented): fog of war shading, net player labels/pings,
- * objective markers, ui.editor guards (no editor UI in this port).
+ * Not ported (documented): net player labels/pings, objective markers,
+ * ui.editor guards (no editor UI in this port).
  * W10-F6: drawSpawns (spawn/wave indicator, fullView) and attack indicators
  * (both views) ARE ported — see drawEntities + game/attack-indicators.ts.
+ * W14-FOG2 G5: the fog-of-war overlay (dynamic+static quads through the fog
+ * shader, NEAREST "crisp pixels"), the realBlock undiscovered→air gate and
+ * the unit inFogTo skip ARE ported (MinimapRenderer.java L158/L203-237/
+ * L380-383) on top of game/fogcontrol.ts + graphics/fogrenderer.ts.
  *
  * `drawEntities` is a UI-SPACE call (y-down top-left screen coordinates, like
  * the scene): call it from the HUD fragment, not from inside renderer.draw's
@@ -63,7 +67,7 @@ import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
 import { Color } from '@/game/arc/graphics/color';
 import type { GL } from '@/game/arc/graphics/gl';
-import { Mathf } from '@/game/arc/util/math';
+import { Mathf, Scl } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { world } from '../world/world';
 import type { Block } from '../world/block';
@@ -75,12 +79,13 @@ import { Events, WorldLoadEvent, TileChangeEvent, TilePreChangeEvent, BuildTeamC
 import { Vars } from '../core/vars';
 import { waves } from '../game/waves';
 import { attackIndicators } from '../game/attack-indicators';
-import { Point2 } from '../world/tile';
+import { Point2, airBlock } from '../world/tile';
 import { Icon } from '../ui/icons';
 import { Interp } from '../entities/effects';
 import type { Glyph } from '@/game/arc/graphics/font';
 import type { CameraLike } from './blockrenderer';
 import { colorFor as mapIOColorFor, packedMapColor } from '../io/mapio';
+import { fogRenderer } from './fogrenderer';
 
 /** Java MinimapRenderer constants. */
 const baseSize = 16;
@@ -417,9 +422,18 @@ class MinimapRendererImpl {
 
   // ── colors ───────────────────────────────────────────────────────────────
 
-  /** Java realBlock (fog of war not ported — always the actual block). */
+  /**
+   * Java realBlock (MinimapRenderer.java L380-383): undiscovered buildings
+   * render as AIR on the minimap while fog of war is on (W14-FOG2 G5).
+   * `wasVisible` is set by blockrenderer's building draw loop (first on-screen
+   * frame) and Building.updateFogVisibility (the fog sweep).
+   */
   private realBlock(tile: Tile): Block {
-    return tile.block;
+    // Java: tile.build == null ? tile.block() : state.rules.fog &&
+    //      !tile.build.wasVisible ? Blocks.air : tile.block()
+    return tile.build === null
+      ? tile.block
+      : state.rules.fog && !tile.build.wasVisible ? airBlock() : tile.block;
   }
 
   /** Java MinimapRenderer.colorFor — 0xRRGGBBAA packed. */
@@ -512,9 +526,10 @@ class MinimapRendererImpl {
    * size; fullView = whole-map view (fullscreen map view), else the camera
    * crop (HUD minimap).
    *
-   * Not ported (documented in the module header): fog of war shading, net
-   * player labels/pings, objective markers; units are flat squares instead
-   * of rotated team-mixed icons.
+   * Not ported (documented in the module header): net player labels/pings,
+   * objective markers; units are flat squares instead of rotated team-mixed
+   * icons. The fog-of-war overlay + realBlock gate + unit fog skip ARE
+   * ported (W14-FOG2 G5).
    */
   drawEntities(x: number, y: number, w: number, h: number, fullView: boolean): void {
     const worldW = world.unitWidth();
@@ -549,12 +564,50 @@ class MinimapRendererImpl {
     // the view transform (units limited to the crop in the HUD view)
     const unitScale = w / rectW;
     for (const unit of Groups.unit.all as Unit[]) {
-      if (!unit.isValid() || !unit.type.drawMinimap) continue;
+      if (!unit.isValid()) continue;
+      // Java L158: if(unit.inFogTo(player.team()) || !unit.type.drawMinimap) continue;
+      if (unit.inFogTo(Vars.player.team) || !unit.type.drawMinimap) continue;
       if (!fullView
         && (unit.x < rectX || unit.x > rectX + rectW || unit.y < rectY || unit.y > rectY + rectH)) continue;
       Draw.color(unit.team.color);
       const s = Vars.tilesize * 3 * unitScale;
       Fill.crect(mapX(unit.x) - s / 2, mapY(unit.y) - s / 2, s, s);
+    }
+
+    // Java L203-237 — fog of war overlay (W14-FOG2 G5): the fog textures over
+    // the terrain, UNDER the spawn/camera/indicator overlays. Java draws a
+    // full-map rect through the view transform with Shaders.fog; the port maps
+    // the world rect into element space UNCLAMPED (the HUD element's
+    // clipBegin scissor clips the overflow exactly like Java's element clip).
+    if (state.rules.fog) {
+      if (fullView) {
+        // Java L205-209: max zoom out fixes everything, somehow?
+        const z = this.zoom;
+        this.setZoom(99999);
+        this.getRegion();
+        this.setZoom(z);
+      }
+
+      // Java L215/L227: TextureFilter.nearest — crisp pixels (drawFog re-sets
+      // LINEAR every frame, FogRenderer.java L107-110).
+      fogRenderer.setNearestFilters();
+
+      // UNCLAMPED world→element mapping for the full-map rect (mapX/mapY clamp
+      // markers into the element; the fog rect must not clamp).
+      const fogX0 = x + ((ts / 2 - rectX) / rectW) * w;
+      const fogX1 = x + ((worldW + ts / 2 - rectX) / rectW) * w;
+      const fogY0 = y + h - ((worldH + ts / 2 - rectY) / rectH) * h; // world NORTH = element top
+      const fogY1 = y + h - ((ts / 2 - rectY) / rectH) * h;          // world SOUTH = element bottom
+
+      // Java L223-224: dynamicColor with the 0.5 alpha floor (NaN → 0.5).
+      const dyn = state.rules.dynamicColor;
+      const dynA = Number.isNaN(dyn.a) ? 0.5 : Math.max(0.5, dyn.a);
+      fogRenderer.drawMinimapFogQuad(fogX0, fogY0, fogX1, fogY1, dyn.r, dyn.g, dyn.b, dynA);
+
+      // Java L226-232: static fog — must be black to fit with borders.
+      if (state.rules.staticFog) {
+        fogRenderer.drawMinimapStaticQuad(fogX0, fogY0, fogX1, fogY1);
+      }
     }
 
     // spawn/wave indicator (Java L240-241: fullView-only drawSpawns()) — BEFORE
@@ -563,12 +616,15 @@ class MinimapRendererImpl {
       this.drawSpawns(mapX, mapY, sx, sy);
     }
 
-    // camera view rectangle (Java: fullView only, stroke Scl.scl(3f) / scaleFactor, Pal.accent)
-    if (fullView) {
+    // camera view rectangle (Java MinimapRenderer.java L243-250: fullView AND
+    // !mobile — "not drawn on mobile because you can't shift it by tapping
+    // anyway"; stroke Scl.scl(3f) * scaleFactor, Pal.accent — Scl.scl(3):
+    // desktop 3, mobile ~4-6 — W14-R6-02)
+    if (fullView && !Vars.mobile) {
       const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
       if (cam !== null) {
         const scaleFactor = rectW / w; // Java: 1 / (w / rect.width)
-        Lines.stroke(3 * scaleFactor);
+        Lines.stroke(Scl.sclx(3) * scaleFactor);
         Draw.color(Pal.accent);
         Lines.rect(
           mapX(cam.position.x - cam.width / 2),

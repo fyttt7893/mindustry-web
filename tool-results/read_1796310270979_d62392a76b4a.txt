@@ -1,0 +1,853 @@
+     1→     1→/**
+     2→     2→ * MenuRenderer — 1:1 port of mindustry.graphics.MenuRenderer (v159.7).
+     3→     3→ *
+     4→     4→ * Java reference: mindustry/core/src/mindustry/graphics/MenuRenderer.java
+     5→     5→ *   - generate()  (L42-168):  a 100×50 (desktop) tile world picked by
+     6→     6→ *     Simplex/Ridged noise from the same floor/wall/ore block sets, with
+     7→     7→ *     heat / tech / tendril variants and two random ore types;
+     8→     8→ *   - cache()     (L170-209): floors + ore overlays, a wall-shadow
+     9→     9→ *     FrameBuffer (1 black quad per wall tile, blitted offset (-4,-4)
+    10→    10→ *     world units under the wall pass) and the wall sprites themselves;
+    11→    11→ *   - render()    (L211-240): camera centered on the world center, view
+    12→    12→ *     size screen/max(Scl.scl(4), max(screenW/((w-1)·8), screenH/((h-1)·8))),
+    13→    13→ *     then a full-screen black 0.3 overlay on top;
+    14→    14→ *   - drawFlyers()/flyers() (L242-271): one random UnitType from the Java
+    15→    15→ *     list, count = chance(0.2) ? random(35) : random(15), drifting along
+    16→    16→ *     rotation 45° at type speed with an absin wobble, drawn with the
+    17→    17→ *     UnitType.draw subset (soft shadow, engines, body, team cell).
+    18→    18→ *
+    19→    19→ * Port notes:
+    20→    20→ *  - The menu background is drawn from the Scene (y-down screen projection),
+    21→    21→ *    so the y-up world camera of Java render() is folded into a world→screen
+    22→    22→ *    mapping here (see worldX/worldY in render()) and sprite rotations are
+    23→    23→ *    negated (90 - rotation instead of rotation - 90).
+    24→    24→ *  - Java caches the static tile passes into a SpriteCache; here the resolved
+    25→    25→ *    floor/edge/overlay/wall regions are precomputed per tile in cache()
+    26→    26→ *    (the same regions every frame) and submitted as quads — the same
+    27→    27→ *    per-frame approach the in-game BlockRenderer uses.
+    28→    28→ *  - Shadows (W7-2): Java renders the wall shadows into a 100×50 FrameBuffer
+    29→    29→ *    (1 texel per tile, black α=1 on transparent) and blits the WHOLE texture
+    30→    30→ *    over the world offset (-4,-4) — arc FrameBuffer textures are
+    31→    31→ *    LINEAR-filtered (FrameBuffer.java L136), so every shadow edge feathers
+    32→    32→ *    across a full tile. The old port drew one hard α=1 black quad per wall
+    33→    33→ *    tile, which turned dense wall clusters into stair-stepped pure-black
+    34→    34→ *    voids (the reported "black gaps"). The shadow pass is now the same
+    35→    35→ *    single linear-filtered blit: one 100×50 texture (row r = tile y r,
+    36→    36→ *    uploaded unflipped) drawn as one quad centered at (W·ts/2-4, H·ts/2-4).
+    37→    37→ *  - Flyer shadows (W7-2): Java UnitType.drawShadow (L1650-1663) draws
+    38→    38→ *    shadowRegion == fullIcon — the unit's OWN sprite — tinted Pal.shadow
+    39→    39→ *    (0,0,0,0.22) at world offset (shadowTX, shadowTY) = (-12,-13), rotated
+    40→    40→ *    rotation-90; the old circle-shadow stand-in is replaced with that.
+    41→    41→ *  - Floor drawing follows Java Floor.drawBase (L238-251): variant main
+    42→    42→ *    sprite + drawEdges (L352-396, block-id blenders/dirs, id sort,
+    43→    43→ *    '<name>-edge' 96×96 sprites split into a 3×3 grid at 32px) and the ore
+    44→    44→ *    overlay via OverlayFloor.drawBase (a plain variant rect). All menu
+    45→    45→ *    floors share CacheLayer.normal, so the cacheLayer equality checks in
+    46→    46→ *    Floor.drawEdges are no-ops here.
+    47→    47→ *  - Edge cell index (Java Floor.edge L410-412): drawBlended calls
+    48→    48→ *    edge(x, y, 1 - point.x, 1 - point.y) = split[cx][cy] with cx = 1 - dx
+    49→    49→ *    (image COLUMN) and cy = 1 + dy (image ROW, top-down). arc's split()
+    50→    50→ *    indexes [column][row]; this port's grids are [row][col], so the cell
+    51→    51→ *    is edges[1 + dy][1 - dx] — NOT edges[1 - dx][1 + dy] (that is the
+    52→    52→ *    transpose; it drew vertical strips for horizontal neighbors and vice
+    53→    53→ *    versa, which is what made the floor blending look torn/absent).
+    54→    54→ *  - Walls follow Java StaticWall.drawBase (StaticWall.java L54-71): 50% of
+    55→    55→ *    aligned 2×2 wall groups draw the '<name>-large' 64×64 sprite split
+    56→    56→ *    into 2×2 (per-group seed randomSeed(pack(rx, ry)) < 0.5, all four
+    57→    57→ *    tiles the same wall), the rest draw the per-tile variant; the wall
+    58→    58→ *    quads are sized region.width · Draw.scl (8 world units for 32px
+    59→    59→ *    sprites). StaticTree walls (spore-pine — the menu's only variants==0
+    60→    60→ *    wall) follow StaticTree.drawBase: the 48px sprite cropped against
+    61→    61→ *    adjacent wall neighbors (crop 8px/side, offset ±crop/2).
+    62→    62→ *  - PRNG: Java Mathf.randomSeed* is seeded through arc's xorshift128+ Rand;
+    63→    63→ *    this port uses the Java-LCG Rand from arc/util/math.ts (same
+    64→    64→ *    distribution, different per-seed sequences — the menu seed is random
+    65→    65→ *    per session in Java too, so no two sessions match anyway).
+    66→    66→ */
+    67→    67→import { Core } from '@/game/core';
+    68→    68→import { Draw, Fill } from '@/game/arc/graphics/batch';
+    69→    69→import { TextureRegion } from '@/game/arc/graphics/region';
+    70→    70→import { Texture } from '@/game/arc/graphics/texture';
+    71→    71→import { Simplex, Ridged } from '@/game/arc/util/noise';
+    72→    72→import { Rand, Scl, Mathf } from '@/game/arc/util/math';
+    73→    73→import { Time } from '@/game/arc/util/time';
+    74→    74→import { Point2 } from '@/game/mindustry/world/tile';
+    75→    75→import { Blocks } from '@/game/mindustry/content/blocks';
+    76→    76→import { UnitTypes } from '@/game/mindustry/content/units';
+    77→    77→import type { UnitType, UnitEngine } from '@/game/mindustry/content/units';
+    78→    78→import { Team } from '@/game/mindustry/core/teams';
+    79→    79→import { Vars } from '@/game/mindustry/core/vars';
+    80→    80→
+    81→    81→// ---------------------------------------------------------------------------
+    82→    82→// Structural block shapes (subsets of content/blocks-def FloorBlock/Block —
+    83→    83→// the concrete Blocks fields satisfy these structurally).
+    84→    84→// ---------------------------------------------------------------------------
+    85→    85→
+    86→    86→/** Floor / overlay blocks used by the menu (Floor subset). */
+    87→    87→interface FloorLike {
+    88→    88→  readonly id: number;
+    89→    89→  readonly name: string;
+    90→    90→  readonly variants: number;
+    91→    91→  readonly blendGroup: FloorLike | null;
+    92→    92→  readonly drawEdgeIn: boolean;
+    93→    93→  readonly drawEdgeOut: boolean;
+    94→    94→}
+    95→    95→
+    96→    96→/** Wall blocks (StaticWall subset). */
+    97→    97→interface WallLike {
+    98→    98→  readonly id: number;
+    99→    99→  readonly name: string;
+   100→   100→  readonly variants: number;
+   101→   101→}
+   102→   102→
+   103→   103→/** One generated tile (Java CachedTile floor/overlay/block triple). */
+   104→   104→interface MenuTile {
+   105→   105→  floor: FloorLike;
+   106→   106→  overlay: FloorLike | null;
+   107→   107→  wall: WallLike | null;
+   108→   108→}
+   109→   109→
+   110→   110→/** Cached static draw list entry (the port's stand-in for Java's SpriteCache). */
+   111→   111→interface CachedTile {
+   112→   112→  floorRegion: TextureRegion | null;
+   113→   113→  /** edge overlay quads drawn on this tile (Floor.drawEdges output) */
+   114→   114→  edgeRegions: TextureRegion[];
+   115→   115→  overlayRegion: TextureRegion | null;
+   116→   116→  /** wall quad region — StaticWall large 2×2 cell, per-tile variant, or the
+   117→   117→   *  (possibly neighbor-cropped) StaticTree sprite */
+   118→   118→  wallRegion: TextureRegion | null;
+   119→   119→  /** Java StaticTree draw offset in sprite px (× Draw.scl at draw time). */
+   120→   120→  wallOffX: number;
+   121→   121→  wallOffY: number;
+   122→   122→  /** wall casts a shadow quad (world rect, offset Java (-4,-4)) */
+   123→   123→  shadow: boolean;
+   124→   124→}
+   125→   125→
+   126→   126→// ---------------------------------------------------------------------------
+   127→   127→// arc helpers (exact Java semantics)
+   128→   128→// ---------------------------------------------------------------------------
+   129→   129→
+   130→   130→/** Java Geometry.d8 — Floor.drawEdges neighbor iteration order. */
+   131→   131→const d8x = [1, 1, 0, -1, -1, -1, 0, 1];
+   132→   132→const d8y = [0, 1, 1, 1, 0, -1, -1, -1];
+   133→   133→
+   134→   134→/** Java Geometry.d4 — StaticTree.drawBase crop neighbor order (e,n,w,s). */
+   135→   135→const d4x = [1, 0, -1, 0];
+   136→   136→const d4y = [0, 1, 0, -1];
+   137→   137→
+   138→   138→/** arc Mathf seeded random (Mathf.java L297-324) on the Java-LCG Rand. */
+   139→   139→const seedRand = new Rand();
+   140→   140→
+   141→   141→/** Mathf.randomSeed(seed, min, max) — int overload (incl. isPowerOfTwo quirk). */
+   142→   142→function randomSeedInt(seed: number, min: number, max: number): number {
+   143→   143→  seedRand.setSeed(BigInt(Math.trunc(seed) | 0));
+   144→   144→  if (max !== 0 && (max & (max - 1)) === 0) seedRand.nextInt(); // isPowerOfTwo(max)
+   145→   145→  return seedRand.nextIntBound(max - min + 1) + min;
+   146→   146→}
+   147→   147→
+   148→   148→/** Mathf.randomSeedRange(seed, range) (L321-324). */
+   149→   149→function randomSeedRange(seed: number, range: number): number {
+   150→   150→  seedRand.setSeed(BigInt((Math.trunc(seed) | 0) * 99999));
+   151→   151→  return range * (seedRand.nextFloat() - 0.5) * 2;
+   152→   152→}
+   153→   153→
+   154→   154→/** Mathf.randomSeed(seed) — float overload (L311-314). */
+   155→   155→function randomSeedFloat(seed: number): number {
+   156→   156→  seedRand.setSeed(BigInt((Math.trunc(seed) | 0) * 99999));
+   157→   157→  return seedRand.nextFloat();
+   158→   158→}
+   159→   159→
+   160→   160→/** arc Mathf.chance (L240-242). */
+   161→   161→function chance(d: number): boolean { return d >= 1 || Math.random() < d; }
+   162→   162→
+   163→   163→/** arc Mathf.random(start, end) — float (L285-287). */
+   164→   164→function random(min: number, max: number): number { return min + Math.random() * (max - min); }
+   165→   165→
+   166→   166→/** arc Mathf.random(range) — int, inclusive (L245-247). */
+   167→   167→function randomInt(range: number): number { return Math.floor(Math.random() * (range + 1)); }
+   168→   168→
+   169→   169→/** Seq.random / Structs.random. */
+   170→   170→function pick<T>(list: T[]): T { return list[Math.floor(Math.random() * list.length)]!; }
+   171→   171→
+   172→   172→/** arc Mathf.absin(in, scl, mag) (L78-80): (sin(in/(scl·2))·mag + mag)/2. */
+   173→   173→function absin(v: number, scl: number, mag: number): number {
+   174→   174→  return (Math.sin(v / (scl * 2)) * mag + mag) / 2;
+   175→   175→}
+   176→   176→
+   177→   177→/** Angles.trnsx/trnsy (degrees → vector). */
+   178→   178→function trnsx(angle: number, len: number): number { return Math.cos(angle * Mathf.radiansDeg) * len; }
+   179→   179→function trnsy(angle: number, len: number): number { return Math.sin(angle * Mathf.radiansDeg) * len; }
+   180→   180→
+   181→   181→/** Java Floor variant pick: Mathf.randomSeed(Point2.pack(x,y), 0, variants-1). */
+   182→   182→function variantOf(x: number, y: number, variants: number): number {
+   183→   183→  return randomSeedInt(Point2.pack(x, y), 0, Math.max(0, variants - 1));
+   184→   184→}
+   185→   185→
+   186→   186→/** Java Floor.blendId: blendGroup.id (blendGroup defaults to `this`). */
+   187→   187→function blendId(floor: FloorLike): number {
+   188→   188→  return (floor.blendGroup ?? floor).id;
+   189→   189→}
+   190→   190→
+   191→   191→/**
+   192→   192→ * A pixel-space sub-rectangle of `src` as a new region (arc TextureRegion
+   193→   193→ * split/crop math). `px0/py0` are the cell's top-left in IMAGE space; the v
+   194→   194→ * coords follow the atlas loader's flip (image top = 1 - v2).
+   195→   195→ */
+   196→   196→function subRegion(src: TextureRegion, px0: number, py0: number, w: number, h: number): TextureRegion {
+   197→   197→  const tex = src.texture!;
+   198→   198→  const region = new TextureRegion();
+   199→   199→  region.texture = tex;
+   200→   200→  region.u = px0 / tex.width;
+   201→   201→  region.u2 = (px0 + w) / tex.width;
+   202→   202→  region.v = 1 - (py0 + h) / tex.height;
+   203→   203→  region.v2 = 1 - py0 / tex.height;
+   204→   204→  region.width = Math.round(w);
+   205→   205→  region.height = Math.round(h);
+   206→   206→  return region;
+   207→   207→}
+   208→   208→
+   209→   209→// ---------------------------------------------------------------------------
+   210→   210→// MenuRenderer
+   211→   211→// ---------------------------------------------------------------------------
+   212→   212→
+   213→   213→/** Java MenuRenderer.darkness. */
+   214→   214→const darkness = 0.3;
+   215→   215→
+   216→   216→/** Java shadowTX/shadowTY (UnitType.java L44) — flyer shadow offset, world units. */
+   217→   217→const shadowTX = -12, shadowTY = -13;
+   218→   218→/** Java Pal.shadow (Pal.java L63) — the flyer shadow tint alpha. */
+   219→   219→const palShadowAlpha = 0.22;
+   220→   220→
+   221→   221→export class MenuRenderer {
+   222→   222→  private readonly width = !Vars.mobile ? 100 : 60;
+   223→   223→  private readonly height = !Vars.mobile ? 50 : 40;
+   224→   224→
+   225→   225→  private tiles: MenuTile[] = [];
+   226→   226→  private cache: CachedTile[] = [];
+   227→   227→  private time = 0;
+   228→   228→  private flyerRot = 45;
+   229→   229→  private flyerCount = chance(0.2) ? randomInt(35) : randomInt(15);
+   230→   230→  /** no longer random or "dynamic" (Java comment L32) — base-game flyers only */
+   231→   231→  private flyerType: UnitType = pick([
+   232→   232→    UnitTypes.flare, UnitTypes.horizon, UnitTypes.zenith, UnitTypes.mono, UnitTypes.poly,
+   233→   233→    UnitTypes.mega, UnitTypes.alpha, UnitTypes.beta, UnitTypes.gamma,
+   234→   234→  ]);
+   235→   235→
+   236→   236→  /** '<blendGroup.name>-edge' 3×3 split cache (Java Floor.load edges split). */
+   237→   237→  private edgeCache = new Map<string, (TextureRegion | null)[][] | null>();
+   238→   238→  /** '<name>-large' 2×2 split cache (Java StaticWall.load large split). */
+   239→   239→  private largeCache = new Map<string, (TextureRegion | null)[][] | null>();
+   240→   240→  /** unresolved atlas region names seen by cache() (dev diagnostic). */
+   241→   241→  private unresolvedRegions: string[] = [];
+   242→   242→  /**
+   243→   243→   * Java's `shadows` FrameBuffer, rebuilt as a plain texture: 100×50 RGBA,
+   244→   244→   * one texel per tile (black α=1 on wall tiles, transparent elsewhere).
+   245→   245→   * Blitted once per frame with linear filtering — the feathered shadow
+   246→   246→   * edges are the whole point (see the header notes).
+   247→   247→   */
+   248→   248→  private shadowTex: Texture | null = null;
+   249→   249→  private shadowRegion: TextureRegion | null = null;
+   250→   250→
+   251→   251→  constructor() {
+   252→   252→    this.generate();
+   253→   253→    this.cacheTiles();
+   254→   254→  }
+   255→   255→
+   256→   256→  // ── generate (Java L42-168) ──────────────────────────────────────────────
+   257→   257→
+   258→   258→  private tile(x: number, y: number): MenuTile | null {
+   259→   259→    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return null;
+   260→   260→    return this.tiles[x + y * this.width] ?? null;
+   261→   261→  }
+   262→   262→
+   263→   263→  private generate(): void {
+   264→   264→    const w = this.width, h = this.height;
+   265→   265→    this.tiles = new Array<MenuTile>(w * h);
+   266→   266→
+   267→   267→    // only uses base game ores now (Java comment L47)
+   268→   268→    const ores: FloorLike[] = [
+   269→   269→      Blocks.oreCopper, Blocks.oreLead, Blocks.oreScrap, Blocks.oreCoal, Blocks.oreTitanium, Blocks.oreThorium,
+   270→   270→    ];
+   271→   271→    const offset = randomInt(100000);
+   272→   272→    const s1 = offset, s2 = offset + 1, s3 = offset + 2;
+   273→   273→    const selected: [FloorLike, WallLike] = pick([
+   274→   274→      [Blocks.sand, Blocks.sandWall],
+   275→   275→      [Blocks.shale, Blocks.shaleWall],
+   276→   276→      [Blocks.ice, Blocks.iceWall],
+   277→   277→      [Blocks.sand, Blocks.sandWall],
+   278→   278→      [Blocks.shale, Blocks.shaleWall],
+   279→   279→      [Blocks.ice, Blocks.iceWall],
+   280→   280→      [Blocks.moss, Blocks.sporePine],
+   281→   281→      [Blocks.dirt, Blocks.dirtWall],
+   282→   282→      [Blocks.dacite, Blocks.daciteWall],
+   283→   283→    ] as [FloorLike, WallLike][]);
+   284→   284→    const selected2: [FloorLike, WallLike] = pick([
+   285→   285→      [Blocks.basalt, Blocks.duneWall],
+   286→   286→      [Blocks.basalt, Blocks.duneWall],
+   287→   287→      [Blocks.stone, Blocks.stoneWall],
+   288→   288→      [Blocks.stone, Blocks.stoneWall],
+   289→   289→      [Blocks.moss, Blocks.sporeWall],
+   290→   290→      [Blocks.salt, Blocks.saltWall],
+   291→   291→    ] as [FloorLike, WallLike][]);
+   292→   292→
+   293→   293→    const ore1 = pick(ores);
+   294→   294→    ores.splice(ores.indexOf(ore1), 1);
+   295→   295→    const ore2 = pick(ores);
+   296→   296→
+   297→   297→    const tr1 = random(0.65, 0.85);
+   298→   298→    const tr2 = random(0.65, 0.85);
+   299→   299→    const doheat = chance(0.25);
+   300→   300→    const tendrils = chance(0.25);
+   301→   301→    const tech = chance(0.25);
+   302→   302→    const secSize = 10;
+   303→   303→
+   304→   304→    const floord = selected[0], walld = selected[1];
+   305→   305→    const floord2 = selected2[0], walld2 = selected2[1];
+   306→   306→
+   307→   307→    for (let x = 0; x < w; x++) {
+   308→   308→      for (let y = 0; y < h; y++) {
+   309→   309→        let floor: FloorLike = floord;
+   310→   310→        let ore: FloorLike | null = null;
+   311→   311→        let wall: WallLike | null = null;
+   312→   312→
+   313→   313→        if (Simplex.noise2d(s1, 3, 0.5, 1 / 20.0, x, y) > 0.5) {
+   314→   314→          wall = walld;
+   315→   315→        }
+   316→   316→
+   317→   317→        if (Simplex.noise2d(s3, 3, 0.5, 1 / 20.0, x, y) > 0.5) {
+   318→   318→          floor = floord2;
+   319→   319→          if (wall != null) {
+   320→   320→            wall = walld2;
+   321→   321→          }
+   322→   322→        }
+   323→   323→
+   324→   324→        if (Simplex.noise2d(s2, 3, 0.3, 1 / 30.0, x, y) > tr1) {
+   325→   325→          ore = ore1;
+   326→   326→        }
+   327→   327→
+   328→   328→        if (Simplex.noise2d(s2, 2, 0.2, 1 / 15.0, x, y + 99999) > tr2) {
+   329→   329→          ore = ore2;
+   330→   330→        }
+   331→   331→
+   332→   332→        if (doheat) {
+   333→   333→          const heat = Simplex.noise2d(s3, 4, 0.6, 1 / 50.0, x, y + 9999);
+   334→   334→          const base = 0.65;
+   335→   335→
+   336→   336→          if (heat > base) {
+   337→   337→            ore = null;
+   338→   338→            wall = null;
+   339→   339→            floor = Blocks.basalt;
+   340→   340→
+   341→   341→            if (heat > base + 0.1) {
+   342→   342→              floor = Blocks.hotrock;
+   343→   343→
+   344→   344→              if (heat > base + 0.15) {
+   345→   345→                floor = Blocks.magmarock;
+   346→   346→              }
+   347→   347→            }
+   348→   348→          }
+   349→   349→        }
+   350→   350→
+   351→   351→        if (tech) {
+   352→   352→          const mx = x % secSize, my = y % secSize;
+   353→   353→          const sclx = Math.floor(x / secSize), scly = Math.floor(y / secSize);
+   354→   354→          if (Simplex.noise2d(s1, 2, Math.fround(1 / 10), Math.fround(0.5), sclx, scly) > 0.4
+   355→   355→            && (mx === 0 || my === 0 || mx === secSize - 1 || my === secSize - 1)) {
+   356→   356→            floor = Blocks.darkPanel3;
+   357→   357→            if (Mathf.dst(mx, my, secSize / 2, secSize / 2) > secSize / 2 + 1) {
+   358→   358→              floor = Blocks.darkPanel4;
+   359→   359→            }
+   360→   360→
+   361→   361→            if (wall != null && chance(0.7)) {
+   362→   362→              wall = Blocks.darkMetal;
+   363→   363→            }
+   364→   364→          }
+   365→   365→        }
+   366→   366→
+   367→   367→        if (tendrils) {
+   368→   368→          if (Ridged.noise2d(1 + offset, x, y, Math.fround(1 / 17)) > 0) {
+   369→   369→            floor = chance(0.2) ? Blocks.sporeMoss : Blocks.moss;
+   370→   370→
+   371→   371→            if (wall != null) {
+   372→   372→              wall = Blocks.sporeWall;
+   373→   373→            }
+   374→   374→          }
+   375→   375→        }
+   376→   376→
+   377→   377→        this.tiles[x + y * w] = { floor, overlay: ore, wall };
+   378→   378→      }
+   379→   379→    }
+   380→   380→  }
+   381→   381→
+   382→   382→  // ── cache (Java L170-209 + Floor.drawBase resolution) ────────────────────
+   383→   383→
+   384→   384→  /** The block's variant region name (Block.load / Floor.load naming). */
+   385→   385→  private variantRegion(floor: { name: string; variants: number }, x: number, y: number): TextureRegion | null {
+   386→   386→    const atlas = Core.atlas;
+   387→   387→    if (atlas == null) return null;
+   388→   388→    const name = floor.variants === 0
+   389→   389→      ? floor.name
+   390→   390→      : `${floor.name}${variantOf(x, y, floor.variants) + 1}`;
+   391→   391→    return atlas.opt(name);
+   392→   392→  }
+   393→   393→
+   394→   394→  /**
+   395→   395→   * Java Floor.load: `if(atlas.has(name + "-edge")) edges = find(name + "-edge")
+   396→   396→   * .split(tsize, tsize)` — the 96×96 edge sprite split into a 3×3 grid (32px
+   397→   397→   * cells). The grid belongs to the block's blendGroup (Java Floor.edges →
+   398→   398→   * blendGroup.asFloor().edges); a floor whose group has no edge sprite has
+   399→   399→   * NO grid (null), exactly like Java's null `edges` field.
+   400→   400→   */
+   401→   401→  private edgeGrid(floor: FloorLike): (TextureRegion | null)[][] | null {
+   402→   402→    const key = (floor.blendGroup ?? floor).name;
+   403→   403→    const cached = this.edgeCache.get(key);
+   404→   404→    if (cached !== undefined) return cached;
+   405→   405→
+   406→   406→    const atlas = Core.atlas;
+   407→   407→    let result: (TextureRegion | null)[][] | null = null;
+   408→   408→    const src = atlas != null ? atlas.opt(`${key}-edge`) : null;
+   409→   409→    if (src != null && src.texture != null) {
+   410→   410→      result = this.splitGrid(src, 3, 3);
+   411→   411→    }
+   412→   412→    this.edgeCache.set(key, result);
+   413→   413→    return result;
+   414→   414→  }
+   415→   415→
+   416→   416→  /**
+   417→   417→   * Java StaticWall.load: `int size = large.width / 2; split = large.split(size,
+   418→   418→   * size)` — the 64×64 "-large" wall sprite halved into a 2×2 grid (32px cells).
+   419→   419→   * Null when the wall has no "-large" region (StaticTree / spore-pine).
+   420→   420→   */
+   421→   421→  private largeGrid(wall: WallLike): (TextureRegion | null)[][] | null {
+   422→   422→    const cached = this.largeCache.get(wall.name);
+   423→   423→    if (cached !== undefined) return cached;
+   424→   424→
+   425→   425→    const atlas = Core.atlas;
+   426→   426→    let result: (TextureRegion | null)[][] | null = null;
+   427→   427→    const src = atlas != null ? atlas.opt(`${wall.name}-large`) : null;
+   428→   428→    if (src != null && src.texture != null && src.width > 1) {
+   429→   429→      const size = Math.floor(src.width / 2);
+   430→   430→      result = this.splitGrid(src, Math.max(1, Math.floor(src.width / size)), Math.max(1, Math.floor(src.height / size)));
+   431→   431→    }
+   432→   432→    this.largeCache.set(wall.name, result);
+   433→   433→    return result;
+   434→   434→  }
+   435→   435→
+   436→   436→  /**
+   437→   437→   * Splits `src` into a rows×cols grid of equal cells, grid[row][col] in image
+   438→   438→   * space (arc TextureRegion.split is [col][row] — this port stores the
+   439→   439→   * transpose; all index sites account for it). UV convention matches the
+   440→   440→   * atlas loader (v flipped: image-space top = 1 - v2).
+   441→   441→   */
+   442→   442→  private splitGrid(src: TextureRegion, cols: number, rows: number): (TextureRegion | null)[][] {
+   443→   443→    const tex = src.texture!;
+   444→   444→    const px0 = src.u * tex.width;
+   445→   445→    const py0 = (1 - src.v2) * tex.height;
+   446→   446→    const cw = (src.u2 - src.u) * tex.width / cols;
+   447→   447→    const ch = (src.v2 - src.v) * tex.height / rows;
+   448→   448→    const grid: (TextureRegion | null)[][] = [];
+   449→   449→    for (let row = 0; row < rows; row++) {
+   450→   450→      const rrow: (TextureRegion | null)[] = [];
+   451→   451→      for (let col = 0; col < cols; col++) {
+   452→   452→        rrow.push(subRegion(src, px0 + col * cw, py0 + row * ch, cw, ch));
+   453→   453→      }
+   454→   454→      grid.push(rrow);
+   455→   455→    }
+   456→   456→    return grid;
+   457→   457→  }
+   458→   458→
+   459→   459→  /** Java Floor.doEdge (L415-417): other.realBlendId > realBlendId(tile) || edges == null. */
+   460→   460→  private doEdge(floor: FloorLike, ob: FloorLike): boolean {
+   461→   461→    return blendId(ob) > blendId(floor) || this.edgeGrid(floor) == null;
+   462→   462→  }
+   463→   463→
+   464→   464→  /** Java Floor.drawEdges + drawBlended (L352-396) for one tile. */
+   465→   465→  private buildEdges(x: number, y: number, floor: FloorLike, out: TextureRegion[]): void {
+   466→   466→    const tile = this.tile(x, y)!;
+   467→   467→    const blenders: FloorLike[] = [];
+   468→   468→    const blended = new Set<number>();
+   469→   469→    const dirs = [0, 0, 0, 0, 0, 0, 0, 0];
+   470→   470→
+   471→   471→    for (let i = 0; i < 8; i++) {
+   472→   472→      const other = this.tile(x + d8x[i], y + d8y[i]);
+   473→   473→      if (other == null) continue;
+   474→   474→      // Java: ob = (this == tile.floor() || other.overlay() == air) ? other.floor() : other.overlay()
+   475→   475→      const ob: FloorLike = (floor === tile.floor || other.overlay == null)
+   476→   476→        ? other.floor
+   477→   477→        : other.overlay;
+   478→   478→
+   479→   479→      if (ob.drawEdgeOut && this.doEdge(floor, ob) && this.edgeGrid(ob) != null) {
+   480→   480→        // Java tracks blenders/dirs by BLOCK id (ob.id), not blendGroup id —
+   481→   481→        // two floors sharing a blendGroup (hotrock/magmarock → basalt) each
+   482→   482→        // draw their own edge pieces.
+   483→   483→        if (!blended.has(ob.id)) {
+   484→   484→          blended.add(ob.id);
+   485→   485→          blenders.push(ob);
+   486→   486→        }
+   487→   487→        dirs[i] = ob.id;
+   488→   488→      }
+   489→   489→    }
+   490→   490→
+   491→   491→    // Java drawBlended sorts by id (the +99999 tile.floor priority never
+   492→   492→    // applies here — drawEdges is only reached from Floor.drawBase where
+   493→   493→    // this == tile.floor()).
+   494→   494→    blenders.sort((a, b) => a.id - b.id);
+   495→   495→
+   496→   496→    for (const blender of blenders) {
+   497→   497→      const edges = this.edgeGrid(blender)!;
+   498→   498→      for (let i = 0; i < 8; i++) {
+   499→   499→        const other = this.tile(x + d8x[i], y + d8y[i]);
+   500→   500→        if (other == null) continue;
+   501→   501→        const ob: FloorLike = (floor === tile.floor || other.overlay == null)
+   502→   502→          ? other.floor
+   503→   503→          : other.overlay;
+   504→   504→
+   505→   505→        if (ob === blender && dirs[i] === blender.id) {
+   506→   506→          // Java edge(x, y, 1 - point.x, 1 - point.y) = split[cx][cy] with
+   507→   507→          // cx = 1 - point.x (image column) and cy = 2 - (1 - point.y) =
+   508→   508→          // 1 + point.y (image row, top-down). This port's grids are
+   509→   509→          // [row][col] → edges[1 + dy][1 - dx].
+   510→   510→          out.push(edges[1 + d8y[i]]![1 - d8x[i]]!);
+   511→   511→        }
+   512→   512→      }
+   513→   513→    }
+   514→   514→  }
+   515→   515→
+   516→   516→  /**
+   517→   517→   * Java StaticWall.eq (StaticWall.java L107-112): the aligned 2×2 group at
+   518→   518→   * (rx, ry) is fully this wall (and inside the world).
+   519→   519→   */
+   520→   520→  private wallEq(rx: number, ry: number, wall: WallLike): boolean {
+   521→   521→    if (rx >= this.width - 1 || ry >= this.height - 1) return false;
+   522→   522→    const a = this.tile(rx, ry), b = this.tile(rx + 1, ry),
+   523→   523→      c = this.tile(rx, ry + 1), d = this.tile(rx + 1, ry + 1);
+   524→   524→    return a != null && a.wall === wall && b != null && b.wall === wall
+   525→   525→      && c != null && c.wall === wall && d != null && d.wall === wall;
+   526→   526→  }
+   527→   527→
+   528→   528→  /**
+   529→   529→   * Resolves the wall quad for one tile — Java StaticWall.drawBase
+   530→   530→   * (StaticWall.java L54-71) for StaticWalls (the menu's variants ≥ 1 walls)
+   531→   531→   * and StaticTree.drawBase (StaticTree.java L21-51) for StaticTree
+   532→   532→   * (spore-pine — the menu's only variants == 0 wall).
+   533→   533→   *
+   534→   534→   * StaticWall: 50% of aligned 2×2 same-wall groups draw the "-large" sprite
+   535→   535→   * cell split[tile.x % 2][1 - tile.y % 2] (port grid [row][col] →
+   536→   536→   * [1 - y%2][x%2]); otherwise the seeded variant (or base) region.
+   537→   537→   *
+   538→   538→   * StaticTree: the base sprite cropped by `crop = (w - tilesize*4)/2` px on
+   539→   539→   * every side that touches a StaticWall neighbor (all menu walls are
+   540→   540→   * StaticWall subtypes, so any non-null neighbor wall counts), shifted by
+   541→   541→   * ±crop/2 px away from that side — the offsets are stored in sprite px and
+   542→   542→   * scaled by Draw.scl at draw time exactly like Java.
+   543→   543→   */
+   544→   544→  private wallQuad(x: number, y: number, wall: WallLike): { region: TextureRegion; offX: number; offY: number } | null {
+   545→   545→    const atlas = Core.atlas;
+   546→   546→    if (atlas == null) return null;
+   547→   547→
+   548→   548→    if (wall.variants === 0) {
+   549→   549→      // StaticTree (spore-pine)
+   550→   550→      const base = atlas.opt(wall.name);
+   551→   551→      if (base == null || base.texture == null) return null;
+   552→   552→      const tex = base.texture;
+   553→   553→      const px0 = base.u * tex.width;
+   554→   554→      const py0 = (1 - base.v2) * tex.height;
+   555→   555→      const crop = (base.width - Vars.tilesize * 4) / 2;
+   556→   556→      let cx = px0, cy = py0, cw = base.width, chh = base.height;
+   557→   557→      let ox = 0, oy = 0;
+   558→   558→      for (let i = 0; i < 4; i++) {
+   559→   559→        const other = this.tile(x + d4x[i], y + d4y[i]);
+   560→   560→        if (other == null || other.wall == null) continue;
+   561→   561→        if (i === 0) { cw -= crop; ox -= crop / 2; }        // east: crop right
+   562→   562→        else if (i === 1) { cy += crop; chh -= crop; oy -= crop / 2; } // north: crop top
+   563→   563→        else if (i === 2) { cx += crop; cw -= crop; ox += crop / 2; }  // west: crop left
+   564→   564→        else { chh -= crop; oy += crop / 2; }               // south: crop bottom
+   565→   565→      }
+   566→   566→      // no wall neighbor → the untouched sprite (Java Tmp.tr1.set(reg) copy)
+   567→   567→      if (ox === 0 && oy === 0 && cw === base.width && chh === base.height) {
+   568→   568→        return { region: base, offX: 0, offY: 0 };
+   569→   569→      }
+   570→   570→      return { region: subRegion(base, cx, cy, cw, chh), offX: ox, offY: oy };
+   571→   571→    }
+   572→   572→
+   573→   573→    // StaticWall: large 2×2 cell when the aligned group qualifies.
+   574→   574→    const large = this.largeGrid(wall);
+   575→   575→    const rx = Math.floor(x / 2) * 2;
+   576→   576→    const ry = Math.floor(y / 2) * 2;
+   577→   577→    if (large != null && large.length >= 2 && large[0] != null && large[0]!.length >= 2
+   578→   578→      && this.wallEq(rx, ry, wall) && randomSeedFloat(Point2.pack(rx, ry)) < 0.5) {
+   579→   579→      // Java split[tile.x % 2][1 - tile.y % 2] — split is [col][row], the
+   580→   580→      // port grid is [row][col] → [1 - y%2][x%2].
+   581→   581→      const cell = large[1 - (y % 2)]![x % 2]!;
+   582→   582→      if (cell != null) return { region: cell, offX: 0, offY: 0 };
+   583→   583→    }
+   584→   584→
+   585→   585→    const region = this.variantRegion(wall, x, y);
+   586→   586→    return region != null ? { region, offX: 0, offY: 0 } : null;
+   587→   587→  }
+   588→   588→
+   589→   589→  /** Java cache(): resolve every tile's static draw list. */
+   590→   590→  private cacheTiles(): void {
+   591→   591→    this.cache = new Array<CachedTile>(this.width * this.height);
+   592→   592→    for (let y = 0; y < this.height; y++) {
+   593→   593→      for (let x = 0; x < this.width; x++) {
+   594→   594→        const tile = this.tiles[x + y * this.width]!;
+   595→   595→        const edges: TextureRegion[] = [];
+   596→   596→        if (tile.floor.drawEdgeIn) {
+   597→   597→          this.buildEdges(x, y, tile.floor, edges);
+   598→   598→        }
+   599→   599→        const floorRegion = this.variantRegion(tile.floor, x, y);
+   600→   600→        const overlayRegion = tile.overlay != null ? this.variantRegion(tile.overlay, x, y) : null;
+   601→   601→        const wall = tile.wall != null ? this.wallQuad(x, y, tile.wall) : null;
+   602→   602→        if (floorRegion == null) this.noteUnresolved(tile.floor.name);
+   603→   603→        if (tile.overlay != null && overlayRegion == null) this.noteUnresolved(tile.overlay.name);
+   604→   604→        if (tile.wall != null && wall == null) this.noteUnresolved(tile.wall.name);
+   605→   605→        this.cache[x + y * this.width] = {
+   606→   606→          floorRegion,
+   607→   607→          edgeRegions: edges,
+   608→   608→          overlayRegion,
+   609→   609→          wallRegion: wall != null ? wall.region : null,
+   610→   610→          wallOffX: wall != null ? wall.offX : 0,
+   611→   611→          wallOffY: wall != null ? wall.offY : 0,
+   612→   612→          shadow: tile.wall != null,
+   613→   613→        };
+   614→   614→      }
+   615→   615→    }
+   616→   616→    if (this.unresolvedRegions.length > 0) {
+   617→   617→      // dev diagnostic — a null region leaves a black hole; Java's
+   618→   618→      // atlas.find() would draw the error sprite instead.
+   619→   619→      console.warn(`[MenuRenderer] unresolved atlas regions (${this.unresolvedRegions.length} tiles): ${[...new Set(this.unresolvedRegions)].join(', ')}`);
+   620→   620→    }
+   621→   621→  }
+   622→   622→
+   623→   623→  private noteUnresolved(name: string): void {
+   624→   624→    this.unresolvedRegions.push(name);
+   625→   625→  }
+   626→   626→
+   627→   627→  /**
+   628→   628→   * Builds the shadow texture — Java cache() L170-184: an ortho FB of
+   629→   629→   * (width × height) texels, one black α=1 `Fill.rect` per wall tile over a
+   630→   630→   * clear background. One texel per tile; row r / column c = tile (y=r, x=c)
+   631→   631→   * (uploaded UNflipped — texture row 0 samples at v=0, which the batch maps
+   632→   632→   * to the quad's bottom edge, i.e. world y = 0).
+   633→   633→   */
+   634→   634→  private buildShadowTexture(): boolean {
+   635→   635→    const batch = Draw.batch;
+   636→   636→    if (batch == null) return false;
+   637→   637→    const raw = batch.gl.raw;
+   638→   638→    const w = this.width, h = this.height;
+   639→   639→    const px = new Uint8Array(w * h * 4);
+   640→   640→    for (let y = 0; y < h; y++) {
+   641→   641→      for (let x = 0; x < w; x++) {
+   642→   642→        if (this.tiles[x + y * w]!.wall != null) {
+   643→   643→          const o = (x + y * w) * 4;
+   644→   644→          px[o] = 0; px[o + 1] = 0; px[o + 2] = 0; px[o + 3] = 255;
+   645→   645→        }
+   646→   646→      }
+   647→   647→    }
+   648→   648→    // arc FrameBuffer.createTexture: linear filtering + clamp to edge — the
+   649→   649→    // linear filter is what feathers each shadow texel across its tile.
+   650→   650→    // (flip-state save/restore like minimap/blockrenderer raw uploads)
+   651→   651→    const prevFlip = raw.getParameter(raw.UNPACK_FLIP_Y_WEBGL) as boolean;
+   652→   652→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, false);
+   653→   653→    const tex = Texture.empty(raw, w, h); // default filter = linear, clamp
+   654→   654→    tex.uploadSub(0, 0, w, h, px);
+   655→   655→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, prevFlip);
+   656→   656→    const region = new TextureRegion();
+   657→   657→    region.texture = tex;
+   658→   658→    region.u = 0; region.v = 0; region.u2 = 1; region.v2 = 1;
+   659→   659→    region.width = w; region.height = h;
+   660→   660→    this.shadowTex = tex;
+   661→   661→    this.shadowRegion = region;
+   662→   662→    return true;
+   663→   663→  }
+   664→   664→
+   665→   665→  // ── render (Java L211-240) ───────────────────────────────────────────────
+   666→   666→
+   667→   667→  // W8-B TEMP DIAGNOSTIC — remove before final
+   668→   668→
+   669→   669→  render(): void {
+   670→   670→    const graphics = Core.graphics;
+   671→   671→    const atlas = Core.atlas;
+   672→   672→    if (graphics == null || atlas == null || Draw.batch == null) return;
+   673→   673→
+   674→   674→    this.time += Time.delta;
+   675→   675→
+   676→   676→    const screenW = graphics.width, screenH = graphics.height;
+   677→   677→    const ts = Vars.tilesize;
+   678→   678→
+   679→   679→    // Java: scaling = max(Scl.scl(4), max(w/((width-1)*ts), h/((height-1)*ts)))
+   680→   680→    const scaling = Math.max(Scl.sclx(4),
+   681→   681→      Math.max(screenW / ((this.width - 1) * ts), screenH / ((this.height - 1) * ts)));
+   682→   682→
+   683→   683→    // camera.position.set(width*ts/2, height*ts/2); camera.resize(w/scaling, h/scaling)
+   684→   684→    const camX = this.width * ts / 2;
+   685→   685→    const camY = this.height * ts / 2;
+   686→   686→    const viewW = screenW / scaling, viewH = screenH / scaling;
+   687→   687→
+   688→   688→    // world (y-up) → screen (y-down)
+   689→   689→    const worldX = (wx: number): number => screenW / 2 + (wx - camX) * scaling;
+   690→   690→    const worldY = (wy: number): number => screenH / 2 - (wy - camY) * scaling;
+   691→   691→
+   692→   692→    const size = ts * scaling;
+   693→   693→
+   694→   694→    // visible tile range (the camera crop in Java's projection)
+   695→   695→    const x0 = Math.max(0, Math.floor((camX - viewW / 2) / ts));
+   696→   696→    const x1 = Math.min(this.width - 1, Math.ceil((camX + viewW / 2) / ts));
+   697→   697→    const y0 = Math.max(0, Math.floor((camY - viewH / 2) / ts));
+   698→   698→    const y1 = Math.min(this.height - 1, Math.ceil((camY + viewH / 2) / ts));
+   699→   699→
+   700→   700→    // floor cache pass (floors + edges + ore overlays)
+   701→   701→    for (let y = y0; y <= y1; y++) {
+   702→   702→      for (let x = x0; x <= x1; x++) {
+   703→   703→        const cached = this.cache[x + y * this.width]!;
+   704→   704→        const sx = worldX(x * ts + ts / 2);
+   705→   705→        const sy = worldY(y * ts + ts / 2);
+   706→   706→        if (cached.floorRegion != null) {
+   707→   707→          Draw.rect(cached.floorRegion, sx, sy, size, size);
+   708→   708→        }
+   709→   709→        for (let i = 0; i < cached.edgeRegions.length; i++) {
+   710→   710→          Draw.rect(cached.edgeRegions[i], sx, sy, size, size);
+   711→   711→        }
+   712→   712→        if (cached.overlayRegion != null) {
+   713→   713→          Draw.rect(cached.overlayRegion, sx, sy, size, size);
+   714→   714→        }
+   715→   715→      }
+   716→   716→    }
+   717→   717→
+   718→   718→    // shadow pass (Java L226-229): the whole wall-shadow FrameBuffer blitted
+   719→   719→    // as ONE linear-filtered quad centered (W·ts/2-4, H·ts/2-4) over
+   720→   720→    // W·ts × H·ts world units — the bilinear filtering feathers every shadow
+   721→   721→    // edge across a full tile exactly like Java's FBO blit (the old per-tile
+   722→   722→    // hard black rects read as "black gaps" on dense wall clusters).
+   723→   723→    if (this.shadowRegion == null) this.buildShadowTexture();
+   724→   724→    if (this.shadowRegion != null) {
+   725→   725→      Draw.color(); // Java blits with white — the texture carries the black
+   726→   726→      Draw.rect(this.shadowRegion,
+   727→   727→        worldX(this.width * ts / 2 - 4),
+   728→   728→        worldY(this.height * ts / 2 - 4),
+   729→   729→        this.width * ts * scaling, this.height * ts * scaling);
+   730→   730→      Draw.color();
+   731→   731→    }
+   732→   732→
+   733→   733→    // wall cache pass (Java 2-arg Draw.rect sizing: region.width · Draw.scl —
+   734→   734→    // 32px sprites = ts, the 48px spore-pine = 12 world units)
+   735→   735→    for (let y = y0; y <= y1; y++) {
+   736→   736→      for (let x = x0; x <= x1; x++) {
+   737→   737→        const cached = this.cache[x + y * this.width]!;
+   738→   738→        if (cached.wallRegion == null) continue;
+   739→   739→        const region = cached.wallRegion;
+   740→   740→        const w = region.width * Draw.scl;
+   741→   741→        const h = region.height * Draw.scl;
+   742→   742→        // Java StaticTree: drawx() + offX * Draw.scl (world y-up → screen y-down)
+   743→   743→        Draw.rect(region,
+   744→   744→          worldX(x * ts + ts / 2 + cached.wallOffX * Draw.scl),
+   745→   745→          worldY(y * ts + ts / 2 + cached.wallOffY * Draw.scl),
+   746→   746→          w * scaling, h * scaling);
+   747→   747→      }
+   748→   748→    }
+   749→   749→
+   750→   750→    this.drawFlyers(worldX, worldY, scaling);
+   751→   751→
+   752→   752→    // Java: Draw.color(0,0,0,darkness); Fill.crect(0,0,w,h)
+   753→   753→    Draw.color(0, 0, 0, darkness);
+   754→   754→    Fill.crect(0, 0, screenW, screenH);
+   755→   755→    Draw.color();
+   756→   756→  }
+   757→   757→
+   758→   758→  // ── flyers (Java L242-271) ───────────────────────────────────────────────
+   759→   759→
+   760→   760→  private drawFlyers(worldX: (wx: number) => number, worldY: (wy: number) => number, scaling: number): void {
+   761→   761→    const atlas = Core.atlas;
+   762→   762→    if (atlas == null) return;
+   763→   763→    const type = this.flyerType;
+   764→   764→    const ts = Vars.tilesize;
+   765→   765→
+   766→   766→    // sample state (Java L243-247): elevation 1, sharded team, rotation 45°
+   767→   767→    const tw = this.width * ts + ts;
+   768→   768→    const th = this.height * ts + ts;
+   769→   769→    const range = 500;
+   770→   770→    const offset = -100;
+   771→   771→
+   772→   772→    const teamColor = Team.sharded.color;
+   773→   773→    const body = atlas.opt(type.name);
+   774→   774→    // Java cellRegion (UnitType.load L1170): find(name + "-cell",
+   775→   775→    // find("power-cell")) — e.g. flare has no own cell sprite and falls back
+   776→   776→    // to the shared power-cell.
+   777→   777→    const cell = type.drawCell
+   778→   778→      ? (atlas.opt(`${type.name}-cell`) ?? atlas.opt('power-cell'))
+   779→   779→      : null;
+   780→   780→
+   781→   781→    for (let i = 0; i < this.flyerCount; i++) {
+   782→   782→      // Tmp.v1.trns(flyerRot, time * speed)
+   783→   783→      const drift = this.time * type.speed;
+   784→   784→      const mx = trnsx(this.flyerRot, drift);
+   785→   785→      const my = trnsy(this.flyerRot, drift);
+   786→   786→
+   787→   787→      const wx = (randomSeedRange(i, range) + mx
+   788→   788→        + absin(this.time + randomSeedRange(i + 2, 500), 10, 3.4) + offset)
+   789→   789→        % (tw + randomSeedInt(i + 5, 0, 500));
+   790→   790→      const wy = (randomSeedRange(i + 1, range) + my
+   791→   791→        + absin(this.time + randomSeedRange(i + 3, 500), 10, 3.4) + offset)
+   792→   792→        % th;
+   793→   793→
+   794→   794→      const sx = worldX(wx);
+   795→   795→      const sy = worldY(wy);
+   796→   796→
+   797→   797→      // Java UnitType.drawShadow (L1650-1663): shadowRegion == fullIcon — the
+   798→   798→      // unit's own sprite tinted Pal.shadow (0,0,0,0.22), at world offset
+   799→   799→      // (shadowTX, shadowTY) = (-12,-13), rotated rotation-90. e = 1 (the
+   800→   800→      // sample's elevation is clamped to 1), shadowAlpha = 1 (canShadow
+   801→   801→      // floors — it jumps to dest on the first frame).
+   802→   802→      if (body != null) {
+   803→   803→        const sw = body.width * Draw.scl * scaling;
+   804→   804→        const shh = body.height * Draw.scl * scaling;
+   805→   805→        Draw.color(0, 0, 0, palShadowAlpha);
+   806→   806→        Draw.rect(body,
+   807→   807→          sx + shadowTX * scaling,
+   808→   808→          sy - shadowTY * scaling,
+   809→   809→          sw, shh, 90 - this.flyerRot);
+   810→   810→        Draw.color();
+   811→   811→      }
+   812→   812→
+   813→   813→      // UnitType.draw subset, world rotation → screen rotation (negated).
+   814→   814→      // engines (Java UnitEngine.draw, L2015-2051)
+   815→   815→      const rot = this.flyerRot - 90;
+   816→   816→      const engineColor = type.engineColor ?? teamColor;
+   817→   817→      for (let e = 0; e < type.engines.length; e++) {
+   818→   818→        const engine: UnitEngine = type.engines[e];
+   819→   819→        const ex = engine.x * Math.cos(rot * Mathf.radiansDeg) - engine.y * Math.sin(rot * Mathf.radiansDeg);
+   820→   820→        const ey = engine.x * Math.sin(rot * Mathf.radiansDeg) + engine.y * Math.cos(rot * Mathf.radiansDeg);
+   821→   821→        const rad = (engine.radius + absin(Time.time, 2, engine.radius / 4));
+   822→   822→
+   823→   823→        Draw.color(engineColor);
+   824→   824→        Fill.circle(sx + ex * scaling, sy - ey * scaling, rad * scaling);
+   825→   825→        const ang = rot + engine.rotation;
+   826→   826→        Draw.color(type.engineColorInner);
+   827→   827→        Fill.circle(
+   828→   828→          sx + (ex - trnsx(ang, rad / 4)) * scaling,
+   829→   829→          sy - (ey - trnsy(ang, rad / 4)) * scaling,
+   830→   830→          rad / 2 * scaling,
+   831→   831→        );
+   832→   832→      }
+   833→   833→
+   834→   834→      // body (Java drawBody: applyColor → white, rotation - 90)
+   835→   835→      if (body != null) {
+   836→   836→        Draw.color();
+   837→   837→        const bw = body.width * Draw.scl * scaling;
+   838→   838→        const bh = body.height * Draw.scl * scaling;
+   839→   839→        Draw.rect(body, sx, sy, bw, bh, 90 - this.flyerRot);
+   840→   840→      }
+   841→   841→
+   842→   842→      // cell — team color (Java drawCell)
+   843→   843→      if (cell != null) {
+   844→   844→        Draw.color(teamColor);
+   845→   845→        const cw = cell.width * Draw.scl * scaling;
+   846→   846→        const ch = cell.height * Draw.scl * scaling;
+   847→   847→        Draw.rect(cell, sx, sy, cw, ch, 90 - this.flyerRot);
+   848→   848→        Draw.color();
+   849→   849→      }
+   850→   850→    }
+   851→   851→  }
+   852→   852→}
+   853→   853→

@@ -919,9 +919,11 @@ class PanelClipper {
         curLine = run.lineIndex;
       }
       if (run.markup) {
-        runColor.set(run.color.r, run.color.g, run.color.b, run.color.a * base.a);
+        // Java FontCache.java L141: tempColor.set(run.color).mul(tint) — full
+        // channel multiply (W14-R6-03; same fix as font.ts drawLayout F2).
+        runColor.setc(run.color).mul(base);
       } else {
-        runColor.set(base.r, base.g, base.b, base.a);
+        runColor.setc(base);
       }
       const packed = packColor(runColor.r, runColor.g, runColor.b, runColor.a);
       const lineCapY = this.h - y + run.y; // flip the block's cap line; run.y is the port's y-down line offset
@@ -1792,6 +1794,13 @@ class WorldLoad {
 
   /** Kept for the main loop's call site — the fragment lives in the scene now. */
   renderFrame(): void { /* LoadingFragment is a scene element (Java: ui.loadfrag) */ }
+
+  /**
+   * Java: ui.loadfrag.toFront() — called by the launch fade image's update
+   * lambda (CoreBlock.java L335/L349) so the "Loading..." fragment stays ABOVE
+   * the fade-to-white during sector launches. No-op when no load is running.
+   */
+  toFront(): void { this.fragment?.toFront(); }
 
   /**
    * UI.loadAnd(): fragment up → (Time.runTask(7f) ≈ 117ms) → body → hide().

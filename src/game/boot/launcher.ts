@@ -49,6 +49,7 @@ import { initTechTree, researchApi } from '../mindustry/game/research';
 import { loadBundles } from '../mindustry/core/bundles';
 import { LoadRenderer, BootAssets, FadeInElement, worldLoad } from '../mindustry/core/loadrenderer';
 import { UI, loadFonts, fontsInitGL, Fonts } from '../mindustry/ui/ui';
+import { attachCursorElement } from '../arc/graphics/cursor';
 import { renderer } from '../mindustry/graphics/renderer';
 import { logic } from '../mindustry/game/logic';
 import { updatePhysics } from '../mindustry/entities/physics'; // W10-C3: PhysicsProcess port
@@ -110,6 +111,20 @@ function sleep(ms = 0): Promise<void> {
 }
 
 /**
+ * R9-9 handoff: page.tsx server-renders a static pre-JS splash
+ * (`#prejs-splash`) that covers the blank period while the game bundle
+ * downloads/parses. Once the GL canvas has painted its first LoadRenderer
+ * frame, hide it — inside the same rAF callback, i.e. before the browser
+ * paints, so there is neither a double splash nor a blank gap. Hidden via
+ * style.display (not removal) so React's hydrated tree stays consistent;
+ * missing element (stale HTML) is a no-op.
+ */
+function dismissPreJsSplash(): void {
+  if (typeof document === 'undefined') return;
+  document.getElementById('prejs-splash')?.style.setProperty('display', 'none');
+}
+
+/**
  * The loading-screen render loop (ClientLauncher.update's `loader.draw()` branch).
  * Desktop paces asset work with assets.update(1000 / loadingFPS) — 20fps ≈ 50ms
  * of asset work per frame — while drawing the loader at full frame rate; this
@@ -120,6 +135,7 @@ function startLoadingLoop(
   loader: LoadRenderer,
 ): () => void {
   let running = true;
+  let splashDismissed = false;
   let raf = 0;
   let last = performance.now();
   const frame = (): void => {
@@ -132,6 +148,12 @@ function startLoadingLoop(
     app.applyResize(); // keep the canvas sized while the app loop is not running
     try {
       loader.draw();
+      // R9-9: the canvas now shows the real boot screen — hand over from the
+      // static pre-JS splash in this same frame (no flash between the two).
+      if (!splashDismissed) {
+        splashDismissed = true;
+        dismissPreJsSplash();
+      }
     } catch (e) {
       Log.err('boot', `loading screen frame failed: ${e instanceof Error ? e.message : e}`);
     }
@@ -303,7 +325,15 @@ async function runBootTasks(
   const total = mapFiles.length;
   let completed = 0;
   let done = false;
-  const loadPromise = withTimeout(maps.loadDefaultMaps(), 45_000, 'maps.loadDefaultMaps').then(
+  const loadPromise = withTimeout(
+    // W15-P1 (F10b flags): custom maps must RE-load at boot — Java Maps.load()
+    // runs loadDefaultMaps() + loadCustomMaps(); the port only called the
+    // default pass, so editor-imported maps vanished on refresh. Chained
+    // AFTER the default pass so the progress accounting above (114 files)
+    // stays correct; per-file errors are caught inside loadCustomMaps.
+    maps.loadDefaultMaps().then(() => maps.loadCustomMaps()),
+    45_000, 'maps.loadDefaultMaps',
+  ).then(
     () => { done = true; },
     (err: unknown) => {
       done = true;
@@ -378,6 +408,13 @@ async function doBootGame(canvas: HTMLCanvasElement): Promise<void> {
   const graphics = new WebGraphics();
   graphics.init(canvas);
   Core.graphics = graphics;
+
+  // Java ClientLauncher.setup() L154 — Fonts.loadSystemCursors(): the
+  // arrow/hand/ibeam system cursors become custom sprites right upon startup
+  // (sprite fetches resolve async; CSS keyword fallbacks cover the gap).
+  attachCursorElement(canvas);
+  Fonts.loadSystemCursors();
+
   const gl = new GL(graphics.getGL());
 
   const input = new WebInput();

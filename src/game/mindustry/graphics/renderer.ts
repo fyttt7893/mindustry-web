@@ -35,8 +35,14 @@
  * remains as the Java-compatible entry (maintenance + draw).
  *
  * ─── Not ported (documented deviations) ────────────────────────────────────
- *  - Launch/landing cutscene (LaunchAnimator), bloom, Pixelator, fog of war,
- *    weather, env renderers (space background) — other waves.
+ *  - Launch/landing cutscene (LaunchAnimator), bloom, Pixelator, weather
+ *    system, env renderers (space background) — other waves.
+ *  - Fog of war (FogRenderer + FogControl): Java draws it LAST among world
+ *    passes at Layer.fogOfWar=155 (Renderer.java L405 `Draw.draw(Layer.
+ *    fogOfWar, fog::drawFog)`), covering everything below 155 incl. effects
+ *    (110) and flying units (115). The port has no fog DATA either (G10) —
+ *    the fog draw call belongs after flushZ() in draw(); see the FOG OF WAR
+ *    note in the draw() doc (W14-A8).
  *  - World edge: out-of-map space is drawn by drawOutOfBoundsDarkness() below
  *    (Java's full-viewport darkness quad, net-equivalent strips).
  *  - Draw.sort: our batch has no sort mode; the frame is a fixed pass
@@ -50,7 +56,7 @@ import { Core } from '@/game/core';
 import { Camera } from '@/game/arc/graphics/camera';
 import type { GL } from '@/game/arc/graphics/gl';
 import { Color } from '@/game/arc/graphics/color';
-import { Mathf, Vec2 } from '@/game/arc/util/math';
+import { Mathf, Scl, Vec2 } from '@/game/arc/util/math';
 import { Log } from '@/game/arc/util/struct';
 import { Time } from '@/game/arc/util/time';
 import { world } from '../world/world';
@@ -62,8 +68,14 @@ import { Vars } from '../core/vars';
 import { blockrenderer } from './blockrenderer';
 import { unitrenderer } from './unitrenderer';
 import { minimap } from './minimap';
-import { Layer, flushZ, clearZ } from './layer';
+import { Layer, flushZ, flushZUpTo, clearZ, drawZ } from './layer';
+import type { LaunchAnimator } from '../game/launchanim';
 import { flushStaticZ } from './blockrenderer';
+import { Lod } from './drawf'; // status pass gate (drawf↔renderer is runtime-only — no top-level access)
+import { flushHeatGlowsBelow } from './drawparts';
+import { fogRenderer } from './fogrenderer';
+import { fogControl, FogRenderHooks } from '../game/fogcontrol';
+import { addCustomChunk } from '../io/saveio';
 
 // ---------------------------------------------------------------------------
 // world-pass atlas region flip (see module header)
@@ -95,6 +107,8 @@ class RendererImpl {
   readonly blocks = blockrenderer;
   readonly minimap = minimap;
   readonly units = unitrenderer;
+  /** Java Renderer.fog — the FogRenderer singleton (Renderer.java L43). */
+  readonly fog = fogRenderer;
 
   /** minZoom = zooming out, maxZoom = zooming in, used by cutscenes. */
   minZoom = 1.5;
@@ -117,14 +131,24 @@ class RendererImpl {
   clearColor = new Color(0, 0, 0, 1);
 
   /** target camera scale that is lerped to (Java targetscale = Scl.scl(4)). */
-  targetscale = 4;
+  targetscale = Scl.sclx(4);
   /** current actual camera scale. */
   camerascale = this.targetscale;
   /** screen shake state (Java). */
   shakeIntensity = 0;
   shakeReduction = 0;
   shakeTime = 0;
+  /** Java Renderer.java L62-63: starts at launchDuration, ends at 0; if
+   * positive, a core is landing/launching (the launch cutscene). */
   landTime = 0;
+  /** Java Renderer.java L54-55 + L70-71: the currently landing/launching
+   * core (LaunchAnimator), null when none/finished. */
+  launchAnimator: LaunchAnimator | null = null;
+  /** Java Renderer.java L70-71: for landTime > 0 — true = launching, false = landing. */
+  private launching = false;
+  /** W14-A3: post-landing thruster draw hook (set by game/launchanim.ts at
+   * boot — Java CoreBuild.draw thrusterTime branch, CoreBlock.java L283-300). */
+  landedThrusterDraw: (() => void) | null = null;
 
   /**
    * World-space overlay callbacks (block selection, build plan ghosts, laser
@@ -199,12 +223,42 @@ class RendererImpl {
     minimap.cameraProvider = () => this.camera;
     blockrenderer.init(gl);
     minimap.init(gl);
+    // W14-FOG2 G3: Java Renderer.fog = new FogRenderer() (its ctor subscribes
+    // WorldLoadEvent inside fogrenderer.ts) — GL bootstrap + camera provider.
+    fogRenderer.init(gl);
+    fogRenderer.cameraProvider = () => this.camera;
+
+    // W14-FOG2 G3/G6 (deferred to initGL — NOT module init — to stay clear of
+    // the saveio ↔ fogcontrol ↔ world ↔ generators module cycle):
+    //  - Java FogControl.pushEvent forwards player-team static events to
+    //    renderer.fog.handleEvent (FogControl.java L172-174); the port routes
+    //    through fogcontrol's FogRenderHooks seam (no graphics imports there).
+    //  - Java BuildingComp.updateFogVisibility → renderer.blocks.updateShadow
+    //    + renderer.minimap.update(tile) (BuildingComp.java L2283-2287). Both
+    //    wired below (W14-FOG3 G4: blockrenderer.updateShadow(Building)).
+    //  - Java FogControl's constructor registers the "static-fog-data" save
+    //    chunk (FogControl.java L97); G6's registry lives in io/saveio.ts.
+    FogRenderHooks.handleEvent = (event) => fogRenderer.handleEvent(event);
+    FogRenderHooks.buildingRevealed = (build) => {
+      // Java BuildingComp.updateFogVisibility L2283-2287:
+      // renderer.blocks.updateShadow(build) + renderer.minimap.update(tile)
+      // (the `if(block.drawCached) recache()` branch has no port equivalent —
+      // every building draws dynamically). W14-FOG3 G4 wired updateShadow.
+      blockrenderer.updateShadow(build);
+      if (build.tile !== null) minimap.update(build.tile);
+    };
+    addCustomChunk('static-fog-data', fogControl);
 
     // behavior-bridge region provider (block behaviors draw via findRegion)
     registerRegionProvider((name) => (Core.atlas !== null ? Core.atlas.opt(name) : null));
 
     // Fx screen shake → renderer.shake (Java Effect.shakeHandler wiring)
     Effect.shakeHandler = (intensity, duration) => this.shake(intensity, duration);
+
+    // W11-F2 (W11-A3 patch): camera position provider for Effect.shake's
+    // distance falloff (Java Effect.shake L201-208 uses Core.camera.position;
+    // without this every explosion shakes the screen at full strength).
+    Effect.cameraPosition = () => this.camera.position;
 
     Events.on(ResetEvent, () => {
       this.shakeTime = 0;
@@ -243,13 +297,23 @@ class RendererImpl {
     return Core.graphics !== null ? Core.graphics.height : this.camera.screenHeight;
   }
 
-  /** Java minScale()/maxScale() (Scl.scl = 1 on the web port). */
+  /** W12-R10 D2: logic-cutscene state provider (set from dialogs-messages at
+   *  boot to avoid the renderer→env-binding→renderer import cycle). */
+  cutsceneProvider: (() => { active: boolean; zoom: number }) | null = null;
+
+  /** Java minScale()/maxScale() (Renderer.java L521-527: Scl.scl(minZoom…)/
+   *   round(Scl.scl(maxZoom…))). During a logic cutscene the bounds are the
+   *   RAW zoom limits — W12-R10 D2. (W14-M2b: Scl is no longer always 1 —
+   *   mobile boots with the arc density-based scale, so the bounds scale too;
+   *   desktop Scl=1 keeps the old values exactly.) */
   minScale(): number {
-    return this.minZoomInGame;
+    return this.cutsceneProvider !== null && this.cutsceneProvider().active
+      ? Scl.sclx(this.minZoom) : Scl.sclx(this.minZoomInGame);
   }
 
   maxScale(): number {
-    return Math.round(this.maxZoomInGame);
+    return this.cutsceneProvider !== null && this.cutsceneProvider().active
+      ? Math.round(Scl.sclx(this.maxZoom)) : Math.round(Scl.sclx(this.maxZoomInGame));
   }
 
   /** Java scaleCamera — multiplicative zoom step (amount 1 → ×1.25). */
@@ -403,12 +467,47 @@ class RendererImpl {
     if (this.lastMaintainedRaw === Time.timeRaw) return;
     this.lastMaintainedRaw = Time.timeRaw;
 
-    const dest = Mathf.clamp(this.targetscale, this.minScale(), this.maxScale());
-    this.camerascale = Mathf.lerpDelta(this.camerascale, dest, 0.1);
-    if (Mathf.equal(this.camerascale, dest, 0.001)) this.camerascale = dest;
+    // Java Renderer.java L180-195: the launch/landing cutscene drives the
+    // camera zoom (zoomLaunch also re-pins the camera to the core every
+    // frame) and ticks landTime; the normal zoom lerp is bypassed entirely.
+    if (this.launchAnimator === null) this.landTime = 0;
+    if (this.landTime > 0) {
+      if (!state.isPaused) this.launchAnimator!.updateLaunch();
 
-    this.camera.width = this.pixelWidth() / this.camerascale;
-    this.camera.height = this.pixelHeight() / this.camerascale;
+      // weatherAlpha = 0f during the cutscene (weather not ported)
+      this.camerascale = this.launchAnimator!.zoomLaunch();
+
+      if (!state.isPaused) this.landTime -= Time.delta;
+    }
+
+    if (this.launchAnimator !== null && this.landTime <= 0) {
+      // Java L193-195: launchAnimator.endLaunch(); launchAnimator = null;
+      this.launchAnimator.endLaunch();
+      this.launchAnimator = null;
+    }
+
+    // Java Renderer.java L156-160: during a logic cutscene the target zoom is
+    // lerped by logicCutsceneZoom (default -1 → clamped to minZoom 1.5), so
+    // the GZ intro pans zoomed-out; the player's targetscale returns after
+    // (W12-R10 D2 — targetscale itself is never overwritten).
+    let baseTarget = this.targetscale;
+    const cs = this.cutsceneProvider !== null ? this.cutsceneProvider() : null;
+    if (cs !== null && cs.active) {
+      baseTarget = Mathf.lerp(this.minZoom, this.maxZoom, cs.zoom);
+    }
+    if (this.landTime > 0) {
+      // cutscene zoom is assigned directly above (no lerp, no clamp — Java
+      // zoomLaunch returns 0.02..4 which the normal clamp would break)
+      this.camera.width = this.pixelWidth() / this.camerascale;
+      this.camera.height = this.pixelHeight() / this.camerascale;
+    } else {
+      const dest = Mathf.clamp(baseTarget, this.minScale(), this.maxScale());
+      this.camerascale = Mathf.lerpDelta(this.camerascale, dest, 0.1);
+      if (Mathf.equal(this.camerascale, dest, 0.001)) this.camerascale = dest;
+
+      this.camera.width = this.pixelWidth() / this.camerascale;
+      this.camera.height = this.pixelHeight() / this.camerascale;
+    }
 
     if (state.isMenu) {
       this.landTime = 0;
@@ -458,16 +557,32 @@ class RendererImpl {
    *   2. clear (black)
    *   3. world projection (y-up camera)
    *   4. [world-pass atlas flip ON]
-   *   5. blockrenderer.draw()     — floor cache layers(0) → shadows(29) →
-   *                                  walls layer(29.91) → blocks(30) →
-   *                                  cracks(30.1) → darkness(80, map rect)
-   *   5b. drawOutOfBoundsDarkness() — world-edge black space beyond the map
-   *                                  (Java darkness quad's clamped portion;
-   *                                  between ground units 60 and bullets 100)
+   *   5. blockrenderer.draw(false) — floor cache layers(0) → decals(scorch
+   *                                  10) → debris FX [20, 29.5) → shadows(29)
+   *                                  → prop shadows(29) → walls layer(29.91)
+   *                                  → blocks(30) → cracks(30.1); darkness is
+   *                                  HOISTED (D3)
+   *   5b. Effect.renderRange sub-passes — W14-A8: Java sorts effects INTO the
+   *                                  world passes (EffectState = Drawc entity,
+   *                                  one globally z-sorted batch), so the
+   *                                  former single Effect.render() pass is
+   *                                  split at every pass boundary: z<32 debris
+   *                                  FX inside blocks.draw (5), 32..60
+   *                                  (turret-5) after the prop flush, 60..80
+   *                                  (ventSteam darkness-1) before
+   *                                  drawDarkness, 80..100 before bullets,
+   *                                  100..115 (Layer.effect) after bullets,
+   *                                  115..120 after flying, 120..122 after
+   *                                  overlays, >=122 (shields 125) after
+   *                                  flushZ — see the inline citations.
    *   6. unitrenderer.drawUnder() — unit shadows
    *   7. unitrenderer.drawGround()— ground units (60), y-sorted
+   *   7b. blocks.drawDarkness() + drawOutOfBoundsDarkness() — the darkness
+   *                                  texture + world-edge black space, both at
+   *                                  Layer.darkness=80: OVER ground units,
+   *                                  UNDER flying units (Java Renderer.java
+   *                                  L356-358 — W12-R8 D3)
    *   8. unitrenderer.drawBullets() — bullets (100)
-   *   9. Effect.render()          — effects (110, per-effect layers approximated)
    *  10. unitrenderer.drawFlying()— flying units (115)
    *  11. drawOverlays callbacks   — input handler world overlays (120)
    *  12. flushZ()                 — queued z-sorted draws (Layer module):
@@ -478,6 +593,19 @@ class RendererImpl {
    *                                  Java Renderer has one globally z-sorted
    *                                  batch — Layer.java values define this).
    *  13. [world-pass atlas flip OFF] + flush + stats bookkeeping
+   *
+   * FOG OF WAR (W14-FOG2 G3 — ported): Java Renderer.java L404-405 draws the
+   * fog LAST among world passes — `Draw.draw(Layer.overlayUI,
+   * overlays::drawTop); if(state.rules.fog) Draw.draw(Layer.fogOfWar,
+   * fog::drawFog);` at Layer.fogOfWar=155, AFTER buildBeam(122)/shields(125)/
+   * weather(130)/light(140)/playerName(150). It covers EVERYTHING below 155 —
+   * blocks, units, bullets(100), effects(110), flying units(115), overlays —
+   * only Layer.space (160, launch/land cutscene) and the UI render above it
+   * (the flushZUpTo/flushZ split below reproduces exactly that). The fog
+   * composite itself lives in graphics/fogrenderer.ts (FogRenderer.java) on
+   * top of the game/fogcontrol.ts data layer (W14-FOG1); editor playtests
+   * disable it (Java MapEditorDialog.java L337 rules.fog=false — no editor
+   * in this port).
    *
    * NOTE (W10-F8c): a single late flush also lifts LOW-z queue entries above
    * their Java layer (blockAdditive 31 heat glows / drawer overlays now draw
@@ -524,17 +652,88 @@ class RendererImpl {
       this.camera.update();
       setWorldFlip(true);
       try {
-        this.blocks.draw();            // floors + shadows + walls + blocks + darkness
-        flushStaticZ(Layer.groundUnit); // queued prop draws (z<60: boulder shadows 29,
-                                       // props 32) — Java sorted order: under ground units
+        // W12-R8 D3: Java draws darkness at Layer.darkness=80 (Renderer.java
+        // L356-358) — OVER ground units (60), UNDER flying units (115) — so the
+        // pass is hoisted out of blocks.draw (draw(false)) and runs after the
+        // ground-unit pass below. Decals (Layer.scorch=10, W12-R8 D5) and
+        // dynamic-prop shadows (block-1, W12-R8 D11) now draw INSIDE
+        // blocks.draw, under the walls/blocks layers.
+        this.blocks.draw(false);       // floors + decals + shadows + walls + blocks
+        // W14-A3: post-landing core thruster draw (Java CoreBuild.draw
+        // thrusterTime branch — CoreBlock.java L283-300, 90 ticks after the
+        // landing). The renderer owns only the hook point: launchanim.ts
+        // registers `landedThrusterDraw` at boot and it queues at the block
+        // layer via drawZ (Java draws it inside the block pass in tile
+        // order — the z-queue draws it over all blocks; edge-case ordering
+        // difference documented in W14-A3.md).
+        if (this.landedThrusterDraw !== null) {
+          drawZ(Layer.block + 0.05, this.landedThrusterDraw);
+        }
+        // W14-A8: in Java every effect is a Drawc entity inside the ONE
+        // globally z-sorted batch (Renderer.java `Draw.sort(true)` +
+        // `Groups.draw`, Effect.java L177-179 `Draw.z(layer)`), so effects
+        // interleave with the world passes at their exact layer. The former
+        // single Effect.render() pass is replaced by Effect.renderRange()
+        // sub-passes at every Java pass boundary. FX z<32 (Layer.debris=20)
+        // moved INTO blocks.draw — blockrenderer.ts renders the half-open
+        // [Layer.debris, Layer.blockUnder) range between the decal and shadow
+        // passes, the exact Java spot (W14-A8 report patch; the old
+        // renderRange(-Infinity, Layer.blockProp) approximation here would
+        // have drawn them a second time — deleted).
+        flushStaticZ(Layer.groundUnit); // queued prop sprites (z<60: boulder/arkyic
+                                       // props 32) — Java sorted order: under
+                                       // ground units (shadows flushed in blocks.draw)
+        // FX 32..60 (turret-5=45: coreBuildBlock/upgradeCore) — under the unit
+        // shadow pass (59) and ground units (60). Residual: over turret
+        // sprites(50) — turrets draw inside blocks.draw (W14-A8).
+        Effect.renderRange(Layer.blockProp, Layer.groundUnit);
+        // turret PART heat glows queued during the blocks pass (drawparts
+        // heatGlowQueue at turretHeatLayer 50.1 / 49.8) — Java's sorted batch
+        // draws them UNDER ground units (60) and unit shadows (59); the unit
+        // passes only flush the z>=60 remainder (W13-A2 P4)
+        flushHeatGlowsBelow(Layer.groundUnit);
         this.units.drawUnder();        // unit shadows
         this.units.drawGround();       // ground units (Layer.groundUnit)
         flushStaticZ(Layer.darkness);  // queued tall-block draws (z<80: crystal/tree
                                        // shadows 69 + sprites 71) — over ground units
+        // Java BlockRenderer.draw status pass (BlockRenderer.java L825-833):
+        // `if(renderer.drawStatus && Lod.l2) for(build : tileWithConsumerView)
+        // if(build.wasVisible) build.drawStatus();` — the small status square
+        // on visible own-team consumer buildings ("blockstatus" setting,
+        // default off — F6/Settings→Graphics). Building.drawStatus draws at
+        // Draw.z(Layer.power+1 = 71): over ground units (60) and the
+        // tall-block sprites (69/71, flushed above), under ventSteam (79) and
+        // the darkness overlay (80) — the exact Java sorted-batch layer.
+        if (this.drawStatus) {
+          Lod.update();
+          if (Lod.l2) this.blocks.drawStatusPass();
+        }
+        // FX 60..80 — ventSteam (Layer.darkness-1=79, Fx.java
+        // `.layer(Layer.darkness - 1)`): UNDER the darkness overlay — the
+        // mapArea/border black-out — and under the fog layer (Layer.fogOfWar
+        // 155). W14-A8: was drawn in the single effect pass AFTER
+        // drawDarkness(), so Erekir vent steam penetrated the black
+        // unexplored map area; Java covers it with both the darkness(80) and
+        // the fogOfWar(155) overlays.
+        Effect.renderRange(Layer.groundUnit, Layer.darkness);
+        this.blocks.drawDarkness();    // darkness overlay (Layer.darkness=80, Java
+                                       // Renderer.java L356-358 — over ground units)
         this.drawOutOfBoundsDarkness(); // world-edge dark space (Layer.darkness)
+        // FX 80..100 (flyingUnitLow-5=85 itemTransfer, airBubble=91,
+        // bullet-2/-1/-0.01/-0.001 muzzle smoke + neoplasmHeal) — over the
+        // darkness overlay, UNDER bullets and the z=100 tractor beams.
+        Effect.renderRange(Layer.darkness, Layer.bullet);
+        // queued z=100 draws (parallax tractor beam — Java TractorBeamTurret.java
+        // L159 Draw.z(Layer.bullet), above ALL blocks/turrets/ground units/darkness);
+        // +0.01 because flushStaticZ is strictly z < upTo (W13-A2 P1)
+        flushStaticZ(Layer.bullet + 0.01);
         this.units.drawBullets();      // bullets (Layer.bullet)
-        Effect.render();               // effects (Layer.effect)
+        // FX 100..115 — most effects (Layer.effect=110): over bullets, under
+        // flying units (the pre-W14-A8 single-pass position).
+        Effect.renderRange(Layer.bullet, Layer.flyingUnit);
         this.units.drawFlying();       // flying units (Layer.flyingUnit)
+        // FX 115..120 — over flying units, under the overlayUI pass.
+        Effect.renderRange(Layer.flyingUnit, Layer.overlayUI);
 
         Draw.z(Layer.overlayUI);
         for (let i = 0; i < this.drawOverlays.length; i++) {
@@ -542,12 +741,50 @@ class RendererImpl {
         }
         Draw.reset();
 
-        // queued z-sorted draws (layer.ts). Java Layer order is
-        // flyingUnit 115 < overlayUI 120 < buildBeam 122 < shields 125, so the
-        // shield domes (ForceProjector/BaseShield) and build beams must draw
-        // OVER flying units AND the input overlays — the flush runs after both
-        // passes (was: before drawFlying — W10-F8c).
+        // Java Renderer.java L407-409: Draw.draw(Layer.space, () -> { if
+        // (launchAnimator == null || landTime <= 0f) return;
+        // launchAnimator.drawLaunch(); }) — the landing/launch core sprite +
+        // clouds draw at Layer.space (160) over everything in the world pass.
+        // (Java L410-414 also calls drawLaunchGlobalZ at Layer.space — the
+        // LaunchAnimator default is empty and CoreBuild never overrides it.)
+        drawZ(Layer.space, () => {
+          if (this.launchAnimator === null || this.landTime <= 0) return;
+          this.launchAnimator.drawLaunch();
+        });
+
+        // FX 120..122 (moveCommand/attackCommand = Layer.overlayUI,
+        // unitAssemble = flyingUnit+5) — Java: same z as the overlayUI pass
+        // but queued after it (Renderer.java L404 registers overlays before
+        // Groups.draw L419) → OVER the overlays, UNDER build beams (122).
+        Effect.renderRange(Layer.overlayUI, Layer.buildBeam);
+
+        // W14-FOG2 G3 (Java Renderer.java L405 `if(state.rules.fog)
+        // Draw.draw(Layer.fogOfWar, fog::drawFog)`): everything queued below
+        // the fog layer — build beams (122), shield domes (125), weather
+        // (130) — flushes FIRST so the fog covers it, then the z≥122 effect
+        // sub-pass runs UNDER the fog too. This also fixes W14-A8's residual
+        // (the >=122 FX used to draw over the Layer.space launch sprite): the
+        // space entry (160) stays queued and now flushes AFTER the fog.
+        flushZUpTo(Layer.fogOfWar);
+
+        // FX 122..155 (forceShrink = Layer.shields 125) — over the flushed
+        // beams/shields (Java equal-z insertion order), UNDER the fog.
+        // Residual: draws over weather(130) as well (Java sorts it under) —
+        // two-queue equal-z limitation, documented (W14-A8).
+        Effect.renderRange(Layer.buildBeam, Layer.fogOfWar);
+
+        // Java Renderer.java L405: the fog composite (Layer.fogOfWar = 155).
+        if (state.rules.fog) this.fog.drawFog();
+
+        // remaining queued z-sorted draws — Layer.space (160): the launch/land
+        // cutscene sprite now draws ABOVE the fog, exactly like Java's sorted
+        // batch (was: flushed together with 122/125 before W14-FOG2).
         flushZ();
+
+        // FX ≥155 — no known FX at/above fogOfWar (Java EnvRenderers' erekir
+        // space env draws at fogOfWar+1, unported); kept for pass parity so
+        // any future ≥155 effect still renders after the fog + space flush.
+        Effect.renderRange(Layer.fogOfWar, Infinity);
       } finally {
         setWorldFlip(false);
       }
@@ -676,9 +913,56 @@ class RendererImpl {
     return new Uint8Array(await blob.arrayBuffer());
   }
 
-  /** whether a landing/launch cutscene is playing (always false so far). */
+  /** Java Renderer.java L256-258 isCutscene(): launch/land cutscene playing. */
   isCutscene(): boolean {
     return this.landTime > 0;
+  }
+
+  /** Java Renderer.java L261-263 landScale(). */
+  landScale(): number {
+    return this.landTime > 0 ? this.camerascale : 1;
+  }
+
+  /** Java Renderer.java L538-540 isLaunching(). */
+  isLaunching(): boolean {
+    return this.launching;
+  }
+
+  /** Java Renderer.java L542-544 getLandTime(). */
+  getLandTime(): number {
+    return this.landTime;
+  }
+
+  /** Java Renderer.java L546-551 getLandTimeIn(): 0→1 progress of the
+   * cutscene (landing counts up, launching counts down). */
+  getLandTimeIn(): number {
+    if (this.launchAnimator === null) return 0;
+    let fin = this.landTime / this.launchAnimator.launchDuration();
+    if (!this.launching) fin = 1 - fin;
+    return fin;
+  }
+
+  /** Java Renderer.java L553-560 showLanding(LaunchAnimator). */
+  showLanding(landCore: LaunchAnimator): void {
+    this.launchAnimator = landCore;
+    this.launching = false;
+    this.landTime = landCore.launchDuration();
+
+    landCore.beginLaunch(false);
+    this.camerascale = landCore.zoomLaunch();
+  }
+
+  /** Java Renderer.java L562-572 showLaunch(LaunchAnimator) — the Java
+   * version also hides the block-config/plan-config/inventory UI fragments
+   * (control.input.config.hideConfig() etc.); the port has no floating
+   * config fragments over the world (blockconfig dialogs close with the
+   * planet dialog), so no equivalent call is needed. */
+  showLaunch(landCore: LaunchAnimator): void {
+    this.launchAnimator = landCore;
+    this.launching = true;
+    this.landTime = landCore.launchDuration();
+
+    landCore.beginLaunch(true);
   }
 
   /** Java getDisplayScale. */

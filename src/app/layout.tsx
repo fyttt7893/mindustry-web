@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { Toaster } from "@/components/ui/toaster";
@@ -12,6 +12,17 @@ const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
   subsets: ["latin"],
 });
+
+/**
+ * W15-M0 (W14-R4 plan item 1 / R7): without a viewport meta, mobile browsers
+ * lay the page out at a ~800-980px fallback width instead of the device
+ * width — the whole game rendered at ~1/3 scale on phones. Next.js App
+ * Router generates `<meta name="viewport">` from this export.
+ */
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+};
 
 export const metadata: Metadata = {
   title: "Mindustry v159.7 — Web Port",

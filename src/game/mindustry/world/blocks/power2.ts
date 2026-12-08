@@ -31,7 +31,6 @@ import { LAccess } from '../../logic/logic';
 import type { LAccessE } from '../../logic/logic';
 import { GeneratorBuild } from './powerblocks';
 import {
-  BehaviorBuild,
   Timers,
   canDraw,
   findRegion,
@@ -39,6 +38,7 @@ import {
   playSound,
   runEffect,
   st,
+  BehaviorBuild,
 } from './behavior-bridge';
 
 const tilesize = Vars.tilesize;

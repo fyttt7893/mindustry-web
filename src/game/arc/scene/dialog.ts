@@ -19,6 +19,7 @@ import type { Font } from '../graphics/font';
 import type { Scene } from './scene';
 import { KeyCode } from '../input/input';
 import { Vec2 } from '../util/math';
+import { getSound } from '../audio/audio';
 
 export class DialogStyle {
   background: Drawable | null = null;
@@ -433,8 +434,9 @@ export class Dialog extends Table {
 
 /**
  * Mindustry BaseDialog — full-screen dialog with centered title and the
- * accent underline. Pause/Sounds behavior is wired by the UI wave via
- * shown()/hidden() listeners.
+ * accent underline. The pause branch of shown()/hidden() is wired by the UI
+ * wave per-dialog (shouldPause); the uiBack hide sound lives here (Java
+ * BaseDialog.java L27-32).
  */
 export class BaseDialog extends Dialog {
   protected titleImage: Image | null = null;
@@ -448,6 +450,15 @@ export class BaseDialog extends Dialog {
     // titleTable.image(Tex.whiteui, Pal.accent).growX().height(3f).pad(4f).get()
     this.titleImage = this.titleTable.image(new ColorDrawable(Color.white), new Color().setHex('#ffd37f'))
       .growX().height(3).pad(4).get();
+
+    // Java BaseDialog.hidden (BaseDialog.java L27-32): the pause-resume branch
+    // is wired per-dialog in the port (shouldPause/wasPaused live on the game
+    // dialogs — W12-F3 D2/D5), but the uiBack sound plays on EVERY hide of
+    // every BaseDialog (L31 Sounds.uiBack.play()) — the port never played it
+    // (W12-R9b C3).
+    this.hidden(() => {
+      getSound('uiBack').play();
+    });
   }
 
   setTitleColor(color: Color): void {
