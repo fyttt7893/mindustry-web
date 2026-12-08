@@ -147,7 +147,10 @@ export class FontData {
   glyphs = new Map<number, Glyph>();
   /** fallback datas consulted on glyph miss (arc FontData.addFallback) */
   fallbacks: FontData[] = [];
-  markupEnabled = true;
+  /** arc FontData default = false; Mindustry enables markup ONLY on def and
+   *  outline (UI.java loadSync L115-116) — icon/tech/monospace keep false so
+   *  '[' in their strings stays literal (C2 T5; set true in ui.ts loadFonts). */
+  markupEnabled = false;
   scaleX = 1;
   scaleY = 1;
   lineHeight = 20;
@@ -636,6 +639,55 @@ export class GlyphLayout {
 // Font
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Shared UI font packer + page textures (Java mindustry.core.UI.packer).
+ *
+ * Java Fonts.java L241: `UI.packer = new PixmapPacker(max >= 4096 ? 4096 :
+ * 2048, 2048, 2, true)` — ONE packer shared by EVERY FreeType font (the
+ * FreetypeFontLoader sets `parameter.fontParameters.packer = UI.packer` for
+ * all of them, Fonts.java L260). The port previously gave each Font its own
+ * 1024×1024 packer; raising that to Java's 4096×2048 per font would cost each
+ * of the six fonts a private 32MB page-0 texture (~192MB GPU — fatal on
+ * phones), so the faithful port of L241 is a SHARED singleton with Java's
+ * exact sizing, spill behavior, and memory profile (32MB/page across ALL
+ * fonts together, matching real Mindustry on iPhone).
+ */
+let uiPacker: PixmapPacker | null = null;
+/** GL texture per shared-packer page (Java PixmapPacker.Page.texture). */
+let uiPageTextures: (Texture | null)[] = [];
+/** T1b (C2/W18): (font,page) keys already reported for a texture==null skip. */
+const warnedNoTexturePages = new Set<string>();
+let probedMaxTextureSize = -1;
+
+/** Java `Gl.getInt(Gl.maxTextureSize)` (Fonts.java L239). The port builds
+ *  fonts BEFORE any GL context exists (fontsInitGL runs later), so probe a
+ *  throwaway context once; failsafe 2048 = Java's small-GPU fallback width. */
+function queryMaxTextureSize(): number {
+  if (probedMaxTextureSize > 0) return probedMaxTextureSize;
+  let max = 0;
+  if (typeof document !== 'undefined') {
+    try {
+      const canvas = document.createElement('canvas');
+      const gl = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null;
+      if (gl != null) {
+        max = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
+    } catch { /* headless/SSR — falls back below */ }
+  }
+  probedMaxTextureSize = max >= 2048 ? max : 2048;
+  return probedMaxTextureSize;
+}
+
+/** The shared UI.packer, sized per Fonts.java L241. */
+function uiPackerFor(): PixmapPacker {
+  if (uiPacker == null) {
+    const max = queryMaxTextureSize();
+    uiPacker = new PixmapPacker(max >= 4096 ? 4096 : 2048, 2048);
+  }
+  return uiPacker;
+}
+
 export class Font {
   data: FontData;
   /** color applied when draw() gets no color argument */
@@ -664,8 +716,10 @@ export class Font {
   /** exact FreeType metrics for (faceName, size), when known */
   protected readonly exact: ParsedExactMetrics | null;
 
-  protected packer = new PixmapPacker(1024, 1024);
-  protected pageTextures: (Texture | null)[] = [];
+  /** shared UI.packer (see uiPackerFor — Fonts.java L241/L260). */
+  protected get packer(): PixmapPacker { return uiPackerFor(); }
+  /** GL textures of the shared packer's pages (all fonts share them). */
+  protected get pageTextures(): (Texture | null)[] { return uiPageTextures; }
   protected glRef: GL | null = null;
   protected cssFont = '';
   private layoutScratch = new GlyphLayout();
@@ -904,6 +958,14 @@ export class Font {
       const region = this.packer.pack(srcW, srcH);
       this.rasterizePixels(region, ch, boxLeft, boxTop, srcW, srcH);
 
+      // W18-A14: a lazily-rasterized glyph may have spilled onto a packer page
+      // created AFTER initGL — create that page's GL texture now (Java
+      // PixmapPacker.Page.updateTexture creation branch). The upload itself is
+      // deferred: rasterizePixels marks the page dirty and drawLayout's
+      // flushDirtyPages() uploads it once per frame (a whole-page texImage2D per
+      // NEW GLYPH — the old behavior — stalled mobile for seconds when a dialog
+      // rasterized hundreds of CJK glyphs in one frame).
+      this.ensurePageTexture(region.page);
       const pageImage = this.packer.pageImages[region.page];
       const pageW = pageImage ? pageImage.width : this.packer.pageWidth;
       const pageH = pageImage ? pageImage.height : this.packer.pageHeight;
@@ -937,7 +999,6 @@ export class Font {
         texture: this.pageTextures[region.page] ?? null,
         fixedWidth: false,
       };
-      if (this.glRef && this.packer.pageDirty[region.page]) this.uploadPage(region.page);
     } finally {
       ctx.font = prevFont;
     }
@@ -1109,21 +1170,20 @@ export class Font {
   /** Creates GL textures for the packer pages and uploads dirty pages. */
   initGL(gl: GL): void {
     // GL context change (Fast Refresh swapped the canvas): glyph pages bound
-    // to the dead context are unusable on the new one — rebuild them.
-    if (this.pageTextures.length > 0 && this.pageTextures[0]?.glContext !== gl.raw) {
-      for (const t of this.pageTextures) {
+    // to the dead context are unusable on the new one — rebuild them. Shared
+    // packer: this disposes the SHARED page textures; every font's initGL
+    // (fontsInitGL runs all six in one synchronous pass) re-patches its own
+    // glyphs to the new Texture objects.
+    if (uiPageTextures.length > 0 && uiPageTextures[0]?.glContext !== gl.raw) {
+      for (const t of uiPageTextures) {
         try { t?.dispose(); } catch { /* dead context — ignore */ }
       }
-      this.pageTextures = [];
+      uiPageTextures = [];
       for (let i = 0; i < this.packer.pageCount; i++) this.packer.pageDirty[i] = true;
     }
     this.glRef = gl;
     for (let i = 0; i < this.packer.pageCount; i++) {
-      if (!this.pageTextures[i]) {
-        this.pageTextures[i] = Texture.empty(gl.raw, this.packer.pageWidth, this.packer.pageHeight);
-        this.pageTextures[i]!.setFilter('linear', 'linear');
-        this.packer.pageDirty[i] = true;
-      }
+      this.ensurePageTexture(i);
       if (this.packer.pageDirty[i]) this.uploadPage(i);
     }
     // patch glyph texture references (glyphs rasterized before initGL)
@@ -1132,12 +1192,56 @@ export class Font {
     }
   }
 
+  /**
+   * W18-A14: creates the GL texture for packer page `page` on demand.
+   *
+   * Java: arc PixmapPacker.Page.updateTexture (PixmapPacker.java L675-693) —
+   * "Creates the texture if it has not been created, else reuploads the entire
+   * page pixmap if the pixmap has changed" — Mindustry's incremental FreeType
+   * fonts (def/outline/icon, Fonts.java incremental=true) hit the CREATION
+   * branch whenever a lazily-rasterized glyph spills onto a fresh packer page,
+   * at ANY point in the session. The port previously created page textures
+   * only inside initGL (boot), so glyphs packed after boot onto a new page kept
+   * `texture = null` and were silently skipped by drawLayout — the W18 item-5
+   * "mobile text disappears, icons remain" root cause (mobile rasters are
+   * Scl×dpr physical px — 36px vs 18px desktop = 4× the atlas area per glyph, so
+   * a zh_CN session overflows the 1024² page 0 mid-game; desktop never does).
+   * Marks the page dirty; the actual upload is deferred to flushDirtyPages().
+   */
+  protected ensurePageTexture(page: number): void {
+    const gl = this.glRef;
+    if (!gl || this.pageTextures[page]) return;
+    const image = this.packer.pageImages[page];
+    const w = image ? image.width : this.packer.pageWidth;
+    const h = image ? image.height : this.packer.pageHeight;
+    this.pageTextures[page] = Texture.empty(gl.raw, w, h);
+    this.pageTextures[page]!.setFilter('linear', 'linear');
+    this.packer.pageDirty[page] = true;
+  }
+
+  /**
+   * W18-A14: uploads every dirty page ONCE (whole-page texImage2D). Called at
+   * drawLayout/drawLayoutWorld entry so a frame that lazily rasterizes N new
+   * glyphs (CJK dialog open: hundreds) performs at most one upload per dirty
+   * page instead of N (Java Page.updateTexture's `dirty` flag has exactly these
+   * semantics — checked when the texture is used, cleared on upload).
+   */
+  protected flushDirtyPages(): void {
+    if (!this.glRef) return;
+    for (let i = 0; i < this.packer.pageCount; i++) {
+      if (this.packer.pageDirty[i]) this.uploadPage(i);
+    }
+  }
+
   /** Re-uploads page i (whole-page upload keeps the flip-Y convention). */
   protected uploadPage(page: number): void {
     const gl = this.glRef;
     const image = this.packer.pageImages[page];
+    if (!gl || !image) return;
+    // Java Page.updateTexture creation branch (see ensurePageTexture).
+    this.ensurePageTexture(page);
     const tex = this.pageTextures[page];
-    if (!gl || !image || !tex || !tex.glTexture) return;
+    if (!tex || !tex.glTexture) return;
     const raw = gl.raw;
     raw.bindTexture(raw.TEXTURE_2D, tex.glTexture);
     raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, true);
@@ -1160,8 +1264,10 @@ export class Font {
   }
 
   dispose(): void {
-    for (const t of this.pageTextures) t?.dispose();
-    this.pageTextures = [];
+    // Java: every font shares UI.packer's pages (Fonts.java L241/L260) —
+    // disposing here would free textures every OTHER font still draws from,
+    // and nothing disposes fonts in-session in Mindustry. Keep API parity but
+    // leave the shared pages alone (no caller exists today).
   }
 
   // -- measurement ---------------------------------------------------------------
@@ -1672,10 +1778,36 @@ export class Font {
     return this.draw(text, x, y, color, align, wrapWidth);
   }
 
+  /**
+   * T1b (C2 W18 recommendation): Java FontCache.addGlyph CANNOT skip a glyph
+   * — an untextured packer page is a hard error there. The port's old silent
+   * `g.texture != null` skip is what let the page-spill regression (glyphs
+   * packed onto pages created after initGL kept texture=null and vanished —
+   * item 5 "text disappears, icons remain") survive six review rounds.
+   * ensurePageTexture + flushDirtyPages now create/upload page textures on
+   * demand, so a null texture at draw time (post-initGL) is a REGRESSION —
+   * surface it loudly, once per (font, page). Pre-initGL null textures are
+   * expected (initGL patches them), hence the glRef guard at call sites.
+   */
+  private warnNullTexture(g: Glyph, cp: number): void {
+    const key = `${this.faceName}#${g.page}`;
+    if (warnedNoTexturePages.has(key)) return;
+    warnedNoTexturePages.add(key);
+    console.warn(
+      `[Font ${this.faceName}] glyph U+${cp.toString(16).toUpperCase()} on packer page ${g.page} has no GL texture — draw skipped. ` +
+      'Page-spill regression: ensurePageTexture/flushDirtyPages should have created + uploaded the page. ' +
+      'Java FontCache.addGlyph cannot skip glyphs, so this must never happen.',
+    );
+  }
+
   /** Draws a pre-built layout (arc Font.draw(GlyphLayout, x, y)). */
   drawLayout(layout: GlyphLayout, x: number, y: number, base: Color): void {
     const batch = Draw.batch;
     if (!batch) return;
+    // W18-A14: flush lazily-rasterized glyph pages before emitting quads (Java
+    // Page.updateTexture is invoked when a page's texture is used — same
+    // dirty-check-once-per-upload semantics; see flushDirtyPages).
+    if (this.glRef) this.flushDirtyPages();
     const d = this.data;
     const sx = d.scaleX, sy = d.scaleY;
     let prev: Glyph | null = null;
@@ -1708,7 +1840,12 @@ export class Font {
         } else {
           pen += prev.xadvance * sx;
         }
-        if (g.texture != null && g.width > 0 && g.height > 0) {
+        if (g.width > 0 && g.height > 0) {
+          if (g.texture == null) {
+            // T1b: loud regression tripwire (was a silent skip — see
+            // warnNullTexture).
+            if (this.glRef != null) this.warnNullTexture(g, cp);
+          } else {
           let gx = pen + g.xoffset * sx;
           let gy = lineCapY + g.yoffset * sy;
           let gw = g.width * sx;
@@ -1737,6 +1874,7 @@ export class Font {
             g.u, g.v2, g.u, g.v, g.u2, g.v, g.u2, g.v2,
             packed, packed, packed, packed,
           );
+          }
         }
         prev = g;
       }
@@ -1783,6 +1921,8 @@ export class Font {
   drawLayoutWorld(layout: GlyphLayout, x: number, y: number, base: Color): void {
     const batch = Draw.batch;
     if (!batch) return;
+    // W18-A14: flush lazily-rasterized glyph pages (see drawLayout).
+    if (this.glRef) this.flushDirtyPages();
     const d = this.data;
     const sx = d.scaleX, sy = d.scaleY;
     let prev: Glyph | null = null;
@@ -1814,7 +1954,12 @@ export class Font {
         } else {
           pen += prev.xadvance * sx;
         }
-        if (g.texture != null && g.width > 0 && g.height > 0) {
+        if (g.width > 0 && g.height > 0) {
+          if (g.texture == null) {
+            // T1b: loud regression tripwire (was a silent skip — see
+            // warnNullTexture).
+            if (this.glRef != null) this.warnNullTexture(g, cp);
+          } else {
           let gx = pen + g.xoffset * sx;
           // arc FontCache.addText (L557) adds +data.ascent to y, then
           // addGlyph's quad top = y + run.y + (ascent + yoffsetArc + h)·sy;
@@ -1847,6 +1992,7 @@ export class Font {
             g.u, g.v2, g.u, g.v, g.u2, g.v, g.u2, g.v2,
             packed, packed, packed, packed,
           );
+          }
         }
         prev = g;
       }

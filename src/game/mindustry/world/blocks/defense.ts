@@ -777,7 +777,10 @@ function drawfAdditive(region: TextureRegion, color: Color, alpha: number, x: nu
   const pz = Draw.z();
   Draw.z(layer);
   Draw.color(color, alpha * color.a);
-  Draw.batch.setBlendFunc(0x0302, 0x0001);
+  // arc Blending.additive (Blending.java L8) — all four factors:
+  // (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA); alpha-channel pair keeps
+  // destination alpha sane in FBOs (effect buffer), matching drawf.ts Drawf.additive.
+  Draw.batch.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
   Draw.rect(region, x, y, rotation);
   Draw.batch.blend();
   Draw.color();

@@ -129,17 +129,43 @@ function normalizeUrl(url: string): string {
   return url;
 }
 
-/** Resolves the bridge URL for WebSocket construction (browser origin or test base). */
-function bridgeWsUrl(): string {
-  const rel = normalizeUrl(DEFAULT_PROXY_URL);
+/**
+ * Candidate bridge WebSocket URLs, best first (W18-A5):
+ *  1. the gateway transform URL (`/?XTransformPort=3001`, kept RELATIVE — on
+ *     the public sandbox deployment the gateway forwards it to the proxy
+ *     port; an absolute URL would break there),
+ *  2. the same-host direct URL (`ws(s)://<page hostname>:3001/?XTransformPort=3001`)
+ *     — local dev: `next dev` on :3000 has no WebSocket forwarding, so the
+ *     gateway candidate is refused by the page origin; the browser can reach
+ *     mini-services/proxy directly on PROXY_PORT 3001 (Bun.serve upgrades
+ *     '/' with any query, proxy index.ts L129-135).
+ * Callers advance to the next candidate when a WebSocket fails to OPEN
+ * (transport error/close before onopen) — that is never a game-level error
+ * and only surfaces to the user when every candidate fails.
+ */
+export function bridgeWsUrlCandidates(configured: string = DEFAULT_PROXY_URL): string[] {
+  const primary = bridgeWsUrlFor(normalizeUrl(configured));
+  const candidates = [primary];
+  if (proxyBase === null && typeof location !== 'undefined' && location.hostname.length > 0) {
+    const portMatch = /XTransformPort=(\d+)/.exec(primary);
+    const port = portMatch !== null ? portMatch[1] : '3001';
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const direct = `${scheme}//${location.hostname}:${port}/?XTransformPort=${port}`;
+    if (!candidates.includes(direct)) candidates.push(direct);
+  }
+  return candidates;
+}
+
+/** Resolves one bridge URL against the test base (or the page origin). */
+function bridgeWsUrlFor(normalized: string): string {
   if (proxyBase !== null) {
     try {
-      return new URL(rel, proxyBase).toString();
+      return new URL(normalized, proxyBase).toString();
     } catch {
       return proxyBase;
     }
   }
-  return rel;
+  return normalized;
 }
 
 function appSettings(): Settings {
@@ -147,66 +173,92 @@ function appSettings(): Settings {
 }
 
 /**
- * Tests a proxy connection: opens the WS, sends the connect control frame and
- * waits for "connected" / "error" / timeout. Resolves with the result.
+ * Tests a proxy connection: opens the WS (bridgeWsUrlCandidates — the gateway
+ * URL first, the same-host direct URL as local-dev fallback, W18-A5), sends
+ * the connect control frame and waits for "connected" / "error" / timeout.
+ * Resolves with the result.
  */
 export async function testProxyConnection(cfg: ProxyConfig): Promise<TestResult> {
   const started = performance.now();
-  const url = normalizeUrl(cfg.proxyUrl);
+  const candidates = bridgeWsUrlCandidates(cfg.proxyUrl);
   const timeoutMs = cfg.timeoutMs ?? 5000;
 
   return new Promise<TestResult>((resolve) => {
     let settled = false;
+    let ws: WebSocket | null = null;
+    let opened = false;
+    let candidateIndex = 0;
+    const timer = setTimeout(() => {
+      fail(`Timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
+
     const finish = (result: TestResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { ws.close(); } catch { /* already closed */ }
+      if (ws !== null) {
+        try { ws.close(); } catch { /* already closed */ }
+      }
       resolve(result);
     };
     const fail = (error: string): void => {
       finish({ ok: false, elapsedMs: performance.now() - started, error });
     };
 
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(url);
-    } catch (e) {
-      fail(e instanceof Error ? e.message : String(e));
-      return;
-    }
-    ws.binaryType = 'arraybuffer';
-
-    const timer = setTimeout(() => {
-      fail(`Timed out after ${timeoutMs}ms`);
-    }, timeoutMs);
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({
-        type: 'connect',
-        target: { host: cfg.host, port: cfg.port, protocol: 'tcp' },
-        options: { transport: cfg.transport, timeoutMs },
-      }));
-    };
-    ws.onmessage = (ev: MessageEvent) => {
-      if (typeof ev.data !== 'string') return; // binary — not expected before connected
-      try {
-        const msg = JSON.parse(ev.data) as { type?: string; sessionId?: string; error?: string };
-        if (msg.type === 'connected') {
-          finish({ ok: true, elapsedMs: performance.now() - started, sessionId: msg.sessionId });
-        } else if (msg.type === 'error') {
-          fail(msg.error ?? 'proxy rejected the connection');
-        }
-      } catch {
-        fail('invalid proxy response');
+    // transport-level failure before open: try the next bridge URL (local dev
+    // has no gateway on the page origin; the direct :3001 candidate follows)
+    const transportFailed = (error: string): void => {
+      if (settled) return;
+      candidateIndex++;
+      if (candidateIndex < candidates.length) {
+        attempt();
+        return;
       }
+      fail(error);
     };
-    ws.onerror = () => {
-      fail('WebSocket error (proxy unreachable?)');
+
+    const attempt = (): void => {
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(candidates[candidateIndex]);
+      } catch (e) {
+        transportFailed(e instanceof Error ? e.message : String(e));
+        return;
+      }
+      ws = socket;
+      opened = false;
+      socket.binaryType = 'arraybuffer';
+
+      socket.onopen = () => {
+        opened = true;
+        socket.send(JSON.stringify({
+          type: 'connect',
+          target: { host: cfg.host, port: cfg.port, protocol: 'tcp' },
+          options: { transport: cfg.transport, timeoutMs },
+        }));
+      };
+      socket.onmessage = (ev: MessageEvent) => {
+        if (typeof ev.data !== 'string') return; // binary — not expected before connected
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string; sessionId?: string; error?: string };
+          if (msg.type === 'connected') {
+            finish({ ok: true, elapsedMs: performance.now() - started, sessionId: msg.sessionId });
+          } else if (msg.type === 'error') {
+            fail(msg.error ?? 'proxy rejected the connection');
+          }
+        } catch {
+          fail('invalid proxy response');
+        }
+      };
+      socket.onerror = () => {
+        if (!settled && !opened) transportFailed('WebSocket error (proxy unreachable?)');
+      };
+      socket.onclose = () => {
+        if (!settled && !opened) transportFailed('WebSocket closed before the connection was established');
+      };
     };
-    ws.onclose = () => {
-      if (!settled) fail('WebSocket closed before the connection was established');
-    };
+
+    attempt();
   });
 }
 
@@ -602,6 +654,12 @@ export const ARC_CONNECT_TIMEOUT_MS = 5000;
 /** WebSocket-level open timeout (transport has no arc analog). */
 export const WS_OPEN_TIMEOUT_MS = 8000;
 
+/** W18-A5 diagnostic: log unhandled in-world packets / UDP datagram sizes (dev only).
+ *  Next.js inlines the LITERAL pattern process.env.NODE_ENV into client bundles
+ *  (optional chaining defeats the replacement and leaves `process` undefined in
+ *  the browser — W18-A5 fix). */
+const NET_RX_DEBUG = process.env.NODE_ENV !== 'production';
+
 /** One in-flight world/asset stream (Net.StreamBuilder, Streamable.java). */
 interface StreamBuilder {
   id: number;
@@ -713,6 +771,10 @@ function bridgeCloseReason(raw: string | undefined | null): 'closed' | 'timeout'
 
 function handleFrame(join: ActiveJoin, frame: import('./packet-io').TcpFrame): void {
   join.lastTcpRead = Date.now();
+  if (NET_RX_DEBUG) {
+    // W18-A5 diagnostic: every decoded arc frame (dev only)
+    console.log(`[net-rx] frame ${frame.kind === 'framework' ? `fw${frame.fwid}` : `id=${frame.id}`} len=${frame.kind === 'packet' ? frame.data.length : '-'}`);
+  }
   if (frame.kind === 'framework') {
     if (frame.fwid === FRAMEWORK_REGISTER_TCP && !join.tcpRegistered) {
       // arc Client L270-282: RegisterTCP received; the UDP registration loop
@@ -788,6 +850,11 @@ function handleFrame(join: ActiveJoin, frame: import('./packet-io').TcpFrame): v
   // Other CallPackets (setRules, setPosition, labels, snapshots...) belong to
   // the in-world sync layer (future work) — queued in Java until
   // setClientLoaded, so discarding them here matches the pre-loaded window.
+  if (NET_RX_DEBUG) {
+    // W18-A5 diagnostic: which in-world packets the server actually pushes
+    // (dev only — the discard bucket above is the shipped behavior).
+    console.log(`[net-rx] unhandled packet id=${id} len=${data.length}`);
+  }
 }
 
 async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): Promise<void> {
@@ -843,19 +910,10 @@ export function joinNet(
   // net.reset() (Net.java L352-358): close any active connection quietly.
   closeActiveJoin();
 
-  let ws: WebSocket;
-  try {
-    ws = new WebSocket(bridgeWsUrl());
-  } catch (e) {
-    handlers.onFail(e instanceof Error ? e.message : String(e));
-    return { cancel(): void { /* nothing to cancel */ }, established: () => false };
-  }
-  ws.binaryType = 'arraybuffer';
-
   const join: ActiveJoin = {
     ip,
     port,
-    ws,
+    ws: null as unknown as WebSocket, // assigned per bridge-URL attempt below
     decoder: new TcpFrameDecoder(),
     handlers,
     packet,
@@ -887,96 +945,158 @@ export function joinNet(
     }
   }, WS_OPEN_TIMEOUT_MS);
 
-  ws.onopen = () => {
-    if (activeJoin !== join) return;
-    if (wsOpenTimer !== null) {
-      clearTimeout(wsOpenTimer);
-      wsOpenTimer = null;
-    }
-    // bridge control frame — arcnet:true makes the proxy run the arc UDP
-    // registration loop and relay UDP datagrams (see proxy/src/arcnet.ts).
-    ws.send(JSON.stringify({
-      type: 'connect',
-      target: { host: ip, port, protocol: 'tcp' },
-      options: { transport: 'websocket', timeoutMs: ARC_CONNECT_TIMEOUT_MS, arcnet: true },
-    }));
-  };
+  // W18-A5: bridge URL candidates — the gateway transform URL first (public
+  // sandbox deployment), then the same-host direct proxy URL (local dev has
+  // no gateway in front of :3000). A failure to OPEN is transport-level and
+  // advances to the next candidate; only exhaustion becomes a join failure.
+  const candidates = bridgeWsUrlCandidates();
+  let candidateIndex = 0;
 
-  ws.onmessage = (ev: MessageEvent) => {
+  const transportFailed = (raw: string): void => {
     if (activeJoin !== join || join.cancelled || join.failed) return;
-    if (typeof ev.data === 'string') {
-      try {
-        const msg = JSON.parse(ev.data) as { type?: string; message?: string; error?: string; reason?: string };
-        if (msg.type === 'connected') {
-          // TCP dial succeeded (pre-handshake; the game Connect event is the
-          // RegisterUDP frame below). arc Client.connect now waits for
-          // RegisterTCP within the 5000ms budget (SocketTimeoutException
-          // "Connected, but timed out during TCP registration."), then for
-          // the UDP registration confirmation.
-          join.lastTcpRead = Date.now();
-          later(() => {
-            if (activeJoin === join && !join.tcpRegistered) {
-              failJoin(join, 'Connected, but timed out during TCP registration.');
-            }
-          }, ARC_CONNECT_TIMEOUT_MS);
-          later(() => {
-            if (activeJoin === join && join.tcpRegistered && !join.udpRegistered) {
-              failJoin(join, `Connected, but timed out during UDP registration: ${ip}:${port}`);
-            }
-          }, ARC_CONNECT_TIMEOUT_MS);
-        } else if (msg.type === 'error') {
-          failJoin(join, msg.message ?? msg.error ?? 'connection error');
-        } else if (msg.type === 'closed') {
-          if (join.gameConnected) {
-            finishDisconnected(join, bridgeCloseReason(msg.reason ?? msg.message));
-          } else {
-            failJoin(join, msg.message ?? msg.reason ?? 'connection is closed');
-          }
-        }
-      } catch {
-        failJoin(join, 'invalid proxy response');
-      }
+    candidateIndex++;
+    if (candidateIndex < candidates.length) {
+      attempt();
       return;
     }
-    const framed = new Uint8Array(ev.data as ArrayBuffer);
-    if (framed.length < 1) return;
-    if (framed[0] === 0x01) {
-      // server TCP bytes → arc frames
-      let frames: import('./packet-io').TcpFrame[];
-      try {
-        frames = join.decoder.push(framed.subarray(1));
-      } catch (e) {
-        // LZ4Exception / framing errors → Net.handleException(ArcNetException)
-        // → Net.showError("mismatch") in Java.
-        failJoin(join, `mismatch (${e instanceof Error ? e.message : String(e)})`);
+    failJoin(join, raw);
+  };
+
+  const attach = (ws: WebSocket): void => {
+    join.ws = ws;
+    ws.binaryType = 'arraybuffer';
+    let opened = false;
+
+    ws.onopen = () => {
+      if (activeJoin !== join) return;
+      opened = true;
+      if (wsOpenTimer !== null) {
+        clearTimeout(wsOpenTimer);
+        wsOpenTimer = null;
+      }
+      // bridge control frame — arcnet:true makes the proxy run the arc UDP
+      // registration loop and relay UDP datagrams (see proxy/src/arcnet.ts).
+      ws.send(JSON.stringify({
+        type: 'connect',
+        target: { host: ip, port, protocol: 'tcp' },
+        options: { transport: 'websocket', timeoutMs: ARC_CONNECT_TIMEOUT_MS, arcnet: true },
+      }));
+    };
+
+    ws.onmessage = (ev: MessageEvent) => {
+      if (activeJoin !== join || join.cancelled || join.failed) return;
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string; message?: string; error?: string; reason?: string };
+          if (msg.type === 'connected') {
+            // TCP dial succeeded (pre-handshake; the game Connect event is the
+            // RegisterUDP frame below). arc Client.connect now waits for
+            // RegisterTCP within the 5000ms budget (SocketTimeoutException
+            // "Connected, but timed out during TCP registration."), then for
+            // the UDP registration confirmation.
+            join.lastTcpRead = Date.now();
+            later(() => {
+              if (activeJoin === join && !join.tcpRegistered) {
+                failJoin(join, 'Connected, but timed out during TCP registration.');
+              }
+            }, ARC_CONNECT_TIMEOUT_MS);
+            later(() => {
+              if (activeJoin === join && join.tcpRegistered && !join.udpRegistered) {
+                failJoin(join, `Connected, but timed out during UDP registration: ${ip}:${port}`);
+              }
+            }, ARC_CONNECT_TIMEOUT_MS);
+          } else if (msg.type === 'error') {
+            failJoin(join, msg.message ?? msg.error ?? 'connection error');
+          } else if (msg.type === 'closed') {
+            if (join.gameConnected) {
+              finishDisconnected(join, bridgeCloseReason(msg.reason ?? msg.message));
+            } else {
+              failJoin(join, msg.message ?? msg.reason ?? 'connection is closed');
+            }
+          }
+        } catch {
+          failJoin(join, 'invalid proxy response');
+        }
         return;
       }
-      for (const frame of frames) {
-        handleFrame(join, frame);
-        if (activeJoin !== join || join.cancelled || join.failed) return;
+      const framed = new Uint8Array(ev.data as ArrayBuffer);
+      if (framed.length < 1) return;
+      if (NET_RX_DEBUG && framed[0] === 0x01) {
+        // W18-A5 diagnostic: every TCP relay chunk, first bytes hex
+        const head = Array.from(framed.subarray(0, Math.min(12, framed.length)))
+          .map((b) => b.toString(16).padStart(2, '0')).join(' ');
+        console.log(`[net-rx] tcp chunk len=${framed.length - 1} head=${head}`);
       }
-    } else if (framed[0] === 0x02) {
-      // server UDP datagram (entity snapshots — in-world sync is future
-      // work; arc would notifyReceived here).
-      join.lastTcpRead = Date.now();
-    }
+      if (framed[0] === 0x01) {
+        // server TCP bytes → arc frames
+        let frames: import('./packet-io').TcpFrame[];
+        try {
+          frames = join.decoder.push(framed.subarray(1));
+        } catch (e) {
+          // LZ4Exception / framing errors → Net.handleException(ArcNetException)
+          // → Net.showError("mismatch") in Java.
+          failJoin(join, `mismatch (${e instanceof Error ? e.message : String(e)})`);
+          return;
+        }
+        for (const frame of frames) {
+          handleFrame(join, frame);
+          if (activeJoin !== join || join.cancelled || join.failed) return;
+        }
+      } else if (framed[0] === 0x02) {
+        // server UDP datagram (entity snapshots — in-world sync is future
+        // work; arc would notifyReceived here).
+        join.lastTcpRead = Date.now();
+        if (NET_RX_DEBUG) {
+          console.log(`[net-rx] udp datagram len=${framed.length - 1}`);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (activeJoin !== join || join.cancelled || join.failed) return;
+      if (!opened && !join.gameConnected) {
+        // transport-level failure — detach and try the next bridge URL
+        try {
+          ws.onclose = null;
+          ws.onmessage = null;
+        } catch {
+          /* already dead */
+        }
+        transportFailed('WebSocket error (transport unreachable)');
+        return;
+      }
+      if (!join.gameConnected) {
+        failJoin(join, 'WebSocket error (transport unreachable)');
+      }
+    };
+
+    ws.onclose = () => {
+      if (activeJoin !== join || join.cancelled || join.failed) return;
+      if (!opened) {
+        transportFailed('connection is closed');
+        return;
+      }
+      if (join.gameConnected) {
+        finishDisconnected(join, 'closed');
+      } else {
+        failJoin(join, 'connection is closed');
+      }
+    };
   };
 
-  ws.onerror = () => {
+  const attempt = (): void => {
     if (activeJoin !== join || join.cancelled || join.failed) return;
-    if (!join.gameConnected) {
-      failJoin(join, 'WebSocket error (transport unreachable)');
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(candidates[candidateIndex]);
+    } catch (e) {
+      transportFailed(e instanceof Error ? e.message : String(e));
+      return;
     }
+    attach(ws);
   };
 
-  ws.onclose = () => {
-    if (activeJoin !== join || join.cancelled || join.failed) return;
-    if (join.gameConnected) {
-      finishDisconnected(join, 'closed');
-    } else {
-      failJoin(join, 'connection is closed');
-    }
-  };
+  attempt();
 
   // arc Client.update keepAlive loop (Client.java L217-321, 1s tick):
   //  - TCP keepAlive after 8s without a write (TcpConnection L16)

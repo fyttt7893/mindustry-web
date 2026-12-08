@@ -61,6 +61,14 @@ export class CoreBuild extends BehaviorBuild {
     return this.block.unloadable && state.rules.allowCoreUnloaders;
   }
 
+  /** W18-A6 (cross-boundary, A7 review): Java CoreBlock.CoreBuild.isCommandable
+   *  (CoreBlock.java L265-269) — despite Block.commandable = true (L82), cores
+   *  are ONLY commandable in the EDITOR for the non-default team; in normal
+   *  play the command-mode box select / H key must never pick the core. */
+  isCommandable(): boolean {
+    return this.team !== state.rules.defaultTeam && state.rules.editor;
+  }
+
   updateTile(): void {
     this.iframes -= Time.delta;
     this.thrusterTime -= Time.delta / 90;

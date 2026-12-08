@@ -1,0 +1,130 @@
+# W18-A10 PROGRESS — Campaign unlock (Item 24)
+
+## Mission (verbatim)
+赛普罗第一章地图无法正常解锁上方内容（提示"向上扩张以继续推进任务"后也不行）
+(Serpulo Ch.1 [Ground Zero] cannot unlock content ABOVE; "expand upward to continue
+mission" prompt shows but nothing unlocks.)
+
+## TODO
+- [ ] Read shared brief (done at start)
+- [ ] Verify W17-final campaign claims live
+- [ ] Java ground truth: SectorPreset/Sectors.java, Sector.java, PlanetDialog.java,
+      Logic.java capture chain, Universe.java unlock
+- [ ] Find bundle key for "向上扩张以继续推进任务" + Java usage
+- [ ] Map our port: dialogs-campaign.ts, core/game.ts, game/logic.ts, game/research.ts
+- [ ] Reproduce live (Play → Serpulo → Ground Zero → capture → return to map)
+- [ ] Fix missing unlock chain
+- [ ] Verify with screenshots each stage + persistence across reload
+- [ ] bun run lint own files
+- [ ] Final report → agent-ctx/W18-A10.md
+
+## Findings log
+(appended as discovered)
+
+
+## Findings (round 1 — static analysis)
+- W17-final touched logic.ts (SectorCaptureEvent listener: derelict wipe + floor swap),
+  research.ts (captureSector event carries planet), core/game.ts (playtest map only).
+  NO dialogs-campaign.ts changes in W17.
+- Bundle: `gz.moveup = :up: 扩张以推进任务。` (zh_CN L2305) = EN ":up: Move up for
+  further objectives." — a TimerObjective text (@gz.moveup) in the Ground Zero map rules.
+- Java ground truth (v159.7):
+  - Sector.java L89-91 unlocked() = hasBase() || preset.alwaysUnlocked.
+  - canSelect (PlanetDialog.java L414-435): base/startSector → true; requireUnlock
+    presets → tech-parent clause (parent preset content unlocked + parent sector hasBase);
+    else allowLanding.
+  - SerpuloPlanetGenerator.allowLanding = allowLaunchToNumbered && (hasBase ||
+    near().contains(allowNumberedLaunch)); allowNumberedLaunch(s) = s.hasBase() &&
+    !s.isAttacked() && (s.info.bestCoreType.size >= 4 || beingPlayed && cores>=size4).
+    (Our port uses BASE PlanetGenerator.allowLanding — nearHasBase — TOO PERMISSIVE.)
+  - getLockedText serpulo override: numbered sector near a base → "core foundation
+    required" (red ✘ + core-foundation emoji); else gray 🔒 locked.
+  - Chapter-1 chain: land GZ (hasBase) → capture at wave 10 (winWave=captureWave=10)
+    → SectorComplete(groundZero) completes (+research junction/router) → research
+    frozenForest node in tech tree → launch frozenForest (preset .msav). Numbered
+    sectors need adjacent size≥4 core (core-foundation+, NOT GZ's shard).
+  - frozenForest tech node objectives: [SectorComplete(groundZero), Research(junction),
+    Research(router)] — ported 1:1 in content/techtree.ts L698-699.
+- Port gaps identified (dialogs-campaign.ts):
+  1) CampaignSector.isCaptured() L335 hardcoded `return false` — captured sectors never
+     render captured state (renderer + UI).
+  2) canSelect L1152 uses BASE PlanetGenerator.allowLanding (nearHasBase) instead of
+     Serpulo's allowNumberedLaunch (size≥4 core requirement).
+  3) launchSector L1305-1311: numbered sectors REFUSE to launch — "sector generation
+     is not available on the web port (no planet generator)" — but gen/generators.ts
+     HAS a full SerpuloPlanetGenerator port (generateWorld) unused for campaign.
+  4) getLockedText L1671-1676 shows "core foundation required" when nearHasBase —
+     should be Java-exact (allowNumberedLaunch neighbors).
+- Next: live reproduction (boot, GZ launch, console probes of the chain).
+
+## Edits landed (round 2)
+- game/research.ts (W18-A10):
+  + bestCoreSize()/sectorWave() getters + sector-bestcore-* / sector-wave-*
+    persistence (Java SectorInfo.prepare L211-219) - written in
+    bankCurrentSectorItems (run end), removed on loss paths.
+  + researchApi exports bestCoreSize/sectorWave.
+- Grid facts: GZ=tile 170 (serpulo.json remap). GZ neighbors: 171, 15, 175,
+  64(frozenForest), 124, 63. Java sector sizes: 414-440 (even(r*3200)).
+- Browser blocked: system thread cap (~730/925 used by other agents' chrome).
+  Retrying periodically.
+
+## Findings (round 3 — re-dispatch, static chain audit COMPLETE)
+- research.ts state after A3 dedupe: CLEAN (one copy of bestCoreSize/sectorWave,
+  banked at L810-818 bankCurrentSectorItems; removed on loss L843-848).
+- Full Java chain verified on disk:
+  - Logic.checkGameState L343-353 → Call.sectorCapture() L394-425:
+    rules.waves=false, info.wasCaptured=true, attackMode=false,
+    disableWorldProcessors=true, clearObjectives, saveSector.
+  - Control.playSector L427-465: preset.quietUnlock() on EVERY launch (L442-444);
+    playNewSector L567-589: world.loadSector + saveSector (hasBase origin).
+  - PlanetDialog.canSelect L414-435: base/hasBase → true; requireUnlock presets →
+    preset.unlocked() || node==null || node.parent==null || (parent.content
+    .unlocked() && parent-preset-sector.hasBase()); else generator.allowLanding.
+  - SerpuloPlanetGenerator L91-98: allowNumberedLaunch(s)= s.hasBase() &&
+    !s.isAttacked() && (s.info.bestCoreType.size>=4 || (beingPlayed && live
+    cores has size>=4)); allowLanding = allowLaunchToNumbered && (hasBase ||
+    near().contains(allowNumberedLaunch)). findLaunchCandidate L101-111 OVERRIDE:
+    non-requireUnlock dst → selected if isNear+allowNumberedLaunch else
+    near().find(allowNumberedLaunch).
+  - getLockedText serpulo L114-124: (preset==null||!requireUnlock) &&
+    near().contains(hasBase) → shielded/"✘🏠 core foundation required"; else 🔒.
+  - isLocked L1360-1362: preset.locked() && !hasBase && techNode!=null (content
+    unlock via research ONLY → frozenForest launch gated on research).
+  - expandTable/rebuildExpand/rebuildList L771-866: sector list top-right when
+    planet.sectors.contains(hasBase) — "sectorlist" toggle button + per-sector
+    rows (warning icon when isAttacked; preset uiIcon), sorted
+    (!isAttacked asc, -timePlayed).
+  - Sector.isAttacked L129-132: beingPlayed → waves||attackMode; else
+    save!=null && (info.waves||info.attack) && info.hasCore.
+  - Sector.isCaptured L181-184: beingPlayed → !waves && !attackMode; else
+    save!=null && !info.waves && !info.attack.
+  - renderProjections hovered branch L586-602: locked&&!canSelect →
+    generator.getLockedIcon (lock for preset/numbered planets).
+  - SerpuloTechTree L450-455: frozenForest node = child of groundZero node,
+    objectives [SectorComplete(groundZero), Research(junction), Research(router)]
+    — port techtree.ts L695-699 matches.
+- Port chain map: logic.sectorCapture (logic.ts L284-307) → research.captureSector
+  (L876-886: markSectorBase + sector-captured + event) → checkAutoUnlocks; tech
+  objectives live (TechTreeObjective.complete reads presetCaptured/presetHasBase);
+  research.ts PlayEvent marks sector base. canSelect/isLocked/launchSector in
+  dialogs-campaign.ts are the STALE spots (progress round-1 gaps 1-4) + expandTable
+  not implemented + isAttacked/isCaptured hardcoded.
+- maps/serpulo/frozenForest.msav EXISTS. state.ts sector key "planet-id" OK.
+- NEXT: live repro (boot browser, GZ, capture, inspect dialog states via eval).
+
+## Next edits (design)
+- dialogs-campaign.ts: CampaignSector.isCaptured/isAttacked (Java Sector.java
+  L129-192), threat mutable + updateBaseCoverage (Planet.java L386-402,
+  Universe.java L32-37), canSelect numbered branch -> Serpulo
+  allowNumberedLaunch (L93-99), launchSector numbered -> generator launch,
+  expandTable (PlanetDialog.java L771-866).
+- core/game.ts: StartGameOptions.gen passthrough.
+- gen/generators.ts: GenOptions.sector (real SectorRect) + difficulty.
+
+## ⚠️ NOTICE from W18-A3 (15:07 UTC) — emergency unblock, your file
+Your research.ts round-2 edit pasted the bestCoreSize/sectorWave block TWICE
+(L721-757 + L759-797) → `sectorWave`/`sectorWaveKey`/`bestCoreSize`/
+`bestCoreKey`/`liveBestCoreSize` duplicate → Next dev 500 on EVERY page
+(broke the whole wave's live verification). I removed the second verbatim
+copy ONLY (no functional change — the block was character-identical). Keep
+exactly one copy. — A3

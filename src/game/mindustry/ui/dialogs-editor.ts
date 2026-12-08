@@ -76,13 +76,13 @@ import { Label, TextButton, Button, ImageButton, ScrollPane, ButtonGroup, Image,
 import type { TextButtonStyle, ButtonStyle, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
-import { Draw, Fill, ScissorStack } from '@/game/arc/graphics/batch';
+import { Draw, Fill, Lines, ScissorStack } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
 import { Pixmap } from '@/game/arc/graphics/pixmap';
 import { KeyCode, KeyCodeNumbers } from '@/game/arc/input/input';
-import { Mathf } from '@/game/arc/util/math';
+import { Mathf, Scl } from '@/game/arc/util/math';
 import { Vec2 } from '@/game/arc/util/math';
 import { Align } from '@/game/arc/graphics/font';
 import { state, GameRules, SpawnGroup, parseArcJson, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden } from '@/game/mindustry/core/state';
@@ -94,12 +94,13 @@ import { Tile, airBlock } from '@/game/mindustry/world/tile';
 import type { Block } from '@/game/mindustry/world/block';
 import { BuildVisibility } from '@/game/mindustry/world/block';
 import { MapIO, colorFor, packedMapColor } from '@/game/mindustry/io/mapio';
-import { maps } from '@/game/mindustry/maps/maps';
-import type { GameMap } from '@/game/mindustry/maps/maps';
+import { maps, GameMap } from '@/game/mindustry/maps/maps';
+import { Fi } from '@/game/arc/files/fi';
 import { generateWorld } from '@/game/mindustry/gen/generators';
 import { logic } from '@/game/mindustry/game/logic';
 import { defaultSpawns, generateSpawns } from '@/game/mindustry/game/waves';
 import { Rand } from '@/game/arc/util/math';
+import { Time } from '@/game/arc/util/time';
 import { Vars, platform } from '@/game/mindustry/core/vars';
 import { Events, MapMakeEvent } from '@/game/mindustry/core/events';
 import type { UnlockableContent } from '@/game/mindustry/core/content';
@@ -490,6 +491,11 @@ class MapEditor {
     this.ops.snapshot(tile);
     fn(tile);
     this.view?.tileChanged(tile.x, tile.y);
+    // W18-A9 (item 21): Java MapView.resetSaved() fires on every tool edit
+    // (MapView.java L94-97 touched / L113-115 dragged / L134-137 line); the
+    // port's WIP session snapshot refreshes on the same trigger (debounced,
+    // so one brush stroke = one write).
+    scheduleWipSnapshot();
   }
 
   private reset(): void {
@@ -502,6 +508,10 @@ class MapEditor {
   /** MapEditor.beginEdit(width, height) — creates a stone-floored map. */
   beginEdit(width: number, height: number): void {
     this.reset();
+    // W18-A9 (item 21): a fresh blank session has no work to lose — drop any
+    // WIP snapshot left by an interrupted session (Java: brand-new in-memory
+    // map replaces whatever the editor held).
+    void clearWipSnapshot();
 
     const stone = blockByName('stone') ?? airBlock();
     const air = airBlock();
@@ -521,6 +531,11 @@ class MapEditor {
   /** MapEditor.beginEdit(Map) — loads a map file into the editor. */
   async beginEditMap(map: GameMap): Promise<void> {
     this.reset();
+    // W18-A9 (item 21): the session is REPLACED (Open In Editor / Import /
+    // sector generate / playtest resume) — the source map is already
+    // persisted, so the previous session's snapshot goes; further edits
+    // re-snapshot the new session.
+    void clearWipSnapshot();
     this.tags.clear();
     for (const [k, v] of map.tags) this.tags.set(k, v);
     if (map.fi !== null) {
@@ -577,6 +592,8 @@ class MapEditor {
     world.endMapLoad();
 
     this.view?.rebuildAll();
+    // W18-A9 (item 21): an imported image is unsaved work — snapshot it.
+    scheduleWipSnapshot();
   }
 
   /** Replaces the editor world with a generated noise world (Generate menu). */
@@ -584,6 +601,8 @@ class MapEditor {
     this.reset();
     await generateWorld({ width, height });
     this.view?.rebuildAll();
+    // W18-A9 (item 21): generated terrain is unsaved work — snapshot it.
+    scheduleWipSnapshot();
   }
 
   /** Java MapEditor.load wrapper state reset (used by sector generate). */
@@ -636,6 +655,8 @@ class MapEditor {
     world.endMapLoad();
 
     this.view?.rebuildAll();
+    // W18-A9 (item 21): a resize crops/extends the map — work — snapshot it.
+    scheduleWipSnapshot();
   }
 
   /** MapEditor.drawBlocksReplace. */
@@ -775,6 +796,180 @@ class MapEditor {
 const editor = new MapEditor();
 
 // ---------------------------------------------------------------------------
+// W18-A9 (item 21): editor WIP session persistence — web-port adaptation.
+//
+// Java ground truth (v159.7, read this wave): the editor keeps the map being
+// edited IN MEMORY ONLY for as long as the editor Dialog is up. There is no
+// autosave and no temp file anywhere (searched backup|autosave|lastmap across
+// mindustry/**). Explicit Save (MapEditorDialog.save L395-442 →
+// Maps.saveMap → MapIO.writeMap) is the ONLY persistence; Quit goes through
+// tryExit (L789-795) which ALWAYS shows the "@editor.unsaved" confirm
+// ("Any unsaved changes will be lost") and discards the map on OK; a fresh
+// editor open always begins a BLANK 200x200 map (shown() L296-302 — the last
+// edited map is NOT restored; re-entry is via the map list's "Open In
+// Editor").
+//
+// Web-port reality: a page reload is the browser equivalent of killing the
+// desktop process mid-session — the in-memory editor map dies with it, and
+// users (round-11 item 21) reasonably expect a half-finished map to survive.
+// Adaptation, mirroring Java's *in-memory session* semantics across reloads:
+// · While an editor session is live, its world + tags are snapshotted
+//   (debounced after edits) as a regular .msav — the very same format Save
+//   uses — into dataDirectory('editor-wip.msav') (NOT maps/, so the map list
+//   stays exactly Java's). This is the localStorage-key equivalent the task
+//   contract describes, implemented over the port's IndexedDB-backed Fi.
+// · Quit-with-confirm deletes the snapshot → "unsaved changes will be lost"
+//   stays 1:1 true.
+// · Reload-mid-edit keeps the snapshot → the main-menu Editor entry (Java:
+//   ui.maps::show, MenuFragment L147/L222) resumes the interrupted session
+//   instead of opening the map list — i.e. the editor behaves as if its
+//   Dialog had never been closed, which is exactly the Java session model.
+//   After a clean Quit the Editor entry opens the map list like Java.
+// · "New Map" / "Open In Editor" replace the session (their beginEdit*
+//   refreshes the snapshot), like Java's single in-memory session.
+// ---------------------------------------------------------------------------
+
+/** Reserved WIP snapshot name (dataDirectory root — outside maps/ and saves/). */
+const WIP_FILE_NAME = 'editor-wip.msav';
+
+/** Debounce window for snapshot writes after an edit (ms). */
+const WIP_DEBOUNCE_MS = 1000;
+
+let wipTimer: ReturnType<typeof setTimeout> | null = null;
+/** Monotonic session token — a beginEdit* bump invalidates queued stale writes. */
+let wipEpoch = 0;
+/** Serialized write chain (IndexedDB transactions must not interleave). */
+let wipWriteChain: Promise<void> = Promise.resolve();
+
+function wipFile(): Fi {
+  return Vars.dataDirectory.child(WIP_FILE_NAME);
+}
+
+/** Schedules a debounced WIP snapshot write (any editor-session mutation). */
+function scheduleWipSnapshot(): void {
+  if (wipTimer !== null) clearTimeout(wipTimer);
+  wipTimer = setTimeout(() => {
+    wipTimer = null;
+    void writeWipSnapshot();
+  }, WIP_DEBOUNCE_MS);
+}
+
+/** WIP snapshot tags — exactly save()'s tag surgery (MapEditorDialog.save
+ *  L399-405): current rules JSON (editor/allowEditRules flags stripped) and
+ *  no stale width/height (SaveIO.write re-adds live ones, saveio.ts meta). */
+function wipTags(): Map<string, string> {
+  const tags = new Map(editor.tags);
+  const isEditor = state.rules.editor;
+  state.rules.editor = false;
+  state.rules.allowEditRules = false;
+  tags.set('rules', state.rules.toJson());
+  state.rules.editor = isEditor;
+  tags.delete('width');
+  tags.delete('height');
+  return tags;
+}
+
+/** Writes the WIP snapshot. No-op unless an editor session owns the world
+ *  (state.isEditor — false during playtests/menu, so a debounced timer that
+ *  fires after Play Test/Quit can never snapshot the wrong world). */
+async function writeWipSnapshot(): Promise<void> {
+  if (!state.isEditor) return;
+  const epoch = wipEpoch;
+  const tags = wipTags();
+  wipWriteChain = wipWriteChain.then(async () => {
+    if (epoch !== wipEpoch || !state.isEditor) return; // stale / session ended
+    try {
+      await MapIO.writeMap(wipFile(), tags, false);
+    } catch (e) {
+      console.warn('[editor] WIP snapshot write failed', e);
+    }
+  });
+  await wipWriteChain;
+}
+
+/** Deletes the WIP snapshot (Java tryExit semantics: quit discards). Also
+ *  cancels any pending debounced write so a late timer can't resurrect it. */
+async function clearWipSnapshot(): Promise<void> {
+  wipEpoch++;
+  if (wipTimer !== null) {
+    clearTimeout(wipTimer);
+    wipTimer = null;
+  }
+  try {
+    await wipFile().delete();
+  } catch {
+    // absent file / storage hiccup — nothing to do
+  }
+}
+
+/** Whether an interrupted editor session is resumable. */
+async function hasWipSnapshot(): Promise<boolean> {
+  try {
+    return await wipFile().exists();
+  } catch {
+    return false;
+  }
+}
+
+/** Single-flight guard for tryResumeEditorSession (Editor button double-tap). */
+let wipResumeFlight: Promise<boolean> | null = null;
+
+/**
+ * Resumes an interrupted editor session (page reload mid-edit) — the web
+ * equivalent of Java's still-open editor Dialog. Loads the WIP .msav through
+ * the SAME beginEditMap path "Open In Editor" uses (tags + tiles + rules),
+ * then shows the editor. Returns false (and removes a corrupt snapshot) when
+ * there is nothing to resume, so the caller falls back to the map list.
+ */
+function tryResumeEditorSession(): Promise<boolean> {
+  if (wipResumeFlight === null) {
+    wipResumeFlight = (async () => {
+      try {
+        if (!state.isMenu) return false; // only the main-menu Editor entry
+        if (editorInstance !== null && editorInstance.isShown()) return false;
+        if (!(await hasWipSnapshot())) return false;
+        const info = await MapIO.createMap(wipFile(), true);
+        const map = GameMap.fromInfo(info);
+        if (map.width <= 0 || map.height <= 0) return false; // not map-shaped
+        // beginEditMap quietly (no "@editor.errorload" dialog for a WIP that
+        // is simply gone stale): load, mark shownWithMap, show.
+        await editorDialog().beginEditMap(map, true);
+        // session live again — keep tracking it
+        wipEpoch++;
+        scheduleWipSnapshot();
+        return true;
+      } catch (e) {
+        console.warn('[editor] WIP resume failed', e);
+        await clearWipSnapshot();
+        return false;
+      } finally {
+        wipResumeFlight = null;
+      }
+    })();
+  }
+  return wipResumeFlight;
+}
+
+// W18-A9: a reload within the debounce window would otherwise drop the last
+// edit stroke. pagehide / visibilitychange(hidden) fire while the page is
+// still alive — flush the pending write best-effort (an interrupted IndexedDB
+// transaction simply leaves the previous snapshot, never a corrupt one).
+if (typeof window !== 'undefined') {
+  const flushWipSnapshot = (): void => {
+    if (wipTimer === null) return;
+    clearTimeout(wipTimer);
+    wipTimer = null;
+    void writeWipSnapshot();
+  };
+  window.addEventListener('pagehide', flushWipSnapshot);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushWipSnapshot();
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // EditorTool — port of mindustry.editor.EditorTool
 // ---------------------------------------------------------------------------
 
@@ -860,7 +1055,7 @@ const toolDefs: Record<EditorToolName, EditorToolDef> = {
     touchedLine() { /* noop */ },
   },
   line: {
-    name: 'line', key: KeyCode.l, altModes: ['replace', 'orthogonal'], mode: -1, edit: true, draggable: false,
+    name: 'line', key: KeyCode.l, altModes: ['replace', 'orthogonal'], mode: -1, edit: false, draggable: false,
     touched() { /* lines are applied via touchedLine */ },
     touchedLine(x1, y1, x2, y2) {
       // straight mode
@@ -1050,6 +1245,98 @@ const EditorToolAll: EditorToolDef[] = [
 // MapView — basic port of mindustry.editor.MapView (rendering + input)
 // ---------------------------------------------------------------------------
 
+// Java: mindustry/graphics/Pal.java L32/L86 — bulletYellowBack = "f9c27a",
+// remove = "e55454". (Same inline-constant approach as the mode indicator
+// label below; the shared Pal object in styles.ts is kept untouched.)
+const PAL_BULLET_YELLOW_BACK = new Color().setHex('#f9c27a');
+const PAL_REMOVE = new Color().setHex('#e55454');
+
+/**
+ * arc Geometry.pixelCircle (arc/math/geom/Geometry.java L160-207): outlines
+ * the "solid" cells of a pixelated circle as an ordered edge path. Cells are
+ * encoded as `x + y * (size + 1)` (never negative for the brush checkers —
+ * the solid region is centered at ~(index,index), far from the -1 border
+ * rows, so the Java int-% decode quirk for negatives never triggers).
+ * Returns flat [x,y,...] pairs in tile units, offset by -size/2.
+ */
+function pixelCircle(index: number, checker: (index: number, x: number, y: number) => boolean): number[] {
+  const size = Math.trunc(index * 2);
+  const ints: number[] = [];
+
+  // add edges (bottom left corner) — Geometry.java L165-172
+  for (let x = -1; x < size + 1; x++) {
+    for (let y = -1; y < size + 1; y++) {
+      if ((checker(index, x, y) || checker(index, x - 1, y) || checker(index, x, y - 1) || checker(index, x - 1, y - 1)) &&
+        !(checker(index, x, y) && checker(index, x - 1, y) && checker(index, x, y - 1) && checker(index, x - 1, y - 1))) {
+        ints.push(x + y * (size + 1));
+      }
+    }
+  }
+
+  const path: number[] = [];
+
+  // size = 3 needs special sorting due to conflicts — Geometry.java L177-184:
+  // sort by `Angles.angle(px, py, index, index)` (Angles.java L56-60) — the
+  // angle of the point→center vector in degrees; arc atan2(x, y) is JS
+  // atan2(y, x), and arc radDeg (180/π) == the port's Mathf.degRad.
+  if (size === 3) {
+    const angleOf = (i: number): number => {
+      let ang = Math.atan2(index - Math.trunc(i / (size + 1)), index - (i % (size + 1))) * Mathf.degRad;
+      if (ang < 0) ang += 360;
+      return ang;
+    };
+    const boxed = ints.slice().sort((a, b) => angleOf(a) - angleOf(b));
+    ints.length = 0;
+    ints.push(...boxed);
+  }
+
+  let cindex = 0;
+  while (ints.length > 0) {
+    const x = ints[cindex] % (size + 1);
+    const y = Math.trunc(ints[cindex] / (size + 1));
+    path.push(x - Math.trunc(size / 2), y - Math.trunc(size / 2));
+    ints.splice(cindex, 1);
+
+    // find nearby edge — Geometry.java L194-203 (non-diagonal neighbor)
+    for (let i = 0; i < ints.length; i++) {
+      const x2 = ints[i] % (size + 1);
+      const y2 = Math.trunc(ints[i] / (size + 1));
+      if (Math.abs(x2 - x) <= 1 && Math.abs(y2 - y) <= 1 &&
+        !(Math.abs(x2 - x) === 1 && Math.abs(y2 - y) === 1)) {
+        cindex = i;
+        break;
+      }
+    }
+  }
+
+  return path;
+}
+
+// Java: MapView.java L28/L38-42 — one precomputed brush outline per brush
+// size, built once in the constructor with the editor's distance checker
+// `dst(x, y, index - mod, index - mod) <= size - 0.5f`.
+const brushPolygons: number[][] = MapEditor.brushSizes.map((size) => {
+  const mod = size % 1;
+  return pixelCircle(size, (index, x, y) => Mathf.dst(x, y, index - mod, index - mod) <= size - 0.5);
+});
+
+/**
+ * arc Lines.poly(Vec2[] vertices, float offsetx, float offsety, float scl)
+ * (arc/graphics/g2d/Lines.java L383-389): stroke a precomputed vertex path.
+ * The brush polygons are stored in Java's y-up tile space, so vy is negated
+ * for this scene's y-down axis (game tile row y=0 renders at the bottom).
+ */
+function brushPoly(verts: number[], ox: number, oy: number, scl: number): void {
+  const n = verts.length / 2;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    Lines.line(
+      ox + verts[i * 2] * scl, oy - verts[i * 2 + 1] * scl,
+      ox + verts[j * 2] * scl, oy - verts[j * 2 + 1] * scl,
+    );
+  }
+}
+
 class MapView extends Element {
   // Java MapView.java L21/L24: `EditorTool tool = EditorTool.zoom` and
   // `private boolean grid = false` — the editor opens in pan/zoom mode with
@@ -1061,8 +1348,20 @@ class MapView extends Element {
   /** Java MapView.lastTool — restored when shift/alt is released (L186/L193). */
   private lastTool: EditorToolDef | null = null;
 
-  /** pixels per tile. */
-  private scale = 8;
+  /** Java MapView.zoom (L25) — view zoom multiplier, clamped to [0.2, 20]
+   *  by clampZoom (MapView.java L200-203). The pixel-per-tile scale is
+   *  DERIVED, never stored: `zoom * min(width, height) / editor.width()`
+   *  (MapView.java L285), so it tracks element resizes like Java's inline
+   *  computation. */
+  private zoom = 1;
+
+  /** Java MapView.java L285: pixels per tile (zoom × min element dimension
+   *  ÷ map width). */
+  private get scale(): number {
+    const w = editor.width();
+    return w === 0 ? 1 : (this.zoom * Math.min(this.getWidth(), this.getHeight())) / w;
+  }
+
   /** tile coordinates at the view center. */
   private offx = 100;
   private offy = 100;
@@ -1078,9 +1377,13 @@ class MapView extends Element {
   private panLastX = 0;
   private panLastY = 0;
 
-  /** line tool anchor (start drag point). */
-  private lineX = -1;
-  private lineY = -1;
+  /** line tool anchor (Java startx/starty). These CAN be negative — a
+   *  stroke may start outside the map (trunc projection) — so a separate
+   *  flag tracks whether a line stroke is in progress (Java has no sentinel;
+   *  touchUp simply checks `tool == line`). */
+  private lineX = 0;
+  private lineY = 0;
+  private lineStroking = false;
 
   // rendering state
   private pixmap: Pixmap | null = null;
@@ -1097,9 +1400,26 @@ class MapView extends Element {
     this.addListener(new MapViewInput(this));
     this.update(() => {
       this.flushDirty();
+
+      // Java MapView.act L179-186: WASD pans the view when no TextField is
+      // focused (or L-Ctrl is not held) — offset speed 15px/s scaled by the
+      // current zoom. moveX = Axis(a, d), moveY = Axis(s, w) (Binding.java
+      // L10-11): a=-1/d=+1, s=-1/w=+1; in this y-down port the content
+      // follows the same screen direction as Java's y-up offsets.
+      const scene = Core.scene;
+      const input = Core.input;
+      if (scene !== null && input !== null &&
+        (scene.getKeyboardFocus() === null || (!scene.hasField() && !input.keyDown(KeyCode.controlLeft)))) {
+        const ax = (input.keyDown(KeyCode.d) ? 1 : 0) - (input.keyDown(KeyCode.a) ? 1 : 0);
+        const ay = (input.keyDown(KeyCode.w) ? 1 : 0) - (input.keyDown(KeyCode.s) ? 1 : 0);
+        // Java: offsetx -= ax*15*delta/zoom (element-px units); the port's
+        // offsets are tile units, so divide by px-per-tile instead.
+        this.offx += (ax * 15 * Time.delta) / this.scale;
+        this.offy += (ay * 15 * Time.delta) / this.scale;
+      }
+
       // Java MapView.act L187-195: hold shift/alt → temporary pick tool,
       // release → restore (W15-P2, R2 MED#5).
-      const input = Core.input;
       if (input !== null && (input.keyTap(KeyCode.shiftLeft) || input.keyTap(KeyCode.altLeft))) {
         this.lastTool = this.tool;
         this.tool = toolDefs.pick;
@@ -1117,19 +1437,12 @@ class MapView extends Element {
   isGrid(): boolean { return this.gridOn; }
   setGrid(grid: boolean): void { this.gridOn = grid; }
 
-  /** MapView.center — centers the map in the view. */
+  /** MapView.center (L165-168) — zeroes the pan offsets only; Java never
+   *  resets zoom here (the field persists for the singleton view). The
+   *  equivalent tile-space offset for "centered" is the map's middle tile. */
   center(): void {
     this.offx = editor.width() / 2;
     this.offy = editor.height() / 2;
-    this.fitScale();
-  }
-
-  private fitScale(): void {
-    const w = editor.width(), h = editor.height();
-    if (w === 0 || h === 0) return;
-    const vw = this.getWidth() || (Core.graphics?.width ?? 800);
-    const vh = this.getHeight() || (Core.graphics?.height ?? 600);
-    this.scale = Mathf.clamp(Math.min(vw / w, vh / h), 0.25, 16);
   }
 
   // -- coordinate helpers (screen px, local to this element; the UI scene is
@@ -1138,11 +1451,20 @@ class MapView extends Element {
   private sx(tx: number): number { return (tx - this.offx) * this.scale + this.getWidth() / 2; }
   private sy(ty: number): number { return this.getHeight() / 2 - (ty - this.offy) * this.scale; }
 
+  // Java MapView.project (L204-216): mouse → tile. Even-sized multiblock
+  // draw blocks shift the pick by half a tile (so the N×N square centers on
+  // the cursor) unless the effective tool is the eraser — note Java's
+  // `(int)` TRUNCATES toward zero (x∈(-1,0) → tile 0), unlike Math.floor.
   private project(px: number, py: number): [number, number] {
-    return [
-      Math.floor((px - this.getWidth() / 2) / this.scale + this.offx),
-      Math.floor((this.getHeight() / 2 - py) / this.scale + this.offy),
-    ];
+    const x = (px - this.getWidth() / 2) / this.scale + this.offx;
+    const y = (this.getHeight() / 2 - py) / this.scale + this.offy;
+    // right/middle click temporarily swaps the tool (eraser/zoom) — the
+    // Java project() reads the swapped `tool` field (MapView.java L75-83).
+    const tool = this.erasing ? toolDefs.eraser : (this.panning ? toolDefs.zoom : this.tool);
+    if (editor.drawBlock.size % 2 === 0 && tool !== toolDefs.eraser) {
+      return [Math.trunc(x - 0.5), Math.trunc(y - 0.5)];
+    }
+    return [Math.trunc(x), Math.trunc(y)];
   }
 
   // -- EditorView hooks ------------------------------------------------------
@@ -1251,60 +1573,120 @@ class MapView extends Element {
     const top = this.y + this.sy(tiles.height);
     const mw = tiles.width * this.scale;
     const mh = tiles.height * this.scale;
+    const centerX = left + mw / 2;
+    const centerY = top + mh / 2;
 
+    // Java MapView.java L251-253: Pal.remove 2px outline 1px outside the map,
+    // drawn BEFORE the map quad so the texture covers the inner half of the
+    // stroke (leaves a ~1px red rim around the map).
+    Draw.color(PAL_REMOVE);
+    Lines.stroke(2);
+    Lines.rect(left - 1, top - 1, mw + 2, mh + 2);
+
+    // Java MapView.java L254-255 (editor.renderer.draw + Draw.reset())
     Draw.color(1, 1, 1, 1);
     batch.draw(this.region, left, top, mw, mh);
 
-    // grid
-    if (this.gridOn && this.scale >= 4) {
-      Draw.color(0, 0, 0, 0.25);
-      const x0 = Math.max(0, this.project(0, 0)[0]);
-      const x1 = Math.min(tiles.width, this.project(this.getWidth(), 0)[0] + 1);
-      const y0 = Math.max(0, this.project(0, this.getHeight())[1]);
-      const y1 = Math.min(tiles.height, this.project(0, 0)[1] + 1);
-      for (let x = x0; x <= x1; x++) Fill.rect(this.x + this.sx(x) - 0.5, top, 1, mh);
-      for (let y = y0; y <= y1; y++) Fill.rect(left, this.y + this.sy(y) - 0.5, mw, 1);
+    // Java MapView.java L257-275 + mindustry/ui/GridImage.java L15-32: the
+    // tile grid — Color.gray 2px bars on tile boundaries; when a tile is
+    // narrower than 10px the lines skip tiles so consecutive lines stay
+    // >=10px apart (jumpx = max(10, xspace) / xspace, truncated).
+    if (this.gridOn) {
+      Draw.color(Color.gray);
+      const xspace = mw / tiles.width;
+      const yspace = mh / tiles.height;
+      const jumpx = Math.trunc(Math.max(10, xspace) / xspace);
+      const jumpy = Math.trunc(Math.max(10, yspace) / yspace);
+      for (let gx = 0; gx <= tiles.width; gx += jumpx) {
+        // GridImage.java L26: vertical 2px bar, +1 height on the last line
+        Fill.crect(Math.trunc(left + xspace * gx - 1), top - 1, 2, mh + (gx === tiles.width ? 1 : 0));
+      }
+      for (let gy = 0; gy <= tiles.height; gy += jumpy) {
+        // GridImage.java L30: horizontal 2px bar on the tile row boundary
+        // (sy counts rows bottom-up: row gy=0 is the map's bottom edge)
+        Fill.crect(left - 1, Math.trunc(this.y + this.sy(gy) - 1), mw, 2);
+      }
+
+      // Java MapView.java L262-267: quarter-point guides (bulletYellowBack).
+      Lines.stroke(2);
+      Draw.color(PAL_BULLET_YELLOW_BACK);
+      Lines.line(left, centerY - mh / 4, left + mw, centerY - mh / 4);
+      Lines.line(left + mw / 4, top, left + mw / 4, top + mh);
+      Lines.line(left, centerY + mh / 4, left + mw, centerY + mh / 4);
+      Lines.line(left + (3 * mw) / 4, top, left + (3 * mw) / 4, top + mh);
+
+      // Java MapView.java L269-272: center cross (accent, thicker).
+      Lines.stroke(3);
+      Draw.color(Pal.accent);
+      Lines.line(left, centerY, left + mw, centerY);
+      Lines.line(centerX, top, centerX, top + mh);
+
+      // Java MapView.java L274 Draw.reset()
+      Draw.color(1, 1, 1, 1);
     }
 
-    // map border
-    Draw.color(Pal.accent.r, Pal.accent.g, Pal.accent.b, 1);
-    const b = 2;
-    Fill.rect(left - b, top - b, mw + b * 2, b);
-    Fill.rect(left - b, top + mh, mw + b * 2, b);
-    Fill.rect(left - b, top, b, mh);
-    Fill.rect(left + mw, top, b, mh);
-
-    // line tool preview
-    if (this.tool === toolDefs.line && this.stroking && this.lineX >= 0) {
-      Draw.color(Pal.accent.r, Pal.accent.g, Pal.accent.b, 0.6);
-      const [ex, ey] = [this.hoverX, this.hoverY];
-      let lx = this.lineX, ly = this.lineY;
-      const dx = Math.abs(ex - lx), dy = Math.abs(ey - ly);
-      const sxx = lx < ex ? 1 : -1, syy = ly < ey ? 1 : -1;
-      let err = dx - dy;
-      for (let i = 0; i < 100000; i++) {
-        if (tiles.in(lx, ly)) Fill.rect(this.x + this.sx(lx), this.y + this.sy(ly + 1), this.scale, this.scale);
-        if (lx === ex && ly === ey) break;
-        const e2 = 2 * err;
-        if (e2 > -dy) { err -= dy; lx += sxx; }
-        if (e2 < dx) { err += dx; ly += syy; }
+    // Java MapView.java L277-283: brush index into the precomputed polygons.
+    let index = 0;
+    for (let i = 0; i < MapEditor.brushSizes.length; i++) {
+      if (editor.brushSize === MapEditor.brushSizes[i]) {
+        index = i;
+        break;
       }
     }
 
-    // brush preview (Java draws the brush square)
-    if (this.tool.edit && tiles.in(this.hoverX, this.hoverY)) {
-      Draw.color(Pal.accent.r, Pal.accent.g, Pal.accent.b, 0.9);
-      const clamped = Math.trunc(editor.brushSize);
-      const bl = this.x + this.sx(this.hoverX - clamped);
-      const bt = this.y + this.sy(this.hoverY + clamped + 1);
-      const bw = (clamped * 2 + 1) * this.scale;
-      const bh = (clamped * 2 + 1) * this.scale;
-      const t = 2;
-      Fill.rect(bl, bt - t, bw, t);
-      Fill.rect(bl, bt + bh, bw, t);
-      Fill.rect(bl - t, bt, t, bh);
-      Fill.rect(bl + bw, bt, t, bh);
+    // Java MapView.java L285: scaling = zoom * min(width, height) /
+    // editor.width() — pixels per tile (== this.scale here).
+    const scaling = this.scale;
+
+    // Java MapView.java L75-83: right/middle click temporarily swaps the tool
+    // to eraser/zoom until release — mirrored with the erasing/panning flags
+    // so the preview shows the right shape.
+    const tool = this.erasing ? toolDefs.eraser : (this.panning ? toolDefs.zoom : this.tool);
+    const drawing = this.stroking;
+
+    // Java MapView.java L287-321: brush/block previews (accent outline).
+    Draw.color(Pal.accent);
+    Lines.stroke(Scl.sclx(2));
+
+    const drawBlock = editor.drawBlock;
+    if ((!drawBlock.isMultiblock() || tool === toolDefs.eraser) && tool !== toolDefs.fill) {
+      if (tool === toolDefs.line && drawing) {
+        // Java MapView.java L291-298: line tool — brush outline at the stroke
+        // anchor and at the (orthogonally snapped) cursor.
+        brushPoly(brushPolygons[index], this.x + this.sx(this.lineX), this.y + this.sy(this.lineY), scaling);
+        brushPoly(brushPolygons[index], this.x + this.sx(this.hoverX), this.y + this.sy(this.hoverY), scaling);
+      }
+
+      if ((tool.edit || (tool === toolDefs.line && !drawing)) && (!isMobile() || drawing)) {
+        // Java MapView.java L301-309: brush outline at the cursor tile —
+        // pencil "square" mode draws a square sized to the brush instead.
+        if (tool === toolDefs.pencil && tool.mode === 1) {
+          Lines.square(
+            this.x + this.sx(this.hoverX) + scaling / 2,
+            this.y + this.sy(this.hoverY) - scaling / 2,
+            scaling * ((editor.brushSize === 1.5 ? 1 : editor.brushSize) + 0.5),
+          );
+        } else {
+          brushPoly(brushPolygons[index], this.x + this.sx(this.hoverX), this.y + this.sy(this.hoverY), scaling);
+        }
+      }
+    } else {
+      if ((tool.edit || tool === toolDefs.line) && (!isMobile() || drawing)) {
+        // Java MapView.java L312-320: multiblock — square outline centered on
+        // the tile (shifted half a tile for even sizes).
+        const offset = drawBlock.size % 2 === 0 ? scaling / 2 : 0;
+        Lines.square(
+          this.x + this.sx(this.hoverX) + scaling / 2 + offset,
+          this.y + this.sy(this.hoverY) - scaling / 2 - offset,
+          (scaling * drawBlock.size) / 2,
+        );
+      }
     }
+
+    // Java MapView.java L323-325: frame around the whole view element.
+    Draw.color(Pal.accent);
+    Lines.stroke(Scl.sclx(3));
+    Lines.rect(this.x, this.y, this.getWidth(), this.getHeight());
 
     Draw.color(prev);
     ScissorStack.pop();
@@ -1339,11 +1721,15 @@ class MapView extends Element {
       return true;
     }
 
-    if (!tilesIn(tx, ty)) return false;
+    // NOTE: no bounds gate — Java touchDown always runs tool.touched and the
+    // editor's draw calls bounds-check/clamp per tile (MapEditor.drawBlocks
+    // L147-155 clamps multiblocks; drawCircle skips out-of-range tiles), so
+    // strokes may start outside the map and paint into it.
 
     if (this.tool === toolDefs.line) {
       this.lineX = tx;
       this.lineY = ty;
+      this.lineStroking = true;
       this.stroking = true;
       return true;
     }
@@ -1375,24 +1761,44 @@ class MapView extends Element {
 
   onDrag(x: number, y: number): void {
     const [tx, ty] = this.project(x, y);
-    this.hoverX = tx;
-    this.hoverY = ty;
+
+    // Java MapView.java L140-151: orthogonal line mode snaps the drag point
+    // to the dominant axis around the stroke anchor (the applied line is
+    // re-snapped by touchedLine on release).
+    if (this.tool === toolDefs.line && this.tool.mode === 1 && this.lineStroking) {
+      if (Math.abs(tx - this.lineX) > Math.abs(ty - this.lineY)) {
+        this.hoverX = tx;
+        this.hoverY = this.lineY;
+      } else {
+        this.hoverX = this.lineX;
+        this.hoverY = ty;
+      }
+    } else {
+      this.hoverX = tx;
+      this.hoverY = ty;
+    }
 
     if (this.panning) {
+      // Java pan (GestureListener.pan, L338-343): offsetx += deltaX / zoom —
+      // the content follows the pointer; no offset clamping anywhere in
+      // Java (only zoom is clamped), so the map can be panned freely.
       this.offx -= (x - this.panLastX) / this.scale;
       this.offy += (y - this.panLastY) / this.scale; // y-down scene
       this.panLastX = x;
       this.panLastY = y;
-      this.clampOffsets();
       return;
     }
 
-    if (!this.stroking || !tilesIn(tx, ty)) return;
-
+    // Java touchDragged L129-151: no bounds gate on the drag point — the
+    // per-tile editor calls bounds-check (MapEditor.drawCircle), so strokes
+    // continue across positions outside the map; the same-tile gate skips
+    // redundant repaints (Java `!(p.x == lastx && p.y == lasty)`).
     if (this.erasing) {
-      bresenham(this.lastX, this.lastY, tx, ty, (bx, by) => {
-        if (tilesIn(bx, by)) this.eraseAt(bx, by);
-      });
+      if (tx !== this.lastX || ty !== this.lastY) {
+        bresenham(this.lastX, this.lastY, tx, ty, (bx, by) => {
+          if (tilesIn(bx, by)) this.eraseAt(bx, by);
+        });
+      }
       return;
     }
 
@@ -1401,7 +1807,7 @@ class MapView extends Element {
       return;
     }
 
-    if (this.tool.draggable) {
+    if (this.stroking && this.tool.draggable && (tx !== this.lastX || ty !== this.lastY)) {
       bresenham(this.lastX, this.lastY, tx, ty, (bx, by) => {
         if (tilesIn(bx, by)) this.applyTool(bx, by);
       });
@@ -1409,13 +1815,15 @@ class MapView extends Element {
   }
 
   onUp(x: number, y: number): void {
-    if (this.stroking && this.tool === toolDefs.line && this.lineX >= 0) {
+    if (this.stroking && this.tool === toolDefs.line && this.lineStroking) {
+      // Java touchUp L120-124: line release applies touchedLine(start, end)
+      // with the RAW release point (mode-1 snapping happens inside
+      // touchedLine, EditorTool.java L62-73).
       const [tx, ty] = this.project(x, y);
       editor.ops.beginOp();
       this.tool.touchedLine(this.lineX, this.lineY, tx, ty);
       editor.ops.endOp();
-      this.lineX = -1;
-      this.lineY = -1;
+      this.lineStroking = false;
     }
 
     if (this.stroking) editor.ops.endOp();
@@ -1430,23 +1838,14 @@ class MapView extends Element {
     this.hoverY = ty;
   }
 
-  onScroll(x: number, y: number, amountY: number): boolean {
-    // zoom around the cursor
-    const before = this.project(x, y);
-    this.scale = Mathf.clamp(this.scale * (amountY < 0 ? 1.2 : 1 / 1.2), 0.25, 48);
-    const after = this.project(x, y);
-    this.offx += before[0] - after[0];
-    this.offy += before[1] - after[1];
-    this.clampOffsets();
+  onScroll(_x: number, _y: number, amountY: number): boolean {
+    // Java MapView.act L196-203: the wheel is the Binding.zoom scroll axis
+    // (arc KeyboardDevice.scrolled stores -amountY, so scroll-UP zooms IN),
+    // applied as `zoom += axis/10 * zoom` — i.e. ×(1 ∓ 1/10) per notch,
+    // anchored at the view CENTER (offsets are zoom-relative in Java),
+    // clamped to [0.2, 20] by clampZoom. No cursor anchoring in vanilla.
+    this.zoom = Mathf.clamp(this.zoom * (1 - amountY / 10), 0.2, 20);
     return true;
-  }
-
-  private clampOffsets(): void {
-    const w = editor.width(), h = editor.height();
-    const halfW = this.getWidth() / 2 / this.scale;
-    const halfH = this.getHeight() / 2 / this.scale;
-    this.offx = Mathf.clamp(this.offx, -halfW, w + halfW);
-    this.offy = Mathf.clamp(this.offy, -halfH, h + halfH);
   }
 }
 
@@ -1473,8 +1872,15 @@ class MapViewInput extends InputListener {
   }
 
   mouseMoved(_event: InputEvent, x: number, y: number): boolean {
+    // Java MapView.java L52-57: mouseMoved/enter request scroll focus so the
+    // wheel zoom (act) only applies while hovering the view.
+    this.view.requestScroll();
     this.view.onMove(x, y);
     return false;
+  }
+
+  enter(_event: InputEvent, _x: number, _y: number, _pointer: number, _fromActor: Element | null): void {
+    this.view.requestScroll();
   }
 
   scrolled(_event: InputEvent, x: number, y: number, _amountX: number, amountY: number): boolean {
@@ -2386,6 +2792,10 @@ class SectorGenerateDialogImpl extends BaseDialog {
       // Java: clear extra filters
       editor.tags.set('genfilters', '{}');
       showInfoFade(bundleGet('editor.generated', 'Map generated.'));
+      // W18-A9 (item 21): generated sector content is unsaved work — snapshot
+      // it (the preset branch already snapshotted via beginEditMap's clear,
+      // this covers the generated branch and re-syncs genfilters).
+      scheduleWipSnapshot();
     } catch (e) {
       console.error('[editor] sector generate failed', e);
       showErrorMessage(bundleGet('editor.errorload', 'Error loading file.'));
@@ -2422,6 +2832,14 @@ class MapInfoDialogImpl extends BaseDialog {
     this.processorsDialog = new MapProcessorsDialogImpl();
     this.assetsDialog = new MapAssetsDialogImpl();
 
+    // W18-A9 (item 21): the sub-dialogs edit state.rules / editor.tags live
+    // (wipTags() captures the current state at write time) — refresh the WIP
+    // session snapshot when each closes, so rules/waves/processors edits are
+    // not lost on a reload either.
+    for (const dlg of [this.rulesDialog, this.waveInfoDialog, this.processorsDialog, this.localesDialog]) {
+      dlg.hidden(() => scheduleWipSnapshot());
+    }
+
     this.shown(() => this.setup());
   }
 
@@ -2436,6 +2854,7 @@ class MapInfoDialogImpl extends BaseDialog {
 
       const name = t.field(tags.get('name') ?? '', (text) => {
         tags.set('name', text);
+        scheduleWipSnapshot(); // W18-A9: tag edits are WIP work
       }).size(400, 55).maxTextLength(50).get();
       name.setMessageText(bundleGet('unknown', 'unknown'));
 
@@ -2445,6 +2864,7 @@ class MapInfoDialogImpl extends BaseDialog {
       // Java uses a TextArea; the port has TextField only (single line)
       t.field(tags.get('description') ?? '', (text) => {
         tags.set('description', text);
+        scheduleWipSnapshot(); // W18-A9: tag edits are WIP work
       }).size(400, 55).maxTextLength(1000);
 
       t.row();
@@ -2452,6 +2872,7 @@ class MapInfoDialogImpl extends BaseDialog {
 
       const author = t.field(tags.get('author') ?? '', (text) => {
         tags.set('author', text);
+        scheduleWipSnapshot(); // W18-A9: tag edits are WIP work
       }).size(400, 55).maxTextLength(50).get();
       author.setMessageText(bundleGet('unknown', 'unknown'));
 
@@ -3245,6 +3666,10 @@ class MapEditorDialogImpl extends BaseDialog {
       try {
         const map = await maps.saveMap(editor.tags);
         showInfoFade(bundleGet('editor.saved', 'Map saved.'));
+        // W18-A9 (item 21): Java save() hides only the sub-menu (L439) — the
+        // editor STAYS OPEN, so the session (and its WIP snapshot) continues;
+        // the refresh syncs the snapshot with the just-saved tags (name…).
+        scheduleWipSnapshot();
         return map;
       } catch (e) {
         console.error('[editor] save failed', e);
@@ -3352,7 +3777,7 @@ class MapEditorDialogImpl extends BaseDialog {
    *  error dialog is shown here (Java ui.showException "@editor.errorload")
    *  and the rejection propagates so callers can skip their hide() — matching
    *  Java, where a failed load never reaches show(). */
-  async beginEditMap(map: GameMap): Promise<void> {
+  async beginEditMap(map: GameMap, quiet = false): Promise<void> {
     let failed = false;
     try {
       this.shownWithMap = true;
@@ -3361,7 +3786,10 @@ class MapEditorDialogImpl extends BaseDialog {
       failed = true;
       // Java: Log.err(e); ui.showException("@editor.errorload", e)
       console.error('[editor] beginEditMap failed', e);
-      showErrorMessage(bundleGet('editor.errorload', 'Failed to load map.'));
+      // quiet = the WIP-resume path (W18-A9): a stale snapshot is not an
+      // error worth a dialog — it is dropped silently and the caller falls
+      // back to the map list.
+      if (!quiet) showErrorMessage(bundleGet('editor.errorload', 'Failed to load map.'));
     }
     if (!failed) this.show();
     else throw new Error('beginEditMap failed');
@@ -3373,6 +3801,10 @@ class MapEditorDialogImpl extends BaseDialog {
   private tryExit(): void {
     // Java MapEditorDialog.tryExit (L789-795)
     showConfirm(bundleGet('confirm', 'Confirm'), bundleGet('editor.unsaved', 'Are you sure you want to exit? Unsaved changes will be lost.'), () => {
+      // W18-A9 (item 21): Java discards the in-memory editor map here — the
+      // web session snapshot goes with it, keeping "unsaved changes will be
+      // lost" literally true.
+      void clearWipSnapshot();
       // clears data patches
       logic.reset();
       this.hide();
@@ -3628,6 +4060,13 @@ class EditorMapsDialogImpl extends BaseDialog {
 
   /** Java MapListDialog.show() (L373-382): focus the search field on desktop. */
   show(stage?: Scene): Dialog {
+    // W18-A9 (item 21): an interrupted editor session (page reload mid-edit)
+    // resumes in place of the map list — the web equivalent of Java's editor
+    // Dialog still being open when the process resumes. No snapshot (clean
+    // Quit / never edited) → the normal map list, exactly Java.
+    void tryResumeEditorSession().then((resumed) => {
+      if (resumed) this.hide();
+    });
     super.show(stage);
     if (!Vars.mobile && this.searchField != null) Core.scene?.setKeyboardFocus(this.searchField);
     return this;

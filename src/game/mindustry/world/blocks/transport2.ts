@@ -585,7 +585,9 @@ export class StackConveyorBuild extends BehaviorBuild {
       drawZ(Layer.blockAdditive, () => {
         const edgeGlow = findRegion(`${this.block.name}-edge-glow`) ?? glowRegion;
         Draw.color(RED_LIGHT, alpha);
-        Draw.batch?.setBlendFunc(0x0302, 0x0001);
+        // arc Blending.additive (Blending.java L8) — all 4 factors
+        // (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA).
+        Draw.batch?.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
         Draw.rect(isLoad ? edgeGlow : glowRegion, x, y, rot);
         Draw.batch?.blend();
         Draw.color();
@@ -735,7 +737,9 @@ export class StackRouterBuild extends DuctRouterBuild {
       const alpha = (this.srstats.glowAlpha ?? 1) * this.power.status;
       drawZ(Layer.blockAdditive, () => {
         Draw.color(RED_LIGHT, alpha);
-        Draw.batch?.setBlendFunc(0x0302, 0x0001);
+        // arc Blending.additive (Blending.java L8) — all 4 factors
+        // (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA).
+        Draw.batch?.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
         Draw.rect(glow, x, y, rot);
         Draw.batch?.blend();
         Draw.color();

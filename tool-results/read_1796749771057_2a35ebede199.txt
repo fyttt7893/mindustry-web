@@ -1,0 +1,634 @@
+     1→     1→/**
+     2→     2→ * commandmode.ts — W17-A7 (R9-17): the command-mode UI fragment.
+     3→     3→ *
+     4→     4→ * 1:1 port of the commandTable block of
+     5→     5→ *   mindustry/ui/fragments/PlacementFragment.java L443-673
+     6→     6→ * ("commandTable: commanded units") plus the unit/stance helpers it needs:
+     7→     7→ *
+     8→     8→ *   - InputHandler.setUnitCommand / setUnitStance (@Remote bodies,
+     9→     9→ *     InputHandler.java L410-442 / L444-466) — the Call.* targets of the
+    10→    10→ *     command/stance buttons,
+    11→    11→ *   - UnitType.getUnitStances (UnitType.java L648-674) + the stance default
+    12→    12→ *     fill (UnitType.java init L1107-1119) — the port's content/units.ts
+    13→    13→ *     never populates UnitType.stances (L1741 "TODO RTS-AI wave"), so the
+    14→    14→ *     defaults are computed here, cached per type,
+    15→    15→ *   - UnitType.allowCommand / allowStance (UnitType.java L683-685 / L676-681),
+    16→    16→ *   - StatValues.stack(UnlockableContent, amount) (StatValues.java L260-262 →
+    17→    17→ *     private stack L230-250) for the selected-unit stack list.
+    18→    18→ *
+    19→    19→ * The hud.ts PlacementFragment swaps blockCatTable ↔ commandTable inside a
+    20→    20→ * mainStack on commandMode toggles (PlacementFragment.java L442-460, the
+    21→    21→ * hook is marked `// W17-A7` there).
+    22→    22→ *
+    23→    23→ * PORT NOTES / DEVIATIONS:
+    24→    24→ *  - Java attaches CommandAI to every player-commandable unit at spawn
+    25→    25→ *    (UnitType.controller prov). The port installs it lazily on the first
+    26→    26→ *    order (ai/index.ts getOrAssignCommandAI), so a never-commanded own unit
+    27→    27→ *    is shown with its IMPLICIT default command here (CommandAI.init
+    28→    28→ *    semantics) instead of reading a controller it does not have; units with
+    29→    29→ *    an installed NON-CommandAI controller (evoke/poly-style all-team provs)
+    30→    30→ *    contribute no stances, exactly like Java's `instanceof CommandAI` gates.
+    31→    31→ *  - `indexer.getAllPresentOres()/hasOre/hasWallOre` (BlockIndexer.java
+    32→    32→ *    L130-141/L293-300) are a per-world-load tile scan cached here (Java
+    33→    33→ *    updates presence on tile events; ores are static in practice).
+    34→    34→ *  - content/units.ts stores UnitCommand STATIC FIELD NAMES as
+    35→    35→ *    defaultCommand ('mineCommand'/'rebuildCommand'/'repairCommand', see
+    36→    36→ *    units.ts L3243/L3264/L3320) instead of the command NAME strings
+    37→    37→ *    ('mine'/'rebuild'/'repair', UnitCommand.java loadAll L74-117). They are
+    38→    38→ *    normalized here; cross-task request filed to fix the data at the source.
+    39→    39→ *  - `unit.lastCommanded = player.coloredName()` has no port field — skipped.
+    40→    40→ *  - The stance/command KEYBIND tap loops (PlacementFragment L651-666) are
+    41→    41→ *    ported with vanilla defaults: every unitStance and unitCommand binding
+    42→    42→ *    is KeyCode.unset (Binding.java L48-66), so they never fire in vanilla.
+    43→    43→ */
+    44→    44→import { Core } from '@/game/core';
+    45→    45→import { Table, Stack } from '@/game/arc/scene/table';
+    46→    46→import { Label, Image } from '@/game/arc/scene/widgets';
+    47→    47→import { ClickListener, InputListener } from '@/game/arc/scene/element';
+    48→    48→import type { Element, InputEvent } from '@/game/arc/scene/element';
+    49→    49→import type { Drawable } from '@/game/arc/scene/drawable';
+    50→    50→import { Color } from '@/game/arc/graphics/color';
+    51→    51→import { Align } from '@/game/arc/graphics/font';
+    52→    52→import { KeyCode } from '@/game/arc/input/input';
+    53→    53→import { SystemCursor, cursor as setCursor, restoreCursor } from '@/game/arc/graphics/cursor';
+    54→    54→import { Scl } from '@/game/arc/util/math';
+    55→    55→import { content, ContentType } from '@/game/mindustry/core/content';
+    56→    56→import { Vars } from '@/game/mindustry/core/vars';
+    57→    57→import { Events, Trigger, WorldLoadEvent } from '@/game/mindustry/core/events';
+    58→    58→import { world } from '@/game/mindustry/world/world';
+    59→    59→import type { Item } from '@/game/mindustry/type/types';
+    60→    60→import type { Unit } from '@/game/mindustry/entities/unit';
+    61→    61→import type { UnitType } from '@/game/mindustry/content/units';
+    62→    62→// RUNTIME-ONLY reads (control.input.selectedUnits / commandMode): this module
+    63→    63→// sits in the documented hud ↔ inputhandler cycle (hud imports commandmode;
+    64→    64→// inputhandler imports hud) and never dereferences these at module init.
+    65→    65→import { control } from '@/game/mindustry/input/inputhandler';
+    66→    66→import {
+    67→    67→  CommandAI, UnitCommands, UnitStances, unitCommandByName, typeCommands,
+    68→    68→  itemStance, allItemStances, stanceCompatible, getUnitAI, getOrAssignCommandAI,
+    69→    69→} from '@/game/mindustry/ai';
+    70→    70→import type { UnitCommandDef, UnitStanceDef } from '@/game/mindustry/ai';
+    71→    71→import { Icon } from '@/game/mindustry/ui/icons';
+    72→    72→import { Styles, Pal } from '@/game/mindustry/ui/styles';
+    73→    73→import { contentIcon } from '@/game/mindustry/ui/dialogs-info';
+    74→    74→import { formatAmount } from '@/game/mindustry/ui/format';
+    75→    75→
+    76→    76→// ---------------------------------------------------------------------------
+    77→    77→// bundle helpers (PlacementFragment uses Core.bundle.get/format directly)
+    78→    78→// ---------------------------------------------------------------------------
+    79→    79→
+    80→    80→function bundleGet(key: string): string {
+    81→    81→  const b = Core.bundle;
+    82→    82→  return b != null && b.has(key) ? b.get(key) : key;
+    83→    83→}
+    84→    84→
+    85→    85→function bundleFormat(key: string, args: (string | number)[]): string {
+    86→    86→  const b = Core.bundle;
+    87→    87→  return b != null && b.has(key) ? b.get(key, args) : key;
+    88→    88→}
+    89→    89→
+    90→    90→/** Java UnitCommand.localized (UnitCommand.java L65-67). */
+    91→    91→function commandLocalized(command: UnitCommandDef): string {
+    92→    92→  return bundleGet(`command.${command.name}`);
+    93→    93→}
+    94→    94→
+    95→    95→/** Java UnitStance.localized (UnitStance.java L70-72) + ItemUnitStance
+    96→    96→ *  override (ItemUnitStance.java L37-40: format "stance.mine", item name). */
+    97→    97→function stanceLocalized(stance: UnitStanceDef): string {
+    98→    98→  if (stance.name.startsWith('item-')) {
+    99→    99→    const item = content.getByName<Item>(ContentType.item, stance.name.slice(5));
+   100→   100→    if (item != null) return bundleFormat('stance.mine', [item.localizedName]);
+   101→   101→  }
+   102→   102→  return bundleGet(`stance.${stance.name}`);
+   103→   103→}
+   104→   104→
+   105→   105→/** Java UnitStance.getIcon / ItemUnitStance.getIcon (item uiIcon) —
+   106→   106→ *  Icon.icons.get(icon, Icon.cancel) fallback (UnitStance.java L73-75). */
+   107→   107→function stanceIcon(stance: UnitStanceDef): Drawable {
+   108→   108→  if (stance.name.startsWith('item-')) {
+   109→   109→    const item = content.getByName<Item>(ContentType.item, stance.name.slice(5));
+   110→   110→    const icon = item != null ? contentIcon(item) : null;
+   111→   111→    if (icon != null) return icon;
+   112→   112→  }
+   113→   113→  return Icon.icons.get(stance.icon) ?? Icon.cancel;
+   114→   114→}
+   115→   115→
+   116→   116→// ---------------------------------------------------------------------------
+   117→   117→// UnitType command/stance queries (UnitType.java)
+   118→   118→// ---------------------------------------------------------------------------
+   119→   119→
+   120→   120→/** Whether the unit is processor-controlled (LogicAI) — Java's `controller
+   121→   121→ *  instanceof CommandAI` gates treat it as NOT commandable (and installing a
+   122→   122→ *  CommandAI would clear the logic controller object — never do that). */
+   123→   123→function isLogicControlled(unit: Unit): boolean {
+   124→   124→  const ctrl = unit.controller();
+   125→   125→  return (ctrl as { isLogicAI?: boolean } | null)?.isLogicAI === true;
+   126→   126→}
+   127→   127→
+   128→   128→/**
+   129→   129→ * Java UnitType.allowCommand (UnitType.java L683-685):
+   130→   130→ * `commands.contains(command)` — the port's UnitType.commands is never
+   131→   131→ * populated, so the computed default list (typeCommands) is the same set.
+   132→   132→ */
+   133→   133→export function allowCommand(unit: Unit, command: UnitCommandDef): boolean {
+   134→   134→  return typeCommands(unit.type).includes(command.name);
+   135→   135→}
+   136→   136→
+   137→   137→/** Java UnitType.defaultCommand resolution + CommandAI.init (L99-104):
+   138→   138→ *  defaultCommand ?? commands.first() ?? move — normalizing the legacy
+   139→   139→ *  '<name>Command' field-name spellings stored by content/units.ts. */
+   140→   140→export function defaultCommandFor(type: UnitType): UnitCommandDef {
+   141→   141→  const raw = type.defaultCommand;
+   142→   142→  if (raw != null) {
+   143→   143→    const byName = unitCommandByName(raw) ?? unitCommandByName(raw.replace(/Command$/, ''));
+   144→   144→    if (byName != null) return byName;
+   145→   145→  }
+   146→   146→  const commands = typeCommands(type);
+   147→   147→  return commands.length > 0 ? (unitCommandByName(commands[0]!) ?? UnitCommands.move) : UnitCommands.move;
+   148→   148→}
+   149→   149→
+   150→   150→/** Java UnitType stances default fill (UnitType.java init L1107-1119):
+   151→   151→ *  canAttack → stop, holdFire, pursueTarget, patrol (+ram grounded, +boost
+   152→   152→ *  canBoost); else stop, patrol. Cached per type (the port's UnitType.stances
+   153→   153→ *  is never populated — content/units.ts L1741 TODO). */
+   154→   154→const typeStancesCache = new WeakMap<UnitType, UnitStanceDef[]>();
+   155→   155→
+   156→   156→function typeStances(type: UnitType): UnitStanceDef[] {
+   157→   157→  const cached = typeStancesCache.get(type);
+   158→   158→  if (cached !== undefined) return cached;
+   159→   159→  let stances: UnitStanceDef[];
+   160→   160→  if (type.stances.length > 0) {
+   161→   161→    stances = type.stances
+   162→   162→      .map((n) => allStances().find((s) => s.name === n))
+   163→   163→      .filter((s): s is UnitStanceDef => s != null);
+   164→   164→  } else if (type.canAttack) {
+   165→   165→    stances = [UnitStances.stop, UnitStances.holdFire, UnitStances.pursueTarget, UnitStances.patrol];
+   166→   166→    if (!type.flying) stances.push(UnitStances.ram);
+   167→   167→    if (type.canBoost) stances.push(UnitStances.boost);
+   168→   168→  } else {
+   169→   169→    stances = [UnitStances.stop, UnitStances.patrol];
+   170→   170→  }
+   171→   171→  typeStancesCache.set(type, stances);
+   172→   172→  return stances;
+   173→   173→}
+   174→   174→
+   175→   175→/** Every registered stance: the vanilla set + all item stances (Java
+   176→   176→ *  content.unitStances() — UnitStance.loadAll registers the items too). */
+   177→   177→function allStances(): UnitStanceDef[] {
+   178→   178→  return [...Object.values(UnitStances), ...allItemStances()];
+   179→   179→}
+   180→   180→
+   181→   181→// -- ore presence (BlockIndexer.java L130-141/L293-300) -----------------------
+   182→   182→
+   183→   183→let orePresenceCache: { all: Item[]; floor: Set<Item>; wall: Set<Item> } | null = null;
+   184→   184→
+   185→   185→/** One full-map scan of distinct ore drops (floor/overlay + wall ores),
+   186→   186→ *  cached per world load. */
+   187→   187→function orePresence(): { all: Item[]; floor: Set<Item>; wall: Set<Item> } {
+   188→   188→  if (orePresenceCache !== null) return orePresenceCache;
+   189→   189→  const floor = new Set<Item>();
+   190→   190→  const wall = new Set<Item>();
+   191→   191→  for (let ty = 0; ty < world.height(); ty++) {
+   192→   192→    for (let tx = 0; tx < world.width(); tx++) {
+   193→   193→      const tile = world.tile(tx, ty);
+   194→   194→      if (tile === null) continue;
+   195→   195→      const drop = tile.drop();
+   196→   196→      if (drop !== null) floor.add(drop);
+   197→   197→      const wallDrop = tile.wallDrop();
+   198→   198→      if (wallDrop !== null) wall.add(wallDrop);
+   199→   199→    }
+   200→   200→  }
+   201→   201→  const all = [...floor];
+   202→   202→  for (const w of wall) if (!floor.has(w)) all.push(w);
+   203→   203→  orePresenceCache = { all, floor, wall };
+   204→   204→  return orePresenceCache;
+   205→   205→}
+   206→   206→
+   207→   207→Events.on(WorldLoadEvent, () => { orePresenceCache = null; });
+   208→   208→
+   209→   209→/**
+   210→   210→ * Java UnitType.getUnitStances (UnitType.java L648-674): the stances available
+   211→   211→ * to a unit given its CURRENT command — the mine command yields mineAuto +
+   212→   212→ * per-present-ore item stances; otherwise the type stances filtered by
+   213→   213→ * isCompatible(current), plus the command's extraStances (repair/assist/
+   214→   214→ * rebuild add holdPosition, UnitStance.loadAll L106-109). APPENDS to out.
+   215→   215→ *
+   216→   216→ * Port: Java bails when the controller is not a CommandAI (L650) — an
+   217→   217→ * installed NON-CommandAI controller (evoke/poly-style all-team provs) bails
+   218→   218→ * too; a never-commanded unit (no installed controller) continues with its
+   219→   219→ * implicit default command, matching Java's spawn-installed CommandAI.
+   220→   220→ */
+   221→   221→export function getUnitStances(unit: Unit, out: UnitStanceDef[]): void {
+   222→   222→  const ai = getUnitAI(unit);
+   223→   223→  if (ai != null && !(ai instanceof CommandAI)) return; // Java L650
+   224→   224→  if (ai == null && isLogicControlled(unit)) return;    // Java L650 (LogicAI)
+   225→   225→
+   226→   226→  const current = ai instanceof CommandAI ? ai.currentCommand() : defaultCommandFor(unit.type);
+   227→   227→
+   228→   228→  if (current === UnitCommands.mine) {
+   229→   229→    // return mining stances based on present items (L654-665)
+   230→   230→    out.push(UnitStances.mineAuto);
+   231→   231→    const { all, floor, wall } = orePresence();
+   232→   232→    for (const item of all) {
+   233→   233→      if (unit.canMine(item)
+   234→   234→        && ((unit.type.mineFloor && floor.has(item)) || (unit.type.mineWalls && wall.has(item)))) {
+   235→   235→        out.push(itemStance(item));
+   236→   236→      }
+   237→   237→    }
+   238→   238→  } else {
+   239→   239→    for (const stance of typeStances(unit.type)) {
+   240→   240→      if (stanceCompatible(stance, current)) out.push(stance);
+   241→   241→    }
+   242→   242→  }
+   243→   243→
+   244→   244→  // L668: there might be duplicates, but that shouldn't cause issues
+   245→   245→  // UnitStance.loadAll L106-109: repair/assist/rebuild → holdPosition.
+   246→   246→  if (current === UnitCommands.repair || current === UnitCommands.assist || current === UnitCommands.rebuild) {
+   247→   247→    out.push(UnitStances.holdPosition);
+   248→   248→  }
+   249→   249→}
+   250→   250→
+   251→   251→/** Java UnitType.allowStance (UnitType.java L676-681): stop always; a stance
+   252→   252→ *  is allowed when getUnitStances currently lists it. */
+   253→   253→export function allowStance(unit: Unit, stance: UnitStanceDef): boolean {
+   254→   254→  if (stance === UnitStances.stop) return true;
+   255→   255→  const tmp: UnitStanceDef[] = [];
+   256→   256→  getUnitStances(unit, tmp);
+   257→   257→  return tmp.includes(stance);
+   258→   258→}
+   259→   259→
+   260→   260→// ---------------------------------------------------------------------------
+   261→   261→// Call.setUnitCommand / Call.setUnitStance (InputHandler.java L410-466)
+   262→   262→// ---------------------------------------------------------------------------
+   263→   263→
+   264→   264→/**
+   265→   265→ * Java InputHandler.setUnitCommand (L410-442, the @Remote body): per unit —
+   266→   266→ * allowCommand gate, resetTarget handling, command assignment, and the stance
+   267→   267→ * revalidation pass (disable stances the unit's new command no longer
+   268→   268→ * supports). The UI pre-filters to allowCommand units (mapInt predicate,
+   269→   269→ * PlacementFragment L560/L591), exactly like the ids sent over the wire.
+   270→   270→ */
+   271→   271→export function setUnitCommand(units: readonly Unit[], command: UnitCommandDef): void {
+   272→   272→  for (const unit of units) {
+   273→   273→    // Java L426-428: getByID(id) + team + controller instanceof CommandAI +
+   274→   274→    // type.allowCommand — the port installs the CommandAI lazily; a unit
+   275→   275→    // whose type does not allow the command is skipped BEFORE installing.
+   276→   276→    if (unit.player != null || !unit.isValid() || unit.team !== Vars.player.team) continue;
+   277→   277→    if (isLogicControlled(unit)) continue; // Java L428: controller not CommandAI
+   278→   278→    if (!allowCommand(unit, command)) continue;
+   279→   279→    const ai = getOrAssignCommandAI(unit);
+   280→   280→    if (ai == null) continue;
+   281→   281→    unit.controller = 'ai'; // port-only: tick the ai/ registry controller
+   282→   282→
+   283→   283→    // Java L429-433
+   284→   284→    const reset = command.resetTarget || ai.currentCommand().resetTarget;
+   285→   285→    ai.commandWith(command);
+   286→   286→    if (reset) {
+   287→   287→      ai.targetPos = null;
+   288→   288→      ai.attackTarget = null;
+   289→   289→    }
+   290→   290→    // unit.lastCommanded — no port field.
+   291→   291→
+   292→   292→    // Java L436-443: make sure its current stance is valid with its current
+   293→   293→    // command — disable stances the unit does not support anymore.
+   294→   294→    const stancesOut: UnitStanceDef[] = [];
+   295→   295→    getUnitStances(unit, stancesOut);
+   296→   296→    for (const stance of allStances()) {
+   297→   297→      if (ai.hasStance(stance) && !stancesOut.includes(stance)) {
+   298→   298→        ai.disableStance(stance);
+   299→   299→      }
+   300→   300→    }
+   301→   301→  }
+   302→   302→}
+   303→   303→
+   304→   304→/**
+   305→   305→ * Java InputHandler.setUnitStance (L444-466, the @Remote body): stop cancels
+   306→   306→ * orders (clearCommands); other stances apply through allowStance with the
+   307→   307→ * `!toggle || enable` gate.
+   308→   308→ */
+   309→   309→export function setUnitStance(units: readonly Unit[], stance: UnitStanceDef, enable: boolean): void {
+   310→   310→  for (const unit of units) {
+   311→   311→    if (unit.player != null || !unit.isValid() || unit.team !== Vars.player.team) continue;
+   312→   312→    if (isLogicControlled(unit)) continue; // Java L452: controller not CommandAI
+   313→   313→    const ai = getOrAssignCommandAI(unit);
+   314→   314→    if (ai == null) continue;
+   315→   315→    unit.controller = 'ai'; // port-only: tick the ai/ registry controller
+   316→   316→
+   317→   317→    if (stance === UnitStances.stop) {
+   318→   318→      // not a real stance, just cancels orders (Java L459-461)
+   319→   319→      ai.clearCommands();
+   320→   320→    } else if (allowStance(unit, stance)) {
+   321→   321→      // Java L462-464: if toggle is not allowed, the stance is always set
+   322→   322→      // to true when pressed.
+   323→   323→      ai.setStanceEnabled(stance, !stance.toggle || enable);
+   324→   324→    }
+   325→   325→    // unit.lastCommanded — no port field.
+   326→   326→  }
+   327→   327→}
+   328→   328→
+   329→   329→// ---------------------------------------------------------------------------
+   330→   330→// StatValues.stack (StatValues.java L230-250 + L260-262)
+   331→   331→// ---------------------------------------------------------------------------
+   332→   332→
+   333→   333→/** A unit stack: 32px 'fit' icon + left-bottom 'stack amount' outline label
+   334→   334→ *  (Java StatValues.stack(UnlockableContent, int) — same layout as the port's
+   335→   335→ *  payloadStackElement in dialogs-info.ts, which is not exported). */
+   336→   336→function unitStackElement(type: UnitType, amount: number): { stack: Stack; icon: Image; label: Label } {
+   337→   337→  const stackEl = new Stack();
+   338→   338→  const iconTable = new Table();
+   339→   339→  iconTable.left();
+   340→   340→  const icon = new Image(contentIcon(type), 'fit');
+   341→   341→  iconTable.add(icon).size(32);
+   342→   342→  stackEl.add(iconTable);
+   343→   343→  let label: Label | null = null;
+   344→   344→  if (amount !== 0) {
+   345→   345→    const overlay = new Table();
+   346→   346→    overlay.left().bottom();
+   347→   347→    label = new Label(amount >= 1000 ? formatAmount(amount) : `${amount}`);
+   348→   348→    label.name = 'stack amount';
+   349→   349→    label.setStyle(Styles.outlineLabel);
+   350→   350→    overlay.add(label);
+   351→   351→    overlay.pack();
+   352→   352→    stackEl.add(overlay);
+   353→   353→  }
+   354→   354→  return { stack: stackEl, icon, label: label! };
+   355→   355→}
+   356→   356→
+   357→   357→// ---------------------------------------------------------------------------
+   358→   358→// The commandTable fragment (PlacementFragment.java L443-673)
+   359→   359→// ---------------------------------------------------------------------------
+   360→   360→
+   361→   361→/** The current rebuildCommand closure (Java field L56) — also re-run on
+   362→   362→ *  Trigger.unitCommandChange (PlacementFragment ctor L86-90). */
+   363→   363→let rebuildCommand: (() => void) | null = null;
+   364→   364→let fragmentEventsBound = false;
+   365→   365→
+   366→   366→/**
+   367→   367→ * Java PlacementFragment L443 + L471-673: builds and returns the commandTable
+   368→   368→ * (background pane2, title, accent divider, the self-updating u table). The
+   369→   369→ * hud.ts hook swaps it with blockCatTable inside mainStack.
+   370→   370→ */
+   371→   371→export function buildCommandTable(): Table {
+   372→   372→  const commandTable = new Table(Styles.pane2); // Java L443: new Table(Tex.pane2)
+   373→   373→  commandTable.touchable = 'enabled';           // Java L473
+   374→   374→
+   375→   375→  // Java L474: title "commandmode.name".
+   376→   376→  commandTable.add(bundleGet('commandmode.name')).fill().center().labelAlign(Align.center).row();
+   377→   377→
+   378→   378→  // Java L475: accent divider line.
+   379→   379→  commandTable.image(Styles.whiteui).color(Pal.accent).growX().pad(20).padTop(0).padBottom(4).row();
+   380→   380→
+   381→   381→  // Java L476-670: the u table — unit stacks, command buttons, stances.
+   382→   382→  commandTable.table((u: Table) => {
+   383→   383→    // Java L478-493: the shared bit sets. Port: Sets keyed by content name
+   384→   384→    // (commands/stances are name-keyed registries in this port).
+   385→   385→    const activeCommands = new Set<string>();
+   386→   386→    const activeStances = new Set<string>();
+   387→   387→    const availableCommands = new Set<string>();
+   388→   388→    const availableStances = new Set<string>();
+   389→   389→    const activeTypes = new Set<number>();
+   390→   390→    const prevActiveTypes = new Set<number>();
+   391→   391→
+   392→   392→    u.left(); // Java L495
+   393→   393→
+   394→   394→    const usedCommands = new Set<string>();
+   395→   395→    let commands: UnitCommandDef[] = [];
+   396→   396→    const usedStances = new Set<string>();
+   397→   397→    let stances: UnitStanceDef[] = [];
+   398→   398→    const stancesOut: UnitStanceDef[] = [];
+   399→   399→
+   400→   400→    // Java L497-499 countBox: counts per unit type id, shared by the rebuild
+   401→   401→    // (stack amount suppliers read it) and the per-frame update.
+   402→   402→    let counts: number[] = [];
+   403→   403→
+   404→   404→    const setsEqual = (a: Set<unknown>, b: Set<unknown>): boolean => {
+   405→   405→      if (a.size !== b.size) return false;
+   406→   406→      for (const v of a) if (!b.has(v)) return false;
+   407→   407→      return true;
+   408→   408→    };
+   409→   409→
+   410→   410→    const rebuild = (): void => {
+   411→   411→      const nUnits = content.count(ContentType.unit);
+   412→   412→      if (counts.length !== nUnits) counts = new Array<number>(nUnits).fill(0);
+   413→   413→
+   414→   414→      u.clearChildren();
+   415→   415→      const units = control.input.selectedUnits; // LIVE array (Java Seq ref)
+   416→   416→
+   417→   417→      if (units.length > 0) {
+   418→   418→        usedCommands.clear();
+   419→   419→        usedStances.clear();
+   420→   420→        commands = [];
+   421→   421→        stances = [];
+   422→   422→        counts.fill(0);
+   423→   423→
+   424→   424→        for (const unit of units) {
+   425→   425→          counts[unit.type.id]++;
+   426→   426→
+   427→   427→          stancesOut.length = 0;
+   428→   428→          getUnitStances(unit, stancesOut);
+   429→   429→          for (const stance of stancesOut) {
+   430→   430→            if (!usedStances.has(stance.name)) {
+   431→   431→              stances.push(stance);
+   432→   432→              usedStances.add(stance.name);
+   433→   433→            }
+   434→   434→          }
+   435→   435→        }
+   436→   436→
+   437→   437→        // Java L513-514: the unit list table.
+   438→   438→        const unitlistCell = u.table().growX().left();
+   439→   439→        const unitlist = unitlistCell.get();
+   440→   440→        unitlist.left();
+   441→   441→
+   442→   442→        let col = 0;
+   443→   443→        for (let i = 0; i < counts.length; i++) {
+   444→   444→          if (counts[i]! <= 0) continue;
+   445→   445→          const fi = i;
+   446→   446→          const type = content.get<UnitType>(ContentType.unit, i);
+   447→   447→
+   448→   448→          const { stack, icon, label } = unitStackElement(type, counts[i]!);
+   449→   449→          unitlist.add(stack).pad(4).with((b) => {
+   450→   450→            // Java L522-524: clearListeners nukes the withTooltip listeners
+   451→   451→            // (click-to-info + hand cursor), then this fragment's own.
+   452→   452→            b.clearListeners();
+   453→   453→            b.tooltipText = type.localizedName; // Tooltips.create(...)
+   454→   454→
+   455→   455→            // Java L527-529: live count supplier.
+   456→   456→            label.setText(() => `${counts[fi] ?? 0}`);
+   457→   457→
+   458→   458→            const listener = new ClickListener();
+   459→   459→
+   460→   460→            // Java L533-537: left click -> select only this type.
+   461→   461→            b.clicked(KeyCode.mouseLeft, () => {
+   462→   462→              for (let si = control.input.selectedUnits.length - 1; si >= 0; si--) {
+   463→   463→                if (control.input.selectedUnits[si]!.type !== type) control.input.selectedUnits.splice(si, 1);
+   464→   464→              }
+   465→   465→              Events.fireTrigger(Trigger.unitCommandChange);
+   466→   466→            });
+   467→   467→            // Java L538-542: right click -> remove this type.
+   468→   468→            b.clicked(KeyCode.mouseRight, () => {
+   469→   469→              for (let si = control.input.selectedUnits.length - 1; si >= 0; si--) {
+   470→   470→                if (control.input.selectedUnits[si]!.type === type) control.input.selectedUnits.splice(si, 1);
+   471→   471→              }
+   472→   472→              Events.fireTrigger(Trigger.unitCommandChange);
+   473→   473→            });
+   474→   474→
+   475→   475→            b.addListener(listener);
+   476→   476→            // Java L545: HandCursorListener (enter sets the hand cursor).
+   477→   477→            b.addListener(new class extends InputListener {
+   478→   478→              enter(_e: InputEvent, _x: number, _y: number, pointer: number, _from: Element | null): void {
+   479→   479→                if (pointer !== -1) return;
+   480→   480→                setCursor(SystemCursor.hand);
+   481→   481→              }
+   482→   482→              exit(_e: InputEvent, _x: number, _y: number, pointer: number, _to: Element | null): void {
+   483→   483→                if (pointer === -1) restoreCursor();
+   484→   484→              }
+   485→   485→            }());
+   486→   486→            // Java L547: gray on hover (the stack's first icon).
+   487→   487→            b.update(() => icon.setColor(listener.isOver() ? Color.lightGray : Color.white));
+   488→   488→          });
+   489→   489→
+   490→   490→          if (++col % 7 === 0) unitlist.row(); // Java L549-551
+   491→   491→
+   492→   492→          // Java L553-558: collect the type's commands.
+   493→   493→          for (const name of typeCommands(type)) {
+   494→   494→            const command = unitCommandByName(name);
+   495→   495→            if (command != null && !usedCommands.has(command.name)) {
+   496→   496→              commands.push(command);
+   497→   497→              usedCommands.add(command.name);
+   498→   498→            }
+   499→   499→          }
+   500→   500→        }
+   501→   501→
+   502→   502→        // Java L561-573: list commands (only when there is a choice).
+   503→   503→        if (commands.length > 1) {
+   504→   504→          u.row();
+   505→   505→          u.table((coms: Table) => {
+   506→   506→            coms.left();
+   507→   507→            let scol = 0;
+   508→   508→            for (const command of commands) {
+   509→   509→              // Java L564-567: button → Call.setUnitCommand(player, ids
+   510→   510→              // filtered by allowCommand, command).
+   511→   511→              coms.button(Icon.icons.get(command.icon) ?? Icon.cancel, Styles.clearNoneTogglei, () => {
+   512→   512→                setUnitCommand(units.filter((un) => allowCommand(un, command)), command);
+   513→   513→              }).checked(() => activeCommands.has(command.name)).size(50).tooltip(commandLocalized(command));
+   514→   514→
+   515→   515→              if (++scol % 6 === 0) coms.row();
+   516→   516→            }
+   517→   517→          }).fillX().padTop(4).left();
+   518→   518→        }
+   519→   519→
+   520→   520→        // Java L576-595: list stances (divider between commands and stances).
+   521→   521→        if (stances.length > 1) {
+   522→   522→          u.row();
+   523→   523→          if (commands.length > 1) {
+   524→   524→            u.add(new Image(Styles.whiteui)).height(3).color(Pal.gray).pad(7).growX().row();
+   525→   525→          }
+   526→   526→          u.table((coms: Table) => {
+   527→   527→            coms.left();
+   528→   528→            let scol = 0;
+   529→   529→            for (const stance of stances) {
+   530→   530→              // Java L583-587: button → Call.setUnitStance(..., !activeStance).
+   531→   531→              coms.button(stanceIcon(stance), Styles.clearNoneTogglei, () => {
+   532→   532→                setUnitStance(units.filter((un) => allowStance(un, stance)), stance, !activeStances.has(stance.name));
+   533→   533→              }).checked(() => activeStances.has(stance.name)).size(50).tooltip(stanceLocalized(stance));
+   534→   534→
+   535→   535→              if (++scol % 6 === 0) coms.row();
+   536→   536→            }
+   537→   537→          }).fillX().padTop(4).left();
+   538→   538→        }
+   539→   539→      } else {
+   540→   540→        // Java L597-599: no units selected.
+   541→   541→        u.add(bundleGet('commandmode.nounits')).color(Color.lightGray).growX().center().labelAlign(Align.center).pad(6);
+   542→   542→      }
+   543→   543→    };
+   544→   544→
+   545→   545→    // Java L602-668: the per-frame update — refresh counts/active/available
+   546→   546→    // sets, diff-rebuild when the command/stance/type sets change.
+   547→   547→    u.update(() => {
+   548→   548→      const nUnits = content.count(ContentType.unit);
+   549→   549→      if (counts.length !== nUnits) counts = new Array<number>(nUnits).fill(0);
+   550→   550→
+   551→   551→      activeCommands.clear();
+   552→   552→      activeStances.clear();
+   553→   553→      availableCommands.clear();
+   554→   554→      availableStances.clear();
+   555→   555→      activeTypes.clear();
+   556→   556→      counts.fill(0);
+   557→   557→
+   558→   558→      for (const unit of control.input.selectedUnits) {
+   559→   559→        const ai = getUnitAI(unit);
+   560→   560→        // Java L617-620: activeCommands/activeStances only from CommandAI
+   561→   561→        // controllers — a never-commanded unit contributes its implicit
+   562→   562→        // default command (the port's lazy-CommandAI equivalent); a unit with
+   563→   563→        // an installed NON-CommandAI controller (evoke-style provs, LogicAI)
+   564→   564→        // contributes none, exactly like the instanceof gate.
+   565→   565→        if (ai != null && !(ai instanceof CommandAI)) {
+   566→   566→          // installed all-team controller: not commandable
+   567→   567→        } else if (ai == null && isLogicControlled(unit)) {
+   568→   568→          // processor-controlled: not commandable
+   569→   569→        } else if (ai instanceof CommandAI) {
+   570→   570→          activeCommands.add(ai.currentCommand().name);
+   571→   571→          for (const s of ai.stances) activeStances.add(s);
+   572→   572→        } else {
+   573→   573→          activeCommands.add(defaultCommandFor(unit.type).name);
+   574→   574→        }
+   575→   575→
+   576→   576→        counts[unit.type.id]++;
+   577→   577→        activeTypes.add(unit.type.id);
+   578→   578→
+   579→   579→        stancesOut.length = 0;
+   580→   580→        getUnitStances(unit, stancesOut);
+   581→   581→        for (const stance of stancesOut) availableStances.add(stance.name);
+   582→   582→
+   583→   583→        for (const name of typeCommands(unit.type)) availableCommands.add(name);
+   584→   584→      }
+   585→   585→
+   586→   586→      // Java L638-642: diff-rebuild on command/stance/type-set changes.
+   587→   587→      if (!setsEqual(usedCommands, availableCommands)
+   588→   588→        || !setsEqual(usedStances, availableStances)
+   589→   589→        || !setsEqual(prevActiveTypes, activeTypes)) {
+   590→   590→        rebuild();
+   591→   591→        prevActiveTypes.clear();
+   592→   592→        for (const t of activeTypes) prevActiveTypes.add(t);
+   593→   593→      }
+   594→   594→
+   595→   595→      // Java L646-657: keybind taps for the listed stances. Vanilla defaults
+   596→   596→      // are KeyCode.unset for EVERY unitStance* binding (Binding.java L48-54)
+   597→   597→      // — keyTap(unset) never fires, so this is a faithful no-op kept for the
+   598→   598→      // rebinding extension point. (Java L659-666, the command loop, is the
+   599→   599→      // same no-op; the port's UnitCommandDef carries no keybind field.)
+   600→   600→      const input = Core.input;
+   601→   601→      if (input != null) {
+   602→   602→        for (const stance of stances) {
+   603→   603→          if (stance.keybind != null && input.keyTap(KeyCode.unset)) {
+   604→   604→            setUnitStance(control.input.selectedUnits.filter((un) => allowStance(un, stance)), stance, !activeStances.has(stance.name));
+   605→   605→          }
+   606→   606→        }
+   607→   607→      }
+   608→   608→    });
+   609→   609→
+   610→   610→    rebuildCommand = rebuild;
+   611→   611→    rebuild(); // Java L671: rebuildCommand.run()
+   612→   612→  }).grow(); // Java L669-670
+   613→   613→
+   614→   614→  // Java PlacementFragment ctor L86-90: re-run rebuildCommand on every
+   615→   615→  // unitCommandChange trigger (selection edits — box select, taps, stack-row
+   616→   616→  // left/right clicks). Bound once; rebuild() replaces the closure.
+   617→   617→  if (!fragmentEventsBound) {
+   618→   618→    fragmentEventsBound = true;
+   619→   619→    Events.run(Trigger.unitCommandChange, () => { rebuildCommand?.(); });
+   620→   620→  }
+   621→   621→
+   622→   622→  return commandTable;
+   623→   623→}
+   624→   624→
+   625→   625→/**
+   626→   626→ * Java PlacementFragment.java L452-455 — the command-table width hack: the
+   627→   627→ * commandTable's LAST cell (the u table) gets the blockCatTable's pixel
+   628→   628→ * width, forcing the command table to be the same width as the block menu.
+   629→   629→ */
+   630→   630→export function applyCommandTableWidthHack(commandTable: Table, blockCatTable: Table): void {
+   631→   631→  const cells = commandTable.getCells();
+   632→   632→  cells[cells.length - 1]?.width(blockCatTable.getWidth() / Scl.scl);
+   633→   633→}
+   634→   634→

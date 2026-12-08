@@ -719,6 +719,44 @@ export function markSectorBase(planetName: string, sectorId: number): void {
 }
 
 // ---------------------------------------------------------------------------
+// Sector save fields — best core type / wave (W18-A10 item 24)
+// Java SectorInfo.prepare (SectorInfo.java L211-219): at every save write,
+// `bestCoreType = cores().max(e -> e.block.size).block` (air when no core)
+// and `wave = state.wave`; `waves = state.rules.waves`. The port has no
+// sector saves, so the run-end bank (below) persists them instead — read
+// back by the planet dialog (SerpuloPlanetGenerator.allowNumberedLaunch
+// L93-95 needs bestCoreType.size >= 4 to unlock adjacent NUMBERED sectors;
+// the sector list shows "Wave: N" while un-captured).
+// ---------------------------------------------------------------------------
+
+function bestCoreKey(planet: string, id: number): string {
+  return `sector-bestcore-${planet}-${id}`;
+}
+
+/** Java Sector.info.bestCoreType.size (0 = none/air — no core in the save). */
+export function bestCoreSize(planetName: string, sectorId: number): number {
+  return appSettings().getInt(bestCoreKey(planetName, sectorId), 0);
+}
+
+/** The default team's largest core size right now (Java prepare: cores max by block.size). */
+function liveBestCoreSize(): number {
+  let best = 0;
+  for (const b of state.rules.defaultTeam.cores()) {
+    if (b.block != null && b.block.size > best) best = b.block.size;
+  }
+  return best;
+}
+
+function sectorWaveKey(planet: string, id: number): string {
+  return `sector-wave-${planet}-${id}`;
+}
+
+/** Java Sector.info.wave (persisted at the last run-end bank). */
+export function sectorWave(planetName: string, sectorId: number): number {
+  return appSettings().getInt(sectorWaveKey(planetName, sectorId), 0);
+}
+
+// ---------------------------------------------------------------------------
 // Sector item banks — port analog of the Java sector save's item storage
 // (Sector.info.items, SectorInfo.java L36/L198-219; W12-F7b C7 / W13-A1)
 // ---------------------------------------------------------------------------
@@ -773,6 +811,9 @@ export function bankCurrentSectorItems(): void {
   const key = parseSectorKey(state.rules.sector);
   if (key === null) return;
   appSettings().putJson(sectorItemsKey(key.planet, key.id), snapshotCoreItems());
+  // SectorInfo.prepare L211-219 (W18-A10): bestCoreType + wave at the bank.
+  appSettings().putInt(bestCoreKey(key.planet, key.id), liveBestCoreSize());
+  appSettings().putInt(sectorWaveKey(key.planet, key.id), state.wave);
   bankedRunKey = `${key.planet}-${key.id}`;
 }
 
@@ -800,6 +841,11 @@ export function bankOnRunEnd(): void {
     // false → Objectives.OnSector (L100-102) no longer complete; a stale
     // flag kept OnSector objectives completed after losing the sector.
     appSettings().remove(`sector-base-${current.planet}-${current.id}`);
+    // W18-A10: prepare also writes bestCoreType=air (size 0) on loss (the
+    // cores are all dead when gameOver fires) — allowNumberedLaunch would
+    // otherwise keep a stale foundation-size entry for a lost sector.
+    appSettings().remove(bestCoreKey(current.planet, current.id));
+    appSettings().remove(sectorWaveKey(current.planet, current.id));
   } else {
     bankCurrentSectorItems();
   }
@@ -1293,6 +1339,9 @@ function registerCampaignListeners(): void {
     if (current === null) return;
     appSettings().remove(sectorItemsKey(current.planet, current.id));
     appSettings().remove(`sector-base-${current.planet}-${current.id}`);
+    // W18-A10 (SectorInfo.prepare L211-219 on loss): bestCoreType=air, wave 0.
+    appSettings().remove(bestCoreKey(current.planet, current.id));
+    appSettings().remove(sectorWaveKey(current.planet, current.id));
     bankedRunKey = `${current.planet}-${current.id}`;
   });
 
@@ -1390,6 +1439,8 @@ export const researchApi = {
   isSectorCaptured,
   markSectorBase,
   captureSector,
+  bestCoreSize,
+  sectorWave,
   presetHasBase,
   presetCaptured,
   planetHasBase,

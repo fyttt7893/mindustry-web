@@ -363,16 +363,10 @@ class FogBlit {
 /** Java Color.black (FrameBuffer.clearColor). */
 const BLACK: [number, number, number, number] = [0, 0, 0, 1];
 
-/** Java indexer.getFlagged(team, BlockFlag.hasFogRadius) — the port's BlockIndexer. */
-function flaggedFogBuildings(team: Team): Building[] {
-  const out: Building[] = [];
-  const buildings = state.teams.get(team).buildings;
-  for (let i = 0; i < buildings.length; i++) {
-    const b = buildings[i] as Building | null;
-    if (b != null && b.block != null && b.block.flags.has(BlockFlag.hasFogRadius)) out.push(b);
-  }
-  return out;
-}
+// (Java indexer.getFlagged(team, BlockFlag.hasFogRadius) returns the per-team
+// CACHED Seq — zero per-frame allocation. The port's BlockIndexer has no
+// per-flag cache, so the caller fills a REUSED scratch array instead; the
+// W18-A13 GC sweep removed the old per-frame `new Building[]` here.)
 
 class FogRendererImpl {
   /** Java private FrameBuffer staticFog / dynamicFog (created lazily — needs a GL). */
@@ -383,6 +377,17 @@ class FogRendererImpl {
   private readonly events: number[] = [];
   /** Java @Nullable Team lastTeam (copyFromCpu on player-team change). */
   private lastTeam: Team | null = null;
+  /**
+   * GC scratch (W18-A13): Java stores no per-frame state here — `Draw.proj`
+   * restores come from `Core.camera`, and arc allocates nothing in drawFog.
+   * The port snapshots the projection instead; these persistent buffers keep
+   * that snapshot ALLOCATION-FREE (was `new Float32Array(16)` ×2 per frame).
+   * drawFog → copyFromCpu nests, so they need separate buffers.
+   */
+  private readonly projScratch = new Float32Array(16);
+  private readonly copyProjScratch = new Float32Array(16);
+  /** GC scratch: player-team hasFogRadius buildings (fills per frame, reused). */
+  private readonly flaggedScratch: Building[] = [];
 
   /** renderer.camera accessor (set by renderer.initGL; breaks import cycles). */
   cameraProvider: (() => CameraLike | null) | null = null;
@@ -494,7 +499,9 @@ class FogRendererImpl {
     // Java L77/L104/L162: Draw.proj(Core.camera) — snapshot the world-pass
     // projection (camera.combined during the world pass) and restore it after
     // each FBO pass, exactly like the three Java restore sites.
-    const savedProj = new Float32Array(Draw.projNow());
+    // (GC: reused buffer — Java allocates nothing per frame here.)
+    const savedProj = this.projScratch;
+    savedProj.set(Draw.projNow());
 
     // Java L49-51: resize if world size changes. resizeCheck → the buffer was
     // recreated, its content is garbage → clearStatic.
@@ -522,7 +529,7 @@ class FogRendererImpl {
       ScissorStack.pushWindow(1, 1, staticFog.w - 2, staticFog.h - 2);
 
       // Java L67-69: every fog-radius building of the player team.
-      for (const build of flaggedFogBuildings(team)) {
+      for (const build of this.flaggedFogBuildings(team)) {
         this.poly(build.x, build.y, build.fogRadius() * Vars.tilesize);
       }
 
@@ -607,6 +614,22 @@ class FogRendererImpl {
     Fill.poly(x, y, 20, rad);
   }
 
+  /**
+   * Java indexer.getFlagged(team, BlockFlag.hasFogRadius) (BlockIndexer.java
+   * L315 — returns the cached per-team Seq, no allocation). The port's teams
+   * data has one flat buildings array, so filter into the reused scratch.
+   */
+  private flaggedFogBuildings(team: Team): Building[] {
+    const out = this.flaggedScratch;
+    out.length = 0;
+    const buildings = state.teams.get(team).buildings;
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i] as Building | null;
+      if (b != null && b.block != null && b.block.flags.has(BlockFlag.hasFogRadius)) out.push(b);
+    }
+    return out;
+  }
+
   /** Java renderEvent (L128-136). */
   private renderEvent(e: number): void {
     const tile: Tile | null = world.tile(FogEvent.x(e), FogEvent.y(e));
@@ -626,7 +649,9 @@ class FogRendererImpl {
   copyFromCpu(): void {
     const buf = this.staticFog;
     if (buf === null) return;
-    const savedProj = new Float32Array(Draw.projNow());
+    // GC: reused buffer (drawFog's own snapshot stays live — nested call).
+    const savedProj = this.copyProjScratch;
+    savedProj.set(Draw.projNow());
     const team = Vars.player.team;
 
     buf.resize(world.width(), world.height());

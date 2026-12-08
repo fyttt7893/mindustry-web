@@ -234,9 +234,13 @@ export const Drawf = {
    * conveyor/duct/sorter/scrap-wall etc. keep their composed
    * `block-<name>-full`. Without the chain the ghost silently disappears for
    * every block without a "-full" atlas region (W14-A7: "beam node shows no
-   * preview while placing"). (graphene-press / reinforced-junction /
-   * reinforced-duct-router have NO regions at all in the extracted atlas — a
-   * separate atlas-extraction gap, not fixable here.)
+   * preview while placing"). (W18-A13 sweep: the old note about
+   * graphene-press / reinforced-junction / reinforced-duct-router having "no
+   * regions at all" was a PHANTOM — none of those names exist in vanilla
+   * v159.7 Blocks.java nor in this port's content. The ONLY region-less port
+   * blocks are the 5 hidden legacy ones (legacy-unit-factory ×3,
+   * legacy-mech-pad, command-center), exactly like vanilla — inEditor=false,
+   * never rendered.)
    */
   planRegion(block: Block): TextureRegion | null {
     return findRegion(block.icon());

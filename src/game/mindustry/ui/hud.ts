@@ -85,9 +85,14 @@ import { ForceProjectorBuild, OverdriveProjectorBuild } from '@/game/mindustry/w
 import type { ForceProjectorStats, OverdriveProjectorStats } from '@/game/mindustry/world/blocks/defense';
 import { HeatProducerBuild, HeatConductorBuild, HeatCrafterBuild } from '@/game/mindustry/world/blocks/heat';
 import type { HeatProducerStats, HeatConductorStats } from '@/game/mindustry/world/blocks/heat';
-import { ItemSourceBuild, LiquidSourceBuild, LiquidJunctionBuild } from '@/game/mindustry/world/blocks/distribution';
+// W18-A4 (item 10): DirectionalUnloaderBuild (removeBar items) added to the
+// distribution import; TurretBuild (heat bar) + PayloadDeconstructorBuild
+// (progress bar) below.
+import { ItemSourceBuild, LiquidSourceBuild, LiquidJunctionBuild, DirectionalUnloaderBuild } from '@/game/mindustry/world/blocks/distribution';
 import { UnloaderBuild } from '@/game/mindustry/world/blocks/storage';
 import { BeamDrillBuild } from '@/game/mindustry/world/blocks/apply';
+import { TurretBuild } from '@/game/mindustry/world/blocks/turrets';
+import { PayloadDeconstructorBuild } from '@/game/mindustry/world/blocks/payloads';
 import { st } from '@/game/mindustry/world/blocks/behavior-bridge';
 import { Groups } from '@/game/mindustry/entities/groups';
 import { world } from '@/game/mindustry/world/world';
@@ -1704,11 +1709,15 @@ const PalPower = new Color().setHex('#fbad67');
 // efficiency) — Pal.java L54.
 const PalLightOrange = new Color().setHex('#f68021');
 
-/** Java Units.getCap (Units.java L124-129) — unit cap for the team, MAX for the
- * wave team / disabled caps. */
+/** Java Units.getCap (Units.java L119-125) — unit cap for the team, MAX for the
+ * wave team (non-pvp or campaign) / disabled caps. */
 function unitsGetCap(team: { data(): { unitCap: number }; ignoreUnitCap?: boolean }): number {
-  if ((team === state.rules.waveTeam && !state.rules.pvp) || state.rules.disableUnitCap ||
-    team.ignoreUnitCap) {
+  // Java L121: (team == waveTeam && !pvp) || (isCampaign() && team ==
+  // waveTeam) || disableUnitCap || team.ignoreUnitCap → MAX (the campaign
+  // clause is W18-A4 — the wave team ignores the cap in campaign too).
+  if ((team === state.rules.waveTeam && !state.rules.pvp)
+    || (state.isCampaign && team === state.rules.waveTeam)
+    || state.rules.disableUnitCap || team.ignoreUnitCap) {
     return Number.MAX_SAFE_INTEGER;
   }
   return Math.max(0, state.rules.unitCapVariable ? state.rules.unitCap + team.data().unitCap : state.rules.unitCap);
@@ -2769,10 +2778,17 @@ class PlacementFragment {
       addBar('power', () => {
         const graph = getGraph();
         if (graph == null) return null;
-        const balance = graph.getPowerBalance();
+        // W18-A4 (item 10): balance is read INSIDE the name provider (Java
+        // PowerNode.makePowerBalance L126-131 re-calls getPowerBalance()
+        // every frame); the old port captured it once at bar creation, so the
+        // "+X/s" text froze at the first hover frame ("power increase"
+        // never updated).
         return new Bar(
-          () => bundleFormat('bar.powerbalance',
-            [`${balance >= 0 ? '+' : ''}${UI.formatAmount(Math.trunc(balance * 60))}`]),
+          () => {
+            const balance = graph.getPowerBalance();
+            return bundleFormat('bar.powerbalance',
+              [`${balance >= 0 ? '+' : ''}${UI.formatAmount(Math.trunc(balance * 60))}`]);
+          },
           () => PalPowerBar,
           () => Mathf.clamp(graph.getLastPowerProduced() / graph.getLastPowerNeeded()));
       });
@@ -2965,6 +2981,25 @@ class PlacementFragment {
         () => od.realBoost() / (hasBoost ? speedBoost + speedBoostPhase : speedBoost)));
     }
 
+    // Turret.setBars (Turret.java L192-200): heatRequirement > 0 → the heat
+    // percent bar (vanilla heat turrets: afflict 20, malign 144 — def-side
+    // heatRequirement/maxHeatEfficiency). W18-A4 (item 10): bar-list parity;
+    // the heat CONSUMER (TurretBuild.heatReq, HeatConsumer port) is not yet
+    // ported — the bar reads 0 until that lands (cross-task).
+    if (build instanceof TurretBuild) {
+      const heatRequirement = st<{ heatRequirement?: number }>(block).heatRequirement ?? -1;
+      if (heatRequirement > 0) {
+        const maxHeatEfficiency = st<{ maxHeatEfficiency?: number }>(block).maxHeatEfficiency ?? 3;
+        const heatReqOf = (b: Building): number =>
+          (b as unknown as { heatReq?: number }).heatReq ?? 0;
+        addBar('heat', () => new Bar(
+          () => bundleFormat('bar.heatpercent', [String(Math.trunc(heatReqOf(build))),
+            String(Math.trunc(Math.min(heatReqOf(build) / heatRequirement, maxHeatEfficiency) * 100))]),
+          () => PalLightOrange,
+          () => heatReqOf(build) / heatRequirement));
+      }
+    }
+
     // ItemTurret.setBars (ItemTurret.java L58-68): +ammo (W13-R1 H3 — the
     // most prominent vanilla turret bar; totalAmmo/maxAmmo).
     if (block instanceof ItemTurretBlock) {
@@ -2977,11 +3012,17 @@ class PlacementFragment {
     }
 
     // Unloader.setBars (Unloader.java L72-75): −items. ItemSource.setBars
-    // (ItemSource.java L39-42): −items. LiquidSource.setBars
-    // (LiquidSource.java L42-46): −liquid. LiquidJunction.setBars
-    // (LiquidJunction.java L27-30): −liquid.
-    if (build instanceof UnloaderBuild || build instanceof ItemSourceBuild) removeBar('items');
-    if (build instanceof LiquidSourceBuild || build instanceof LiquidJunctionBuild) removeBar('liquid');
+    // (ItemSource.java L39-42): −items. DirectionalUnloader.setBars
+    // (DirectionalUnloader.java L77-80): −items (duct-unloader — W18-A4
+    // item 10). LiquidSource.setBars (LiquidSource.java L42-46): −liquid.
+    // LiquidJunction.setBars (LiquidJunction.java L27-30): −liquid.
+    // LiquidVoid.setBars (LiquidVoid.java L21-24): −liquid (the port attaches
+    // liquid-void as a LiquidRouterBuild subclass, so key off the block name
+    // — W18-A4 item 10).
+    if (build instanceof UnloaderBuild || build instanceof ItemSourceBuild
+      || build instanceof DirectionalUnloaderBuild) removeBar('items');
+    if (build instanceof LiquidSourceBuild || build instanceof LiquidJunctionBuild
+      || block.name === 'liquid-void') removeBar('liquid');
 
     // UnitFactory.setBars (UnitFactory.java L119-134) / Reconstructor.setBars
     // (Reconstructor.java L68-83): +progress, +units (W15-P1 F5 patch #3).
@@ -3003,6 +3044,14 @@ class PlacementFragment {
           return u.useUnitCap ? build.team.data().countType(u) / unitsGetCap(build.team) : 1;
         },
       ));
+    }
+
+    // PayloadDeconstructor.setBars (PayloadDeconstructor.java L45-49):
+    // +progress (e.progress 0..1 — the port's progressv field). W18-A4
+    // (item 10): small-deconstructor / deconstructor.
+    if (build instanceof PayloadDeconstructorBuild) {
+      const pb = build;
+      addBar('progress', () => new Bar(() => bundleGet('bar.progress'), () => PalAmmo, () => pb.progressv));
     }
 
     // CoreBlock.setBars "capacity" bar (Java CoreBlock.java L144-151) — the

@@ -144,7 +144,7 @@ import { drawBlockPlace, drillDrawPlanConfig } from '@/game/mindustry/world/bloc
 import { drawPowerNodePlanConfigTop } from '@/game/mindustry/world/blocks/powerblocks'; // W12-A3c P4
 import { Drawf } from '@/game/mindustry/graphics/drawf'; // W12-F1 R6: canonical selected/dashLineDst
 import { renderer } from '@/game/mindustry/graphics/renderer';
-import { blockConfig } from '@/game/mindustry/ui/blockconfig';
+import { blockConfig, planConfig } from '@/game/mindustry/ui/blockconfig';
 import { blockInv } from '@/game/mindustry/ui/blockinv';
 // G17 (schematic placement): the tagged .msch config → runtime-value
 // converter + the Schematic type. dialogs-schematics already imports
@@ -241,6 +241,20 @@ export class BuildPlan {
       this.block = tile !== null ? tile.block : Blocks.air;
       this.breaking = true;
     }
+  }
+
+  /** Java BuildPlan.isDone (BuildPlan.java L150-161): a place plan is done
+   * when its tile already holds the same block at the same rotation; a break
+   * plan when the tile is air/floor. Read by the plan-config fragment's
+   * update guard (PlanConfigFragment.java L65). */
+  isDone(): boolean {
+    const tile = world.tile(this.x, this.y);
+    if (tile === null) return true;
+    const tblock = tile.block;
+    if (this.breaking) {
+      return tblock === Blocks.air || tblock === tile.floor;
+    }
+    return tblock === this.block && (tile.build === null || tile.build.rotation === this.rotation);
   }
 
   /** Sets up the ConstructBlock-style accounting arrays for the requirements. */
@@ -437,6 +451,19 @@ class InputHandlerImpl {
   private cmdLastTapMillis = 0;
   private cmdLastTapX = 0;
   private cmdLastTapY = 0;
+  // W18-A6 — Java InputHandler.java L115-116 `controlGroups` (unit-id groups
+  // bound to blockSelect01-10, num1..num9/num0) + DesktopInput.java L54-56
+  // `lastCtrlGroup`/`lastCtrlGroupSelectMillis` (double-tap camera center).
+  // reset() clears the groups (InputHandler.java L924 Arrays.fill(null)).
+  controlGroups: (number[] | null)[] = new Array<number[] | null>(10).fill(null);
+  private lastCtrlGroup = -1;
+  private lastCtrlGroupSelectMillis = 0;
+  /** Java InputHandler.java L65-76 controlGroupBindings — Binding.blockSelect01
+   *  .. blockSelect10 (num1..num9, num0 — Binding.java L75-84), in order. */
+  private static readonly ControlGroupKeys: readonly KeyCode[] = [
+    KeyCode.num1, KeyCode.num2, KeyCode.num3, KeyCode.num4, KeyCode.num5,
+    KeyCode.num6, KeyCode.num7, KeyCode.num8, KeyCode.num9, KeyCode.num0,
+  ];
 
   /** Java DesktopInput.java L32-33 — current cursor type. */
   cursorType: Cursor = SystemCursor.arrow;
@@ -595,6 +622,11 @@ class InputHandlerImpl {
     this.deleting = false;
     this.commandMode = false;
     this.commandRect = false;
+    // W18-A6: Java InputHandler.java L921 — reset() also drops the selected
+    // commandable buildings; L924 nulls every control group.
+    this.commandBuildings.length = 0;
+    this.controlGroups.fill(null);
+    this.lastCtrlGroup = -1;
     this.selected = null;
     this.playerShooting = false;
     this.droppingItem = false;
@@ -836,28 +868,32 @@ class InputHandlerImpl {
         if (input.keyTap(KeyCode.x)) this.flipPlans(this.selectPlans, false);
       }
 
-      // shift tap = command mode toggle (Binding.commandMode)
-      // Java DesktopInput.java:300-310 — command mode can only toggle while
+      // shift = command mode (Binding.commandMode = shiftLeft, Binding.java L39)
+      // Java DesktopInput.java:300-310 — command mode can only activate while
       // input is NOT locked (cutscene), no block is selected for placement
       // and the unit does not boost on the same key; otherwise it is forced
       // OFF (and closed dialogs/fields turn it off too). L300-302 also
-      // disable the toggle when the live unit can boost AND commandMode
-      // shares its key with boost (both shiftLeft, Binding.java L15/L39) —
-      // boosting wins. W12-R9b N1: the !locked() half of the gate.
+      // disable the mode when the live unit can boost AND commandMode shares
+      // its key with boost (both shiftLeft, Binding.java L15/L39) — boosting
+      // wins. W12-R9b N1: the !locked() half of the gate.
+      // W18-A6 1:1 fix: L303-307 — the "commandmodehold" setting (default
+      // TRUE, SettingsMenuDialog.java L417 checkPref) makes the mode a HOLD:
+      // commandMode = keyDown(commandMode) EVERY frame, so the mode lives
+      // exactly as long as shift is held; only when the user disables the
+      // setting does it become a tap toggle. Exiting the mode does NOT clear
+      // selectedUnits on desktop (Java L308-310 only assigns commandMode —
+      // MobileInput L802-805 is the variant that clears, and the port's
+      // mobile handler already does).
       const boostUnit = this.playerUnit();
       const boostConflict = boostUnit !== null && !boostUnit.dead && boostUnit.type.canBoost;
       if (!this.locked() && this.block === null && !boostConflict) {
-        if (input.keyTap(KeyCode.shiftLeft)) {
+        if (settings.getBool('commandmodehold', true)) {
+          this.commandMode = input.keyDown(KeyCode.shiftLeft);
+        } else if (input.keyTap(KeyCode.shiftLeft)) {
           this.commandMode = !this.commandMode;
-          if (!this.commandMode) {
-            this.commandRect = false;
-            this.selectedUnits.length = 0;
-          }
         }
       } else if (this.commandMode) {
-        this.commandMode = false;
-        this.commandRect = false;
-        this.selectedUnits.length = 0;
+        this.commandMode = false; // Java L308-310 (desktop keeps the selection)
       }
 
       // W17-A7: Java DesktopInput.java L312-329 — validate the commanding
@@ -873,19 +909,113 @@ class InputHandlerImpl {
           this.selectedUnits.splice(i, 1);
         }
       }
-      if (this.commandMode && input.keyTap(KeyCode.g)) {
-        this.selectedUnits.length = 0;
-        this.commandBuildings.length = 0;
-        if (input.keyDown(KeyCode.altLeft)) {
-          const r = renderer.camera.bounds(new Rect());
-          for (const su of this.selectedCommandUnits(r.x, r.y, r.width, r.height)) {
-            if (su.type.controlSelectGlobal) this.selectedUnits.push(su);
-          }
-        } else {
-          for (const su of Vars.player.team.data().units) {
-            if (su.player == null && su.isValid() && su.type.controlSelectGlobal) {
-              this.selectedUnits.push(su as Unit);
+      // W18-A6: the whole select/stance key block is gated by commandMode &&
+      // !hasField() && !hasDialog() in Java (L315) — hasField/hasDialog are
+      // this block's enclosing guards.
+      if (this.commandMode) {
+        if (input.keyTap(KeyCode.g)) {
+          this.selectedUnits.length = 0;
+          this.commandBuildings.length = 0;
+          if (input.keyDown(KeyCode.altLeft)) {
+            const r = renderer.camera.bounds(new Rect());
+            for (const su of this.selectedCommandUnits(r.x, r.y, r.width, r.height)) {
+              if (su.type.controlSelectGlobal) this.selectedUnits.push(su);
             }
+          } else {
+            for (const su of Vars.player.team.data().units) {
+              if (su.player == null && su.isValid() && su.type.controlSelectGlobal) {
+                this.selectedUnits.push(su as Unit);
+              }
+            }
+          }
+        }
+
+        // W18-A6: Java DesktopInput.java L346-358 — selectAllUnitFactories
+        // (H, Binding.java L44): select EVERY own commandable building;
+        // Alt held (selectAcrossScreen) retains only the ones overlapping
+        // the camera bounds (Rect.overlaps(x, y, w, h) — the building box is
+        // centered on its position with its hitSize).
+        if (input.keyTap(KeyCode.h)) {
+          this.selectedUnits.length = 0;
+          this.commandBuildings.length = 0;
+          for (const build of Vars.player.team.data().buildings) {
+            if (build.isCommandable()) this.commandBuildings.push(build as Building);
+          }
+          if (input.keyDown(KeyCode.altLeft)) {
+            const r = renderer.camera.bounds(new Rect());
+            // retainAll(b -> r.overlaps(b.x - hs/2, b.y - hs/2, hs, hs))
+            for (let bi = this.commandBuildings.length - 1; bi >= 0; bi--) {
+              const b = this.commandBuildings[bi]!;
+              const hs = b.hitSize();
+              if (!(r.x < b.x - hs / 2 + hs && r.x + r.width > b.x - hs / 2
+                && r.y < b.y - hs / 2 + hs && r.y + r.height > b.y - hs / 2)) {
+                this.commandBuildings.splice(bi, 1);
+              }
+            }
+          }
+        }
+
+        // W18-A6: Java DesktopInput.java L360-420 — control groups: the ten
+        // blockSelect01-10 bindings (num1..num9, num0 — Binding.java L75-84)
+        // recall a saved unit-id group; Ctrl held (createControlGroup =
+        // controlLeft, L41) re-records the current selection into the group
+        // instead (distinctcontrolgroups default true removes the ids from
+        // every other group). A group recall within 400ms of the same key
+        // centers the camera on the group's centroid (panning = true).
+        for (let gi = 0; gi < InputHandlerImpl.ControlGroupKeys.length; gi++) {
+          if (!input.keyTap(InputHandlerImpl.ControlGroupKeys[gi]!)) continue;
+
+          // create control group if it doesn't exist yet (L363-364)
+          if (this.controlGroups[gi] == null) this.controlGroups[gi] = [];
+          const group = this.controlGroups[gi]!;
+          const creating = input.keyDown(KeyCode.controlLeft);
+
+          // L370-383: take the current selection
+          if (creating) {
+            group.length = 0;
+            const selectedUnitIds = this.selectedUnits.map((u) => u.id);
+            if (settings.getBool('distinctcontrolgroups', true)) {
+              for (const cg of this.controlGroups) {
+                if (cg == null) continue;
+                for (const id of selectedUnitIds) {
+                  const idx = cg.indexOf(id);
+                  if (idx !== -1) cg.splice(idx, 1);
+                }
+              }
+            }
+            group.push(...selectedUnitIds);
+          }
+
+          // L385-392: remove invalid units (isCommandable = !player here)
+          for (let j = group.length - 1; j >= 0; j--) {
+            const u = Groups.unit.all.find((g) => g.id === group[j]);
+            if (u == null || u.player != null || !u.isValid()) group.splice(j, 1);
+          }
+
+          // L394-418: replace the selection with the group
+          if (group.length > 0 && !creating) {
+            this.selectedUnits.length = 0;
+            this.commandBuildings.length = 0;
+            for (const id of group) {
+              const unit = Groups.unit.all.find((g) => g.id === id);
+              if (unit != null) this.selectedUnits.push(unit);
+            }
+
+            // double tap to center camera (L406-415)
+            if (this.lastCtrlGroup === gi && Time.timeSinceMillis(this.lastCtrlGroupSelectMillis) < 400) {
+              let totalX = 0, totalY = 0;
+              for (const unit of this.selectedUnits) {
+                totalX += unit.x;
+                totalY += unit.y;
+              }
+              this.panning = true;
+              renderer.camera.position.set(
+                totalX / this.selectedUnits.length,
+                totalY / this.selectedUnits.length,
+              );
+            }
+            this.lastCtrlGroup = gi;
+            this.lastCtrlGroupSelectMillis = Time.millis();
           }
         }
       }
@@ -1551,10 +1681,11 @@ class InputHandlerImpl {
    * Java DesktopInput.java:796-810 — the splan finalize half of the combined
    * L773 release block (fires on select OR breakBlock release): a dragged
    * plan dropped onto another plan (getPlan with itself skipped) is REMOVED
-   * from the queue (delete-on-collision); ctrl would open the plan config
-   * (inv.hide + config.hideConfig + planConfig.showConfig(splan) — Java
-   * PlanConfigDialog, not ported: no plan-config UI exists); splan is cleared
-   * either way. Seq.remove(splan, true) = identity remove (indexOf).
+   * from the queue (delete-on-collision); ctrl+drop opens the PLAN config
+   * table (PlanConfigFragment.showConfig — W18-A13 port in ui/blockconfig.ts;
+   * Java L803-805 inv.hide + config.hideConfig + planConfig.showConfig);
+   * without ctrl the plan config hides. splan is cleared either way.
+   * Seq.remove(splan, true) = identity remove (indexOf).
    */
   private finalizeSplan(): void {
     if (this.splan === null) return;
@@ -1562,6 +1693,16 @@ class InputHandlerImpl {
       this.getPlanRect(this.splan.x, this.splan.y, this.splan.block.size, this.splan) !== null) {
       const si = this.plans.indexOf(this.splan);
       if (si !== -1) this.plans.splice(si, 1);
+    }
+    const input = Core.input;
+    if (input !== null && input.ctrl()) {
+      // Java L803-805: ctrl+drop → configure the UNPLACED plan pre-placement.
+      blockInv.hide();
+      blockConfig.hideConfig();
+      planConfig.showConfig(this.splan);
+    } else {
+      // Java L806-807.
+      planConfig.hide();
     }
     this.splan = null;
   }
@@ -3471,10 +3612,11 @@ class InputHandlerImpl {
     // new one (W12-R4 D11: the old combined guard hid the config panel on
     // enemy-building taps where vanilla keeps it).
     if (build === null) {
-      // Java L1974-1978: planConfig.hide() (unported) + inv.hide() +
+      // Java L1974-1978: planConfig.hide() (W18-A13) + inv.hide() +
       // config.hideConfig() + commandBuildings.clear().
       this.selected = null;
       this.commandBuildings.length = 0; // W17-A7 (Java L1978)
+      planConfig.hide();
       blockInv.hide();
       blockConfig.hideConfig();
       return false;
@@ -5334,6 +5476,19 @@ function circleRectOverlap(cx: number, cy: number, r: number, rx: number, ry: nu
 }
 
 const impl = new InputHandlerImpl();
+
+// W18-A13: the plan-config fragment's update guard reads the input state
+// (Java PlanConfigFragment.java L65: control.input.selectPlans.contains(plan)
+// || player.dead() || player.unit().plans().contains(plan)). Bound here —
+// blockconfig.ts cannot import inputhandler at runtime (cycle).
+planConfig.inputSource = {
+  plans: impl.plans,
+  selectPlans: impl.selectPlans,
+  playerDead(): boolean {
+    const unit = impl.playerUnit();
+    return unit === null || unit.dead;
+  },
+};
 
 // Java ConstructBuild.tapped (ConstructBlock.java L203-211) — tapping an
 // unfinished site re-queues its plan at the FRONT of the builder's queue

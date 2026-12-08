@@ -170,6 +170,11 @@ export async function loadFonts(): Promise<void> {
 
   Fonts.def = def;
   Fonts.outline = outline;
+  // Java UI.loadSync L115-116: markup enabled ONLY for def + outline (arc
+  // FontData defaults to false — icon/tech/monospace keep it disabled so '['
+  // in their strings stays literal; C2 T5).
+  def.data.markupEnabled = true;
+  outline.data.markupEnabled = true;
   Fonts.icon = icon;
   Fonts.iconLarge = iconLarge;
   Fonts.tech = tech;

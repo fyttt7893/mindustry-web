@@ -36,6 +36,18 @@ export class TextureRegion {
     this.u2 = (x + w) * inv;
     this.v2 = 1 - y * invH;
     this.width = Math.abs(w); this.height = Math.abs(h);
+    // W18-B1 parity: arc set(int,int,int,int) L103-111 delegates to set(float..)
+    // L113-132, which insets 1x1 regions by a quarter texel per side ("For a 1x1
+    // region, adjust UVs toward pixel center to avoid filtering artifacts on AMD
+    // GPUs when drawing very stretched"). Our old inline skipped that inset.
+    if (this.width === 1 && this.height === 1) {
+      const adjustX = 0.25 / tex.width;
+      this.u += adjustX;
+      this.u2 -= adjustX;
+      const adjustY = 0.25 / tex.height;
+      this.v += adjustY;
+      this.v2 -= adjustY;
+    }
   }
   set(reg: TextureRegion): void {
     this.texture = reg.texture;

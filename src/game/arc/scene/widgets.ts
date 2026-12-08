@@ -1601,6 +1601,7 @@ export class TextField extends Element {
       hiddenInput = document.createElement('input');
       hiddenInput.type = 'text';
       hiddenInput.autocomplete = 'off';
+      hiddenInput.autocapitalize = 'off';
       hiddenInput.spellcheck = false;
       hiddenInput.tabIndex = -1;
       Object.assign(hiddenInput.style, {
@@ -1612,6 +1613,17 @@ export class TextField extends Element {
     const input = hiddenInput;
     input.value = self.textStr;
     input.maxLength = self.maxLength > 0 ? self.maxLength : 524288;
+    // W18-A1 (round-11 item 20): inputmode mirrors the field's filter so a
+    // mobile soft keyboard shows the matching key layout (digitsOnly →
+    // numeric pad, floatsOnly → decimal). Java arc v159.7 always opens the
+    // DEFAULT OS keyboard (TextField.java L922 setOnscreenKeyboardVisible(
+    // true) — no keyboard-type field), so 'text' is the 1:1 default and the
+    // numeric mapping only applies where the port's own TextFieldFilter
+    // already restricts input to digits.
+    input.setAttribute('inputmode',
+      self.filter === TextFieldFilter.digitsOnly ? 'numeric'
+        : self.filter === TextFieldFilter.floatsOnly ? 'decimal'
+          : 'text');
     input.oninput = () => { self.syncFromHiddenInput(); };
     input.onkeydown = (ev) => { self.hiddenKeyDown(ev); };
     input.onblur = () => {

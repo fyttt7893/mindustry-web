@@ -45,8 +45,10 @@
  *   cancel — same semantics as arc.util.Timer.schedule/cancel.
  * - payloadTarget / Payloadc branches (longPress L627-643, updateMovement
  *   L1039-1064) are NOT ported: the payload subsystem is absent (W8-I3 A1).
- * - queueCommandMode (queued orders) and commandBuildings are omitted in this
- *   first slice; rebuildMode/rebuildArea is stubbed — see W14-M1.md.
+ * - queueCommandMode (queued orders, @command.queue button L304-306) and
+ *   commandBuildings ARE ported (W17-A7/W18-A6 — tap L774-783 orders the
+ *   selection with the queue flag, update L328-336 clears both on exit);
+ *   rebuildMode/rebuildArea is stubbed — see W14-M1.md.
  * - The mobile placement UI (Java buildPlacementUI/buildUI L192-353) lives in
  *   the INPUT module in Java, so a minimal version is built here; W14-M2 owns
  *   the polished hud.ts layout (bottom build bar placement/positioning).
@@ -316,11 +318,11 @@ export class MobileInput implements GestureListener {
       impl.commandMode = false; // L795-797
     }
 
-    // validate commanding units (L800; Java also drops !allowCommand() — the
-    // port's Unit has no allowCommand, every selected unit is commandable)
+    // validate commanding units (L800): Java drops !allowCommand() too —
+    // the port's lazy-CommandAI equivalent is `u.player == null`.
     for (let i = impl.selectedUnits.length - 1; i >= 0; i--) {
       const u = impl.selectedUnits[i];
-      if (!u.isValid() || u.team !== Vars.player.team) {
+      if (u.player != null || !u.isValid() || u.team !== Vars.player.team) {
         impl.selectedUnits.splice(i, 1);
       }
     }
@@ -328,8 +330,10 @@ export class MobileInput implements GestureListener {
     if (!impl.commandMode) {
       // L802-805: Java clears commandBuildings AND selectedUnits when command
       // mode exits — stale selection would re-arm the commandMode tap branch
-      // after re-entering (W15-P2, W15-R3b HIGH #3; commandBuildings n/a).
+      // after re-entering (W15-P2, W15-R3b HIGH #3). W18-A6: also clear the
+      // selected commandable buildings (Java clears both).
       impl.commandRect = false;
+      impl.commandBuildings.length = 0;
       impl.selectedUnits.length = 0;
     }
 
@@ -769,13 +773,16 @@ export class MobileInput implements GestureListener {
     } else if (impl.mode === PlaceMode.breaking && impl.validBreak(linked.x, linked.y) && !this.hasPlan(linked)) {
       // add to selection queue if it's a valid BREAK position (L701-703)
       impl.selectPlans.push(new BuildPlan(linked.x, linked.y));
-    } else if (impl.commandMode && impl.selectedUnits.length > 0) {
+    } else if ((impl.commandMode && impl.selectedUnits.length > 0) || impl.commandBuildings.length > 0) {
       // handle selecting units with command mode (L704-706) — Java passes
       // queueCommandMode (MobileInput.java L705): queue tap appends to the
       // command queue instead of replacing (commandTap has the queue param).
+      // W18-A6: the condition also fires for a commandable-BUILDING-only
+      // selection (Java `|| commandBuildings.size > 0` — buildings selected
+      // in command mode with no units: the tap orders the buildings).
       impl.commandTap(mouse.x, mouse.y, this.queueCommandMode);
     } else if (impl.commandMode) {
-      this.tapCommandUnit(); // L707-708
+      impl.tapCommandUnit(); // L707-708 — the SHARED InputHandler method
     } else {
       // control units (L711-737)
       if (count === 2) {
@@ -833,18 +840,7 @@ export class MobileInput implements GestureListener {
     return null;
   }
 
-  /** Java InputHandler.tapCommandUnit (L1127-1151) — tap-toggle single units
-   *  into the command selection. */
-  private tapCommandUnit(): void {
-    const impl = this.impl;
-    const unit = this.selectedUnit();
-    if (unit != null) {
-      const idx = impl.selectedUnits.indexOf(unit);
-      if (idx < 0) impl.selectedUnits.push(unit);
-      else impl.selectedUnits.splice(idx, 1);
-    }
-    // the selectedControlBuild branch toggles commandBuildings — not ported.
-  }
+
 
   /** Java InputHandler.flushSelectPlans (L1798-1812): line plans → select
    *  plans (dedup via getPlanRect over player+select plans). */
@@ -1416,7 +1412,9 @@ export class MobileInput implements GestureListener {
     this.lastPlaced = null;
   }
 
-  /** The command button (buildUI L308-315). */
+  /** The command button (buildUI L308-315). W18-A6: exit-clearing removed —
+   *  Java's button body only toggles; the selection clear on exit is the
+   *  update() pass (MobileInput.java L802-805, ported above). */
   toggleCommandMode(): void {
     const impl = this.impl;
     impl.commandMode = !impl.commandMode;
@@ -1424,9 +1422,6 @@ export class MobileInput implements GestureListener {
       impl.block = null;
       this.rebuildMode = false;
       impl.mode = PlaceMode.none;
-    } else {
-      impl.commandRect = false;
-      impl.selectedUnits.length = 0;
     }
   }
 }

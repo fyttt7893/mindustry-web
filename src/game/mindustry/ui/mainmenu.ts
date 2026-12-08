@@ -216,13 +216,20 @@ class MenuFragment {
         const logo = Core.atlas?.find('logo');
         if (logo == null) return;
         const width = Core.graphics?.width ?? 0;
+        const height = Core.graphics?.height ?? 0;
         const logoscl = Scl.sclx(1);
         const logow = Math.min(logo.width * logoscl, width - Scl.sclx(20));
         const logoh = logow * (logo.height / logo.width);
 
         const fx = (width / 2) | 0;
-        // Java fy = (int)(height - 6 - logoh) + logoh/2 → port: 6 + logoh/2
-        const fy = 6 + logoh / 2;
+        // Java MenuFragment.java L121 (y-up):
+        //   fy = (int)(height - 6 - logoh) + logoh/2
+        //        - (isPortrait() ? Scl.scl(30f) : 0f)
+        // (macnotch branch skipped — mac-only, port note). The portrait offset
+        // drops the logo by Scl.scl(30) below the menu buttons' safe area on
+        // phones. Port is y-down (scene.ts) → fy = height - fyJava.
+        const fy = height - (((height - 6 - logoh) | 0) + logoh / 2
+          - (isPortrait() ? Scl.sclx(30) : 0));
 
         Draw.color(1, 1, 1, 1);
         Draw.rect(logo, fx, fy, logow, logoh);
@@ -232,9 +239,10 @@ class MenuFragment {
         // L129-130) — the explicit white tint matters: the outline font keeps
         // the last color set on it, so without this the version text could
         // inherit a stale tint from whatever drew with that font before.
+        // y-down flip: height - (fyJava - logoh/2 - Scl.scl(2)) = fy + logoh/2 + Scl.scl(2).
         const outline = Core.fonts?.get('outline');
         if (outline != null) {
-          outline.draw(versionText, fx, 6 + logoh + Scl.sclx(2), Color.white, Align.center);
+          outline.draw(versionText, fx, fy + logoh / 2 + Scl.sclx(2), Color.white, Align.center);
         }
       },
     });

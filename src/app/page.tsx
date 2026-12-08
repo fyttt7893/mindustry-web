@@ -39,8 +39,9 @@ interface BootError {
  */
 const SPLASH_STYLE = `
 #prejs-splash{
-  /* LoadRenderer scales: s = Scl.scl() = 1 on desktop, 2/3 on mobile
-     (dpr 3 / iPhone-class widths; the port sets Scl.scl there). */
+  /* LoadRenderer scale: s = Scl.scl() = 1 on desktop; on mobile the port sets
+     Scl.scl = max(round((dpr/1.5)/0.5)*0.5, 1)/dpr — 2/3 on dpr-3 phones (see
+     the ladder at the bottom of this stylesheet). */
   --s:1;
   /* color = Pal.accent lerp black 0.5 (Java L25) — #7f693f. */
   --c:#7f693f;
@@ -60,7 +61,23 @@ const SPLASH_STYLE = `
   background-position:center,center;
 }
 @media (orientation:portrait){#prejs-splash{--vw:100vw;--vh:100vh;}}
-@media (pointer:coarse),(max-width:600px){#prejs-splash{--s:0.667;}}
+/* Mobile scale ladder — Scl.scl = max(round((dpr/1.5)/0.5)*0.5, 1)/dpr
+   (game/mindustry/core/vars.ts L466-468, the arc Scl.java mobile branch in
+   CSS-px space). The game goes mobile on (pointer:coarse) / mobile UA /
+   ?device=mobile; CSS can only see the pointer, so the ladder keys on
+   (pointer:coarse) (device emulation also reports coarse) and the device
+   pixel ratio via resolution queries. Default 0.667 = dpr 1.5/2.25/3 (the
+   most common phones); the bands below pin the exact value at other real
+   device dprs so the static splash scales identically to the canvas
+   LoadRenderer that takes over (no scale jump at the handoff). */
+@media (pointer:coarse){#prejs-splash{--s:0.667;}}
+@media (pointer:coarse) and (max-resolution:1.03dppx){#prejs-splash{--s:1;}}
+@media (pointer:coarse) and (min-resolution:1.97dppx) and (max-resolution:2.03dppx){#prejs-splash{--s:0.75;}}
+@media (pointer:coarse) and (min-resolution:2.47dppx) and (max-resolution:2.53dppx){#prejs-splash{--s:0.6;}}
+@media (pointer:coarse) and (min-resolution:2.59dppx) and (max-resolution:2.66dppx){#prejs-splash{--s:0.762;}}
+@media (pointer:coarse) and (min-resolution:2.72dppx) and (max-resolution:2.78dppx){#prejs-splash{--s:0.727;}}
+@media (pointer:coarse) and (min-resolution:3.47dppx) and (max-resolution:3.53dppx){#prejs-splash{--s:0.714;}}
+@media (pointer:coarse) and (min-resolution:3.97dppx) and (max-resolution:4.03dppx){#prejs-splash{--s:0.625;}}
 /* Lines.poly(w/2,h/2,4,rad)/rad2 — rotated squares, stroke 5·s (border sits
    inside the box, so the side = rad·√2 + stroke). */
 .prejs-rad,.prejs-rad2{position:absolute;left:50%;top:50%;box-sizing:border-box;
