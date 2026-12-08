@@ -118,9 +118,16 @@ export const Fonts = {
  * Fonts.loadFonts + loadDefaultFont: builds every Font with the exact
  * parameters from Fonts.java:
  *   def:        18px, shadow darkGray offsetY 2, incremental
- *   outline:    18px, border darkGray width Scl.scl(2)=2
+ *   outline:    18px, border darkGray width Scl.scl(2) (physical px — W17-A3)
  *   icon:       30px
- *   iconLarge:  48px, border darkGray width 5
+ *   iconLarge:  48px, border darkGray width 5 (unscaled)
+ *
+ * W17-A3: every parameter below is the RAW Java value; font.ts's ctor applies
+ * the Scl scaling in Java's PHYSICAL-pixel space (rasterSize = (int)(size ×
+ * Scl.scl × dpr), border = Scl.scl(2) physical, shadowOffsetY unscaled —
+ * Fonts.java L248-256/L358-364) and rasterizes the glyph atlas at the device
+ * raster size with integer box math, storing layout metrics in CSS px.
+ * Desktop (dpr 1, Scl 1) is byte-identical to the previous behavior.
  */
 export async function loadFonts(): Promise<void> {
   if (Fonts.def != null) return; // idempotent

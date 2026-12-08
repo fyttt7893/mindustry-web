@@ -726,20 +726,16 @@ export class PowerNodeBuild extends BehaviorBuild {
     // / the per-block powerLayer (77 beam-link) — z=80-darkness ordering via
     // queueZDraw (W12-F1 R3). Guard-wrap (NOT early return) so the
     // LongPowerNode glow below always runs (W12-F1 R4).
+    //
+    // ██████ R9-7 POWER-LINK INVARIANT (W17-A5) ██████
+    // drawLinks() MUST be queued here UNCONDITIONALLY on every draw() — the
+    // ONLY permitted gate is the Java L497 guard above (laserOpacity/payload/
+    // derelict). Never gate it on fog/wasVisible/zoom/Lod/camera or any other
+    // condition: that is how the links "disappeared" repeatedly (R9-7). See
+    // the full regression history in the drawLinks() doc block below.
     if (!(Mathf.zero(renderer.laserOpacity) || this.isPayload() || this.team === Team.derelict)) {
       queueZDraw(st<PowerNodeStats>(this.block).powerLayer ?? Layer.power, () => {
-        this.setupColor(this.power!.graph.getSatisfaction());
-
-        for (let i = 0; i < this.power!.links.length; i++) {
-          const link = world.build(this.power!.links[i]);
-
-          if (!this.linkValid(link)) continue;
-          if (link instanceof PowerNodeBuild && link.id >= this.id) continue;
-
-          this.drawLaser(this.x, this.y, link!.x, link!.y, this.block.size, link!.block!.size);
-        }
-
-        Draw.reset();
+        this.drawLinks();
       });
     }
 
@@ -759,6 +755,63 @@ export class PowerNodeBuild extends BehaviorBuild {
         );
       }
     }
+  }
+
+  /**
+   * Java PowerNodeBuild.draw laser half (PowerNode.java L495-513) — draws a
+   * textured laser to every valid link, deduped between two PowerNodes by id
+   * (the LOWER id draws the shared edge).
+   *
+   * ██████ R9-7 ANTI-REGRESSION INVARIANT (W17-A5) — READ BEFORE EDITING ██████
+   *
+   * REGRESSION HISTORY of "power connection lines disappeared" (chronic):
+   *  - W3-N: original port drew plain Lines.line links (no texture) — worked.
+   *  - W12-A3c: full Drawf.laser chain port (textured beam + caps + Lod +
+   *    Layer.power z-order via queueZDraw). Static-verified only; the Erekir
+   *    live pass never happened (W12-SUMMARY "live-verify pending").
+   *  - W15 B2r2 (Dec 6 08:12): lasers verified LIVE on Serpulo
+   *    (W15-B2r2-08b-power-links.png, "thin yellow beams").
+   *  - W16 user report (R9-7): "lines DISAPPEARED again" — while the three
+   *    power files (powerblocks/power2/renderer) were byte-identical to the
+   *    W15-pushed tree (verified vs /tmp/mw-push) and zero src edits happened
+   *    between the passing live evidence and the report (mtime sweep). The
+   *    laser CODE was never the breaker.
+   *
+   * ROOT CAUSE of the chronic fragility (W17-A5 headless harness proof —
+   * agent-ctx/w17a5-power-harness.ts, ALL PASS on the untouched tree):
+   * the port, unlike Java's single z-sorted batch, renders lasers through a
+   * DEFERRED queue (queueZDraw → blockrenderer.flushStaticZ at the
+   * Layer.darkness boundary). Until W17-A5, flushStaticZ ran queued
+   * callbacks bare: ONE throwing queued draw (prop/tall-block/turret/heat)
+   * aborted the whole flush — leaving every power laser invisible for as
+   * long as that entry kept throwing, while block sprites (drawn earlier in
+   * the same pass) stayed visible: exactly "power lines disappeared" with
+   * no power-file diff. Same bug class was already fixed for layer.ts
+   * flushZ in W15-P2 — the static queue was missed.
+   *
+   * INVARIANTS (do not violate):
+   *  1. drawLinks() is queued from draw() on EVERY frame — only the Java
+   *     L497 guard may skip it (laserOpacity/payload/derelict).
+   *  2. The queue must be flushed even when a render pass throws:
+   *     blockrenderer.flushStaticZ isolates entries per-callback, and
+   *     renderer.draw()'s end-of-frame safety net drains leftovers.
+   *  3. Links DATA (power.links) and lasers are independent — the harness
+   *     asserts both; a link regression shows as unpowered buildings, a
+   *     draw regression as invisible-but-powered buildings.
+   */
+  drawLinks(): void {
+    this.setupColor(this.power!.graph.getSatisfaction());
+
+    for (let i = 0; i < this.power!.links.length; i++) {
+      const link = world.build(this.power!.links[i]);
+
+      if (!this.linkValid(link)) continue;
+      if (link instanceof PowerNodeBuild && link.id >= this.id) continue;
+
+      this.drawLaser(this.x, this.y, link!.x, link!.y, this.block.size, link!.block!.size);
+    }
+
+    Draw.reset();
   }
 
   /** Java PowerNodeBuild.drawSelect (L444-455). */
@@ -1128,6 +1181,10 @@ export class BeamNodeBuild extends BehaviorBuild {
 
     // Java BeamNodeBuild.draw (L206-233): sprite via super.draw() (above),
     // then beams at Layer.power — verbatim below.
+    //
+    // R9-7 POWER-LINK INVARIANT (W17-A5): drawBeamLasers() is queued
+    // UNCONDITIONALLY (only the Java L210 guard); see the full history in
+    // PowerNodeBuild.drawLinks() — the same rules apply here.
     if (Mathf.zero(renderer.laserOpacity) || this.team === Team.derelict) return;
 
     // W12-F1 R3: beams queue at Layer.power (70) for the z=80-darkness
@@ -1410,10 +1467,29 @@ export class SolarGeneratorBuild extends GeneratorBuild {
   }
 }
 
-/** PowerSource — produces unconditionally. */
-export class PowerSourceBuild extends GeneratorBuild {
-  updateTile(): void {
-    this.productionEfficiency = 1;
+/**
+ * PowerSource — produces unconditionally.
+ *
+ * W17-A8 (net world-load fix): Java PowerSourceBuild extends PowerNodeBuild
+ * (world/blocks/sandbox/PowerSource.java L15-27), NOT GeneratorBuild. The old
+ * GeneratorBuild modeling added read()/write() of two floats
+ * (productionEfficiency/generateTime) that vanilla never writes for this block
+ * — every save/net stream containing a power-source desynced (the multiplayer
+ * world load threw "Out of bounds access" at the first power-source chunk).
+ * Wire format now matches Java exactly: base Building IO + PowerModule links.
+ */
+export class PowerSourceBuild extends PowerNodeBuild {
+  /** Java PowerSourceBuild.onProximityUpdate (L20-25). */
+  onProximityUpdate(): void {
+    super.onProximityUpdate();
+    if (!this.allowUpdate()) {
+      this.enabled = false;
+    }
+  }
+
+  /** Java PowerSourceBuild.getPowerProduction (L27-30): unconditional while enabled. */
+  getPowerProduction(): number {
+    return this.enabled ? (st<PowerGeneratorStats>(this.block).powerProduction ?? 10000) : 0;
   }
 }
 

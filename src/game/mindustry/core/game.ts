@@ -304,6 +304,16 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
       key: mapKey,
       status: 'Starting game',
       run: async () => {
+        // W17-A12 (R9-21): Java Control.playMap (L417-419) —
+        // `if(playtest) state.playtestingMap = map;` before logic.play().
+        // The playtest flag comes from the editor's Play Test (MapPlayDialog
+        // show(map, true)); quitting or losing the playtest then resumes the
+        // EDITOR (PausedDialog.checkPlaytest → ui.editor.resumeAfterPlaytest)
+        // instead of the main menu. state.reset() above cleared the field —
+        // assign AFTER it, exactly like Java assigns after logic.reset().
+        state.playtestingMap = opts.playtesting === true && state.map != null
+          ? state.map
+          : null;
         // Java Control.playMap tail: state.rules = rules → logic.play() →
         // Trigger.newGame → state.set(playing). beginRun does exactly this:
         // wave/gameOver reset, loadout items into cores, 2x waveSpacing grace

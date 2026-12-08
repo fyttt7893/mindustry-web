@@ -77,9 +77,11 @@ import { Predict } from '@/game/mindustry/entities/predict';
 import { renderer } from '@/game/mindustry/graphics/renderer';
 import { Table } from '@/game/arc/scene/table';
 import { ImageButton } from '@/game/arc/scene/widgets';
+import { Align } from '@/game/arc/graphics/font';
 import { Styles } from '@/game/mindustry/ui/styles';
 import { Icon } from '@/game/mindustry/ui/icons';
 import { createSchematicFromWorld } from '@/game/mindustry/ui/dialogs-schematics';
+import { drawBlockPlace } from '@/game/mindustry/world/blocks/production';
 
 const tilesize = Vars.tilesize;
 
@@ -193,7 +195,13 @@ export class MobileInput implements GestureListener {
   /** L77 — control building last tapped. */
   private buildingTapped: Building | null = null;
 
-  /** removals fade alpha (Java BuildPlan.animScale — port plans have none). */
+  /** removals animation — Java BuildPlan.animScale (BuildPlan.java L33) is
+   *  lerped to 0 (drawBottom L366, 0.2) while Block.drawPlan SHRINKS the ghost
+   *  (`Draw.scl *= plan.animScale`, Block.java L834-837) — a scale-out, not an
+   *  alpha fade. Port BuildPlan has no animScale field (inputhandler.ts is
+   *  shared) so this parallel per-plan map is the animScale stand-in:
+   *  update() lerps it 1→0 and drawMobileOverlays brackets impl.drawPlan with
+   *  `Draw.scl *= value` exactly like Java (W17-A1 R9-34; was an alpha fade). */
   private readonly removalAlpha = new Map<BuildPlan, number>();
 
   /** The gesture engine — InputHandler.add() L2242: `new GestureDetector(20,
@@ -387,8 +395,9 @@ export class MobileInput implements GestureListener {
     }
 
     // remove place plans that have disappeared (L900-907) — Java lerps
-    // plan.animScale to 0 and drops at ≤0.0001; the port has no animScale so
-    // a parallel alpha map drives the fade (drawMobileOverlays).
+    // plan.animScale to 0 (drawBottom L366: lerpDelta(animScale, 0, 0.2)) and
+    // update drops the plan at ≤0.0001 (L903); the port's removalAlpha map is
+    // the animScale stand-in (see field comment) — same constants.
     for (let i = this.removals.length - 1; i >= 0; i--) {
       const plan = this.removals[i];
       const alpha = this.removalAlpha.get(plan) ?? 1;
@@ -612,7 +621,11 @@ export class MobileInput implements GestureListener {
         this.flushSelectPlans(impl.linePlans);
         Events.fire(new LineConfirmEvent());
       } else if (impl.mode === PlaceMode.breaking) {
-        impl.removeSelection(this.lineStartX, this.lineStartY, tileX, tileY);
+        // W17-A13 (Java MobileInput.java L577): the line-break release uses
+        // the FLUSH overload (InputHandler.java L1875-1877) — instead of
+        // breaking instantly, breaking BuildPlans are queued into
+        // selectPlans and confirmed by the ✓ button (MobileInput L251-253).
+        impl.removeSelection(this.lineStartX, this.lineStartY, tileX, tileY, undefined, true);
       }
 
       this.lineMode = false;
@@ -757,10 +770,10 @@ export class MobileInput implements GestureListener {
       // add to selection queue if it's a valid BREAK position (L701-703)
       impl.selectPlans.push(new BuildPlan(linked.x, linked.y));
     } else if (impl.commandMode && impl.selectedUnits.length > 0) {
-      // handle selecting units with command mode (L704-706; commandBuildings
-      // not ported) — Java passes queueCommandMode; the port's commandTap has
-      // no queue variant.
-      impl.commandTap(mouse.x, mouse.y);
+      // handle selecting units with command mode (L704-706) — Java passes
+      // queueCommandMode (MobileInput.java L705): queue tap appends to the
+      // command queue instead of replacing (commandTap has the queue param).
+      impl.commandTap(mouse.x, mouse.y, this.queueCommandMode);
     } else if (impl.commandMode) {
       this.tapCommandUnit(); // L707-708
     } else {
@@ -909,9 +922,15 @@ export class MobileInput implements GestureListener {
     if (!this.down || this.manualShooting) return false;
 
     if (this.selecting) {
-      // pan all plans (L959-975)
+      // pan all plans (L959-975). Java accumulates the arc GestureDetector
+      // delta, which is Y-UP (arc input backends flip touch y); this port's
+      // detector hands out Y-DOWN CSS deltas (gesturedetector.ts tracker), so
+      // Y must be NEGATED before it enters the y-up tile grid — plan.y += shift
+      // then follows the finger's vertical direction. R9-36 fix: the plain
+      // `shiftDeltaY += deltaY` moved the ghost REVERSED (same flip as the
+      // camera branch below: cam.position.y += deltaY).
       this.shiftDeltaX += deltaX;
-      this.shiftDeltaY += deltaY;
+      this.shiftDeltaY -= deltaY;
 
       const shiftedX = Math.trunc(this.shiftDeltaX / tilesize);
       const shiftedY = Math.trunc(this.shiftDeltaY / tilesize);
@@ -1131,27 +1150,65 @@ export class MobileInput implements GestureListener {
   // -- mobile drawing (drawBottom/drawOverSelect subset) -----------------------------
 
   /**
-   * The mobile-only overlay pass: fading removals (drawBottom L357-373 minus
-   * the line preview — the shared drawOverlays already renders linePlans via
-   * the selectX/breakX bookkeeping) + the targeting crosshair (drawOverSelect
-   * L450-460). The shared inputhandler drawOverlays draws the selectPlans
-   * ghosts and the break rect already (see W14-M1.md coordination notes).
+   * The mobile-only overlay pass: removal ghosts SHRINKING out (drawBottom
+   * L357-373, animScale via Draw.scl — see loop comment), the lastPlaced
+   * rotation-arrow/drawPlace extras (drawOverSelect L428-447), and the
+   * targeting crosshair (drawOverSelect L450-460). The shared inputhandler
+   * drawOverlays draws the selectPlans ghosts and the line preview (via the
+   * selectX/breakX bookkeeping) already (see W14-M1.md coordination notes).
    */
   private drawMobileOverlays(): void {
     if (!state.isGame || Draw.batch === null) return;
 
-    // draw plans about to be removed (L361-373)
+    // draw plans about to be removed (drawBottom L361-373). Java SHRINKS the
+    // ghost: Block.drawPlan brackets drawPlanRegion with `prevScale = Draw.scl;
+    // Draw.scl *= plan.animScale; … Draw.scl = prevScale` (Block.java L834-837)
+    // — NOT an alpha fade. The port's region-size Draw.rect overloads multiply
+    // by Draw.scl exactly like arc's TextureRegion.scl() (= scale * Draw.scl),
+    // so the same bracket reproduces the shrink 1:1 (R9-34; the first W17-A1
+    // slice used Draw.alpha — wrong animation kind). Breaking removals draw the
+    // corner brackets plainly (Java L368-369 — drawSelected is never scaled).
     for (const plan of this.removals) {
       const tile = plan.tile();
       if (tile === null) continue;
-      const alpha = this.removalAlpha.get(plan) ?? 1;
-      Draw.alpha(alpha);
+      const animScale = this.removalAlpha.get(plan) ?? 1;
       if (plan.breaking) {
         this.impl.drawSelected(plan.x, plan.y, tile.block, Pal.remove);
       } else if (plan.block !== null) {
+        const prevScl = Draw.scl; // Java Block.drawPlan L834-837
+        Draw.scl = prevScl * animScale;
         this.impl.drawPlan(plan.x, plan.y, plan.block, plan.rotation, true);
+        Draw.scl = prevScl;
       }
       Draw.reset();
+    }
+
+    // Java MobileInput.drawOverSelect L428-431 + L439-447: the lastPlaced
+    // select plan (the most recent tap-placed ghost) draws the rotation arrow
+    // — rotatable blocks with drawArrow — and its block's drawPlace preview +
+    // the drawOverlapCheck enemy-range brackets. The shared inputhandler
+    // selectPlans pass only draws the ghost sprite, so these mobile-only
+    // extras live here (on top of the ghosts; Java interleaves them per-plan —
+    // ordering deviation documented in W17-A1.md). The arrow uses the SAME
+    // impl.drawArrow as the line-drag arrow (InputHandler.drawArrow L2403-2426,
+    // y-up world pass, rotation*90-90 CCW) — correctly oriented (R9-2).
+    {
+      const plan = this.lastPlaced;
+      if (plan !== null && !plan.breaking && plan.block !== null &&
+        this.impl.selectPlans.includes(plan)) {
+        const tile = plan.tile();
+        if (tile !== null) {
+          Draw.mixcol(null); // Java L429 Draw.mixcol() = clear
+          if (plan.block.rotate && plan.block.drawArrow) {
+            this.impl.drawArrow(plan.block, tile.x, tile.y, plan.rotation);
+          }
+          const rot = plan.block.planRotation(plan.rotation); // Java L441
+          const valid = this.impl.validPlace(tile.x, tile.y, plan.block, rot);
+          Draw.mixcol(null); // Java L443
+          drawBlockPlace(plan.block, tile.x, tile.y, rot, valid); // Java L444 block.drawPlace
+          this.impl.drawOverlapCheck(plan.block, tile.x, tile.y, valid); // Java L446
+        }
+      }
     }
 
     // draw targeting crosshair (L450-460)
@@ -1244,6 +1301,16 @@ export class MobileInput implements GestureListener {
     if (this.confirmBtn !== null) this.confirmBtn.setCheckedInternal(this.rebuildMode, false);
     if (this.rotateBtn !== null) {
       const arrow = impl.block !== null && impl.block.rotate;
+      // Java L218-223 update lambda: the rotate-button IMAGE rotates with the
+      // placement rotation (`setRotationOrigin(rotation * 90, Align.center)`)
+      // and swaps to the copy icon in schematic mode. The port's scene is
+      // Y-DOWN (arc's is y-up) so a positive Image.rotation renders CW instead
+      // of CCW — NEGATE to keep the on-screen direction vanilla (R9-2; the
+      // same bug exists in the active polished UI, mobileui.ts L314 —
+      // cross-task request to W17-A2, see W17-A1.md).
+      const img = this.rotateBtn.getImage();
+      img.setOrigin(Align.center);
+      img.rotation = !arrow ? 0 : -(impl.rotation * 90);
       this.rotateBtn.setCheckedInternal(!arrow && this.schematicMode, false);
     }
     if (this.cancelBtn !== null) this.cancelBtn.setVisible(() => this.showCancel());
@@ -1270,15 +1337,16 @@ export class MobileInput implements GestureListener {
     this.lastBlock = impl.block;
   }
 
-  /** The rotate button (L206-217): rotate rotatable blocks, else toggle
-   *  schematic mode (the copy-icon branch; active ghosts rotate in place). */
+  /** The rotate button (buildPlacementUI L206-217): rotate rotatable blocks,
+   *  else toggle schematic mode. 1:1 with v159.7 — the previous port body had
+   *  extra `rotatePlans(selectPlans)` / lineMode-updateLine branches that do
+   *  NOT exist in Java's mobile rotate button (line-plan rotations come from
+   *  iterateLine's travel direction, InputHandler.java L2484-2499, never from
+   *  the rotate button). */
   rotatePressed(): void {
     const impl = this.impl;
     if (impl.block !== null && impl.block.rotate) {
       impl.rotation = Mathf.mod(impl.rotation + 1, 4);
-      if (this.lineMode) impl.updateLinePlans();
-    } else if (impl.selectPlans.length > 0) {
-      impl.rotatePlans(impl.selectPlans, 1);
     } else {
       this.schematicMode = !this.schematicMode;
       if (this.schematicMode) {

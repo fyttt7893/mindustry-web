@@ -24,6 +24,7 @@ import net from 'node:net';
 import { runInspect, runOnClose, runOnConnect, runTransformChain, type LoadedMiddleware, type MiddlewareContextBase, type MiddlewareDirection } from './middleware/loader';
 import { stats } from './metrics/stats';
 import { TCP_DATA, encodeFrame } from './packet-framer';
+import { ArcNetRelay } from './arcnet';
 
 export type SessionState = 'connecting' | 'connected' | 'closed';
 export type DataDirection = 'client-to-server' | 'server-to-client';
@@ -40,6 +41,9 @@ export interface SessionOptions {
   middlewareNames: string[];
   /** Client asked for compression (see README - server-level setting). */
   compression: boolean;
+  /** W17-A8 arcnet handshake mode: the proxy performs the arc UDP registration
+   *  on the browser's behalf and relays UDP datagrams (see src/arcnet.ts). */
+  arcnet: boolean;
 }
 
 /** Per-WebSocket state attached at upgrade time. */
@@ -101,6 +105,8 @@ export class ProxySession {
   bytesOut = 0;
   lastActivity: number;
   closeReason: string | null = null;
+  /** W17-A8: arc handshake relay (non-null once attachArcnet() ran). */
+  arcnet: ArcNetRelay | null = null;
 
   private tcp: net.Socket | null = null;
   private connectSettle: ConnectSettlers | null = null;
@@ -211,6 +217,13 @@ export class ProxySession {
     return runOnConnect(this.middlewares, this.middlewareContext('session'));
   }
 
+  /** W17-A8: enables the arcnet handshake relay (idempotent, TCP must be up). */
+  attachArcnet(): void {
+    if (this.state === 'closed' || this.arcnet !== null) return;
+    this.arcnet = new ArcNetRelay(this);
+    this.arcnet.start();
+  }
+
   /**
    * Client -> server payload (tag already stripped). Called from the WS
    * binary frame handler; safe to call in any session state.
@@ -236,6 +249,8 @@ export class ProxySession {
     if (this.state === 'closed') return;
     this.state = 'closed';
     this.closeReason = reason;
+    this.arcnet?.close();
+    this.arcnet = null;
 
     const pendingReject = this.connectSettle;
     this.connectSettle = null;
@@ -307,6 +322,9 @@ export class ProxySession {
   private onTcpData(chunk: Buffer): void {
     if (this.state === 'closed') return;
     this.lastActivity = Date.now();
+    // W17-A8: the arcnet relay observes the raw server stream (framing parser)
+    // before any middleware transforms it.
+    this.arcnet?.onServerChunk(chunk);
     // Buffers from 'data' events are fresh allocations - safe to queue as views.
     this.s2cQueue.push(chunk);
     void this.processS2C();

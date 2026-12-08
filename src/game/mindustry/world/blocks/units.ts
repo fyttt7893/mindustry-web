@@ -22,22 +22,23 @@
  *    layout stays byte-compatible.
  *  - capacities[] (Java initCapacities — per-item max = stack.amount*2) is
  *    computed lazily per block (WeakMap) instead of at Block.init().
- *  - Drawf.construct for units is a CPU quad evaluation of unitbuild.frag
- *    (see drawConstructUnit below) — the port has no runtime shader pipeline.
+ *  - Drawf.construct for units is the canonical CPU quad evaluation of
+ *    unitbuild.frag in graphics/drawf.ts (W17-A10 construct region — the
+ *    port has no runtime shader pipeline); the W15-F5 local copy drew raw
+ *    region pixels (4× too big, R9-15) and was removed.
  */
 import { Mathf } from '@/game/arc/util/math';
-import { Time } from '@/game/arc/util/time';
 import { Reads, Writes } from '@/game/arc/util/io';
 import { Color } from '@/game/arc/graphics/color';
-import { Draw, Lines } from '@/game/arc/graphics/batch';
-import type { TextureRegion } from '@/game/arc/graphics/region';
+import { Draw } from '@/game/arc/graphics/batch';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import type { UnlockableContent } from '@/game/mindustry/core/content';
 import { state } from '@/game/mindustry/core/state';
 import { Events, Trigger, UnitCreateEvent } from '@/game/mindustry/core/events';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
-import { Effect, Fx, Pal } from '@/game/mindustry/entities/effects';
+import { Drawf } from '@/game/mindustry/graphics/drawf'; // W17-A10: canonical Drawf.construct
+import { Effect, Fx } from '@/game/mindustry/entities/effects';
 import { LAccess } from '@/game/mindustry/logic/logic';
 import type { LAccessE } from '@/game/mindustry/logic/logic';
 import { contentUnlockedNow } from '@/game/mindustry/game/research';
@@ -162,103 +163,6 @@ function drawItemSelection(build: Building, selection: UnlockableContent | null)
   Draw.rect(region, dx, dy - 1, s, h);
   Draw.reset();
   Draw.rect(region, dx, dy, s, h);
-}
-
-// ---------------------------------------------------------------------------
-// Drawf.construct (unit preview) — Drawf.java L556-558 → L582-603
-// ---------------------------------------------------------------------------
-
-/** Math.asin(0.9) — unitbuild.frag stripe threshold. */
-const ASIN_09 = Math.asin(0.9);
-
-/**
- * unitbuild.frag: `f = step(abs(sin(coords.x*2.0 + u_time)), 0.9)` — the ON
- * bands in coords.x ∈ [0,1] (region-relative), where |sin(a)| ≤ 0.9 with
- * a = 2·x + u_time (u_time = -time/20, Shaders.build.time assignment L569).
- * ON intervals of a: [kπ, kπ+asin(.9)] ∪ [kπ+π-asin(.9), (k+1)π].
- */
-function stripeBands(uTime: number): Array<[number, number]> {
-  const bands: Array<[number, number]> = [];
-  const aLo = uTime, aHi = uTime + 2; // a spans exactly 2 rad over the sprite
-  const kMin = Math.floor((aLo - Math.PI) / Math.PI) - 1;
-  const kMax = Math.ceil(aHi / Math.PI) + 1;
-  for (let k = kMin; k <= kMax; k++) {
-    const intervals: Array<[number, number]> = [
-      [k * Math.PI, k * Math.PI + ASIN_09],
-      [k * Math.PI + Math.PI - ASIN_09, (k + 1) * Math.PI],
-    ];
-    for (const [s0, s1] of intervals) {
-      const lo = Math.max(aLo, s0), hi = Math.min(aHi, s1);
-      if (hi > lo) bands.push([(lo - uTime) / 2, (hi - uTime) / 2]);
-    }
-  }
-  return bands;
-}
-
-/**
- * Drawf.construct — Java Drawf.java L556-558 (Building, UnlockableContent,
- * rotation, progress, alpha, time) → L582-603. The unit-under-construction
- * preview: sprite fading in with `progress` (unitbuild.frag `c.a *= u_progress`),
- * animated accent stripe bands (mix toward Pal.accent by `alpha` = speedScl),
- * and the Pal.accent scan line (`Lines.lineAngleCenter(x + sin(time, 20,
- * size/2), y, 90, size)` with Draw.alpha(alpha), L597-600).
- *
- * CPU quad evaluation — same convention as buildblock.ts drawConstructSprite
- * (the block twin of this shader): sub-quad UVs mapped y-up, rotated about the
- * build center. Alpha approximation noted at each pass (the per-pixel quirk
- * orig.a²·progress collapses to `progress` for the opaque unit sprites).
- */
-function drawConstructUnit(
-  x: number, y: number, region: TextureRegion,
-  rotation: number, progress: number, alpha: number, time: number, size: number,
-): void {
-  const batch = Draw.batch;
-  if (batch === null || region.texture === null || region.width <= 0 || region.height <= 0) return;
-
-  const w = region.width, h = region.height;
-  const cos = rotation === 0 ? 1 : Mathf.cosDeg(rotation);
-  const sin = rotation === 0 ? 0 : Mathf.sinDeg(rotation);
-  // center-origin rotation of a native-size quad (arc Draw.rect(region, x, y, rotation))
-  const corner = (px: number, py: number): [number, number] => {
-    if (rotation === 0) return [px, py];
-    const dx = px - x, dy = py - y;
-    return [x + cos * dx - sin * dy, y + sin * dx + cos * dy];
-  };
-  // draw the texel column band [tx0, tx1] (full height) with current color/mixcol
-  const uOf = (tx: number): number => region.u + (tx / w) * (region.u2 - region.u);
-  const drawBand = (tx0: number, tx1: number): void => {
-    const [ax, ay] = corner(x - w / 2 + tx0, y - h / 2);
-    const [bx, by] = corner(x - w / 2 + tx1, y - h / 2);
-    const [cx, cy] = corner(x - w / 2 + tx1, y + h / 2);
-    const [dx, dy] = corner(x - w / 2 + tx0, y + h / 2);
-    batch.quadTex(region.texture!,
-      ax, ay, bx, by, cx, cy, dx, dy,
-      uOf(tx0), region.v2, uOf(tx1), region.v2, uOf(tx1), region.v, uOf(tx0), region.v);
-  };
-
-  // case: reveal — sprite at alpha = progress (frag L20-22: c.a *= u_progress,
-  // then × orig alpha; opaque unit sprites → exactly progress)
-  Draw.color(1, 1, 1, Mathf.clamp(progress));
-  Draw.mixcol(null);
-  drawBand(0, w);
-
-  // case: stripes — mix(c, u_color, f * u_color.a) on the ON bands: the sprite
-  // color lerped toward Pal.accent by `alpha` (speedScl warmup)
-  if (alpha > 0.001) {
-    Draw.mixcol(Pal.accent, Mathf.clamp(alpha));
-    for (const [x0, x1] of stripeBands(-time / 20)) {
-      drawBand(x0 * w, x1 * w);
-    }
-    Draw.mixcol(null);
-  }
-
-  // scan line — Drawf.java L597-600
-  Draw.color(Pal.accent);
-  Draw.alpha(Mathf.clamp(alpha));
-  Lines.stroke(1); // arc Lines default stroke (Lines.java L12)
-  Lines.lineAngleCenter(x + Mathf.sin(time, 20, size / 2), y, 90, size);
-
-  Draw.reset();
 }
 
 // ===========================================================================
@@ -466,18 +370,18 @@ export class UnitFactoryBuild extends UnitBuild {
       const plan = this.plans[this.currentPlan];
       const unit = this.planUnit(this.currentPlan);
       if (unit != null) {
-        const preview = findRegion(unit.icon()); // unit.fullIcon
+        const preview = findRegion(unit.icon()); // Java fullIcon (loadIcon chain)
         if (preview !== null) {
           // Java L378: Draw.draw(Layer.blockOver, () -> Drawf.construct(this,
           //   plan.unit, rotdeg() - 90f, progress / plan.time, speedScl, time))
+          // → the (t, region, rotation, ...) Building form: Pal.accent + scan
+          // line, size default block.size*tilesize - 4 (Drawf.java L582-584).
           const rotation = this.rotdeg() - 90;
           const progress = this.progressv / plan.time;
           const speedScl = this.speedScl;
           const time = this.time;
-          const size = this.block.size * tilesize - 4;
-          const x = this.x, y = this.y;
           drawZ(Layer.blockOver, () =>
-            drawConstructUnit(x, y, preview, rotation, progress, speedScl, time, size));
+            Drawf.construct(this, preview, rotation, progress, speedScl, time));
         }
       }
     }
@@ -755,18 +659,18 @@ export class ReconstructorBuild extends UnitBuild {
       const time = this.time;
       const x = this.x, y = this.y;
       const rotation = unitPayload.rotation() - 90;
-      const size = this.block.size * tilesize - 4;
       drawZ(Layer.blockOver, () => {
         // Java L295-297: the OLD unit fading out under the preview
         Draw.alpha(1 - progress);
-        const full = findRegion(unitPayload.unit.type.icon());
+        const full = findRegion(unitPayload.unit.type.icon()); // fullIcon
         if (full !== null) Draw.rect(full, x, y, rotation);
         Draw.reset();
-        // Java L298: Drawf.construct(this, upgrade(...), payload.rotation() - 90f, ...)
+        // Java L298: Drawf.construct(this, upgrade(...), payload.rotation() - 90f,
+        //   progress / constructTime, speedScl, time) — Building form
         if (upgraded !== null) {
           const preview = findRegion(upgraded.icon());
           if (preview !== null) {
-            drawConstructUnit(x, y, preview, rotation, progress, speedScl, time, size);
+            Drawf.construct(this, preview, rotation, progress, speedScl, time);
           }
         }
       });

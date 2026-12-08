@@ -200,6 +200,18 @@ export function queueZDraw(z: number, fn: () => void): void { // W12-F1 R3: expo
  * (z, insertion) — the renderer calls this at Layer.groundUnit and
  * Layer.darkness so props/tall blocks interleave with units exactly like
  * Java's sorted flush.
+ *
+ * W17-A5 (R9-7 anti-regression): POWER LINK LASERS (powerblocks.ts
+ * PowerNodeBuild.drawLinks / BeamNodeBuild.drawBeamLasers) render through
+ * this queue. Two hardenings, mirroring layer.ts flushZ's W15-P2 fix:
+ *  1. the queue bookkeeping (run/keep split) happens BEFORE any callback
+ *     runs, so a throwing entry can neither wedge the queue nor re-run
+ *     stale entries every frame (unbounded growth + duplicate draws);
+ *  2. each callback is isolated in try/catch — one throwing queued draw
+ *     (prop/tall-block/turret heat/laser) must never abort the remaining
+ *     entries. Before this, a single throwing entry killed ALL power lasers
+ *     for as long as it kept throwing — the R9-7 "power connection lines
+ *     disappeared (again)" failure mode, with zero power-file diffs.
  */
 export function flushStaticZ(upTo: number): void {
   if (zDraws.length === 0) return;
@@ -209,10 +221,18 @@ export function flushStaticZ(upTo: number): void {
   const run: ZDraw[] = [];
   const keep: ZDraw[] = [];
   for (const e of zDraws) (e.z < upTo ? run : keep).push(e);
-  run.sort((a, b) => a.z - b.z || a.seq - b.seq);
-  for (const e of run) e.fn();
+  // W17-A5: mutate the queue FIRST (see doc block above).
   zDraws.length = 0;
   for (const e of keep) zDraws.push(e);
+  run.sort((a, b) => a.z - b.z || a.seq - b.seq);
+  for (const e of run) {
+    try {
+      e.fn();
+    } catch (err) {
+      // W17-A5: isolate — log and keep drawing the rest (power lasers!).
+      console.error('flushStaticZ', err);
+    }
+  }
 }
 
 /** whether Building.draw is overridden by a behavior class. */

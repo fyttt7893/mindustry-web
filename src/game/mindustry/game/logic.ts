@@ -36,8 +36,9 @@
  */
 import { Time } from '@/game/arc/util/time';
 import { Log } from '@/game/arc/util/struct';
+import { Mathf } from '@/game/arc/util/math';
 import { state, State, GameRules, GameStats, GameMapInfo } from '@/game/mindustry/core/state';
-import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent, WorldLoadEvent } from '@/game/mindustry/core/events';
+import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent, WorldLoadEvent, SectorCaptureEvent } from '@/game/mindustry/core/events';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from '@/game/mindustry/world/world';
@@ -46,11 +47,13 @@ import { Effect } from '@/game/mindustry/entities/effects';
 import { Pathfinder } from '@/game/mindustry/ai/pathfinder';
 import { PowerGraph } from '@/game/mindustry/world/power';
 import type { Building } from '@/game/mindustry/world/building';
+import { CoreBuild } from '@/game/mindustry/world/blocks/storage';
 import { waves, updateTeamUnitStats } from '@/game/mindustry/game/waves';
 import { fogControl } from '@/game/mindustry/game/fogcontrol';
 import { control } from '@/game/mindustry/input/inputhandler';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import type { Item, Planet, SectorPreset } from '@/game/mindustry/type/types';
+import type { Block } from '@/game/mindustry/world/block';
 import { objectivesRuntime } from '@/game/mindustry/logic/mapobjectives';
 import { captureSector, parseSectorKey, hasSectorItems, loadSectorItems, bankOnRunEnd } from '@/game/mindustry/game/research';
 // W14-A3: core launch/landing cutscene system (Control.java Trigger.newGame
@@ -532,5 +535,84 @@ function applyCampaignOverrides(): void {
 }
 
 Events.on(WorldLoadEvent, applyCampaignOverrides);
+
+// ---------------------------------------------------------------------------
+// W17-A12 (R9-24): Java Logic.java L133-166 — the SectorCaptureEvent listener.
+// (1) the played sector's wave-team buildings turn derelict + its units die
+//     (Teams.java TeamData.destroyToDerelict L328-362, scheduleDerelict
+//     L396-409: privileged blocks stay, cores are killed, others become
+//     Team.derelict with a 20% 0-6s delayed kill, units die within 0-5s);
+// (2) the planet's sectorCaptureReplacements floors swap on capture
+//     (Planets.java L158-161 — serpulo: metal-tiles-12→11, metal-tiles-6→10).
+// Java additionally calls planet.generator.onSectorCaptured (procedural
+// generator lifecycle) and increments PlanetStats.sectorsCaptured — neither
+// is ported (no planet-generator sector hooks / planet stats); documented gaps.
+// ---------------------------------------------------------------------------
+
+/** Teams.java TeamData.destroyToDerelict (L328-362) — wave-team wipe. */
+function destroyToDerelict(team: Team): void {
+  // no remaining blocks, cease building if applicable (L337: plans.clear())
+  team.data().plans.length = 0;
+
+  // convert all team tiles to neutral, randomly killing them (L339-350)
+  for (const b of world.builds()) {
+    if (b.team !== team || b.block === null || b.block.privileged) continue;
+
+    if (b instanceof CoreBuild) {
+      b.kill();
+    } else {
+      // scheduleDerelict (L396-409): batched Call.setTeams(..., derelict) —
+      // every scheduled build switches team — plus Mathf.chance(0.2) delayed
+      // kill. (The UnitPayload destroyPayload call is not ported: the payload
+      // system has no destroyPayload hook yet.)
+      b.changeTeam(Team.derelict);
+      if (Mathf.random() < 0.2) {
+        const build = b;
+        Time.run(Mathf.random(0, 60 * 6), () => {
+          if (!build.dead) build.kill();
+        });
+      }
+    }
+  }
+
+  // kill all units randomly (L352-358: Time.run(random(0, 60*5)) → u.kill())
+  for (const u of Groups.unit.all.slice()) {
+    if (u.team !== team) continue;
+    const unit = u;
+    Time.run(Mathf.random(0, 60 * 5), () => {
+      if (unit.team === team && !unit.dead) unit.kill();
+    });
+  }
+}
+
+Events.on(SectorCaptureEvent, (e) => {
+  // singleplayer: the !net.client() guards are always true
+  const ref = e.sector as { id?: number; planet?: string };
+  const key = parseSectorKey(state.rules.sector);
+  const played = key !== null && ref.id === key.id && state.isGame;
+
+  if (played) {
+    destroyToDerelict(state.rules.waveTeam);
+  }
+
+  // floor replacements (Java builds a block-id-keyed map when the indexer
+  // reports the source floor present — a presence check, then eachTile)
+  const planetName = ref.planet ?? (played ? key!.planet : null);
+  if (planetName !== null) {
+    const planet = content.getByName<Planet>(ContentType.planet, planetName);
+    const replacements = planet?.sectorCaptureReplacements ?? {};
+    const targets = new Map<string, Block>();
+    for (const from of Object.keys(replacements)) {
+      const to = content.getByName<Block>(ContentType.block, replacements[from]!);
+      if (to !== null && to.isFloor()) targets.set(from, to);
+    }
+    if (targets.size > 0) {
+      world.tiles.eachTile((t) => {
+        const to = targets.get(t.floor.name);
+        if (to !== undefined && to !== t.floor) t.setFloor(to);
+      });
+    }
+  }
+});
 
 export default logic;

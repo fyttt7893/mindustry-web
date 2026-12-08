@@ -57,7 +57,7 @@ import { Draw, Fill } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Align } from '@/game/arc/graphics/font';
 import { KeyCode } from '@/game/arc/input/input';
-import { Mathf, Vec2, Rect } from '@/game/arc/util/math';
+import { Mathf, Vec2, Rect, Scl } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { settings as sharedSettings } from '@/game/arc/settings';
 import type { Settings } from '@/game/arc/settings';
@@ -75,8 +75,20 @@ import type { Building } from '@/game/mindustry/world/building';
 import type { Unit } from '@/game/mindustry/entities/unit';
 import type { Tile, FloorBlock } from '@/game/mindustry/world/tile';
 import { Blocks } from '@/game/mindustry/content/blocks';
-import { CoreBlockDef, OreBlock, ItemTurretBlock, UnitFactoryBlock, ReconstructorBlock } from '@/game/mindustry/content/blocks-def'; // W13-R1 H3 + W15-P1 factory bars
+import { CoreBlockDef, OreBlock, ItemTurretBlock, UnitFactoryBlock, ReconstructorBlock, AttributeCrafter } from '@/game/mindustry/content/blocks-def'; // W13-R1 H3 + W15-P1 factory bars + W17-A11 AttributeCrafter efficiency bar
 import { UnitFactoryBuild, ReconstructorBuild } from '@/game/mindustry/world/blocks/units'; // W15-P1 factory bars/plan row (runtime instanceof — units.ts imports no UI)
+// W17-A11 (R9-10): build classes for the Java listBars() chain — runtime
+// instanceof, same pattern as units.ts above (none of these files import UI).
+import { DrillBuild, PumpBuild, SolidPumpBuild, WallCrafterBuild, GenericCrafterBuild } from '@/game/mindustry/world/blocks/production';
+import { PowerNodeBuild, BeamNodeBuild, GeneratorBuild, ConsumeGeneratorBuild, NuclearReactorBuild, PowerSourceBuild } from '@/game/mindustry/world/blocks/powerblocks';
+import { ForceProjectorBuild, OverdriveProjectorBuild } from '@/game/mindustry/world/blocks/defense';
+import type { ForceProjectorStats, OverdriveProjectorStats } from '@/game/mindustry/world/blocks/defense';
+import { HeatProducerBuild, HeatConductorBuild, HeatCrafterBuild } from '@/game/mindustry/world/blocks/heat';
+import type { HeatProducerStats, HeatConductorStats } from '@/game/mindustry/world/blocks/heat';
+import { ItemSourceBuild, LiquidSourceBuild, LiquidJunctionBuild } from '@/game/mindustry/world/blocks/distribution';
+import { UnloaderBuild } from '@/game/mindustry/world/blocks/storage';
+import { BeamDrillBuild } from '@/game/mindustry/world/blocks/apply';
+import { st } from '@/game/mindustry/world/blocks/behavior-bridge';
 import { Groups } from '@/game/mindustry/entities/groups';
 import { world } from '@/game/mindustry/world/world';
 import { World } from '@/game/mindustry/world/world';
@@ -116,6 +128,10 @@ import { initMessagesUI } from './dialogs-messages';
 import {
   buildMobileHudButtons, buildMobileInputOverlays, buildMobilePlacementUI, isPortrait,
 } from './mobileui';
+// W17-A7: the commandTable fragment (PlacementFragment.java L443-673) + the
+// mainStack width hack (L452-455) — runtime-only reads of control.input, so
+// the hud ↔ inputhandler cycle stays TDZ-safe (same pattern as line 92).
+import { buildCommandTable, applyCommandTableWidthHack } from '@/game/mindustry/input/commandmode';
 
 function appSettings(): Settings {
   return (Core.settings as Settings | null) ?? sharedSettings;
@@ -1683,6 +1699,10 @@ const PalAmmo = new Color().setHex('#ff8947');
 const PalItems = new Color().setHex('#2ea756');
 /** Java Pal.power (Pal.java L92, fbad67) — UnitFactory/Reconstructor "units" bar. */
 const PalPower = new Color().setHex('#fbad67');
+// W17-A11 (R9-10): Java Pal.lightOrange (Pal.java L54, f68021) — heat bars
+// (NuclearReactor/HeatProducer/HeatConductor/HeatCrafter/AttributeCrafter
+// efficiency) — Pal.java L54.
+const PalLightOrange = new Color().setHex('#f68021');
 
 /** Java Units.getCap (Units.java L124-129) — unit cap for the team, MAX for the
  * wave team / disabled caps. */
@@ -1826,9 +1846,30 @@ class PlacementFragment {
             this.blockTable = new Table();
             return this.blockTable;
           })(), Styles.smallPane);
-          this.blockPane.setFadeScrollBars(false);
-          // (Java additionally clears scroll focus when the pane scrolls and
-          // the cursor left it — the port's ScrollPane has no hasScroll())
+          // W17-A2 audit: Java never calls setFadeScrollBars(false) here — removed
+          // (port-addition left a stray always-on scrollbar = the "torn strip").
+          // W17-A13 (R9-8 root cause): Java PlacementFragment.java L679-686 —
+          // the pane's per-frame update RELEASES the scene scroll focus once
+          // the cursor is no longer over it (`if(pane.hasScroll()){ Element
+          // result = Core.scene.getHoverElement(); if(result == null ||
+          // !result.isDescendantOf(pane)) Core.scene.setScrollFocus(null); }`).
+          // Without this, merely moving the mouse across the build menu
+          // (ScrollPane enter → requestScroll, ScrollPane.java L81-83) left
+          // scrollFocus set forever → scene.hasScroll() stayed true → the
+          // DesktopInput L478 wheel-zoom gate (`!Core.scene.hasScroll()`)
+          // blocked zoom permanently (intermittent "zoom randomly stops").
+          this.blockPane.update(() => {
+            const pane = this.blockPane;
+            if (pane == null) return;
+            if (pane.hasScroll()) {
+              const scene = Core.scene;
+              if (scene == null) return;
+              const result = scene.getHoverElement();
+              if (result == null || !result.isDescendantOf(pane)) {
+                scene.setScrollFocus(null);
+              }
+            }
+          });
           blocksSelect.add(this.blockPane).height(194).grow();
           blocksSelect.row();
           const inputCell = blocksSelect.table((t) => {
@@ -1844,9 +1885,11 @@ class PlacementFragment {
         const catsCell = blockCatTable.table((categories) => {
           categories.bottom();
           const spacerImage = new Image(Styles.black6);
+          // Java PlacementFragment.java L698-701: threshold/height use Scl.scl(3f)
+          const scl3 = Scl.sclx(3);
           spacerImage.draw = (batch: SpriteBatch): void => {
-            if (spacerImage.height <= 3) return;
-            Styles.black6.draw(batch, spacerImage.x, spacerImage.y, spacerImage.width, spacerImage.height - 3);
+            if (spacerImage.height <= scl3) return;
+            Styles.black6.draw(batch, spacerImage.x, spacerImage.y, spacerImage.width, spacerImage.height - scl3);
           };
           categories.add(spacerImage).colspan(2).growX().growY().padTop(-3);
           categories.row();
@@ -1893,9 +1936,26 @@ class PlacementFragment {
         }).fillY().bottom();
         catsCell.get().touchable = 'enabled';
 
-        const gridCell = frame.add(blockCatTable).colspan(3).fill();
-        void gridCell;
+        // W17-A7 (R9-17): Java PlacementFragment.java L442-460 + L741 — the
+        // block-category table and the command table (input/commandmode.ts,
+        // the L443-673 fragment) swap inside a mainStack whenever command
+        // mode toggles; L452-455's hack forces the command table to the
+        // block menu's pixel width.
+        const commandTable = buildCommandTable();
+        const mainStack = new Stack();
+        let wasCommandMode = false;
+        mainStack.update(() => {
+          const cm = inputControl.input.commandMode;
+          if (cm !== wasCommandMode) {
+            mainStack.clearChildren();
+            mainStack.addChild(cm ? commandTable : blockCatTable);
+            if (cm) applyCommandTableWidthHack(commandTable, blockCatTable);
+            wasCommandMode = cm;
+          }
+        });
+        frame.add(mainStack).colspan(3).fill();
         frame.row();
+        mainStack.add(blockCatTable); // Java L741 — the initial stack child
 
         this.rebuildCategory();
 
@@ -2537,9 +2597,9 @@ class PlacementFragment {
   /**
    * Java BuildingComp.display (L1562-1658) — the hovered-building view:
    * header (block UI icon + display name, enemy team emoji appended), then
-   * — only for same-team buildings — the block's bars (Block.setBars subset:
-   * health / power / items / liquids). displayConsumption and the item/liquid
-   * flow lists are not ported (no consumer UI / flow stats — gap).
+   * — only for same-team buildings — the block's FULL bars chain
+   * (displayBuildingBars — W17-A11 R9-10) . displayConsumption and the
+   * item/liquid flow lists are not ported (no consumer UI / flow stats — gap).
    */
   private displayBuilding(table: Table, build: Building): void {
     const block = build.block;
@@ -2599,55 +2659,336 @@ class PlacementFragment {
     }
   }
 
-  /** Java BuildingComp.displayBars + Block.setBars (portable subset). */
+  /**
+   * W17-A11 (R9-10): Java bars system, 1:1. Block.setBars (Block.java
+   * L696-754) fills an OrderedMap<String, Func<Building,Bar>> (barMap,
+   * Block.java L418): addBar (L667-671) REPLACES same-name entries IN PLACE
+   * (insertion order kept — exactly JS Map.set), removeBar (L672-673)
+   * deletes, and every subclass setBars() override calls super.setBars()
+   * FIRST then mutates — so the chain below runs the base bars, then the
+   * per-family overrides in Java inheritance order. Finally
+   * BuildingComp.displayBars (L1668-1675) iterates listBars() =
+   * barMap.values() (L675-677) and SKIPS null bars (locked-content liquid
+   * bars return null, Block.addLiquidBar L679-686).
+   *
+   * Replaces the former hand-coded subset: it lacked PowerNode
+   * power-balance/batteries/connections, PowerGenerator output, Drill /
+   * BeamDrill / WallCrafter drillspeed, Pump's own liquid bar, SolidPump
+   * pumpspeed, ForceProjector shield, OverdriveProjector boost, the Erekir
+   * heat bars, and the ItemSource/LiquidSource/Unloader/LiquidJunction bar
+   * REMOVALS — and its order deviated (Java appends subclass bars AFTER the
+   * base liquids, e.g. turrets read health/power/items/…/ammo).
+   */
   private displayBuildingBars(bars: Table, build: Building): void {
     const block = build.block!;
+    type BarFactory = () => Bar | null;
+    const barMap = new Map<string, BarFactory>();
+    /** Java Block.addBar (L667-671): barMap.put — replaces in place. */
+    const addBar = (name: string, sup: BarFactory): void => { barMap.set(name, sup); };
+    /** Java Block.removeBar (L672-673). */
+    const removeBar = (name: string): void => { barMap.delete(name); };
+    const liquidCapacity = block.liquidCapacity > 0 ? block.liquidCapacity : 10;
 
-    // addBar("health", ...) — every block has it
-    bars.add(new Bar(() => bundleGet('stat.health'), () => Pal.health,
+    /** Java Block.addLiquidBar(Liquid) (L679-686): a named bar per
+     * consumed/output liquid; null (skipped) while the liquid is locked. */
+    const addLiquidBar = (liq: Liquid): void => {
+      addBar(`liquid-${liq.name}`, () => (contentUnlockedNow(liq) ? new Bar(
+        () => liq.localizedName, () => liq.barColorOr(),
+        () => (build.liquids?.get(liq) ?? 0) / liquidCapacity) : null));
+    };
+    /** Java Block.addLiquidBar(Func) (L688-696): the dynamic current-liquid
+     * bar ("liquid" — in-place replace when a subclass swaps its getter). */
+    const addDynamicLiquidBar = (current: () => Liquid | null): void => {
+      addBar('liquid', () => new Bar(() => {
+        const cur = current();
+        return cur == null || (build.liquids?.get(cur) ?? 0) <= 0.001
+          ? bundleGet('bar.liquid') : cur.localizedName;
+      }, () => current()?.barColorOr() ?? Color.clear, () => {
+        const cur = current();
+        return cur == null ? 0 : (build.liquids?.get(cur) ?? 0) / liquidCapacity;
+      }));
+    };
+
+    // ---- Block.setBars base chain (Block.java L696-754) ----
+
+    // "health" (L697): every block; blink white when it drops.
+    addBar('health', () => new Bar(() => bundleGet('stat.health'), () => Pal.health,
       () => (build.maxHealth <= 0 ? 0 : build.health / build.maxHealth)).blink(Color.white));
-    bars.row();
 
-    // addBar("power", ...) — ConsumePower (Java graph-produced override of the
-    // fraction is not ported; status is the same 0..1 fill)
-    if (block.consPower != null && build.power != null) {
+    // "power" (L699-711): only when consPower != null; buffered consumers
+    // show the stored AMOUNT, else the satisfaction fill — with the Java
+    // fraction override: an idle consumer on a producing/stored graph reads
+    // FULL (L709-710: requestedPower==0 && produced+batteryStored>0 → 1).
+    if (block.consPower != null) {
       const cons = block.consPower;
-      const power = build.power;
-      bars.add(new Bar(() => (cons.buffered
-        ? bundleFormat('bar.poweramount', [UI.formatAmount(Math.trunc(power.status * cons.capacity))])
-        : bundleGet('bar.power')), () => PalPowerBar, () => power.status));
-      bars.row();
+      const buffered = cons.buffered;
+      const capacity = cons.capacity;
+      addBar('power', () => {
+        const power = build.power;
+        if (power == null) return null;
+        return new Bar(
+          () => buffered
+            ? bundleFormat('bar.poweramount', [Number.isNaN(power.status * capacity)
+              ? '<ERROR>' : UI.formatAmount(Math.trunc(power.status * capacity))])
+            : bundleGet('bar.power'),
+          () => PalPowerBar,
+          () => (Mathf.zero(cons.requestedPower(build))
+            && power.graph.getPowerProduced() + power.graph.getBatteryStored() > 0
+            ? 1 : power.status));
+      });
     }
 
-    // addBar("ammo", ...) — Java ItemTurret.java L58-68: totalAmmo/maxAmmo
-    // with Pal.ammo (W13-R1 H3 — the most prominent vanilla turret bar).
+    // "items" (L712-717): hasItems && configurable.
+    if (block.hasItems && block.configurable) {
+      addBar('items', () => (build.items == null || block.itemCapacity <= 0 ? null : new Bar(
+        () => bundleFormat('bar.items', [UI.formatAmount(build.items!.total)]),
+        () => PalItems,
+        () => build.items!.total / block.itemCapacity)));
+    }
+
+    // liquids LAST in the base (L722-753): a bar per CONSUMED liquid
+    // (ConsumeLiquid; the port has no ConsumeLiquids multi consumer), else
+    // one dynamic current-liquid bar.
+    if (block.hasLiquids) {
+      let added = false;
+      for (const consl of block.consumers) {
+        if (consl instanceof ConsumeLiquid) {
+          addLiquidBar(consl.liquid);
+          added = true;
+        }
+      }
+      if (!added) addDynamicLiquidBar(() => build.liquids?.current() ?? null);
+    }
+
+    // ---- per-family setBars() overrides, Java inheritance order ----
+
+    // PowerNode.makePowerBalance (PowerNode.java L124-131) +
+    // makeBatteryBalance (L133-140) — shared by PowerNode, BeamNode and (via
+    // inheritance) sandbox PowerSource.
+    const addPowerBalanceBars = (getGraph: () => { getPowerBalance(): number; getLastPowerProduced(): number; getLastPowerNeeded(): number; getLastPowerStored(): number; getLastCapacity(): number } | null): void => {
+      addBar('power', () => {
+        const graph = getGraph();
+        if (graph == null) return null;
+        const balance = graph.getPowerBalance();
+        return new Bar(
+          () => bundleFormat('bar.powerbalance',
+            [`${balance >= 0 ? '+' : ''}${UI.formatAmount(Math.trunc(balance * 60))}`]),
+          () => PalPowerBar,
+          () => Mathf.clamp(graph.getLastPowerProduced() / graph.getLastPowerNeeded()));
+      });
+      addBar('batteries', () => {
+        const graph = getGraph();
+        if (graph == null) return null;
+        return new Bar(
+          () => bundleFormat('bar.powerstored', [UI.formatAmount(Math.trunc(graph.getLastPowerStored())),
+            UI.formatAmount(Math.trunc(graph.getLastCapacity()))]),
+          () => PalPowerBar,
+          () => Mathf.clamp(graph.getLastPowerStored() / graph.getLastCapacity()));
+      });
+    };
+
+    // PowerNode.setBars (PowerNode.java L112-141): replaces "power" with the
+    // graph balance bar, appends "batteries" and "connections"
+    // (links/maxNodes, L135-140). LongPowerNode/PowerSource extend PowerNode
+    // in Java (no further setBars) and inherit the same three.
+    if (build instanceof PowerNodeBuild) {
+      const nb = build;
+      addPowerBalanceBars(() => nb.power?.graph ?? null);
+      addBar('connections', () => new Bar(
+        () => bundleFormat('bar.powerlines', [nb.power?.links.length ?? 0, nb.maxNodes]),
+        () => PalItems,
+        () => (nb.power?.links.length ?? 0) / nb.maxNodes));
+    }
+
+    // Java PowerSource extends PowerNode (sandbox/PowerSource.java L6, no
+    // setBars) → the SAME three bars. (The port models its production as a
+    // GeneratorBuild subclass — excluded from the generator output bar below
+    // so the hover matches Java.)
+    if (build instanceof PowerSourceBuild) {
+      const ps = build;
+      // Java PowerSource ctor (sandbox/PowerSource.java L11): maxNodes = 100
+      // (the port's PowerSourceBlock def mirrors it).
+      const maxNodes = st<{ maxNodes?: number }>(block).maxNodes ?? 100;
+      addPowerBalanceBars(() => ps.power?.graph ?? null);
+      addBar('connections', () => new Bar(
+        () => bundleFormat('bar.powerlines', [ps.power?.links.length ?? 0, maxNodes]),
+        () => PalItems,
+        () => (ps.power?.links.length ?? 0) / maxNodes));
+    }
+
+    // BeamNode.setBars (BeamNode.java L50-55): power→balance + batteries
+    // only (a BeamNode is a PowerBlock, NOT a PowerNode — no connections).
+    if (build instanceof BeamNodeBuild) {
+      const bn = build;
+      addPowerBalanceBars(() => bn.power?.graph ?? null);
+    }
+
+    // PowerGenerator.setBars (PowerGenerator.java L71-81): hasPower &&
+    // outputsPower → replaces "power" with the OUTPUT bar. All generator
+    // builds dispatch through GeneratorBuild (Consume/Thermal/Solar/Nuclear…
+    //; the port's PowerSourceBuild is handled as a PowerNode above;
+    // ImpactReactor's extra override is a port gap).
+    if (build instanceof GeneratorBuild && !(build instanceof PowerSourceBuild)) {
+      const gen = build;
+      if (block.hasPower && block.outputsPower) {
+        addBar('power', () => new Bar(
+          // Java: Strings.fixed(getPowerProduction() * 60 * timeScale, 1)
+          () => bundleFormat('bar.poweroutput',
+            [(gen.getPowerProduction() * 60 * gen.timeScaleValue()).toFixed(1)]),
+          () => PalPowerBar,
+          () => gen.productionEfficiency));
+      }
+      // ConsumeGenerator.setBars (ConsumeGenerator.java L41-47):
+      // +outputLiquid liquid bar.
+      if (build instanceof ConsumeGeneratorBuild) {
+        const out = st<{ outputLiquid?: { liquid: Liquid; amount: number } | null }>(block).outputLiquid;
+        if (out != null) addLiquidBar(out.liquid);
+      }
+      // NuclearReactor.setBars (NuclearReactor.java L84-87): +heat.
+      if (build instanceof NuclearReactorBuild) {
+        const nr = build;
+        addBar('heat', () => new Bar(() => bundleGet('bar.heat'), () => PalLightOrange, () => nr.heat));
+      }
+    }
+
+    // Drill.setBars (Drill.java L114-119): +drillspeed (BurstDrillBuild
+    // inherits through DrillBuild — no override in Java).
+    if (build instanceof DrillBuild) {
+      const d = build;
+      addBar('drillspeed', () => new Bar(
+        // Java: Strings.fixed(lastDrillSpeed * 60 * timeScale, 2)
+        () => bundleFormat('bar.drillspeed', [(d.lastDrillSpeed * 60 * d.timeScaleValue()).toFixed(2)]),
+        () => PalAmmo, () => d.warmupv));
+    }
+
+    // BeamDrill.setBars (BeamDrill.java L90-95): +drillspeed (NO timeScale).
+    if (build instanceof BeamDrillBuild) {
+      const d = build;
+      addBar('drillspeed', () => new Bar(
+        () => bundleFormat('bar.drillspeed', [(d.lastDrillSpeed * 60).toFixed(2)]),
+        () => PalAmmo, () => d.warmupv));
+    }
+
+    // Pump.setBars (Pump.java L99-104): replaces the dynamic "liquid" bar
+    // with one keyed on the pump's own liquidDrop (addLiquidBar(Func));
+    // SolidPump.setBars (SolidPump.java L49-55): +efficiency (bar.pumpspeed
+    // text, formatFloat lastPump*60, fill warmup*efficiency). FrackerBuild
+    // extends SolidPumpBuild and inherits both.
+    if (build instanceof PumpBuild) {
+      const p = build;
+      addDynamicLiquidBar(() => p.liquidDrop);
+      if (build instanceof SolidPumpBuild) {
+        const sp = build;
+        addBar('efficiency', () => new Bar(
+          // Java: Core.bundle.formatFloat("bar.pumpspeed", lastPump * 60, 1)
+          () => bundleFormat('bar.pumpspeed', [(sp.lastPump * 60).toFixed(1)]),
+          () => PalAmmo, () => sp.warmupv * sp.efficiency));
+      }
+    }
+
+    // WallCrafter.setBars (WallCrafter.java L68-73): +drillspeed
+    // (lastEfficiency * 60 / drillTime, fill warmup).
+    if (build instanceof WallCrafterBuild) {
+      const w = build;
+      addBar('drillspeed', () => new Bar(
+        () => bundleFormat('bar.drillspeed', [(w.lastEfficiency * 60 / w.drillTime).toFixed(2)]),
+        () => PalAmmo, () => w.warmupv));
+    }
+
+    // GenericCrafter.setBars (GenericCrafter.java L82-95): liquid OUTPUTS →
+    // drop the dynamic bar, add one named bar per output stack.
+    if (build instanceof GenericCrafterBuild) {
+      const outputs = build.outputLiquids;
+      if (outputs != null && outputs.length > 0) {
+        removeBar('liquid');
+        for (const stack of outputs) addLiquidBar(stack.liquid);
+      }
+      // AttributeCrafter.setBars (AttributeCrafter.java L36-46): +efficiency
+      // (attribute % — gated on displayEfficiency, default true).
+      if (block instanceof AttributeCrafter && block.displayEfficiency !== false) {
+        const scale = block.displayEfficiencyScale ?? 1;
+        const gc = build as GenericCrafterBuild;
+        addBar('efficiency', () => new Bar(
+          () => bundleFormat('bar.efficiency',
+            [String(Math.trunc(gc.efficiencyMultiplier() * 100 * scale))]),
+          () => PalLightOrange, () => gc.efficiencyMultiplier()));
+      }
+      // HeatCrafter.setBars (HeatCrafter.java L25-33): +heat (heatpercent).
+      if (build instanceof HeatCrafterBuild) {
+        const hc = build;
+        addBar('heat', () => new Bar(
+          () => bundleFormat('bar.heatpercent', [String(Math.trunc(hc.heatv + 0.01)),
+            String(Math.trunc(hc.efficiencyScale() * 100 + 0.01))]),
+          () => PalLightOrange, () => hc.heatv / hc.heatRequirement()));
+      }
+      // HeatProducer.setBars (HeatProducer.java L37-41): +heat (heat /
+      // heatOutput, default 10f — HeatProducer.java L14).
+      if (build instanceof HeatProducerBuild) {
+        const hp = build;
+        const heatOutput = st<HeatProducerStats>(block).heatOutput ?? 10;
+        addBar('heat', () => new Bar(() => bundleGet('bar.heat'),
+          () => PalLightOrange, () => hp.heatv / heatOutput));
+      }
+    }
+
+    // HeatConductor.setBars (HeatConductor.java L30-35): +heat (heatamount).
+    if (build instanceof HeatConductorBuild) {
+      const hc = build;
+      const visualMaxHeat = st<HeatConductorStats>(block).visualMaxHeat ?? 15;
+      addBar('heat', () => new Bar(
+        () => bundleFormat('bar.heatamount', [String(Math.trunc(hc.heatv + 0.001))]),
+        () => PalLightOrange, () => hc.heatv / visualMaxHeat));
+    }
+
+    // ForceProjector.setBars (ForceProjector.java L96-99): +shield.
+    if (build instanceof ForceProjectorBuild) {
+      const fp = build;
+      const stats = st<ForceProjectorStats>(block);
+      const shieldHealth = stats.shieldHealth ?? 700;
+      const phaseBoost = stats.phaseShieldBoost ?? 400;
+      addBar('shield', () => new Bar(() => bundleGet('stat.shieldhealth'), () => Pal.accent,
+        () => (fp.broken ? 0 : 1 - fp.buildup / (shieldHealth + phaseBoost * fp.phaseHeat)))
+        .blink(Color.white));
+    }
+
+    // OverdriveProjector.setBars (OverdriveProjector.java L78-81): +boost.
+    if (build instanceof OverdriveProjectorBuild) {
+      const od = build;
+      const stats = st<OverdriveProjectorStats>(block);
+      const speedBoost = stats.speedBoost ?? 1.5;
+      const speedBoostPhase = stats.speedBoostPhase ?? 0.75;
+      const hasBoost = stats.hasBoost !== false;
+      addBar('boost', () => new Bar(
+        () => bundleFormat('bar.boost',
+          [String(Math.round(Math.max(od.realBoost() * 100 - 100, 0)))]),
+        () => Pal.accent,
+        () => od.realBoost() / (hasBoost ? speedBoost + speedBoostPhase : speedBoost)));
+    }
+
+    // ItemTurret.setBars (ItemTurret.java L58-68): +ammo (W13-R1 H3 — the
+    // most prominent vanilla turret bar; totalAmmo/maxAmmo).
     if (block instanceof ItemTurretBlock) {
       const tb = build as unknown as { totalAmmoCount?: () => number };
       const maxAmmo = (block as unknown as { maxAmmo: number }).maxAmmo ?? 30;
       if (typeof tb.totalAmmoCount === 'function') {
-        bars.add(new Bar(() => bundleGet('stat.ammo'), () => PalAmmo,
+        addBar('ammo', () => new Bar(() => bundleGet('stat.ammo'), () => PalAmmo,
           () => tb.totalAmmoCount!() / maxAmmo));
-        bars.row();
       }
     }
 
-    // addBar("items", ...) — hasItems && configurable
-    if (block.hasItems && block.configurable && build.items != null && block.itemCapacity > 0) {
-      const items = build.items;
-      bars.add(new Bar(() => bundleFormat('bar.items', [UI.formatAmount(items.total)]),
-        () => PalItems, () => items.total / block.itemCapacity));
-      bars.row();
-    }
+    // Unloader.setBars (Unloader.java L72-75): −items. ItemSource.setBars
+    // (ItemSource.java L39-42): −items. LiquidSource.setBars
+    // (LiquidSource.java L42-46): −liquid. LiquidJunction.setBars
+    // (LiquidJunction.java L27-30): −liquid.
+    if (build instanceof UnloaderBuild || build instanceof ItemSourceBuild) removeBar('items');
+    if (build instanceof LiquidSourceBuild || build instanceof LiquidJunctionBuild) removeBar('liquid');
 
-    // UnitFactory/Reconstructor setBars (Java UnitFactory.java L119-134,
-    // Reconstructor.java L68-83): "progress" (Pal.ammo, fraction()) then
-    // "units" (bar.unitcap readout, Pal.power fill) — appended after the
-    // generic bars, before liquids. W15-P1 (F5 cross-file patch #3).
+    // UnitFactory.setBars (UnitFactory.java L119-134) / Reconstructor.setBars
+    // (Reconstructor.java L68-83): +progress, +units (W15-P1 F5 patch #3).
     if (block instanceof UnitFactoryBlock || block instanceof ReconstructorBlock) {
       const fb = build as UnitFactoryBuild | ReconstructorBuild;
-      bars.add(new Bar(() => bundleGet('bar.progress'), () => PalAmmo, () => fb.fraction()));
-      bars.row();
-      bars.add(new Bar(
+      addBar('progress', () => new Bar(() => bundleGet('bar.progress'), () => PalAmmo, () => fb.fraction()));
+      addBar('units', () => new Bar(
         () => {
           const u = fb.unit();
           if (u == null) return `[lightgray]${Iconc.cancel}[]`;
@@ -2662,34 +3003,6 @@ class PlacementFragment {
           return u.useUnitCap ? build.team.data().countType(u) / unitsGetCap(build.team) : 1;
         },
       ));
-      bars.row();
-    }
-
-    // liquids last (Java: one bar per consumed liquid, else the current one)
-    if (block.hasLiquids && build.liquids != null) {
-      const liquids = build.liquids;
-      const capacity = block.liquidCapacity > 0 ? block.liquidCapacity : 10;
-      let added = false;
-      for (const cons of block.consumers) {
-        if (cons instanceof ConsumeLiquid) {
-          const liq = cons.liquid;
-          bars.add(new Bar(() => liq.localizedName, () => liq.barColorOr(),
-            () => liquids.get(liq) / capacity));
-          bars.row();
-          added = true;
-        }
-      }
-      if (!added) {
-        bars.add(new Bar(() => {
-          const current = liquids.current();
-          return current == null || liquids.currentAmount() <= 0.001
-            ? bundleGet('bar.liquid') : current.localizedName;
-        }, () => liquids.current()?.barColorOr() ?? Color.clear, () => {
-          const current = liquids.current();
-          return current == null ? 0 : liquids.get(current) / capacity;
-        }));
-        bars.row();
-      }
     }
 
     // CoreBlock.setBars "capacity" bar (Java CoreBlock.java L144-151) — the
@@ -2702,8 +3015,16 @@ class PlacementFragment {
       const coreItems = build.items;
       const storageCapacity = block.itemCapacity;
       const itemCount = (content.byType(ContentType.item) as Item[]).filter((i) => contentUnlockedNow(i)).length;
-      bars.add(new Bar(() => bundleFormat('bar.capacity', [UI.formatAmount(storageCapacity)]),
+      addBar('capacity', () => new Bar(() => bundleFormat('bar.capacity', [UI.formatAmount(storageCapacity)]),
         () => PalItems, () => coreItems.total / (storageCapacity * itemCount)));
+    }
+
+    // ---- BuildingComp.displayBars (L1668-1675): iterate listBars(),
+    // skip null, one growX row each. ----
+    for (const sup of barMap.values()) {
+      const bar = sup();
+      if (bar == null) continue;
+      bars.add(bar).growX();
       bars.row();
     }
   }

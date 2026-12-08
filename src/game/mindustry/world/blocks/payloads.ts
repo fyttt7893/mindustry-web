@@ -65,7 +65,8 @@ import type { Block } from '../block';
 import { ConsumeItems } from '../block';
 import { ItemStack } from '../../type/types';
 import type { Item } from '../../type/types';
-import { Layer } from '@/game/mindustry/graphics/layer';
+import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
+import { Drawf as GfxDrawf } from '@/game/mindustry/graphics/drawf'; // W17-A10: canonical Drawf.construct (alias: legacy Drawf stub imported below)
 import { Groups } from '../../entities/groups';
 import { Unit } from '../../entities/unit';
 import type { UnitType } from '../../content/units';
@@ -1861,23 +1862,35 @@ export class PayloadDeconstructorBuild extends PayloadBlockBuild {
       Draw.z(Layer.blockOver);
       this.deconstructing.drawShadow(1 - this.progressv);
 
-      // Java Drawf.construct with the build-block shader — approximated with a
-      // remove-tinted icon + scan line (Drawf.java L564-576 shader core).
-      Draw.z(Layer.blockOver);
-      const icon = findRegion(this.deconstructing.icon());
-      if (icon !== null) {
-        Draw.color(Color.white, 0.4 + 0.3 * (1 - this.progressv));
-        const rotation = this.deconstructing instanceof BuildPayload ? 0 : this.payRotation - 90;
-        Draw.rect(icon, this.x, this.y, rotation);
+      // Java L77-85: Draw.draw(Layer.blockOver, () -> {
+      //   Drawf.construct(x, y, deconstructing.icon(), Pal.remove,
+      //     deconstructing instanceof BuildPayload ? 0f : payRotation - 90f,
+      //     1f - progress, 1f - progress, time);
+      //   Draw.color(Pal.remove); Draw.alpha(1f);
+      //   Lines.lineAngleCenter(x + sin(time, 20, tilesize/2*block.size - 3f),
+      //     y, 90f, block.size*tilesize - 6f);
+      //   Draw.reset(); })
+      // — the (x, y, region, color, ...) constructXY form (Drawf.java
+      // L564-576: NO scan line of its own; the Pal.remove line is drawn here,
+      // PayloadDeconstructor.java L79-82).
+      const time = this.time;
+      const progress = this.progressv;
+      drawZ(Layer.blockOver, () => {
+        const icon = findRegion(this.deconstructing!.icon());
+        if (icon !== null) {
+          GfxDrawf.constructXY(this.x, this.y, icon, Pal.remove,
+            this.deconstructing instanceof BuildPayload ? 0 : this.payRotation - 90,
+            1 - progress, 1 - progress, time);
+        }
 
         Draw.color(Pal.remove);
         Draw.alpha(1);
         Lines.stroke(1);
         Lines.lineAngleCenter(
-          this.x + Mathf.sin(this.time, 20, tilesize / 2 * this.block.size - 3),
+          this.x + Mathf.sin(time, 20, tilesize / 2 * this.block.size - 3),
           this.y, 90, this.block.size * tilesize - 6);
         Draw.reset();
-      }
+      });
     }
 
     const top = findFactoryRegion(this.block, '-top');

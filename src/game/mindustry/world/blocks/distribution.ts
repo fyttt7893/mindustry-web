@@ -1224,30 +1224,50 @@ function transformCase(num: number, bits: number[]): void {
 }
 
 /**
- * Autotiler.buildBlending (Autotiler.java L101-138), fixed to the world form
- * used by Duct/Conduit (directional = null, checkWorld = true):
- * [0] connection type, [1] X scale, [2] Y scale, [3] 4-bit blend mask,
- * [4] non-square-sprite blend mask.
+ * Autotiler.blends(tile, rotation, directional, direction, checkWorld)
+ * (Autotiler.java L179-188): the PLAN-directional test first (the plan's
+ * x/y/rotation/block through the same family blends), then the world check.
  */
-function buildBlending(tile: Tile, rotation: number, blendsFn: BlendFn): number[] {
+function blendsPlanDir(
+  tile: Tile, rotation: number, direction: number, blendsFn: BlendFn,
+  directional: (AutotilerPlan | null)[] | null, checkWorld: boolean,
+): boolean {
+  const realDir = Mathf.mod(rotation - direction, 4);
+  const req = directional !== null ? directional[realDir] : null;
+  if (req !== null && req.block !== null && blendsFn(tile, rotation, req.x, req.y, req.rotation, req.block)) {
+    return true;
+  }
+  return checkWorld && blendsDir(tile, rotation, direction, blendsFn);
+}
+
+/**
+ * Autotiler.buildBlending (Autotiler.java L101-138) with the full plan form
+ * (directional + checkWorld) used by getTiling for placement ghosts.
+ */
+function buildBlendingCore(
+  tile: Tile, rotation: number, blendsFn: BlendFn,
+  directional: (AutotilerPlan | null)[] | null, checkWorld: boolean,
+): number[] {
+  const b = (dir: number) => blendsPlanDir(tile, rotation, dir, blendsFn, directional, checkWorld);
+
   blendresult[0] = 0;
   blendresult[1] = 1;
   blendresult[2] = 1;
 
   const num =
-    (blendsDir(tile, rotation, 2, blendsFn) && blendsDir(tile, rotation, 1, blendsFn) && blendsDir(tile, rotation, 3, blendsFn)) ? 0 :
-      (blendsDir(tile, rotation, 1, blendsFn) && blendsDir(tile, rotation, 3, blendsFn)) ? 1 :
-        (blendsDir(tile, rotation, 1, blendsFn) && blendsDir(tile, rotation, 2, blendsFn)) ? 2 :
-          (blendsDir(tile, rotation, 3, blendsFn) && blendsDir(tile, rotation, 2, blendsFn)) ? 3 :
-            blendsDir(tile, rotation, 1, blendsFn) ? 4 :
-              blendsDir(tile, rotation, 3, blendsFn) ? 5 :
+    (b(2) && b(1) && b(3)) ? 0 :
+      (b(1) && b(3)) ? 1 :
+        (b(1) && b(2)) ? 2 :
+          (b(3) && b(2)) ? 3 :
+            b(1) ? 4 :
+              b(3) ? 5 :
                 -1;
   transformCase(num, blendresult);
 
   // Calculate bitmask for direction. (Autotiler.java L118-124)
   blendresult[3] = 0;
   for (let i = 0; i < 4; i++) {
-    if (blendsDir(tile, rotation, i, blendsFn)) {
+    if (b(i)) {
       blendresult[3] |= 1 << i;
     }
   }
@@ -1258,12 +1278,161 @@ function buildBlending(tile: Tile, rotation: number, blendsFn: BlendFn): number[
   for (let i = 0; i < 4; i++) {
     const realDir = Mathf.mod(rotation - i, 4);
     const nb = tile.nearbyBuild(realDir);
-    if (blendsDir(tile, rotation, i, blendsFn) && nb !== null && !blockSquareSprite(nb.block!)) {
+    if (b(i) && nb !== null && !blockSquareSprite(nb.block!)) {
       blendresult[4] |= 1 << i;
     }
   }
 
   return blendresult;
+}
+
+/**
+ * Autotiler.buildBlending (Autotiler.java L101-138), fixed to the world form
+ * used by Duct/Conduit (directional = null, checkWorld = true):
+ * [0] connection type, [1] X scale, [2] Y scale, [3] 4-bit blend mask,
+ * [4] non-square-sprite blend mask.
+ */
+function buildBlending(tile: Tile, rotation: number, blendsFn: BlendFn): number[] {
+  return buildBlendingCore(tile, rotation, blendsFn, null, true);
+}
+
+// ---------------------------------------------------------------------------
+// plan tiling — Autotiler.getTiling (Autotiler.java L77-86) + the blendFinder
+// (L24-38) + Block.findPlan (Block.java L870-879): the placement-GHOST form
+// of buildBlending used by Duct/Conveyor/Conduit drawPlanRegion. Java queries
+// the plans through InputHandler.QueryEachable (quadtree); a linear scan over
+// the combined plan list is semantically identical (blendFinder filters
+// precisely by footprint, breaking/self plans excluded).
+// ---------------------------------------------------------------------------
+
+/** The subset of BuildPlan that getTiling touches (structural — no cycle). */
+export interface AutotilerPlan {
+  x: number;
+  y: number;
+  rotation: number;
+  block: Block;
+  breaking: boolean;
+  /** Java BuildPlan.worldContext (default true; only schematic-icon FBOs set false). */
+  worldContext: boolean;
+}
+
+/** Autotiler.AutotilerHolder.directionals scratch (Autotiler.java L21). */
+const planDirectionals: (AutotilerPlan | null)[] = [null, null, null, null];
+
+/**
+ * Autotiler.getTiling (Autotiler.java L77-86). Returns null when plan.tile()
+ * is null (out of bounds) — Java getTiling contract used by every
+ * drawPlanRegion override.
+ */
+export function getPlanTiling(plan: AutotilerPlan, list: readonly AutotilerPlan[], blendsFn: BlendFn): number[] | null {
+  const tile = world.tile(plan.x, plan.y);
+  if (tile === null) return null;
+
+  // AutotilerHolder.blendFinder (Autotiler.java L24-38): for each d4
+  // direction, any plan whose centered footprint covers the neighbor point
+  // becomes directionals[i] (last writer wins, as in the Java scan).
+  planDirectionals[0] = null; planDirectionals[1] = null;
+  planDirectionals[2] = null; planDirectionals[3] = null;
+  for (const other of list) {
+    if (other.breaking || other === plan) continue;
+    const size = other.block.size;
+    const lo = -Math.trunc((size - 1) / 2), hi = Math.trunc(size / 2);
+    for (let i = 0; i < 4; i++) {
+      const px = plan.x + Geometry.d4xi(i), py = plan.y + Geometry.d4yi(i);
+      if (px >= other.x + lo && px <= other.x + hi && py >= other.y + lo && py <= other.y + hi) {
+        planDirectionals[i] = other;
+      }
+    }
+  }
+
+  return buildBlendingCore(tile, plan.rotation, blendsFn, planDirectionals, plan.worldContext);
+}
+
+// ---------------------------------------------------------------------------
+// drawPlanRegion — the placement-ghost sprite passes (Duct.java L73-84,
+// Conveyor.java L72-79, Conduit.java L107-120, DuctRouter.java L60-63).
+// The caller (Java Block.drawPlan, Block.java L829-839) has already set the
+// valid/invalid pulsing mixcol; these draw exactly what draw() would.
+// ---------------------------------------------------------------------------
+
+/** Java BuildPlan.drawx/drawy: x*tilesize + block.offset. */
+function planDrawX(plan: AutotilerPlan): number { return plan.x * tilesize + plan.block.offset; }
+function planDrawY(plan: AutotilerPlan): number { return plan.y * tilesize + plan.block.offset; }
+
+/** Duct.drawPlanRegion (Duct.java L73-84). */
+function drawDuctPlanRegion(plan: AutotilerPlan, list: readonly AutotilerPlan[]): void {
+  const armored = st<DuctStats>(plan.block).armored === true;
+  const bits = getPlanTiling(plan, list, (tile, rotation, ox, oy, orot, oblock) =>
+    ductBlends(tile, rotation, ox, oy, orot, oblock, armored));
+  if (bits === null) return;
+
+  const name = plan.block.name;
+  drawScl(bits[1], bits[2]);
+  Draw.alpha(0.5);
+  const bot = ductBotRegion(name, bits[0]);
+  if (bot !== null) Draw.rect(bot, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+  Draw.color();
+  const top = ductTopRegion(name, bits[0]);
+  if (top !== null) Draw.rect(top, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+  drawScl(1, 1); // Java Draw.scl() (Draw.java L116-118)
+}
+
+/** Conveyor.drawPlanRegion (Conveyor.java L72-79) — ArmoredConveyor inherits it. */
+function drawConveyorPlanRegion(plan: AutotilerPlan, list: readonly AutotilerPlan[]): void {
+  const armored = plan.block.name === 'armored-conveyor';
+  const bits = getPlanTiling(plan, list, (tile, rotation, ox, oy, orot, oblock) =>
+    conveyorBlends(tile, rotation, ox, oy, orot, oblock, armored));
+  if (bits === null) return;
+
+  // regions[bits[0]][0] — frame 0 of the blend variant (Conveyor.java L77).
+  // Explicit w/h scaled by bits[1]/bits[2] (arc TextureRegion.scl() = Draw.scl).
+  const region = cachedRegion(`${plan.block.name}-${bits[0]}-0`);
+  if (region === null) return;
+  Draw.rect(region, planDrawX(plan), planDrawY(plan),
+    region.width * bits[1] * Draw.scl, region.height * bits[2] * Draw.scl, plan.rotation * 90);
+}
+
+/** Conduit.drawPlanRegion (Conduit.java L107-120) — ArmoredConduit inherits it. */
+function drawConduitPlanRegion(plan: AutotilerPlan, list: readonly AutotilerPlan[]): void {
+  const armored = armoredConduitNames.has(plan.block.name);
+  const bits = getPlanTiling(plan, list, (tile, rotation, ox, oy, orot, oblock) =>
+    armored
+      ? armoredConduitBlends(tile, rotation, ox, oy, orot, oblock)
+      : conduitBlends(tile, rotation, ox, oy, orot, oblock));
+  if (bits === null) return;
+
+  const name = plan.block.name;
+  const pa = Draw.getColorAlpha();
+  const botColor = conduitBotColor(plan.block);
+  drawScl(bits[1], bits[2]);
+  Draw.color(botColor, pa * botColor.a);
+  const bot = conduitBotRegion(name, bits[0]);
+  if (bot !== null) Draw.rect(bot, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+  Draw.color(Color.white, pa);
+  const top = conduitTopRegion(name, bits[0]);
+  if (top !== null) Draw.rect(top, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+  drawScl(1, 1); // Java Draw.scl()
+}
+
+/** DuctRouter.drawPlanRegion (DuctRouter.java L60-63): base unrotated + top at rot*90. */
+function drawDuctRouterPlanRegion(plan: AutotilerPlan): void {
+  const base = cachedRegion(plan.block.name);
+  if (base !== null) Draw.rect(base, planDrawX(plan), planDrawY(plan));
+  const top = cachedRegion(`${plan.block.name}-top`);
+  if (top !== null) Draw.rect(top, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+}
+
+/** Java blocks that override drawPlanRegion in this port's families
+ * (Duct: duct/armored-duct; Conveyor: conveyor/titanium/armored;
+ * Conduit: conduit/plated/reinforced; DuctRouter). Returns false when the
+ * generic fullIcon path should run. */
+export function drawAutotilerPlanRegion(plan: AutotilerPlan, list: readonly AutotilerPlan[]): boolean {
+  const name = plan.block.name;
+  if (name === 'duct' || name === 'armored-duct') { drawDuctPlanRegion(plan, list); return true; }
+  if (name === 'conveyor' || name === 'titanium-conveyor' || name === 'armored-conveyor') { drawConveyorPlanRegion(plan, list); return true; }
+  if (name === 'conduit' || name === 'plated-conduit' || name === 'reinforced-conduit') { drawConduitPlanRegion(plan, list); return true; }
+  if (name === 'duct-router') { drawDuctRouterPlanRegion(plan); return true; }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -2901,10 +3070,64 @@ export class LiquidJunctionBuild extends BehaviorBuild {
 export class ItemSourceBuild extends BehaviorBuild {
   sourceItem: Item | null = null;
 
+  // W17-A11 (R9-29): Java ItemSourceBuild.draw (ItemSource.java L77-87) —
+  // unconfigured: the "cross-full" placeholder region; configured: the whole
+  // tile filled with the item's color (Fill.square, tilesize/2 - 0.00001f).
+  // super.draw() (BuildingComp.draw L1276-1284) then draws the block region —
+  // the item-source FRAME with its transparent center — on TOP, so the fill
+  // shows through the middle. The port draws the base region directly
+  // (blockrenderer dispatches override builds to build.draw() and handles
+  // drawTeamTop itself; ItemSource has no team region).
+  draw(): void {
+    if (!canDraw()) return;
+    if (this.sourceItem === null) {
+      // Java: Draw.rect("cross-full", x, y)
+      const cross = cachedRegion('cross-full');
+      if (cross !== null) Draw.rect(cross, this.x, this.y);
+    } else {
+      Draw.color(this.sourceItem.color);
+      Fill.square(this.x, this.y, tilesize / 2 - 0.00001);
+      Draw.color();
+    }
+    const base = cachedRegion(this.block.name);
+    if (base !== null) Draw.rect(base, this.x, this.y);
+  }
+
+  // W17-A11 (R9-29): Java ItemSourceBuild.drawSelect (ItemSource.java
+  // L84-87): super.drawSelect() is a no-op for ItemSource (no drawOverlay /
+  // unit-factory text), so only drawItemSelection(outputItem) remains —
+  // BuildingComp.drawItemSelection (BuildingComp.java L1255-1263), duplicated
+  // here like BeamDrillBuild.drawSelect (apply.ts) since production.ts's
+  // helper is module-private.
+  drawSelect(): void {
+    if (this.sourceItem === null) return;
+    const dx = this.x - (this.block.size * tilesize) / 2;
+    const dy = this.y + (this.block.size * tilesize) / 2;
+    const h = 24 / 4; // iconSmall / 4 — Vars.java L139: iconSmall = 8*3
+    const region = findRegion(this.sourceItem.icon());
+    if (region === null) return;
+    const s = h * (region.width / region.height); // fullIcon.ratio()
+    Draw.mixcol(Color.darkGray, 1);
+    Draw.rect(region, dx, dy - 1, s, h);
+    Draw.reset();
+    Draw.rect(region, dx, dy, s, h);
+  }
+
+  // W17-V1 finding: Java ItemSourceBuild.updateTile (ItemSource.java L92-101)
+  // is a RATE-LIMITED counter loop (itemsPerSecond = 20 → limit = 60/20 = 3
+  // ticks per dump), NOT a dump-every-frame — the port ran ~3x too fast.
+  private sourceCounter = 0;
   updateTile(): void {
     if (this.sourceItem !== null) {
-      this.items!.set(this.sourceItem, this.block.itemCapacity);
-      this.dump(this.sourceItem);
+      // Java: counter += edelta(); while(counter >= 60f/itemsPerSecond) dump
+      this.sourceCounter += this.edelta();
+      const limit = 60 / 20; // 60f / itemsPerSecond (L93)
+      while (this.sourceCounter >= limit) {
+        this.items!.set(this.sourceItem, 1);
+        this.dump(this.sourceItem);
+        this.items!.set(this.sourceItem, 0);
+        this.sourceCounter -= limit;
+      }
     }
   }
 
@@ -2933,6 +3156,45 @@ export class ItemSourceBuild extends BehaviorBuild {
 /** LiquidSource — infinite configured liquid supply. */
 export class LiquidSourceBuild extends BehaviorBuild {
   sourceLiquid: Liquid | null = null;
+
+  // W17-A11 (R9-29): Java LiquidSourceBuild.draw (LiquidSource.java L71-85):
+  // super.draw() (base region) → "source-bottom" metal plate (@Load,
+  // L26-27) → the "cross" placeholder region when unconfigured, else the
+  // TILED liquid frames at full alpha (LiquidBlock.drawTiledFrames L39-74,
+  // padding 0) → the block region AGAIN on top (the frame). Both base draws
+  // kept 1:1 — the first is fully covered by the plate, the second frames
+  // the liquid.
+  draw(): void {
+    if (!canDraw()) return;
+    const base = cachedRegion(this.block.name);
+    if (base !== null) Draw.rect(base, this.x, this.y);
+    const bottom = cachedRegion('source-bottom');
+    if (bottom !== null) Draw.rect(bottom, this.x, this.y);
+    if (this.sourceLiquid === null) {
+      // Java: Draw.rect(crossRegion, x, y) — @Load("cross")
+      const cross = cachedRegion('cross') ?? cachedRegion('cross-full');
+      if (cross !== null) Draw.rect(cross, this.x, this.y);
+    } else {
+      drawTiledFrames(this.block.size, this.x, this.y, 0, 0, 0, 0, this.sourceLiquid, 1);
+    }
+    if (base !== null) Draw.rect(base, this.x, this.y);
+  }
+
+  // W17-A11 (R9-29): Java LiquidSourceBuild.drawSelect (LiquidSource.java
+  // L87-90): drawItemSelection(source) — same pattern as ItemSourceBuild.
+  drawSelect(): void {
+    if (this.sourceLiquid === null) return;
+    const dx = this.x - (this.block.size * tilesize) / 2;
+    const dy = this.y + (this.block.size * tilesize) / 2;
+    const h = 24 / 4;
+    const region = findRegion(this.sourceLiquid.icon());
+    if (region === null) return;
+    const s = h * (region.width / region.height);
+    Draw.mixcol(Color.darkGray, 1);
+    Draw.rect(region, dx, dy - 1, s, h);
+    Draw.reset();
+    Draw.rect(region, dx, dy, s, h);
+  }
 
   updateTile(): void {
     if (this.sourceLiquid !== null) {

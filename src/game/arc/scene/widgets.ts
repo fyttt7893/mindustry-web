@@ -1429,6 +1429,41 @@ export const TextFieldFilter = {
 let hiddenInput: HTMLInputElement | null = null;
 let hiddenInputOwner: TextField | null = null;
 
+// W17-A9 R9-20 -----------------------------------------------------------------
+// Soft-keyboard/user-activation hook. The scene processes touch events from a
+// queue drained in the app loop (rAF), so TextFieldClickListener.touchDown
+// (and therefore focusHiddenInput via the keyboard-focus FocusListener) runs
+// OUTSIDE the browser's transient user-activation window — focusing the
+// hidden DOM input there never opens a mobile soft keyboard. This hook runs
+// in the DOM pointerdown capture phase (a real user gesture) and focuses the
+// hidden input for the TextField the tap is about to hit, using the exact
+// same hit path as Scene.touchDown (scene.hit(x, y, true), deepest touchable
+// element). The queued touchDown that follows then only re-syncs the caret.
+let textFieldGestureHookInstalled = false;
+
+function installTextFieldGestureFocusHook(): void {
+  if (textFieldGestureHookInstalled || typeof window === 'undefined') return;
+  textFieldGestureHookInstalled = true;
+  window.addEventListener('pointerdown', (e: PointerEvent) => {
+    // only taps on the game canvas (the hidden input itself must not re-trigger)
+    if (!(e.target instanceof HTMLCanvasElement)) return;
+    const scene = Core.scene;
+    if (scene == null) return;
+    const rect = e.target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    let el: Element | null = scene.hit(x, y, true);
+    while (el != null && !(el instanceof TextField)) el = el.parent;
+    if (!(el instanceof TextField) || el.isDisabled()) return;
+    // W17-A9 TEMP PROBE (remove after live mobile verification):
+    console.info('[W17-A9] field gesture focus: userActivation='
+      + String((navigator as { userActivation?: { isActive: boolean } }).userActivation?.isActive));
+    (el as unknown as { gestureFocusHiddenInput(): void }).gestureFocusHiddenInput();
+  }, true);
+}
+// ^ W17-A9 R9-20
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- moveCursor is installed on the prototype below (arc package-private)
 export class TextField extends Element {
   static keyRepeatInitialTime = 0.4;
@@ -1479,6 +1514,7 @@ export class TextField extends Element {
   }
 
   protected initialize(): void {
+    installTextFieldGestureFocusHook(); // W17-A9 R9-20: canvas-gesture hidden-input focus
     this.addListener(this.createInputListener());
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
@@ -1529,7 +1565,33 @@ export class TextField extends Element {
   // -- hidden DOM input for IME / native text editing ----------------------
 
   protected focusHiddenInput(): void {
-    if (typeof document === 'undefined' || this.usingHiddenInput) return;
+    if (typeof document === 'undefined') return;
+    // W17-A9 R9-20: owner-aware re-entry. Re-acquire when ownership was taken
+    // by another field (the old `usingHiddenInput` guard stranded a field
+    // whose hidden input was stolen); skip the value clobber on re-entry so an
+    // in-flight IME composition is not destroyed.
+    const reentry = this.usingHiddenInput && hiddenInputOwner === this;
+    if (!reentry) this.acquireHiddenInput();
+    const input = hiddenInput;
+    if (input == null) return;
+    // W17-A9 R9-20: focus SYNCHRONOUSLY, no setTimeout deferral. Java
+    // TextField.java L921-922 calls input.setOnscreenKeyboardVisible(true)
+    // directly inside TextFieldClickListener.touchDown — a deferral here
+    // dropped the call outside the user-activation window, so mobile soft
+    // keyboards never opened (R9-20).
+    if (document.activeElement !== input) {
+      input.focus({ preventScroll: true });
+    }
+    input.setSelectionRange(this.cursor, this.hasSelection ? this.selectionStart : this.cursor);
+  }
+
+  /** W17-A9 R9-20: DOM-gesture entry (installTextFieldGestureFocusHook). */
+  protected gestureFocusHiddenInput(): void {
+    this.focusHiddenInput();
+  }
+
+  /** Creates/adopts the shared hidden input and binds this field's handlers. */
+  protected acquireHiddenInput(): void {
     this.usingHiddenInput = true;
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- module-scoped owner tracking
     hiddenInputOwner = this;
@@ -1558,13 +1620,6 @@ export class TextField extends Element {
         if (scene && scene.getKeyboardFocus() === self) scene.setKeyboardFocus(null);
       }
     };
-    // focus async so the current click event finishes
-    setTimeout(() => {
-      if (hiddenInputOwner === self) {
-        input.focus({ preventScroll: true });
-        input.setSelectionRange(self.cursor, self.hasSelection ? self.selectionStart : self.cursor);
-      }
-    }, 0);
   }
 
   protected removeHiddenInput(): void {
@@ -2138,12 +2193,32 @@ export class TextFieldClickListener extends ClickListener {
     if (count === 3) field.selectAll();
   }
 
+  /**
+   * Java arc TextFieldClickListener.setCursorPosition(x, y) — TextField.java
+   * L940-944. Moves the cursor WITHOUT clearing the selection and un-hides
+   * the caret. W17-A9 R9-19: the old code called the PUBLIC
+   * TextField.setCursorPosition(int) here, which clearSelection()s on every
+   * call — each touchDragged move wiped hasSelection, so the selection
+   * highlight (drawSelection, L1822) never had a chance to render.
+   */
+  protected setCursorPosition(x: number, _y: number): void {
+    const f = this.field as unknown as {
+      lastBlink: number; cursorOn: boolean; cursor: number; syncHiddenInput(): void;
+    };
+    f.lastBlink = 0;
+    f.cursorOn = false;
+    f.cursor = letterUnderCursor(this.field, x);
+    // port-only: keep the hidden DOM input's caret at the same index so text
+    // typed after a drag inserts at the caret (Java has no hidden input).
+    f.syncHiddenInput();
+  }
+
   touchDown(event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): boolean {
     if (!super.touchDown(event, x, y, pointer, button)) return false;
     const field = this.field;
     if (pointer === 0 && button !== KeyCode.mouseLeft) return false;
     if (field.isDisabled()) return true;
-    field.setCursorPosition(letterUnderCursor(field, x));
+    this.setCursorPosition(x, y);
     (field as unknown as { selectionStart: number }).selectionStart =
       (field as unknown as { cursor: number }).cursor;
     const stage = field.getScene();
@@ -2154,7 +2229,7 @@ export class TextFieldClickListener extends ClickListener {
 
   touchDragged(event: InputEvent, x: number, y: number, pointer: number): void {
     super.touchDragged(event, x, y, pointer);
-    this.field.setCursorPosition(letterUnderCursor(this.field, x));
+    this.setCursorPosition(x, y);
   }
 
   touchUp(event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): void {
@@ -2168,11 +2243,16 @@ export class TextFieldClickListener extends ClickListener {
     const field = this.field;
     const f = field as unknown as {
       cursor: number; selectionStart: number; hasSelection: boolean; usingHiddenInput: boolean;
+      lastBlink: number; cursorOn: boolean;
       passwordMode: boolean; moveCursor(forward: boolean, jump: boolean): void;
     };
     if (field.isDisabled()) return false;
     if (f.usingHiddenInput) return true; // the hidden DOM input handles keys
-    field.setCursorPosition(f.cursor);
+    // Java L959-960: un-hide the caret on any key press. (No
+    // setCursorPosition call in Java — the public one clearSelection()s and
+    // broke repeated shift+arrow anchor extension; W17-A9 R9-19.)
+    f.lastBlink = 0;
+    f.cursorOn = false;
 
     const stage = field.getScene();
     if (stage == null || stage.getKeyboardFocus() !== field) return false;

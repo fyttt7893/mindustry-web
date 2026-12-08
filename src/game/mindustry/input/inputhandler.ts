@@ -81,7 +81,7 @@
  */
 import { Core } from '@/game/core';
 import { KeyCode } from '@/game/arc/input/input';
-import { Mathf, Vec2 } from '@/game/arc/util/math';
+import { Mathf, Vec2, Rect } from '@/game/arc/util/math'; // W17-A7: Rect — camera.bounds (selectTypedUnits/selectAllUnits)
 import { Time } from '@/game/arc/util/time';
 import { SystemCursor, cursor as setCursor } from '@/game/arc/graphics/cursor';
 import type { Cursor } from '@/game/arc/graphics/cursor';
@@ -90,14 +90,17 @@ import { getSound } from '@/game/arc/audio/audio';
 import { lastViewPos } from '@/game/mindustry/io/saveio';
 import { logicCutsceneState } from '@/game/mindustry/logic/env-binding'; // W12-R10 D1
 import { state } from '@/game/mindustry/core/state';
-import { Events, LineConfirmEvent, ResetEvent, BlockBuildBeginEvent, BuildRotateEvent } from '@/game/mindustry/core/events';
+import { Events, LineConfirmEvent, ResetEvent, BlockBuildBeginEvent, BuildRotateEvent, Trigger } from '@/game/mindustry/core/events'; // W17-A7: Trigger.unitCommandChange/Position/Attack
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { world, World } from '@/game/mindustry/world/world';
 import type { FloorBlock } from '@/game/mindustry/world/tile';
 import { Geometry, Point2, Tile } from '@/game/mindustry/world/tile';
-import { ConveyorBuild, ConduitBuild } from '@/game/mindustry/world/blocks/distribution';
+import { ConveyorBuild, ConduitBuild, drawAutotilerPlanRegion } from '@/game/mindustry/world/blocks/distribution';
+// W17-A4: AutotilerPlan — the structural plan shape getTiling/drawPlanRegion
+// need (no import cycle: distribution.ts never imports this module).
+import type { AutotilerPlan } from '@/game/mindustry/world/blocks/distribution';
 // W11-A1c B2: the line-placement junction pass needs the transport block
 // families (Conveyor/Conduit getReplacement — Java Conveyor.java L112-121 /
 // Conduit.java L123-131).
@@ -115,7 +118,6 @@ import {
   deconstructSite,
   flipSiteToDeconstruct,
   flipSiteToConstruct,
-  drawBuildBeam,
   setConstructTapHandler,
 } from '@/game/mindustry/world/blocks/buildblock';
 import { Blocks } from '@/game/mindustry/content/blocks';
@@ -127,7 +129,11 @@ import type { Building } from '@/game/mindustry/world/building';
 import { UnitTypes } from '@/game/mindustry/content/units';
 import type { UnitType } from '@/game/mindustry/content/units';
 import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
-import type { Unit } from '@/game/mindustry/entities/unit';
+import type { Unit, BuildPlanView } from '@/game/mindustry/entities/unit';
+// W17-A6 (R9-6a/R9-6b): the player unit's BuilderComp surface (Java keeps
+// plans ON player.unit(); this port keeps them on the input handler — the
+// probe bridges unit.activelyBuilding()/buildPlan() to impl).
+import { setPlayerBuilderProbe } from '@/game/mindustry/entities/unit';
 import { Fx, Pal } from '@/game/mindustry/entities/effects';
 import { Layer } from '@/game/mindustry/graphics/layer';
 import { findRegion } from '@/game/mindustry/world/blocks/behavior-bridge';
@@ -161,6 +167,9 @@ import { Color } from '@/game/arc/graphics/color';
 import { contentUnlockedNow, placementUnlocked } from '@/game/mindustry/game/research';
 import { fogControl } from '@/game/mindustry/game/fogcontrol'; // W14-FOG3 G4: Build.validPlace static-fog term
 import { getOrAssignCommandAI, getUnitAI, CommandAI, CommandGroup, UnitCommands, collisionLayer } from '@/game/mindustry/ai'; // W10-C4b-R2 Diff A: command mode → CommandAI
+// W17-A7: drawCommanded ground/flying passes queue at the renderer's static-Z
+// boundaries (blockrenderer queueZDraw flushes at Layer.groundUnit / bullet).
+import { queueZDraw } from '@/game/mindustry/graphics/blockrenderer';
 import type { Teamc } from '@/game/mindustry/ai/aicontroller'; // W12-R4 D9: commandTap attack target (Unit | Building)
 
 const tilesize = Vars.tilesize;
@@ -200,6 +209,11 @@ export class BuildPlan {
   block: Block | null;
   breaking: boolean;
   config: unknown = null;
+
+  /** Java BuildPlan.worldContext (BuildPlan.java): true in gameplay (only the
+   * schematic-icon FBO render sets false, Schematics.java L269) — getTiling's
+   * checkWorld flag for autotiler ghost blending. W17-A4. */
+  worldContext = true;
 
   /** Last progress (0..1 for place plans; 1..0 for break plans). */
   progress = 0;
@@ -409,6 +423,20 @@ class InputHandlerImpl {
   commandRectX = 0;
   commandRectY = 0;
   selectedUnits: Unit[] = [];
+  // W17-A7 — Java InputHandler.java L113 `tappedOne` (a completed TAP gesture,
+  // set in tap(), cleared at every select press) + L52 commandBuildings.
+  tappedOne = false;
+  commandBuildings: Building[] = [];
+  // W17-A7 — GestureDetector(20, 0.5f, 0.3f, 0.15f, this) tap emulation
+  // (InputHandler.java L2242; arc GestureDetector.java L173-198). The port's
+  // desktop input is poll-based, so the tap-rectangle/count state lives here:
+  // press screen pos, last-tap millis/x/y and the consecutive-tap count.
+  private cmdPressX = 0;
+  private cmdPressY = 0;
+  private cmdTapCount = 0;
+  private cmdLastTapMillis = 0;
+  private cmdLastTapX = 0;
+  private cmdLastTapY = 0;
 
   /** Java DesktopInput.java L32-33 — current cursor type. */
   cursorType: Cursor = SystemCursor.arrow;
@@ -831,6 +859,36 @@ class InputHandlerImpl {
         this.commandRect = false;
         this.selectedUnits.length = 0;
       }
+
+      // W17-A7: Java DesktopInput.java L312-329 — validate the commanding
+      // units every frame (L313: !allowCommand || !isValid() || wrong team;
+      // allowCommand = CommandAI controller — the port's lazy CommandAI
+      // equivalent is `u.player == null`) then selectAllUnits: G
+      // (Binding.selectAllUnits, Binding.java L43) selects every commandable
+      // controlSelectGlobal unit; Alt held (selectAcrossScreen, L46) limits
+      // the box to the camera bounds instead.
+      for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
+        const su = this.selectedUnits[i]!;
+        if (su.player != null || !su.isValid() || su.team !== Vars.player.team) {
+          this.selectedUnits.splice(i, 1);
+        }
+      }
+      if (this.commandMode && input.keyTap(KeyCode.g)) {
+        this.selectedUnits.length = 0;
+        this.commandBuildings.length = 0;
+        if (input.keyDown(KeyCode.altLeft)) {
+          const r = renderer.camera.bounds(new Rect());
+          for (const su of this.selectedCommandUnits(r.x, r.y, r.width, r.height)) {
+            if (su.type.controlSelectGlobal) this.selectedUnits.push(su);
+          }
+        } else {
+          for (const su of Vars.player.team.data().units) {
+            if (su.player == null && su.isValid() && su.type.controlSelectGlobal) {
+              this.selectedUnits.push(su as Unit);
+            }
+          }
+        }
+      }
     }
 
     // -- player unit movement + respawn -------------------------------------
@@ -902,12 +960,28 @@ class InputHandlerImpl {
     this.updateBuildPlans();
 
     // validate selected units (Java removes invalid ones) — filter IN PLACE:
-    // `control.selectedUnits` exports this exact array reference
+    // `control.selectedUnits` exports this exact array reference. W17-A7: the
+    // !allowCommand half of Java DesktopInput.java L313 (player-possessed
+    // units have no CommandAI) is folded in here too.
     for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
       const u = this.selectedUnits[i];
-      if (!u.isValid() || u.team !== Vars.player.team) {
+      if (u.player != null || !u.isValid() || u.team !== Vars.player.team) {
         this.selectedUnits.splice(i, 1);
       }
+    }
+
+    // W17-A7: Java Renderer.java L368 `control.input.drawCommanded()` —
+    // queues the three Draw.draw passes of InputHandler.drawCommanded
+    // (L1208-1220): Layer.groundUnit-1 (ground rings, UNDER ground units),
+    // Layer.plans (flying rings, over darkness) and Layer.overlayUI (the
+    // attack-target markers — kept in draw() below). The port's inputhandler
+    // update runs BEFORE renderer.draw each frame (launcher.ts L487 → L502),
+    // so queueing here lands the passes at the renderer's static-Z flush
+    // boundaries (queueZDraw 59 flushes at flushStaticZ(Layer.groundUnit),
+    // 85 at flushStaticZ(Layer.bullet) — Java order darkness(80) < plans(85)
+    // < bullet(100); flyingUnitLow(90) is a documented two-queue residual).
+    if (this.commandMode && !state.isMenu) {
+      this.drawCommanded();
     }
   }
 
@@ -1105,6 +1179,11 @@ class InputHandlerImpl {
     // starts a command drag in command mode, otherwise taps the tile's
     // building (tileAt = world.tile(tileX, tileY), InputHandler.java L2093).
     if (input.keyTap(KeyCode.mouseLeft) && !(scene !== null && scene.hasMouse())) {
+      // W17-A7: Java DesktopInput.java L566-567 — every select press clears
+      // tappedOne; the press position feeds the tap-rectangle test on release.
+      this.tappedOne = false;
+      this.cmdPressX = input.mouseX;
+      this.cmdPressY = input.mouseY;
       const selected = world.tile(this.cursorTileX(), this.cursorTileY());
       if (this.commandMode) {
         this.commandRect = true;
@@ -1185,6 +1264,15 @@ class InputHandlerImpl {
       if (unit !== null && !unit.dead) unit.mineTile = null;
     }
 
+    // W17-A7: Java DesktopInput.java L920-929 (touchDown) — Binding.commandQueue
+    // (mouseMiddle, Binding.java L40) taps a QUEUED command while commanding.
+    // (The keyTap variant L881-883 only fires for non-mouse rebinds — default
+    // is a mouse key, so touchDown is the live path.)
+    if (input.keyTap(KeyCode.mouseMiddle) && this.commandMode && !(scene !== null && scene.hasMouse())) {
+      const m = this.mouseWorld();
+      this.commandTap(m.x, m.y, true);
+    }
+
     // Java DesktopInput.java:613-616 — F (Binding.schematicSelect) starts a
     // schematic drag-selection at the raw cursor (not while breaking)
     if (input.keyTap(KeyCode.f) && !(scene !== null && scene.hasKeyboard()) && this.mode !== PlaceMode.breaking) {
@@ -1247,6 +1335,11 @@ class InputHandlerImpl {
         // button deletes it (see the deleting hold below).
         this.deleting = true;
       } else if (this.commandMode) {
+        // W17-A7: Java DesktopInput.java L696 + L718-721 — the select press
+        // clears tappedOne and arms the command rect at the mouse world pos.
+        this.tappedOne = false;
+        this.cmdPressX = input.mouseX;
+        this.cmdPressY = input.mouseY;
         this.commandRect = true;
         this.commandRectX = this.mouseWorld().x;
         this.commandRectY = this.mouseWorld().y;
@@ -1310,6 +1403,35 @@ class InputHandlerImpl {
       this.selectX = -1;
       this.selectY = -1;
       this.overrideLineRotation = false;
+
+      // W17-A7: GestureDetector tap emulation — arc GestureDetector.java
+      // L173-198 (tap rectangle half-size 20px, count interval 0.5s; detector
+      // params from InputHandler.java L2242) + Java DesktopInput.tap
+      // (L901-917): a select press+release inside the tap rectangle and not
+      // over UI is a TAP — tappedOne is set (selectUnitsRect then skips the
+      // box select), a second tap within the window double-selects the type,
+      // a single tap toggles the tapped unit / building.
+      if (this.commandMode && this.commandRect) {
+        const tapX = input.mouseX;
+        const tapY = input.mouseY;
+        if (Math.abs(tapX - this.cmdPressX) < 20 && Math.abs(tapY - this.cmdPressY) < 20
+          && !(scene !== null && scene.hasMouse())) {
+          this.tappedOne = true;
+          if (Time.millis() - this.cmdLastTapMillis > 500
+            || Math.abs(tapX - this.cmdLastTapX) >= 20 || Math.abs(tapY - this.cmdLastTapY) >= 20) {
+            this.cmdTapCount = 0;
+          }
+          this.cmdTapCount++;
+          this.cmdLastTapMillis = Time.millis();
+          this.cmdLastTapX = tapX;
+          this.cmdLastTapY = tapY;
+          if (this.cmdTapCount >= 2) {
+            this.selectTypedUnits();
+          } else {
+            this.tapCommandUnit();
+          }
+        }
+      }
 
       if (this.commandRect) {
         this.selectUnitsRect();
@@ -2903,11 +3025,17 @@ class InputHandlerImpl {
     return { x1, y1, x2, y2 };
   }
 
-  /** Java InputHandler.removeSelection (L1870-1876): break every breakable
+  /** Java InputHandler.removeSelection (L1870-1921): break every breakable
    * building in the (per-axis clamped) drag rectangle and drop overlapping
    * place plans. DesktopInput passes maxSchematicSize while a schematic
-   * drag (F held) is armed. */
-  removeSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number = InputHandlerImpl.maxLength): void {
+   * drag (F held) is armed. flush=true (the boolean overload, L1875-1877 —
+   * used by MobileInput's line-break release, MobileInput.java L577) does
+   * NOT break instantly: it queues breaking BuildPlans into selectPlans for
+   * the mobile confirm-✓ flow (MobileInput.java L251-253 breaks them via
+   * tryBreakBlock) and additionally drops overlapping PLACE plans from
+   * selectPlans (L1911-1920 — desktop flush=false never touches selectPlans
+   * there). W17-A13. */
+  removeSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number = InputHandlerImpl.maxLength, flush = false): void {
     ({ x1, y1, x2, y2 } = this.clampSelection(x1, y1, x2, y2, maxLength));
     // Java normalizeArea L446-455: swap to min-corner (W12-R4 D1)
     if (x2 < x1) { const t = x2; x2 = x1; x1 = t; }
@@ -2916,8 +3044,23 @@ class InputHandlerImpl {
 
     for (let x = minX; x <= maxX; x++) {
       for (let y = minY; y <= maxY; y++) {
-        if (this.validBreak(x, y)) {
-          this.tryBreakBlock(x, y);
+        if (!flush) {
+          // Java L1891-1892: desktop breaks instantly (tryBreakBlock itself
+          // re-checks validBreak, InputHandler.java L2342-2346)
+          if (this.validBreak(x, y)) {
+            this.tryBreakBlock(x, y);
+          }
+        } else {
+          // W17-A13 — Java L1887-1895: world.tileBuilding resolves a
+          // multi-block building to its ORIGIN tile; a breaking BuildPlan is
+          // queued at the origin unless one is already queued on that exact
+          // tile (identity compare, like Java's r.tile() == tile).
+          const tile = world.tileBuilding(x, y);
+          if (tile === null) continue;
+          if (this.validBreak(tile.x, tile.y)
+            && !this.selectPlans.some((r) => r.tile() === tile)) {
+            this.selectPlans.push(new BuildPlan(tile.x, tile.y));
+          }
         }
       }
     }
@@ -2947,6 +3090,23 @@ class InputHandlerImpl {
       }
     }
 
+    // W17-A13 — Java L1911-1920: while flushing, overlapping PLACE plans are
+    // also dropped from the PENDING selectPlans queue (the breaking plans
+    // queued above are `breaking` and survive); desktop (flush=false) never
+    // touches selectPlans here — "don't remove plans on desktop, where
+    // flushing is false".
+    if (flush) {
+      for (let i = this.selectPlans.length - 1; i >= 0; i--) {
+        const sp = this.selectPlans[i];
+        if (sp.breaking || sp.block === null) continue;
+        sp.bounds(tmpBounds1);
+        const r2 = tmpBounds1;
+        if (r2.x < selX + selW && r2.x + r2.w > selX && r2.y < selY + selH && r2.y + r2.h > selY) {
+          this.selectPlans.splice(i, 1);
+        }
+      }
+    }
+
     // Java L1925-1935: drop overlapping TEAM rebuild plans (ghost blocks;
     // block.bounds(plan.x, plan.y) — the centered form).
     {
@@ -2966,10 +3126,11 @@ class InputHandlerImpl {
 
   // -- build plan progress (Java BuilderComp.updateBuildLogic) ------------------
 
-  /** The site the player unit is currently registered as builder of (port-only
-   *  bookkeeping — Java's builder calls construct() on ONE plan per tick, the
-   *  head of the queue after validation/rotation). */
-  private activeSite: ConstructBuild | null = null;
+  /** The construction site the player builder is currently working (Java
+   *  BuilderComp's active plan — updateBuildPlans rotates to it each frame).
+   *  W17-A6: public — the player-builder probe (setPlayerBuilderProbe at the
+   *  bottom of this file) reads it for unit.activelyBuilding()/buildPlan(). */
+  activeSite: ConstructBuild | null = null;
 
   /**
    * Java BuilderComp.validatePlans (L57-74): drop plans whose target is gone
@@ -3295,8 +3456,8 @@ class InputHandlerImpl {
    * like the original.
    *
    * Port notes (documented deviations):
-   * - `planConfig.hide()` (L1974) and `commandBuildings` (L1978) are not
-   *   ported (no plan-config UI / no command building selection).
+   * - `planConfig.hide()` (L1974) is not ported (no plan-config UI);
+   *   commandBuildings.clear() (L1978) IS ported (W17-A7).
    * - `this.selected` (+ the accent square in drawOverlays) is a port-only
    *   bookkeeping of the last interactable tap; Java has no equivalent field.
    * - The synthetic-block item inventory `inv.showFor` (L2016-2022) IS ported
@@ -3304,16 +3465,16 @@ class InputHandlerImpl {
    */
   tileTapped(build: Building | null): boolean {
     // Java L1975-1979: ONLY a null build hides the fragments and consumes
-    // nothing (plus commandBuildings.clear() — no command-building list in
-    // the port). A NON-interactable build (enemy building) falls through the
-    // chain below — a shown config fragment still consumes the tap
-    // (L1996-2005), it just never shows a new one (W12-R4 D11: the old
-    // combined guard hid the config panel on enemy-building taps where
-    // vanilla keeps it).
+    // nothing (plus commandBuildings.clear() — W17-A7). A NON-interactable
+    // build (enemy building) falls through the chain below — a shown config
+    // fragment still consumes the tap (L1996-2005), it just never shows a
+    // new one (W12-R4 D11: the old combined guard hid the config panel on
+    // enemy-building taps where vanilla keeps it).
     if (build === null) {
-      // Java L1974-1976: planConfig.hide() (unported) + inv.hide() +
-      // config.hideConfig() (+ commandBuildings.clear(), unported).
+      // Java L1974-1978: planConfig.hide() (unported) + inv.hide() +
+      // config.hideConfig() + commandBuildings.clear().
       this.selected = null;
+      this.commandBuildings.length = 0; // W17-A7 (Java L1978)
       blockInv.hide();
       blockConfig.hideConfig();
       return false;
@@ -3507,8 +3668,9 @@ class InputHandlerImpl {
    * range" (Java passes Float.MAX_VALUE). Port: the ACTIVE SITE (the plan
    * updateBuildPlans is working on this frame) is always in range; otherwise
    * fall back to the queue head like Java's buildPlan().
+   * W17-A6: public — the player-builder probe forwards to it.
    */
-  private playerActivelyBuilding(): boolean {
+  playerActivelyBuilding(): boolean {
     if (!this.isBuilding) return false;
     if (this.activeSite !== null) return true;
     if (this.plans.length === 0) return false;
@@ -3597,75 +3759,219 @@ class InputHandlerImpl {
     return this.itemDepositCooldown <= 0;
   }
 
-  // -- command mode (InputHandler subset) ---------------------------------------
+  // -- command mode (InputHandler subset) — W17-A7 1:1 pass ---------------------
 
-  /** selectUnitsRect: box-select own commandable units.
-   *  Java InputHandler.selectUnitsRect (L1092-1110) → selectedCommandUnits
-   *  (L2209-2215): the intersect rect is grown by rad=4 per SIDE minus half
-   *  on the min corner — x-2 … x+w+6 — and filters !isCommandable (the
-   *  port's lazy CommandAI registry makes the isCommandable filter
-   *  inapplicable — box-selected units get their CommandAI only on the first
-   * order; player-possessed units are dropped by commandTap instead). */
+  /** Java InputHandler.selectedCommandUnits (L2209-2215): the player-team
+   *  unit tree intersect grown by rad=4/side (x-2 … x+w+6) minus
+   *  !isCommandable units. Port: unit-group iteration; isCommandable (Java:
+   *  controller instanceof CommandAI) maps to `u.player == null` — the port
+   *  installs a unit's CommandAI lazily on its first order (getOrAssignCommandAI),
+   *  so a never-commanded own unit is still selectable, exactly like Java's
+   *  every-unit-has-a-CommandAI controller prov. */
+  selectedCommandUnits(x: number, y: number, w: number, h: number, pred?: (u: Unit) => boolean): Unit[] {
+    const out: Unit[] = [];
+    const x0 = x - 2, y0 = y - 2, x1 = x + w + 6, y1 = y + h + 6;
+    for (const u of Groups.unit.all) {
+      if (u.team !== Vars.player.team || !u.isValid() || u.player != null) continue;
+      if (u.x < x0 || u.x > x1 || u.y < y0 || u.y > y1) continue;
+      if (pred !== undefined && !pred(u)) continue;
+      out.push(u);
+    }
+    return out;
+  }
+
+  /** Java InputHandler.selectedCommandUnit (L2174-2180): nearest commandable
+   *  own unit inside the 4x4 world box at (x, y), min by dst - hitSize/2. */
+  private selectedCommandUnit(x: number, y: number): Unit | null {
+    let best: Unit | null = null;
+    let bestScore = 0;
+    for (const u of Groups.unit.all) {
+      if (u.team !== Vars.player.team || !u.isValid() || u.player != null) continue;
+      if (u.x < x - 2 || u.x > x + 2 || u.y < y - 2 || u.y > y + 2) continue;
+      const score = Mathf.dst(u.x, u.y, x, y) - u.hitSize / 2;
+      if (best === null || score < bestScore) {
+        best = u;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  /** Java InputHandler.selectedCommandBuildings (L2196-2207): own-team
+   *  commandable buildings inside the (grown) rect. Port: world.builds(). */
+  private selectedCommandBuildings(x: number, y: number, w: number, h: number): Building[] {
+    const out: Building[] = [];
+    const x0 = x - 2, y0 = y - 2, x1 = x + w + 6, y1 = y + h + 6;
+    for (const b of world.builds()) {
+      if (b.team !== Vars.player.team || !b.isCommandable()) continue;
+      if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
+      out.push(b);
+    }
+    return out;
+  }
+
+  /** Java InputHandler.selectUnitsRect (L1092-1112): finalize the command
+   *  drag — box-select own units (multiUnitSelect() is false → the list is
+   *  cleared first, L1096-1101); when NO units match, commandable BUILDINGS
+   *  in the rect are selected instead (L1106-1108). A completed TAP
+   *  (tappedOne, set by the GestureDetector emulation) skips the selection. */
   selectUnitsRect(): void {
     if (this.commandMode && this.commandRect) {
-      const mouse = this.mouseWorld();
-      const x = Math.min(this.commandRectX, mouse.x);
-      const y = Math.min(this.commandRectY, mouse.y);
-      const w = Math.abs(mouse.x - this.commandRectX);
-      const h = Math.abs(mouse.y - this.commandRectY);
-      this.selectedUnits.length = 0;
-      for (const u of Groups.unit.all) {
-        if (u.team !== Vars.player.team || !u.isValid()) continue;
-        if (u.x >= x - 2 && u.x <= x + w + 6 && u.y >= y - 2 && u.y <= y + h + 6) {
-          this.selectedUnits.push(u);
+      if (!this.tappedOne) {
+        const mouse = this.mouseWorld();
+        this.selectedUnits.length = 0;
+        const units = this.selectedCommandUnits(this.commandRectX, this.commandRectY,
+          mouse.x - this.commandRectX, mouse.y - this.commandRectY);
+        this.commandBuildings.length = 0;
+        for (const u of units) this.selectedUnits.push(u);
+        if (this.selectedUnits.length === 0) {
+          const builds = this.selectedCommandBuildings(this.commandRectX, this.commandRectY,
+            mouse.x - this.commandRectX, mouse.y - this.commandRectY);
+          for (const b of builds) this.commandBuildings.push(b);
         }
+        Events.fireTrigger(Trigger.unitCommandChange);
       }
       this.commandRect = false;
     }
   }
 
-  /** commandTap: move/attack order for the selected units.
-   * Java InputHandler.commandTap (L1164-1204). */
-  commandTap(x: number, y: number): void {
-    if (this.selectedUnits.length === 0) return;
+  /** Java InputHandler.selectTypedUnits (L1115-1125): double-click — select
+   *  every on-screen unit of the tapped unit's TYPE. */
+  selectTypedUnits(): void {
+    if (this.commandMode) {
+      const mouse = this.mouseWorld();
+      const unit = this.selectedCommandUnit(mouse.x, mouse.y);
+      if (unit != null) {
+        this.selectedUnits.length = 0;
+        const r = renderer.camera.bounds(new Rect());
+        const units = this.selectedCommandUnits(r.x, r.y, r.width, r.height, (u) => u.type === unit.type);
+        for (const u of units) this.selectedUnits.push(u);
+        Events.fireTrigger(Trigger.unitCommandChange);
+      }
+    }
+  }
 
-    // Java L1171-1175 (W12-R4 D9): attack-target priority — the enemy
+  /** Java InputHandler.tapCommandUnit (L1127-1156): single tap — toggle the
+   *  tapped unit in the selection; tapping a non-unit toggles own
+   *  commandable BUILDINGS (commandBuildings) and clears the unit selection. */
+  tapCommandUnit(): void {
+    if (this.commandMode) {
+      const mouse = this.mouseWorld();
+      const unit = this.selectedCommandUnit(mouse.x, mouse.y);
+      const build = world.buildWorld(mouse.x, mouse.y);
+      if (unit != null) {
+        const idx = this.selectedUnits.indexOf(unit);
+        if (idx === -1) {
+          this.selectedUnits.push(unit);
+        } else {
+          this.selectedUnits.splice(idx, 1);
+        }
+        this.commandBuildings.length = 0;
+      } else {
+        // deselect
+        this.selectedUnits.length = 0;
+        if (build !== null && build.team === Vars.player.team && build.isCommandable()) {
+          const bi = this.commandBuildings.indexOf(build);
+          if (bi !== -1) {
+            this.commandBuildings.splice(bi, 1);
+          } else {
+            this.commandBuildings.push(build);
+          }
+        } else {
+          this.commandBuildings.length = 0;
+        }
+      }
+      Events.fireTrigger(Trigger.unitCommandChange);
+    }
+  }
+
+  /** commandTap: move/attack order for the selected units.
+   *  Java InputHandler.commandTap (L1158-1198) — right-click / mobile order
+   *  tap; `queue` (Binding.commandQueue) appends to the command queue instead
+   *  of replacing the order. */
+  commandTap(x: number, y: number, queue = false): void {
+    if (!this.commandMode) return;
+
+    // Java L1169-1191 (W12-R4 D9): attack-target priority — the enemy
     // BUILDING under the tap first (world.buildWorld), then the
     // selectedEnemyUnit box; a null or same-team building falls through to
-    // the unit search. (The old inline unit loop only ever targeted units,
-    // so ordering an attack on an enemy building just made the units move.)
-    let attack: Teamc | null = world.buildWorld(x, y);
-    if (attack === null || attack.team === Vars.player.team) {
-      attack = this.selectedEnemyUnit(x, y);
+    // the unit search.
+    if (this.selectedUnits.length > 0) {
+      let attack: Teamc | null = world.buildWorld(x, y);
+      if (attack === null || attack.team === Vars.player.team) {
+        attack = this.selectedEnemyUnit(x, y);
+      }
+      this.commandUnits(this.selectedUnits, attack, new Vec2(x, y), queue);
     }
 
-    // Java InputHandler.commandUnits (L309-397): every selected unit gets a
-    // CommandAI order — a position becomes commandPosition, an enemy target
-    // commandTarget; multi-unit orders get a formation group (final batch).
-    const units = this.selectedUnits.filter((u) => u.isValid() && u.player == null);
+    // Java L1194-1196: Call.commandBuilding — commanding selected factories.
+    if (this.commandBuildings.length > 0) {
+      this.commandBuilding(this.commandBuildings, new Vec2(x, y));
+    }
+  }
+
+  /** Java InputHandler.commandUnits (L309-405, the @Remote body — one batch,
+   *  the port has no 200-unit chunking): every selected unit gets a
+   *  CommandAI order — a valid enemy target becomes commandTarget /
+   *  commandQueue, a position commandPosition / commandQueue; multi-unit
+   *  non-queued orders get a formation group per physics layer (L369-397). */
+  private commandUnits(selected: Unit[], teamTarget: Teamc | null, posTarget: Vec2, queueCommand: boolean): void {
+    const units = selected.filter((u) => u.isValid() && u.player == null);
+    if (units.length === 0) return;
+
+    // Java L323-327
+    if (teamTarget != null) {
+      Events.fireTrigger(Trigger.unitCommandAttack);
+    } else {
+      Events.fireTrigger(Trigger.unitCommandPosition);
+    }
+
     const groups = new Map<number, CommandGroup>();
+    let anyCommandedTarget = false;
 
     for (const u of units) {
       const ai = getOrAssignCommandAI(u);
       if (ai == null) continue;
       u.controller = 'ai'; // tick through the ai/ registry (Java controller prov)
 
-      // implicitly order it to move (Java L330-333)
+      // implicitly order it to move (Java L333-337)
       if (ai.command == null || ai.command.switchToMove) {
         ai.commandWith(UnitCommands.move);
       }
 
-      ai.commandQueue.length = 0;      // not a queued (shift) order
-      if (attack !== null) {
-        ai.commandTargetTo(attack);     // Java: commandTarget(teamTarget) — Unit or Building
-      } else {
-        ai.commandPositionTo(new Vec2(x, y)); // Java: commandPosition(posTarget)
+      // Java L339-356: an enemy target only sticks when this unit can target
+      // it — UnitComp.canTarget(u) for units, targetGround for buildings;
+      // otherwise (or for positions) the order becomes a move/queue entry.
+      const targetIsUnit = (teamTarget as unknown as { type?: unknown } | null)?.type !== undefined;
+      const canAttackTarget = teamTarget != null && teamTarget.team !== Vars.player.team
+        && !(targetIsUnit && !(teamTarget as Unit).checkTarget(u.type.targetAir, u.type.targetGround))
+        && !(!targetIsUnit && !u.type.targetGround);
+
+      if (canAttackTarget) {
+        anyCommandedTarget = true;
+        if (queueCommand) {
+          ai.commandQueuePush(teamTarget);
+        } else {
+          ai.commandQueue.length = 0;
+          ai.commandTargetTo(teamTarget);
+        }
+      } else if (posTarget != null) {
+        if (queueCommand) {
+          ai.commandQueuePush(posTarget);
+        } else {
+          ai.commandQueue.length = 0;
+          ai.commandPositionTo(posTarget);
+        }
       }
 
-      if (ai.commandQueue.length <= 0) ai.group = null; // Java L361-363
+      if (ai.commandQueue.length <= 0) ai.group = null; // Java L359-361
+    }
 
-      // assign a formation group per collision layer (Java L371-393)
-      if (ai.commandQueue.length === 0 && units.length > 1) {
+    // Java L369-390 (finalBatch): one group per collision layer, only for
+    // NON-queued multi-unit orders.
+    for (const u of units) {
+      const ai = getUnitAI(u);
+      if (ai instanceof CommandAI && ai.commandQueue.length === 0 && units.length > 1) {
         let layer = collisionLayer(u);
         if (layer === -1) layer = 0;
         let group = groups.get(layer);
@@ -3675,14 +3981,50 @@ class InputHandlerImpl {
       }
     }
 
+    // Java L392-397 — formation dest = the target (attack target or position).
+    const targetAsVec = teamTarget != null ? new Vec2(teamTarget.x, teamTarget.y) : posTarget;
     for (const [layer, group] of groups) {
-      if (group.units.length > 0) group.calculateFormation(new Vec2(x, y), layer);
+      if (group.units.length > 0) group.calculateFormation(targetAsVec, layer);
     }
 
-    if (attack !== null) {
-      Fx.attackCommand.at(attack.x, attack.y);
-    } else {
-      Fx.moveCommand.at(x, y);
+    // Java L400-406: local player + not paused → the command click effect.
+    if (!state.isPaused) {
+      if (anyCommandedTarget && teamTarget != null) {
+        Fx.attackCommand.at(teamTarget.x, teamTarget.y);
+      } else {
+        Fx.moveCommand.at(posTarget.x, posTarget.y);
+      }
+    }
+  }
+
+  /** Java InputHandler.commandBuilding (L469-493, the @Remote body):
+   *  commanding selected commandable buildings (unit factories /
+   *  reconstructors) sets their rally point (build.onCommand → commandPos). */
+  private commandBuilding(buildings: Building[], target: Vec2): void {
+    for (const build of buildings) {
+      if (build == null || build.team !== Vars.player.team || !build.isCommandable()) continue;
+
+      // Java UnitFactoryBuild/ReconstructorBuild.onCommand (UnitFactory.java
+      // L259-261): commandPos = target — the port's rally-point fields
+      // (units.ts commandX/Y/Set) are set via structural duck-typing so this
+      // stays inside the command region (units.ts is not this task's file).
+      const cb = build as unknown as {
+        onCommand?: (t: Vec2) => void;
+        commandSet?: boolean; commandX?: number; commandY?: number;
+      };
+      if (typeof cb.onCommand === 'function') {
+        cb.onCommand(target);
+      } else if (typeof cb.commandX === 'number') {
+        cb.commandX = target.x;
+        cb.commandY = target.y;
+        cb.commandSet = true;
+      }
+
+      if (!state.isPaused) {
+        Fx.moveCommand.at(target.x, target.y);
+      }
+      // Java L490: Events.fire(new BuildingCommandEvent(...)) — no listener
+      // in the port, skipped.
     }
   }
 
@@ -3996,6 +4338,9 @@ class InputHandlerImpl {
     // queued plan draws with its live validity (validPlace || the same
     // block's site already on the tile), EXCEPT plans that already progressed
     // (> 0.01) and the plan of the ACTIVE site — the site renders those.
+    // W17-A4: Java drawBuildPlans passes `plan` + `allPlans` to every ghost
+    // draw (L1455) — cached per frame for the autotiler drawPlanRegion path.
+    const ghostPlans = this.allGhostPlans();
     for (const plan of this.plans) {
       const site = world.build(plan.x, plan.y);
       // Java drawBuildPlans L1449: the ACTIVE plan is skipped only when
@@ -4015,7 +4360,7 @@ class InputHandlerImpl {
         // previews, not on already-queued plans).
         const valid = this.buildValidPlace(plan.x, plan.y, plan.block!, plan.rotation) ||
           (site instanceof ConstructBuild && site.current === plan.block);
-        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid);
+        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid, { plan, list: ghostPlans });
       }
     }
 
@@ -4048,7 +4393,7 @@ class InputHandlerImpl {
       if (sblock.rotate && sblock.drawArrow) {
         this.drawArrow(sblock, splan.x, splan.y, splan.rotation, valid);
       }
-      this.drawPlan(splan.x, splan.y, sblock, splan.rotation, valid);
+      this.drawPlan(splan.x, splan.y, sblock, splan.rotation, valid, { plan: splan, list: this.allGhostPlans() });
       this.drawSelected(splan.x, splan.y, sblock,
         this.getPlanRect(splan.x, splan.y, sblock.size, splan) !== null ? Pal.remove : Pal.accent);
     }
@@ -4077,13 +4422,16 @@ class InputHandlerImpl {
     // Java's `block` (L197-198, not plan.block — differs only for
     // junction-replaced tails). W12-R4 D4b/D17.)
     if (this.mode === PlaceMode.placing && this.block !== null) {
+      // W17-A4: the line-preview ghost pass gets plan+allPlans like Java
+      // (DesktopInput.drawBottom L194-202 → InputHandler.drawPlan(plan)).
+      const lineGhostPlans = this.allGhostPlans();
       for (let i = 0; i < this.linePlans.length; i++) {
         const plan = this.linePlans[i];
         if (i === this.linePlans.length - 1 && plan.block !== null && plan.block.rotate && plan.block.drawArrow) {
           this.drawArrow(this.block, plan.x, plan.y, plan.rotation);
         }
         this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation,
-          this.validPlace(plan.x, plan.y, plan.block!, plan.rotation));
+          this.validPlace(plan.x, plan.y, plan.block!, plan.rotation), { plan, list: lineGhostPlans });
       }
 
       // Java DesktopInput L199 → drawOverPlan (L1839-1845): config overlays
@@ -4099,9 +4447,13 @@ class InputHandlerImpl {
     // schematic placement ghosts (Java DesktopInput.drawBottom L174-186: each
     // selectPlan is drawn with its own validPlace tint; the drawOverPlan
     // config-top overlay pass is not ported)
-    for (const plan of this.selectPlans) {
-      const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
-      this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid);
+    {
+      // W17-A4: Java drawPlan(plan) → plan.block.drawPlan(plan, allPlans, …).
+      const selectGhostPlans = this.allGhostPlans();
+      for (const plan of this.selectPlans) {
+        const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
+        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid, { plan, list: selectGhostPlans });
+      }
     }
 
     // Java DesktopInput L177-187: schematic plans draw the over-config pass
@@ -4142,6 +4494,8 @@ class InputHandlerImpl {
       }
       Draw.color();
       const valid = this.validPlace(cx, cy, this.block, rot);
+      // W17-A4: no real plan here — Java uses the bplan scratch + allPlans
+      // (InputHandler.drawPlan L1855-1862); drawPlan's fallback does both.
       this.drawPlan(cx, cy, this.block, rot, valid);
       drawBlockPlace(this.block, cx, cy, rot, valid);
 
@@ -4183,35 +4537,13 @@ class InputHandlerImpl {
       this.drawMiningBeam(u, px, py);
     }
 
-    // build beams (Java BuilderComp.drawBuilding L317-347 + drawBuildingBeam
-    // L349-380): ONE beam to the ACTIVE site (the plan the builder works on),
-    // the rotating focus square at the unit's beam origin (L376) and the
-    // buildbeam.frag pulse; the Drawf.buildBeam corner-triangle variant is
-    // used because the port's batch cannot swap shaders (the frag's moving
-    // diagonal stripes are approximated by the alpha pulse).
-    {
-      const bUnit = this.playerUnit();
-      const site = this.activeSite;
-      if (bUnit !== null && !bUnit.dead && bUnit.added && !bUnit.mining() &&
-        site !== null && site.block !== null && site.isValid()) {
-        // Java L341: focusLen = buildBeamOffset + absin(time, 3f, 0.6f)
-        const focusLen = bUnit.type.buildBeamOffset + Mathf.absin(Time.time, 3, 0.6);
-        const px = bUnit.x + Angles2.trnsx(bUnit.rotation, focusLen);
-        const py = bUnit.y + Angles2.trnsy(bUnit.rotation, focusLen);
-        const color = site.deconstruct ? Pal.remove : Pal.accent;
-        const size = site.current !== null ? site.current.size : site.block.size;
-
-        // Java L365: Lines.stroke(1f, breaking ? Pal.remove : Pal.accent) +
-        // L368: Draw.alpha(buildAlpha) — the port's drawBuildBeam pulses.
-        drawBuildBeam(px, py, site.x, site.y, (size * tilesize) / 2, color);
-
-        // Java L376: Fill.square(px, py, 1.8f + absin(time, 2.2f, 1.1f), rot+45)
-        Draw.z(Layer.buildBeam);
-        Draw.color(color);
-        Fill.poly(px, py, 4, 1.8 + Mathf.absin(Time.time, 2.2, 1.1), bUnit.rotation + 90);
-        Draw.color();
-      }
-    }
+    // W17-A6 (R9-6b): the build beam moved to unitrenderer.drawBuildBeams —
+    // Java UnitType.draw L1473 `unit.drawBuilding()` per builder unit at
+    // Layer.buildBeam (122), called from renderer.ts after this overlay pass.
+    // (The old player-only overlay block — site-position beam with a
+    // hardcoded alpha pulse — was superseded by the full BuilderComp
+    // drawBuilding/drawBuildingBeam port incl. buildAlpha fade + lastActive
+    // continuation + AI-unit beams.)
 
     // break selection (Java DesktopInput.java:134-137 — the preview clamps to
     // maxSchematicSize while an F schematic-drag is armed, maxLength
@@ -4235,17 +4567,47 @@ class InputHandlerImpl {
       }
     }
 
-    // command mode rect + selected units
-    if (this.commandMode && this.commandRect) {
+    // W17-A7: Java InputHandler.drawUnitSelection (L1350-1375, called from
+    // OverlayRenderer.drawTop at Layer.overlayUI) — while dragging the
+    // command rect every candidate unit (building, when no units match)
+    // gets its drawCommand hexagon preview and the rect is FILLED
+    // (Fill.crect Pal.accent α0.3 — no outline); when merely hovering in
+    // command mode, the hovered unit gets a hexagon unless it is the only
+    // selected one.
+    if (this.commandRect && this.commandMode) {
       const mouse = this.mouseWorld();
-      this.drawSelectionRect(this.commandRectX, this.commandRectY, mouse.x, mouse.y);
+      const x2 = mouse.x, y2 = mouse.y;
+      const units = this.selectedCommandUnits(this.commandRectX, this.commandRectY,
+        x2 - this.commandRectX, y2 - this.commandRectY);
+      for (const u of units) {
+        this.drawCommand(u);
+      }
+      if (units.length === 0) {
+        const builds = this.selectedCommandBuildings(this.commandRectX, this.commandRectY,
+          x2 - this.commandRectX, y2 - this.commandRectY);
+        for (const b of builds) {
+          this.drawCommandBuilding(b);
+        }
+      }
+
+      Draw.color(Pal.accent, 0.3);
+      Fill.crect(this.commandRectX, this.commandRectY, x2 - this.commandRectX, y2 - this.commandRectY);
+      Draw.reset();
     }
-    for (const u of this.selectedUnits) {
-      this.drawCommand(u);
+
+    if (this.commandMode && !this.commandRect) {
+      const mouse = this.mouseWorld();
+      const sel = this.selectedCommandUnit(mouse.x, mouse.y);
+      // Java L1371: !(!multiUnitSelect() && size==1 && contains) —
+      // multiUnitSelect() is false (L1088-1090).
+      if (sel !== null && !(this.selectedUnits.length === 1 && this.selectedUnits.includes(sel))) {
+        this.drawCommand(sel);
+      }
     }
-    // Java drawCommanded (InputHandler.java L1210-1218) runs at three layers;
-    // the overlayUI pass — drawCommandedTargets (L1222-1233) — is the one
-    // visible marker pass (W12-R4 D13).
+
+    // Java drawCommanded (InputHandler.java L1210-1218): the ground/flying
+    // ring passes queue at their Draw.draw layers from update() (W17-A7);
+    // the overlayUI pass — drawCommandedTargets (L1222-1233) — stays here.
     this.drawCommandedTargets();
 
     // (No bracket for the last tapped building: Java DesktopInput draws
@@ -4271,14 +4633,56 @@ class InputHandlerImpl {
   }
 
   /**
+   * W17-A4: Java InputHandler.bplan (L1856 `bplan.set(x, y, rotation, block)`)
+   * — the scratch plan for ghost draws that have no real plan object
+   * (the desktop cursor ghost). Reused instance, like Java's field; created
+   * lazily (inputhandler is instantiated at module load, before some
+   * content bindings initialize).
+   */
+  private ghostScratchPlan: BuildPlan | null = null;
+
+  /** W17-A4: populate the scratch ghost plan (Java bplan.set). */
+  scratchPlan(x: number, y: number, block: Block, rotation: number): BuildPlan {
+    let p = this.ghostScratchPlan;
+    if (p === null) {
+      p = new BuildPlan(0, 0, 0, block);
+      this.ghostScratchPlan = p;
+    }
+    p.x = x;
+    p.y = y;
+    p.rotation = rotation;
+    p.block = block;
+    p.breaking = false;
+    p.config = null;
+    return p;
+  }
+
+  /**
+   * W17-A4: Java `allPlans` (InputHandler.createPlanLists L876-885) — every
+   * player plan that can contribute directionals to ghost tiling: the queue
+   * (playerPlanTree), the drag line (linePlans) and the schematic ghosts
+   * (selectPlanTree override), in Java query order. Rebuilt on demand; the
+   * draw passes cache it per frame.
+   */
+  allGhostPlans(): BuildPlan[] {
+    return [...this.plans, ...this.linePlans, ...this.selectPlans];
+  }
+
+  /**
    * Java InputHandler.drawPlan(int x, int y, Block, int rotation) (L1855-1862)
    * → Block.drawPlan (Block.java L830-838) + drawDefaultPlanRegion
    * (L856-859): reset → white/red PULSING mixcol (valid ghosts pulse white
    * 0.24→0.52, invalid red 0.4→0.68 — the old fixed 0.6 alpha + invalid-only
    * tint was a deviation) → the full icon, rotated only when the block both
    * rotates and rotateDraws.
+   *
+   * W17-A4 (R9-31/R9-14/R9-11): `planCtx` supplies the BuildPlan + the
+   * player's plan list for the autotiler families — Java always passes both
+   * (InputHandler.java L1851 `plan.block.drawPlan(plan, allPlans, valid)`;
+   * allPlans = queue + line + select plans, createPlanLists L876-885); without
+   * a plan object a scratch plan is used (Java `bplan.set(...)` L1856).
    */
-  drawPlan(x: number, y: number, block: Block, rotation: number, valid: boolean): void {
+  drawPlan(x: number, y: number, block: Block, rotation: number, valid: boolean, planCtx?: { plan: BuildPlan; list: BuildPlan[] }): void {
     // Java Turret.drawPlanRegion (Turret.java L228-229) → DrawTurret.drawPlan
     // (DrawTurret.java L65-71): base UNROTATED, preview/top at
     // rotation*90−90 (turret sprites face UP; the generic rotation*90
@@ -4302,38 +4706,28 @@ class InputHandlerImpl {
       return;
     }
 
-    // Java Conveyor.drawPlanRegion (Conveyor.java L72-78): the ghost is a belt
-    // frame `regions[bits[0]][0]` (name-0-0), NOT the fullIcon; Duct.
-    // drawPlanRegion (Duct.java L73-83): alpha-0.5 bottom + full top, both
-    // rotated. Simplified vs Java: bits[0]=0 (straight — no getTiling of the
-    // plan list) and no scl flips. W15-P1 (W15-F2 Remaining #1).
-    const gname = block.name;
-    const wx = x * tilesize + block.offset, wy = y * tilesize + block.offset;
-    if (gname === 'conveyor' || gname === 'titanium-conveyor' || gname === 'armored-conveyor') {
-      const region = findRegion(`${gname}-0-0`);
-      if (region !== null) {
-        Draw.color();
+    // W17-A4 — Java drawPlanRegion overrides for the autotiler families
+    // (Duct.java L73-84, Conveyor.java L72-79, Conduit.java L107-120,
+    // DuctRouter.java L60-63): the ghost picks the SAME blend variant the
+    // placed block would — getTiling over the plan list (directionals) + the
+    // world (worldContext), including the scl flips. Replaces the old fixed
+    // straight-sprite approximation (W15-P1).
+    {
+      const gname = block.name;
+      const isAutotiler = gname === 'duct' || gname === 'armored-duct' ||
+        gname === 'conveyor' || gname === 'titanium-conveyor' || gname === 'armored-conveyor' ||
+        gname === 'conduit' || gname === 'plated-conduit' || gname === 'reinforced-conduit' ||
+        gname === 'duct-router';
+      if (isAutotiler) {
+        // Java Block.drawPlan (Block.java L830-838): reset, pulsing mixcol, alpha 1.
+        Draw.reset();
         Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-        Draw.rect(region, wx, wy, rotation * 90);
+        const plan = planCtx?.plan ?? this.scratchPlan(x, y, block, rotation);
+        const list = planCtx?.list ?? this.allGhostPlans();
+        drawAutotilerPlanRegion(plan as AutotilerPlan, list as AutotilerPlan[]);
+        Draw.reset();
+        return;
       }
-      Draw.reset();
-      return;
-    }
-    if (gname === 'duct' || gname === 'armored-duct') {
-      const bot = findRegion(`${gname}-bottom-0`);
-      const top = findRegion(`${gname}-top-0`);
-      if (bot !== null || top !== null) {
-        Draw.color();
-        Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-        if (bot !== null) {
-          Draw.alpha(0.5); // Java: Draw.alpha(0.5f) before the bottom pass
-          Draw.rect(bot, wx, wy, rotation * 90);
-        }
-        Draw.color();
-        if (top !== null) Draw.rect(top, wx, wy, rotation * 90);
-      }
-      Draw.reset();
-      return;
     }
 
     // Java Block.drawDefaultPlanRegion (L856-868): Draw.rect(getPlanRegion(...))
@@ -4600,17 +4994,9 @@ class InputHandlerImpl {
     Draw.reset();
   }
 
-  /** command-mode selection rectangle (drawSelection style). */
-  drawSelectionRect(x1: number, y1: number, x2: number, y2: number): void {
-    const x = Math.min(x1, x2);
-    const y = Math.min(y1, y2);
-    const w = Math.abs(x2 - x1);
-    const h = Math.abs(y2 - y1);
-    Draw.color(Pal.command, 0.35);
-    Lines.stroke(1);
-    Lines.rect(x, y, w, h);
-    Draw.reset();
-  }
+  // W17-A7: drawSelectionRect removed — Java drawUnitSelection (L1364-1366)
+  // FILLS the command rect (Fill.crect Pal.accent α0.3), it does not outline
+  // it (drawSelection is the break/schematic box, a different method).
 
   /** Java InputHandler.drawCommand (L1200-1202) via Drawf.poly (Drawf.java
    *  L452-458): a 6-side hexagon, 3px gray underlay + 1px main color, radius
@@ -4627,10 +5013,236 @@ class InputHandlerImpl {
     Draw.reset();
   }
 
-  /** Java InputHandler.drawCommandedTargets (L1222-1233): while commanding,
-   *  every selected unit's attack target is marked with Drawf.target
-   *  (Drawf.java L275-289: two rotating 4-side polys + 4 spikes, gray
-   *  underlay + main color). */
+  /** W17-A7: Java InputHandler.drawCommand(Building) (L1204-1206) — the
+   *  building variant of the hexagon: a 4-side poly (diamond), radius
+   *  hitSize()/1.4 + 0.5 + absin(4, 1), Pal.remove when in
+   *  commandBuildings, Pal.accent otherwise (via Drawf.poly). */
+  drawCommandBuilding(build: Building): void {
+    const radius = build.hitSize() / 1.4 + 0.5 + Mathf.absin(4, 1);
+    const color = this.commandBuildings.includes(build) ? Pal.remove : Pal.accent;
+    Lines.stroke(3, Pal.gray);
+    Lines.poly(build.x, build.y, 4, radius + 1, 0);
+    Lines.stroke(1, color);
+    Lines.poly(build.x, build.y, 4, radius + 1, 0);
+    Draw.reset();
+  }
+
+  /** W17-A7: Java Drawf.limitLine (Drawf.java L205-213) — a line from
+   *  start+dir*len1 to dest-dir*len2 (nothing when already within
+   *  len1+len2), via Drawf.line (L236-243: 3px gray at color.a + 1px color). */
+  private drawLimitLine(x1: number, y1: number, x2: number, y2: number, len1: number, len2: number, color: Color): void {
+    if (Mathf.dst(x1, y1, x2, y2) < len1 + len2) return; // Position.within
+    const dx = x2 - x1, dy = y2 - y1;
+    const d = Mathf.len(dx, dy);
+    const v1x = (dx / d) * len1, v1y = (dy / d) * len1;
+    const v2x = -(dx / d) * len2, v2y = -(dy / d) * len2;
+    // Drawf.line
+    Lines.stroke(3);
+    Draw.color(Pal.gray, color.a);
+    Lines.line(x1 + v1x, y1 + v1y, x2 + v2x, y2 + v2y);
+    Lines.stroke(1, color);
+    Lines.line(x1 + v1x, y1 + v1y, x2 + v2x, y2 + v2y);
+    Draw.reset();
+  }
+
+  /** W17-A7: Java Drawf.square(x, y, radius, color) (Drawf.java L476-478 →
+   *  L426-440) — a 45°-rotated diamond outline, 3px gray underlay at
+   *  color.a + 1px color, radius + 1. */
+  private drawSquareMarker(x: number, y: number, radius: number, color: Color): void {
+    Lines.stroke(3);
+    Draw.color(Pal.gray, color.a);
+    Lines.squareRot(x, y, radius + 1, 45);
+    Lines.stroke(1, color);
+    Lines.squareRot(x, y, radius + 1, 45);
+    Draw.reset();
+  }
+
+  /** W17-A7: Java InputHandler.drawCommanded (L1208-1220) — queues the three
+   *  Draw.draw passes. The port queues the two ring passes on the renderer's
+   *  static-Z queue from update() (see the registration there); the
+   *  overlayUI pass (drawCommandedTargets) runs in draw(). */
+  drawCommanded(): void {
+    // Java: Draw.draw(Layer.plans, () -> drawCommanded(true))
+    queueZDraw(Layer.plans, () => this.drawCommandedPass(true));
+    // Java: Draw.draw(Layer.groundUnit - 1, () -> drawCommanded(false))
+    queueZDraw(Layer.groundUnit - 1, () => this.drawCommandedPass(false));
+    // Java: Draw.draw(Layer.overlayUI, this::drawCommandedTargets) — called
+    // from the overlay draw pass (drawUnitSelection block).
+  }
+
+  /** W17-A7 — draw pass scratch colors (Java Tmp.c1/c2/c3). */
+  private static readonly cmdC1 = new Color();
+  private static readonly cmdC2 = new Color();
+  private static readonly cmdC3 = new Color();
+
+  /** W17-A7: Java InputHandler.drawCommanded(boolean flying) (L1236-1348):
+   *  hexagon rings around every commanded unit (glow inner + 1px outline),
+   *  the command target line (Drawf.limitLine + square at the destination)
+   *  and the queued-command waypoint lines (limitLine + square/target per
+   *  queue entry). The flying pass additionally marks the commanded
+   *  buildings (L1330-1343). */
+  private drawCommandedPass(flying: boolean): void {
+    const lineLimit = 6.5;
+    const sides = 6;
+    const alpha = 0.5;
+
+    if (this.commandMode) {
+      // happens sometimes (Java L1242-1244): drop non-commandable selections
+      for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
+        const u = this.selectedUnits[i]!;
+        if (u.player != null || !u.isValid() || u.team !== Vars.player.team) {
+          this.selectedUnits.splice(i, 1);
+        }
+      }
+
+      for (const unit of this.selectedUnits) {
+        // Java L1247: LogicAI units get the malis team color — the port has
+        // no logic-controlled player units, so every ring is Pal.accent.
+        const color = Pal.accent;
+        const ai = getUnitAI(unit);
+
+        let lastPos: { x: number; y: number } | null = null;
+
+        if (ai instanceof CommandAI) {
+          const cmd = ai.currentCommand();
+          lastPos = ai.attackTarget != null ? ai.attackTarget : ai.targetPos;
+
+          // Java L1255: ground rings under ground units, flying rings above.
+          if ((unit.isFlying() || unit.type.allowLegStep) !== flying) continue;
+
+          // draw target line (Java L1258-1274)
+          if (ai.targetPos != null && cmd.drawTarget) {
+            const lineDest = ai.attackTarget != null ? ai.attackTarget : ai.targetPos;
+            const c1 = InputHandlerImpl.cmdC1.set(color.r, color.g, color.b, color.a * alpha);
+            this.drawLimitLine(unit.x, unit.y, lineDest.x, lineDest.y, unit.hitSize + 1, lineLimit, c1);
+
+            if (ai.attackTarget == null) {
+              this.drawSquareMarker(lineDest.x, lineDest.y, 3.5, c1);
+
+              // Java L1265-1272: enterPayload — building under the
+              // destination gets Drawf.selected, else a remove cross. No
+              // port unit supports payload commands (typeCommands), dead code
+              // kept 1:1 via the name check.
+              if (cmd === UnitCommands.enterPayload) {
+                const build = world.buildWorld(lineDest.x, lineDest.y);
+                if (build != null && (build as unknown as { acceptsUnitPayloads?: boolean }).acceptsUnitPayloads
+                  && build.team === unit.team) {
+                  Draw.color(color);
+                  Lines.squareRot(build.x, build.y, 1, 0); // Drawf.selected ≈ size-1 marker
+                  Draw.reset();
+                } else {
+                  // Drawf.cross (Drawf.java L442-449)
+                  Lines.stroke(3);
+                  Draw.color(Pal.gray, 1);
+                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 45, 7 + 1);
+                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 135, 7 + 1);
+                  Lines.stroke(1, Pal.remove);
+                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 45, 7 + 1);
+                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 135, 7 + 1);
+                  Draw.reset();
+                }
+              }
+            }
+          }
+        }
+
+        // Java L1277-1293: the hexagon ring — a lightInner glow (inner
+        // radius rad*0.8, center α0 → edge α0.7) + a 1px outline at rad+0.5.
+        const rad = unit.hitSize + 1;
+        Fill.lightInner(unit.x, unit.y, sides, Math.max(0, rad * 0.8), rad, 0,
+          InputHandlerImpl.cmdC2.set(color.r, color.g, color.b, 0),
+          InputHandlerImpl.cmdC3.set(color.r, color.g, color.b, 0.7));
+
+        Lines.stroke(1);
+        Draw.color(color);
+        Lines.poly(unit.x, unit.y, sides, rad + 0.5);
+        Draw.reset();
+
+        if (lastPos == null) {
+          lastPos = unit;
+        }
+
+        if (ai instanceof CommandAI) {
+          // draw command queue (Java L1301-1312)
+          if (ai.currentCommand().drawTarget && ai.commandQueue.length > 0) {
+            for (const next of ai.commandQueue) {
+              const nx = next.x, ny = next.y;
+              const c1 = InputHandlerImpl.cmdC1.set(color.r, color.g, color.b, color.a * alpha);
+              this.drawLimitLine(lastPos.x, lastPos.y, nx, ny, lineLimit, lineLimit, c1);
+              lastPos = next;
+
+              const isVec = (next as unknown as { team?: unknown }).team === undefined;
+              if (isVec) {
+                this.drawSquareMarker(nx, ny, 3.5, c1);
+              } else {
+                this.drawTargetMarker(nx, ny);
+              }
+            }
+          }
+
+          // Java L1314-1326: loopPayload transfer icons — no port unit is a
+          // Payloadc, unreachable; skipped (see typeCommands, command-ai.ts).
+        }
+      }
+
+      if (flying) {
+        // Java L1330-1343: commanded buildings — accent square + the
+        // command-position line (Building.getCommandPosition = the factory
+        // rally point, duck-typed from units.ts commandX/Y/Set fields).
+        const color = Pal.accent;
+        for (const commandBuild of this.commandBuildings) {
+          if (commandBuild == null) continue;
+          // Drawf.square(x, y, hitSize/1.4 + 1) — accent diamond
+          Lines.stroke(3, Pal.gray);
+          Lines.squareRot(commandBuild.x, commandBuild.y, commandBuild.hitSize() / 1.4 + 1 + 1, 45);
+          Lines.stroke(1, color);
+          Lines.squareRot(commandBuild.x, commandBuild.y, commandBuild.hitSize() / 1.4 + 1 + 1, 45);
+
+          const cb = commandBuild as unknown as {
+            commandSet?: boolean; commandX?: number; commandY?: number;
+            getCommandPosition?: () => { x: number; y: number } | null;
+          };
+          const cx = cb.commandSet === true ? cb.commandX : undefined;
+          const cy = cb.commandSet === true ? cb.commandY : undefined;
+          const cpos = typeof cb.getCommandPosition === 'function'
+            ? cb.getCommandPosition()
+            : typeof cx === 'number' && typeof cy === 'number'
+              ? { x: cx, y: cy }
+              : null;
+
+          if (cpos != null) {
+            const c1 = InputHandlerImpl.cmdC1.set(color.r, color.g, color.b, color.a * alpha);
+            this.drawLimitLine(commandBuild.x, commandBuild.y, cpos.x, cpos.y,
+              commandBuild.hitSize() / 2, lineLimit, c1);
+            this.drawSquareMarker(cpos.x, cpos.y, 3.5, c1);
+          }
+          Draw.reset();
+        }
+      }
+    }
+
+    Draw.reset();
+  }
+
+  /** W17-A7: Java Drawf.target(x, y, 6f, Pal.remove) (Drawf.java L275-289) —
+   *  shared by drawCommandedTargets and the queue-line target markers. */
+  private drawTargetMarker(x: number, y: number): void {
+    const rad = 6;
+    const rot = Time.time * 1.5;
+    Lines.stroke(3);
+    Draw.color(Pal.gray);
+    Lines.poly(x, y, 4, rad, rot);
+    Lines.spikes(x, y, (3 / 7) * rad, (6 / 7) * rad, 4, rot);
+    Lines.stroke(1);
+    Draw.color(Pal.remove);
+    Lines.poly(x, y, 4, rad, rot);
+    Lines.spikes(x, y, (3 / 7) * rad, (6 / 7) * rad, 4, rot);
+    Draw.reset();
+  }
+
+  /** W17-A7 (was W12-R4 D13): Java InputHandler.drawCommandedTargets
+   *  (L1222-1233) — the Layer.overlayUI pass of drawCommanded: every
+   *  selected unit's attack target gets a Drawf.target marker. */
   private drawCommandedTargets(): void {
     if (!this.commandMode) return;
     for (const unit of this.selectedUnits) {
@@ -4638,18 +5250,7 @@ class InputHandlerImpl {
       if (!(ai instanceof CommandAI)) continue;
       const cmd = ai.currentCommand();
       if (ai.attackTarget != null && cmd.drawTarget) {
-        // Drawf.target(x, y, 6f, Pal.remove)
-        const rad = 6;
-        const rot = Time.time * 1.5;
-        Lines.stroke(3);
-        Draw.color(Pal.gray);
-        Lines.poly(ai.attackTarget.x, ai.attackTarget.y, 4, rad, rot);
-        Lines.spikes(ai.attackTarget.x, ai.attackTarget.y, (3 / 7) * rad, (6 / 7) * rad, 4, rot);
-        Lines.stroke(1);
-        Draw.color(Pal.remove);
-        Lines.poly(ai.attackTarget.x, ai.attackTarget.y, 4, rad, rot);
-        Lines.spikes(ai.attackTarget.x, ai.attackTarget.y, (3 / 7) * rad, (6 / 7) * rad, 4, rot);
-        Draw.reset();
+        this.drawTargetMarker(ai.attackTarget.x, ai.attackTarget.y);
       }
     }
   }
@@ -4751,6 +5352,45 @@ setConstructTapHandler((site, block): void => {
   }
   impl.plans.unshift(plan); // tail = false → addFirst
   impl.isBuilding = true;   // Java: buildWasAutoPaused → isBuilding = true
+});
+
+// ---------------------------------------------------------------------------
+// W17-A6 (R9-6a/R9-6b): player-builder probe — the unit-side BuilderComp
+// surface (entities/unit.ts activelyBuilding/buildPlan/updateBuildVisual)
+// bridged to this handler's plan state. Java keeps Queue<BuildPlan> on
+// player.unit() itself (BuilderComp); this port's queue lives here.
+// ---------------------------------------------------------------------------
+
+/** BuildPlan → BuildPlanView (Java BuildPlan.drawx/drawy, BuildPlan.java
+ *  L142-147; drawBuildingBeam L362's breaking size = the tile's block). */
+const playerPlanView = (p: BuildPlan): BuildPlanView => {
+  const tile = world.tile(p.x, p.y);
+  const size = p.breaking
+    ? (tile !== null ? tile.block.size : (p.block !== null ? p.block.size : 1))
+    : (p.block !== null ? p.block.size : 1);
+  const off = p.block !== null ? p.block.offset : 0;
+  return { x: p.x, y: p.y, breaking: p.breaking, size, drawx: p.x * tilesize + off, drawy: p.y * tilesize + off };
+};
+
+setPlayerBuilderProbe({
+  // Java BuilderComp.activelyBuilding (L301-310) via playerActivelyBuilding.
+  activelyBuilding: (unit): boolean => impl.playerUnit() === unit && impl.playerActivelyBuilding(),
+  // Java updateBuildLogic L148-153: the plan WORKED this frame (the active
+  // site's plan) — lastActive/buildAlpha=1 snapshot material.
+  workedPlan: (unit): BuildPlanView | null => {
+    if (impl.playerUnit() !== unit) return null;
+    const site = impl.activeSite;
+    return site !== null && site.isValid() && site.plan !== null ? playerPlanView(site.plan) : null;
+  },
+  // Java buildPlan() (L312-314) — the queue head; the port prefers the active
+  // site's plan (the port does not rotate the queue like Java L134-145).
+  currentPlan: (unit): BuildPlanView | null => {
+    if (impl.playerUnit() !== unit) return null;
+    const site = impl.activeSite;
+    if (site !== null && site.isValid() && site.plan !== null) return playerPlanView(site.plan);
+    const head = impl.plans[0];
+    return head != null ? playerPlanView(head) : null;
+  },
 });
 
 /**

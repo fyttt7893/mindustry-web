@@ -76,6 +76,8 @@ import { flushHeatGlowsBelow } from './drawparts';
 import { fogRenderer } from './fogrenderer';
 import { fogControl, FogRenderHooks } from '../game/fogcontrol';
 import { addCustomChunk } from '../io/saveio';
+import { settings } from '@/game/arc/settings'; // W17-A5: Java Renderer.update L165-167 per-frame reads
+import { drawGroundLegsPass } from '../entities/legs'; // W17-R3: legged/mech unit legs pre-pass
 
 // ---------------------------------------------------------------------------
 // world-pass atlas region flip (see module header)
@@ -117,7 +119,15 @@ class RendererImpl {
   minZoomInGame = 0.5;
   maxZoomInGame = 6;
 
-  /** global laser opacities (Java statics, read by power drawing). */
+  /** global laser opacities (Java statics, read by power drawing).
+   *
+   * W17-A5 (R9-7, 1:1): Java re-reads these from settings EVERY FRAME
+   * (Renderer.java L165-167 `laserOpacity = settings.getInt("lasersopacity")
+   * / 100f` — the SettingsMenuDialog slider registers default 100, so the
+   * effective default is 1.0, NOT the 0.5 static initializer). draw() below
+   * performs that per-frame read; the 0.5 initializer only matches Java's
+   * pre-first-update static value. The old always-0.5 default rendered
+   * power lasers at HALF Java's opacity. */
   laserOpacity = 0.5;
   unitLaserOpacity = 1;
   bridgeOpacity = 0.75;
@@ -627,6 +637,12 @@ class RendererImpl {
     // Java Renderer.update maintenance (launcher calls draw() directly)
     this.maintainCamera();
 
+    // W17-A5 (R9-7, 1:1 with Java Renderer.java L165-167): per-frame settings
+    // reads — laserOpacity default 100 → 1.0 (was a frozen 0.5 = half-opacity
+    // power lasers). Writers (F5 toggle in inputhandler, Graphics slider in
+    // dialogs) put the setting; this read makes every frame authoritative.
+    this.laserOpacity = settings.getInt('lasersopacity', 100) / 100;
+
     this.camera.update();
     if (!Number.isFinite(this.camera.position.x) || !Number.isFinite(this.camera.position.y)) {
       this.camera.position.set(world.unitWidth() / 2, world.unitHeight() / 2);
@@ -693,6 +709,12 @@ class RendererImpl {
         // passes only flush the z>=60 remainder (W13-A2 P4)
         flushHeatGlowsBelow(Layer.groundUnit);
         this.units.drawUnder();        // unit shadows
+        // W17-R3 (R9-27): legged-unit legs + mech legs pre-pass
+        // (UnitType.java L1497-1515 draws them at z-0.02 inside each unit's
+        // draw, under the body; this port draws them in one pass before ALL
+        // ground-unit bodies — pixel-identical for every vanilla unit, see
+        // W17-R3.md deviations. Unit shadows (z-1) stay under the legs.)
+        drawGroundLegsPass();
         this.units.drawGround();       // ground units (Layer.groundUnit)
         flushStaticZ(Layer.darkness);  // queued tall-block draws (z<80: crystal/tree
                                        // shadows 69 + sprites 71) — over ground units
@@ -758,6 +780,13 @@ class RendererImpl {
         // Groups.draw L419) → OVER the overlays, UNDER build beams (122).
         Effect.renderRange(Layer.overlayUI, Layer.buildBeam);
 
+        // W17-A6 (R9-6b): unit build beams — Java UnitType.draw L1473 calls
+        // unit.drawBuilding() per builder unit; the beam (Layer.buildBeam=122)
+        // sorts above overlayUI (120) and all flying units (115) in Java's
+        // z-sorted batch, so the port draws the dedicated pass here, after the
+        // overlay callbacks and before the z-queue flush.
+        this.units.drawBuildBeams();
+
         // W14-FOG2 G3 (Java Renderer.java L405 `if(state.rules.fog)
         // Draw.draw(Layer.fogOfWar, fog::drawFog)`): everything queued below
         // the fog layer — build beams (122), shield domes (125), weather
@@ -786,6 +815,28 @@ class RendererImpl {
         // any future ≥155 effect still renders after the fog + space flush.
         Effect.renderRange(Layer.fogOfWar, Infinity);
       } finally {
+        // W17-A5 (R9-7 anti-regression SAFETY NET): if any pass above threw,
+        // queued z-draws — POWER LINK LASERS (Layer.power 70 via
+        // blockrenderer's static z-queue), props, tall blocks, tractor beams —
+        // would stay queued forever and NEVER render while block sprites
+        // (drawn earlier in blocks.draw) stay visible: exactly the chronic
+        // "power connection lines disappeared" failure mode (R9-7; see the
+        // full history in powerblocks.ts PowerNodeBuild.drawLinks). Drain
+        // both z-queues here so a mid-frame exception can never hide the
+        // lasers, and stale entries can't accumulate across frames. On a
+        // healthy frame both queues are empty at this point (no-op).
+        // Must run BEFORE setWorldFlip(false) — the queued draws are
+        // world-space.
+        if (Draw.batch !== null) {
+          try {
+            Draw.reset();
+            flushStaticZ(Infinity);
+            flushZ();
+            Draw.reset();
+          } catch {
+            // the safety net itself must never break the frame
+          }
+        }
         setWorldFlip(false);
       }
 

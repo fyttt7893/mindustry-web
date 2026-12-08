@@ -170,9 +170,19 @@ function liveRules(): LogicRules {
     set limitWidth(v) { r.limitWidth = v; },
     get limitHeight() { return r.limitHeight; },
     set limitHeight(v) { r.limitHeight = v; },
-    bannedBlocks: nameSetBridge(r.bannedBlocks as unknown as Set<string>),
-    bannedUnits: nameSetBridge(r.bannedUnits as unknown as Set<string>) as unknown as Set<UnitTypeLike>,
-    objectiveFlags: r.objectiveFlags,
+    // W17-A12 (R9-24 root cause): the set/array fields MUST be live getters.
+    // `state.rules` is REPLACED on every world load (startGame opts.rules,
+    // GameRules.fromJson, editor new GameRules()), and fromJson additionally
+    // replaces the objectiveFlags/bannedBlocks/bannedUnits Set INSTANCES
+    // (state.ts fromJson). A captured reference desynced the logic VM from
+    // the real rules — Ground Zero's world processors then read a dead
+    // objectiveFlags (getflag mineOver never fired) and wrote setrule
+    // waveTimer/mapArea to a dead Rules object, so the campaign expansion
+    // chain was dead on every game after the first (Java reads the static
+    // Vars.state.rules per instruction run — LExecutor.java, all cases).
+    get bannedBlocks() { return nameSetBridge(state.rules.bannedBlocks as unknown as Set<string>); },
+    get bannedUnits() { return nameSetBridge(state.rules.bannedUnits as unknown as Set<string>) as unknown as Set<UnitTypeLike>; },
+    get objectiveFlags() { return state.rules.objectiveFlags; },
     get mission() { return r.mission ?? undefined; },
     set mission(v) { r.mission = v ?? null; },
     get logicUnitControl() { return r.logicUnitControl; },
@@ -187,7 +197,7 @@ function liveRules(): LogicRules {
     set disableWorldProcessors(v) { r.disableWorldProcessors = v; },
     get allowEditWorldProcessors() { return r.allowEditWorldProcessors; },
     set allowEditWorldProcessors(v) { r.allowEditWorldProcessors = v; },
-    spawns: r.spawns as unknown[],
+    get spawns() { return state.rules.spawns as unknown[]; },
     get defaultTeam() { return r.defaultTeam as TeamLike; },
   };
 }
@@ -451,14 +461,22 @@ const worldHook: LogicEnv['world'] = {
   checkMapArea: (x, y, w, h) => world.checkMapArea(x, y, w, h),
 };
 
-/** Units.getCap (Units.java L119-128): wave team / disabled cap → MAX. */
+/** Units.getCap (Units.java L119-125): wave team (incl. campaign waves) /
+ * disabled cap / ignoreUnitCap → MAX; otherwise the cap is variable-only
+ * (Rules.unitCapVariable, Rules.java) — non-variable rules use rules.unitCap
+ * alone — and core modifiers are summed on top, clamped at 0.
+ * (W17-R1: verbatim — was missing the unitCapVariable ternary, the max(0)
+ * clamp and the campaign wave-team clause.) */
 function unitCap(team: TeamLike): number {
-  if (state.rules.disableUnitCap || (team as Team).ignoreUnitCap ||
-    ((team as Team) === state.rules.waveTeam && !state.rules.pvp)) {
+  if ((team as Team) === state.rules.waveTeam && !state.rules.pvp ||
+    (state.isCampaign && (team as Team) === state.rules.waveTeam) ||
+    state.rules.disableUnitCap || (team as Team).ignoreUnitCap) {
     return Number.MAX_SAFE_INTEGER;
   }
   const data = state.teams.get(team as Team);
-  return state.rules.unitCap + data.unitCap;
+  return Math.max(0, state.rules.unitCapVariable
+    ? state.rules.unitCap + data.unitCap
+    : state.rules.unitCap);
 }
 
 const unitsHook: LogicEnv['units'] = {
@@ -739,11 +757,25 @@ function buildEnv(): LogicEnv {
     },
     state: {
       get tick() { return state.tick; },
+      // W17-A12: wave/wavetime need SETTERS — `setrule wave` /
+      // `setrule currentWaveTime` (LExecutor.java L1771-1772) write them;
+      // the old getter-only properties made those statements THROW in
+      // strict mode (guarded() swallowed it — the rule silently no-op'd).
       get wave() { return state.wave; },
+      set wave(v) { state.wave = v; },
       get wavetime() { return state.wavetime; },
+      set wavetime(v) { state.wavetime = v; },
       get mapWidth() { return world.width(); },
       get mapHeight() { return world.height(); },
-      rules: liveRules(),
+      // W17-A12 (R9-24 root cause): LIVE rules view, never a captured one.
+      // Java LExecutor accesses the static Vars.state.rules on EVERY
+      // instruction run; this env used to capture liveRules() ONCE at the
+      // first initLogicEnv(), so after any subsequent world load (startGame
+      // replaces state.rules — core/game.ts L214) every setrule/getflag/
+      // spawnwave read the PREVIOUS game's rules: the GZ tutorial's
+      // `setrule mapArea` never expanded the real limit rect and
+      // `setrule waveTimer` never started the real wave timer.
+      get rules() { return liveRules(); },
       teams: { get present() { return state.teams.getActive().map(teamDataView); } },
       markers,
       mapLocales: { getProperty: () => null, containsProperty: () => false },

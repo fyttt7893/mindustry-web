@@ -86,7 +86,7 @@ import { Mathf } from '@/game/arc/util/math';
 import { Vec2 } from '@/game/arc/util/math';
 import { Align } from '@/game/arc/graphics/font';
 import { state, GameRules, SpawnGroup, parseArcJson, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden } from '@/game/mindustry/core/state';
-import type { JsonValue } from '@/game/mindustry/core/state';
+import type { JsonValue, GameMapInfo } from '@/game/mindustry/core/state';
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { Team } from '@/game/mindustry/core/teams';
 import { world } from '@/game/mindustry/world/world';
@@ -3128,6 +3128,21 @@ class MapEditorDialogImpl extends BaseDialog {
     this.blockSelection = new Table();
     const pane = new ScrollPane(this.blockSelection);
     pane.setFadeScrollBars(false);
+    // W17-A13 (R9-8): Java HudFragment.java L69-75 — the editor block
+    // selection pane RELEASES the scene scroll focus once the cursor is no
+    // longer over it (same pattern as the build menu,
+    // PlacementFragment.java L679-686), so a stray scroll focus can never
+    // wedge the wheel-zoom gate (`!scene.hasScroll()`).
+    pane.update(() => {
+      if (pane.hasScroll()) {
+        const scene = Core.scene;
+        if (scene == null) return;
+        const result = scene.getHoverElement();
+        if (result == null || !result.isDescendantOf(pane)) {
+          scene.setScrollFocus(null);
+        }
+      }
+    });
 
     cont.table((search) => {
       search.image(Icon.zoom).padRight(8);
@@ -3320,7 +3335,13 @@ class MapEditorDialogImpl extends BaseDialog {
       // same path Custom Game uses: MapPlayDialog → startGame (startGame
       // hides every open dialog, this editor included)
       this.hide();
-      mapPlayDialog().showMap(map);
+      // W17-A12 (R9-21): Java playtestDialog.show(map, TRUE)
+      // (MapEditorDialog.java L383-387) — the playtesting flag travels to
+      // control.playMap → state.playtestingMap = map (Control.java L419), so
+      // quitting / losing the playtest RESUMES THE EDITOR (PausedDialog
+      // .checkPlaytest → ui.editor.resumeAfterPlaytest) instead of dumping
+      // the player at the menu with the half-finished map gone.
+      mapPlayDialog().showMap(map, undefined, true);
     }
   }
 
@@ -3456,6 +3477,47 @@ let editorInstance: MapEditorDialogImpl | null = null;
 export function editorDialog(): MapEditorDialogImpl {
   if (editorInstance == null) editorInstance = new MapEditorDialogImpl();
   return editorInstance;
+}
+
+/**
+ * W17-A12 (R9-21): Java MapEditorDialog.resumeAfterPlaytest (L370-372) —
+ * `beginEditMap(map.file)`. Called when a playtested game is quit or lost
+ * (PausedDialog.checkPlaytest L167-175 / GameOverDialog L133-140): the
+ * playtest SAVED the map first, so the saved file re-opens in the editor and
+ * NO unsaved edits are lost. state.playtestingMap carries the GameMapInfo
+ * snapshot (Control.java L419 stores the Map); the GameMap is re-resolved
+ * from the registry by name — identical file, same round-trip Java makes
+ * through map.file.
+ */
+export async function resumeAfterPlaytest(mapInfo: GameMapInfo): Promise<boolean> {
+  const map = maps.byName(mapInfo.name);
+  if (map == null) {
+    // no registry entry (map deleted / storage cleared): fall back to the
+    // plain menu exit instead of a broken editor session
+    console.warn('[editor] resumeAfterPlaytest: map not found:', mapInfo.name);
+    return false;
+  }
+  try {
+    // The playtest ran with the HUD up; Java's logic.reset() → menu state
+    // leaves no HUD behind (the loading screen replaces the scene). Hide the
+    // port's HUD + any lingering dialogs (e.g. the pause menu) so the editor
+    // shows on a clean scene, like ui.loadAnd(beginEditMap) does in Java.
+    // (Lazy import: ui.ts statically imports this module — UI.hideHUD is a
+    // runtime call, so a dynamic import avoids extending that cycle.)
+    const { UI } = await import('./ui');
+    UI.hideHUD();
+    const scene = Core.scene;
+    if (scene != null) {
+      for (const child of [...scene.getElements().getChildren()]) {
+        if (child instanceof Dialog && child !== editorDialog()) child.hide();
+      }
+    }
+    await editorDialog().beginEditMap(map);
+    return true;
+  } catch {
+    // beginEditMap already showed the "@editor.errorload" dialog
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------

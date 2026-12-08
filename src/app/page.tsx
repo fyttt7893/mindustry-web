@@ -12,39 +12,65 @@ interface BootError {
  * window with the game canvas. The boot/loading animation (LoadRenderer) is
  * rendered on the canvas itself by bootGame.
  *
- * R9-9: while the game bundle itself downloads/parses (before any JS runs),
- * the page used to be blank. This component server-renders a static, JS-free
- * pre-boot splash (`#prejs-splash`) that paints with the very first frame:
- * vanilla-LoadRenderer-flavored — pure black background with the dim diamond
- * matrix, the centered `logo` sprite, the black center band with skewed
- * Pal.accent bars (indeterminate CSS animation in place of the progress-driven
- * Fill.rects) + rotated-square centerpiece, and the `<release  159.7>` caption
- * (mindustry.graphics.LoadRenderer.draw: color = Pal.accent.lerp(black, 0.5) =
- * #7f693f, matrix = Pal.accent.lerp(black, 0.9), bsize*1.5 band, square(45°)).
- * launcher.ts hides it on the first painted LoadRenderer frame (seamless
- * handoff, no double splash).
+ * R9-9 (W17-A9 rework): while the game bundle itself downloads/parses (before
+ * any JS runs), the page server-renders a static, JS-free pre-boot shell
+ * (`#prejs-splash`) that reproduces EXACTLY the LoadRenderer frame at progress
+ * 0 — the state the real game is in before its first asset (the "tech" font)
+ * finishes loading (mindustry/graphics/LoadRenderer.java):
+ *   - black clear (L112);
+ *   - center light: Fill.light(w/2, h/2, 20 verts, max(w,h)*0.6,
+ *     color.a(0.15) → clear) where color = Pal.accent(#ffd37f).lerp(black,.5)
+ *     = #7f693f (L25, L119-124);
+ *   - diamond lattice: Draw.color(Pal.accent, black, 0.9) = #19150c,
+ *     Lines.stroke(5·s), Lines.poly(x, y, 4, 30·s) at every 60·s grid point
+ *     centered on the screen (L121-152) — a rotated-square outline per cell
+ *     (Lines.poly(4) = annulus band ≡ mitered rotated-square stroke);
+ *   - two center diamonds (viewport space, aspect-1.94 Scaling.fit box,
+ *     portrait = fullscreen): rad = min(min(vw,vh)/3.1, min(vw,vh)/2 - 110·s),
+ *     rad2 = rad + 110·s, stroke 5·s, color #7f693f (L156-186);
+ *   - full-screen black middle band bsize·1.5 = 120·s tall with Lines.rect
+ *     top/bottom 5·s edge lines (xspace=10 pushes the verticals off-screen;
+ *     NOT rounded corners) (L436-446).
+ * No chevrons, no centerpiece, no text: at progress 0 every chevron alpha is
+ * clamped to 0 (L448-469) and all text is gated on assets.isLoaded("tech")
+ * (L188, L472) — the faithful early frame is STATIC.
+ * launcher.ts hides the shell on the first painted LoadRenderer frame (same
+ * progress-0 visuals → seamless handoff, no flash).
  */
 const SPLASH_STYLE = `
-#prejs-splash{position:absolute;inset:0;z-index:10;background-color:#000;pointer-events:none;
-  background-image:radial-gradient(circle at 50% 50%,rgba(127,105,63,.15),rgba(127,105,63,0) 60%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Crect x='8.8' y='8.8' width='42.4' height='42.4' fill='none' stroke='%231a150d' stroke-width='5'/%3E%3C/svg%3E");}
-.prejs-logo{position:absolute;left:50%;top:34%;transform:translate(-50%,-50%);
-  width:clamp(260px,56vw,600px);height:auto;}
-.prejs-band{position:absolute;left:0;right:0;top:50%;height:120px;transform:translateY(-50%);
-  background:#000;border-top:5px solid #7f693f;border-bottom:5px solid #7f693f;overflow:hidden;}
-.prejs-flow{position:absolute;top:0;bottom:0;left:0;right:0;
-  background:repeating-linear-gradient(135deg,#7f693f 0 36px,transparent 36px 160px);
-  animation:prejs-slide 1.4s linear infinite;
-  -webkit-mask-image:linear-gradient(90deg,transparent,#000 18%,#000 82%,transparent);
-  mask-image:linear-gradient(90deg,transparent,#000 18%,#000 82%,transparent);}
-@keyframes prejs-slide{from{background-position:0 0;}to{background-position:160px 0;}}
-.prejs-diamond{position:absolute;left:50%;top:50%;width:38px;height:38px;background:#7f693f;
-  transform:translate(-50%,-50%) rotate(45deg);}
-.prejs-version{position:absolute;left:50%;top:50%;transform:translate(-50%,calc(-50% - 112px));
-  color:#7f693f;font:600 15px/1 ui-monospace,'Cascadia Mono',Consolas,monospace;letter-spacing:2px;
-  white-space:nowrap;}
-@media (prefers-reduced-motion:reduce){.prejs-flow{animation:none;}}
-@media (max-height:560px){.prejs-band{height:84px;}.prejs-version{transform:translate(-50%,calc(-50% - 92px));}}
+#prejs-splash{
+  /* LoadRenderer scales: s = Scl.scl() = 1 on desktop, 2/3 on mobile
+     (dpr 3 / iPhone-class widths; the port sets Scl.scl there). */
+  --s:1;
+  /* color = Pal.accent lerp black 0.5 (Java L25) — #7f693f. */
+  --c:#7f693f;
+  /* aspect-1.94 viewport (Java L156-167): Scaling.fit, portrait = full screen. */
+  --vw:min(100vw,194vh);--vh:min(100vh,calc(100vw/1.94));
+  --m:min(var(--vw),var(--vh));
+  /* rad/rad2 (Java L176-178). */
+  --rad:max(0px,min(calc(var(--m)/3.1),calc(var(--m)/2 - 110px*var(--s))));
+  --rad2:calc(var(--rad) + 110px*var(--s));
+  position:absolute;inset:0;z-index:10;pointer-events:none;background-color:#000;
+  /* lattice tile (60·s) on top of the center light (light is drawn first,
+     Java L124; the tile centers one diamond on the screen center, Java L148). */
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Crect x='8.7868' y='8.7868' width='42.4264' height='42.4264' transform='rotate(45 30 30)' fill='none' stroke='%2319150c' stroke-width='5'/%3E%3C/svg%3E"),
+    radial-gradient(circle 60vmax at 50% 50%,rgba(127,105,63,.15) 0,rgba(127,105,63,0) 100%);
+  background-repeat:repeat,no-repeat;
+  background-size:calc(60px*var(--s)) calc(60px*var(--s)),100% 100%;
+  background-position:center,center;
+}
+@media (orientation:portrait){#prejs-splash{--vw:100vw;--vh:100vh;}}
+@media (pointer:coarse),(max-width:600px){#prejs-splash{--s:0.667;}}
+/* Lines.poly(w/2,h/2,4,rad)/rad2 — rotated squares, stroke 5·s (border sits
+   inside the box, so the side = rad·√2 + stroke). */
+.prejs-rad,.prejs-rad2{position:absolute;left:50%;top:50%;box-sizing:border-box;
+  transform:translate(-50%,-50%) rotate(45deg);border:calc(5px*var(--s)) solid var(--c);}
+.prejs-rad{width:calc(var(--rad)*1.41421 + 5px*var(--s));height:calc(var(--rad)*1.41421 + 5px*var(--s));}
+.prejs-rad2{width:calc(var(--rad2)*1.41421 + 5px*var(--s));height:calc(var(--rad2)*1.41421 + 5px*var(--s));}
+/* Middle band: Fill.rect black, bsize·barScale = 120·s tall, Lines.rect edges. */
+.prejs-band{position:absolute;left:0;right:0;top:50%;height:calc(120px*var(--s));
+  transform:translateY(-50%);box-sizing:border-box;background:#000;
+  border-top:calc(5px*var(--s)) solid var(--c);border-bottom:calc(5px*var(--s)) solid var(--c);}
 `;
 
 export default function Home() {
@@ -94,22 +120,19 @@ export default function Home() {
         tabIndex={0}
       />
 
-      {/* R9-9: static pre-JS boot splash — server-rendered, no JS/fonts needed.
-          Hidden by launcher.ts once the canvas LoadRenderer paints (see
+      {/* R9-9 (W17-A9): static pre-JS boot shell — server-rendered, no JS/fonts
+          needed. Exact LoadRenderer progress-0 frame (see SPLASH_STYLE header);
+          hidden by launcher.ts once the canvas LoadRenderer paints (see
           dismissPreJsSplash). Pure presentational markup; never re-rendered. */}
       <div id="prejs-splash" aria-hidden="true">
         {/* style tags are fine in the body; React renders this verbatim on the
             server so the CSS paints with the first frame, before any JS. */}
         <style dangerouslySetInnerHTML={{ __html: SPLASH_STYLE }} />
-        {/* the game's own wordmark sprite (atlas region "logo", 768x107) */}
-        <img className="prejs-logo" src="/assets/sprites/logo.png" alt="" width={768} height={107} />
-        <div className="prejs-band">
-          <div className="prejs-flow" />
-          <div className="prejs-diamond" />
-        </div>
-        {/* LoadRenderer.java L482: red + "[[[[ " + key + " ]]\n" + orange + "<" +
-            Version.modifier + "  " + Version.buildString() + ">" */}
-        <div className="prejs-version">{'<release\u00a0\u00a0159.7>'}</div>
+        {/* the two center diamonds (under the band, which cuts them — Java
+            draws the diamonds in the viewport pass, the band after it) */}
+        <div className="prejs-rad" />
+        <div className="prejs-rad2" />
+        <div className="prejs-band" />
       </div>
 
       {error && (

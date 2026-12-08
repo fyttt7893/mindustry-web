@@ -42,7 +42,7 @@ import { Element, Group } from '@/game/arc/scene/element';
 import type { Touchable } from '@/game/arc/scene/element';
 import { Table, WidgetGroup } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
-import { ImageButton, Label, TextField, Image } from '@/game/arc/scene/widgets';
+import { ImageButton, Label, TextField, Image, openOsTextInput } from '@/game/arc/scene/widgets';
 import { Dialog } from '@/game/arc/scene/dialog';
 import { Color } from '@/game/arc/graphics/color';
 import { Align } from '@/game/arc/graphics/font';
@@ -152,8 +152,18 @@ function mobileInput(): MobileInput | null {
  * Java MobileInput.showCancel (L270-272) — the cancel/pause row's visibility.
  * Delegates to W14-M1's MobileInput when active; the fallback covers a
  * forced-mobile session that somehow has no gesture controller yet.
+ *
+ * W17-A2 (R9-35 root cause): reads control.input.mobileInput LIVE on every
+ * call. These helpers run from per-frame visible()/checked() providers and
+ * Java's equivalents reference `control.input` at evaluation time — the port
+ * previously captured a `MobileInput | null` ONCE at UI-init build time (the
+ * instance only exists after InputHandler.begin() runs on the first world
+ * load, inputhandler.ts L576-579), freezing null into every closure below and
+ * turning the ✗ cancel button into a permanent no-op ("R9-35: abandon-changes
+ * button does nothing").
  */
-function showCancel(mi: MobileInput | null): boolean {
+function showCancel(): boolean {
+  const mi = mobileInput();
   if (mi != null) return mi.showCancel();
   const impl = inputControl.input;
   const unit = impl.playerUnit();
@@ -162,8 +172,9 @@ function showCancel(mi: MobileInput | null): boolean {
       || impl.selectPlans.length > 0);
 }
 
-/** Java MobileInput.hasSchematic (L274-276). */
-function hasSchematic(mi: MobileInput | null): boolean {
+/** Java MobileInput.hasSchematic (L274-276). Live read — see showCancel(). */
+function hasSchematic(): boolean {
+  const mi = mobileInput();
   if (mi != null) return mi.hasSchematic();
   return inputControl.input.lastSchematic != null && inputControl.input.selectPlans.length > 0;
 }
@@ -270,8 +281,14 @@ export function buildMobilePlacementUI(table: Table): void {
   table.left().margin(0);
   table.defaults().size(48);
 
+  // `impl` (the InputHandler) is a boot-stable singleton, but `mobileInput`
+  // is created LAZILY in InputHandler.begin() on the first world load — so
+  // every closure below resolves it LIVE at click/update time (Java rebuilds
+  // this whole table per world load via InputHandler.add L2243-2251; the port
+  // builds it once — W17-A2, R9-35: a boot-time null capture made the
+  // confirm/schematic buttons dead in-game before the placement fragment's
+  // first PlayEvent rebuild).
   const impl = inputControl.input;
-  const mi = mobileInput();
 
   // Java L195-200: hammer — toggle break mode.
   table.button(Icon.hammer ?? null, Styles.clearNoneTogglei, () => {
@@ -279,6 +296,7 @@ export function buildMobilePlacementUI(table: Table): void {
     impl.mode = impl.mode === PlaceMode.breaking
       ? (impl.block === null ? PlaceMode.none : PlaceMode.placing)
       : PlaceMode.breaking;
+    const mi = mobileInput();
     if (mi != null) (mi as unknown as { lastBlock: Block | null }).lastBlock = impl.block;
   }).update((l) => l.setChecked(impl.mode === PlaceMode.breaking)).name('breakmode');
 
@@ -294,38 +312,54 @@ export function buildMobilePlacementUI(table: Table): void {
     if (impl.block !== null && impl.block.rotate) {
       // Java: rotation = Mathf.mod(rotation + 1, 4);
       impl.rotation = Mathf.mod(impl.rotation + 1, 4);
-    } else if (mi != null) {
-      // Java L215-222: schematicMode = !schematicMode; on → clear block/mode,
-      // off → rebuildMode = false.
-      mi.schematicMode = !mi.schematicMode;
-      if (mi.schematicMode) {
-        impl.block = null;
-        impl.mode = PlaceMode.none;
-      } else {
-        mi.rebuildMode = false;
+    } else {
+      const mi = mobileInput();
+      if (mi != null) {
+        // Java L215-222: schematicMode = !schematicMode; on → clear block/mode,
+        // off → rebuildMode = false.
+        mi.schematicMode = !mi.schematicMode;
+        if (mi.schematicMode) {
+          impl.block = null;
+          impl.mode = PlaceMode.none;
+        } else {
+          mi.rebuildMode = false;
+        }
       }
     }
   }).update((i) => {
     // Java L218-223: arrow icon rotates with the placement rotation; the copy
     // icon is checked while schematic mode is active.
+    // W17-A2 (R9-2, cross-task from W17-A1): NEGATED. Java
+    // MobileInput.java L221 `setRotationOrigin(rotation*90, Align.center)`
+    // rotates CCW in arc's y-UP scene; the port's scene is y-DOWN
+    // (scene.ts draw()), so an un-negated positive Image.rotation renders CW
+    // — at rotations 1/3 the button arrow pointed OPPOSITE of the placed
+    // rotation. Reference impl: mobileinput.ts L1300-1313 (A1's minimal-UI
+    // fallback); precedent: dialogs-schematics.ts L1012 negates Java CCW
+    // rotations for the same scene.
     const arrow = impl.block !== null && impl.block.rotate;
     const img = i.getImage();
     img.setOrigin(Align.center);
-    img.rotation = !arrow ? 0 : impl.rotation * 90;
+    img.rotation = !arrow ? 0 : -(impl.rotation * 90);
     i.getStyle()!.imageUp = arrow ? Icon.right : Icon.copy;
-    i.setChecked(!arrow && mi != null && mi.schematicMode);
+    i.setChecked(!arrow && mobileInput()?.schematicMode === true);
   });
 
   // Java L227-266: confirm — place/break all selected plans (M1's
   // confirmPressed is the same Java body, incl. the removals fade-out).
   table.button(Icon.ok ?? null, Styles.clearNoneTogglei, () => {
+    const mi = mobileInput();
     if (mi != null && mi.schematicMode) {
       mi.rebuildMode = !mi.rebuildMode;
     } else if (mi != null) {
       mi.confirmPressed();
     }
-  }).visible(() => impl.selectPlans.length > 0 || (mi != null && (mi.schematicMode || mi.rebuildMode)))
+  }).visible(() => {
+    const mi = mobileInput();
+    return impl.selectPlans.length > 0 || (mi != null && (mi.schematicMode || mi.rebuildMode));
+  })
     .update((i) => {
+      const mi = mobileInput();
       const schem = mi != null && (mi.schematicMode || mi.rebuildMode);
       i.getStyle()!.imageUp = schem ? Icon.wrench : Icon.ok;
       i.setChecked(mi != null && mi.rebuildMode);
@@ -368,8 +402,13 @@ class ProviderSpacer extends Element {
  * Java: MobileInput.java L279-344.
  */
 export function buildMobileInputOverlays(parent: Group): void {
+  // `impl` is the boot-stable InputHandler singleton; `mobileInput` is
+  // created lazily on the first world load (see showCancel) — W17-A2 (R9-35):
+  // every closure below resolves it LIVE. This group is built ONCE at UI init
+  // (Java re-runs MobileInput.buildUI per world load via InputHandler.add
+  // L2251-2256), so a boot-time capture was permanently null and the ✗
+  // cancel button (R9-35) / @command.queue button never fired.
   const impl = inputControl.input;
-  const mi = mobileInput();
 
   const group = new WidgetGroup();
   group.touchable = 'childrenOnly';
@@ -379,10 +418,11 @@ export function buildMobileInputOverlays(parent: Group): void {
 
   // [1] cancel + pause-building pair (Java L281-296)
   fillTable(group, (t) => {
-    t.setVisible(() => showCancel(mi));
+    t.setVisible(() => showCancel());
     t.bottom().left();
     t.button(Icon.cancel ?? null, Styles.cleari, () => {
       // Java L285-291: clear building + selection (M1 cancelPressed = same body)
+      const mi = mobileInput();
       if (mi != null) mi.cancelPressed();
     }).width(155 / 2).height(50).margin(12);
 
@@ -400,17 +440,18 @@ export function buildMobileInputOverlays(parent: Group): void {
 
   // [2] command buttons (Java L298-322)
   fillTable(group, (t) => {
-    t.setVisible(() => !hasSchematic(mi) && !(state.isEditor && appSettings().getBool('editor-blocks-shown', false)));
+    t.setVisible(() => !hasSchematic() && !(state.isEditor && appSettings().getBool('editor-blocks-shown', false)));
     t.bottom().left();
 
     // Java L303-306: @command.queue (visible in command mode; M1 stub — the
     // flag toggles but queued orders are not consumed yet, see W14-M1.md)
     const queue = buttonOf(bundleGet('command.queue'), Icon.rightOpen ?? null,
       Styles.clearTogglet as never, () => {
+        const mi = mobileInput();
         if (mi != null) mi.queueCommandMode = !mi.queueCommandMode;
       });
     t.add(queue).width(155).height(48).margin(12)
-      .checked(() => mi != null && mi.queueCommandMode)
+      .checked(() => mobileInput()?.queueCommandMode === true)
       .visible(() => impl.commandMode);
     t.row();
 
@@ -418,6 +459,7 @@ export function buildMobileInputOverlays(parent: Group): void {
     // Java body: block/rebuildMode/mode cleared on enter).
     const command = buttonOf(bundleGet('command'), Icon.units ?? null,
       Styles.clearTogglet as never, () => {
+        const mi = mobileInput();
         if (mi != null) {
           mi.toggleCommandMode();
         } else {
@@ -434,7 +476,7 @@ export function buildMobileInputOverlays(parent: Group): void {
     // @command button to screen-center — overlapping the build bar's
     // inputTable (W16-A1 R9-4: the command row must stay bottom-LEFT like
     // Java's bottom().left() anchor).
-    t.add(new ProviderSpacer(() => 0, () => (showCancel(mi) ? 50 : 0)));
+    t.add(new ProviderSpacer(() => 0, () => (showCancel() ? 50 : 0)));
     t.row();
 
     // Java L319-322: marginBottom inset rect — skipped (no scene margins).
@@ -442,7 +484,7 @@ export function buildMobileInputOverlays(parent: Group): void {
 
   // [3] schematic flip/rotate/save table (Java L324-343)
   fillTable(group, (t) => {
-    t.setVisible(() => hasSchematic(mi));
+    t.setVisible(() => hasSchematic());
     t.bottom().left();
     t.table(Styles.pane, (b) => {
       b.defaults().size(50);
@@ -510,11 +552,38 @@ function showSchematicSave(): void {
   });
 }
 
-/** UI.showTextInput desktop branch (core/UI.java L328-350 shape). */
+/**
+ * UI.showTextInput — Java core/UI.java L310-352.
+ *
+ * MOBILE branch (Java L317-330): the OS input dialog
+ * (`Core.input.getTextInput(new TextInput{ title, text, maxLength, accepted })`)
+ * — the desktop Dialog NEVER opens on phones. Port: the W15-P2 DOM keyboard
+ * bar (arc/scene/widgets.ts openOsTextInput — the same bridge chat
+ * (hud.ts ChatFragment.toggle) and message-block config (blockconfig.ts)
+ * use). This is also the R9-4 layout fix for this file: the desktop Dialog's
+ * fixed 330f field + 30f margins ≈ 452 UI units overflows a 393-CSS-px screen
+ * at Scl 1 (dpr 1); at dpr ≥ 2 (Scl 0.75/0.667) it fits — the OS bar fits at
+ * every density.
+ *
+ * showSchematicSave passes allowEmpty=false (Java default) — the empty-name
+ * OK is refused (native dialog disables confirm; here the accepted callback
+ * drops the empty string and the desktop OK button is disabled).
+ */
 function promptText(
   titleText: string, text: string, textLength: number, def: string,
   confirmed: (text: string) => void,
 ): void {
+  if (Vars.mobile && openOsTextInput({
+    title: titleText,
+    text: def,
+    maxLength: textLength,
+    accepted: (value) => {
+      if (value.length > 0) confirmed(value);
+    },
+  })) {
+    return;
+  }
+  // desktop branch (Java L331-352 shape)
   const dialog = new Dialog(titleText);
   dialog.cont.margin(30).add(text).padRight(6);
   const field = new TextField(def);
@@ -525,7 +594,10 @@ function promptText(
   dialog.cont.button(bundleGet('ok'), () => {
     dialog.hide();
     confirmed(field.getText());
-  }).size(120, 54).pad(4);
+  }).size(120, 54).pad(4)
+    // Java L344: `.disabled(b -> !allowEmpty && field.getText().isEmpty())`
+    // — showSchematicSave uses the allowEmpty=false default.
+    .disabled(() => field.getText().length === 0);
   dialog.closeOnBack();
   dialog.show();
 }

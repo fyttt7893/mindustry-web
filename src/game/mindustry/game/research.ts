@@ -831,7 +831,11 @@ export function captureSector(planetName: string, sectorId: number): boolean {
   const initial = !isSectorCaptured(planetName, sectorId);
   markSectorBase(planetName, sectorId);
   appSettings().putBool(`sector-captured-${planetName}-${sectorId}`, true);
-  Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId } as never, initial));
+  // W17-A12: the fake sector ref carries `planet` so Logic's capture listener
+  // (game/logic.ts, Java Logic.java L133-166) can resolve the planet's
+  // sectorCaptureReplacements without parsing state.rules.sector (correct
+  // when a NON-current sector is captured, e.g. future off-screen invasions).
+  Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId, planet: planetName } as never, initial));
   return initial;
 }
 

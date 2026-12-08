@@ -81,6 +81,10 @@ import { BlockPlan, Team } from '@/game/mindustry/core/teams';
 import type { Block } from '@/game/mindustry/world/block';
 import { writeObject, readObject } from './typeio';
 import { entityIO } from './entityio';
+// W17-R3: v1-3 world-reader format bodies (function-level import — this module
+// and ./legacy-saves reference each other only inside function/method bodies,
+// same pattern as the saveio ↔ entityio pair).
+import { readLegacyMap, readLegacyEntities as legacyReadLegacyEntities, readSave3TeamPlans } from './legacy-saves';
 
 // ===========================================================================
 // SaveFileReader — fallback names + chunk/region/string-map IO
@@ -1317,20 +1321,56 @@ export const saveRegistry = {
 /** Save format header. */
 export const saveHeader = new Uint8Array([0x4d, 0x53, 0x41, 0x56]); // "MSAV"
 
-// Java SaveIO.java L22: versionArray = Save1..Save13 — v1-3 are LegacySaveVersion
-// readers whose meta region framing is identical; the port registers meta-only
-// stubs so old bundled maps (e.g. canyon.msav v2) parse in the map registry like
-// vanilla. Full LegacySaveVersion world readers are W16 scope; playing such a
-// map fails gracefully through recoverFromMapLoadError.
-// Java: mindustry/io/versions/Save1.java, Save2.java, Save3.java
-export class Save1 extends SaveVersion {
+// W17-R3: LegacySaveVersion (v1-3 base) + Save1/2/3 world readers.
+// Java: mindustry/io/versions/LegacySaveVersion.java (class L12-16; the v1-3
+// map/entities format bodies live in ./legacy-saves — W17-R3 new file, so
+// this stays the single owner of the version-class graph), Save1.java,
+// Save2.java, Save3.java. Previously these were meta-only stubs (W15-P1);
+// with the readers ported, old bundled maps (canyon.msav v2) are playable.
+// Java: mindustry/io/versions/LegacySaveVersion.java L12-16
+export class LegacySaveVersion extends LegacyRegionSaveVersion {
+  constructor(version: number) {
+    super(version);
+  }
+
+  /** Java: LegacySaveVersion.java L19-105 — v1-3 map region (no packedCheck
+   * byte; legacy Building#read() chunks). Body in ./legacy-saves. */
+  override readMap(stream: ByteBuf, context: WorldContext): void {
+    readLegacyMap(stream, context);
+  }
+
+  /** Java: LegacySaveVersion.java L107-117 — skip legacy entity groups. */
+  readLegacyEntities(stream: ByteBuf): void {
+    legacyReadLegacyEntities(stream);
+  }
+}
+
+/** v1 — legacy groups only. Java: Save1.java L12-15. */
+export class Save1 extends LegacySaveVersion {
   constructor() { super(1); }
+
+  override readEntities(stream: ByteBuf): void {
+    this.readLegacyEntities(stream);
+  }
 }
-export class Save2 extends SaveVersion {
+
+/** v2 — identical to v1. Java: Save2.java L12-15. */
+export class Save2 extends LegacySaveVersion {
   constructor() { super(2); }
+
+  override readEntities(stream: ByteBuf): void {
+    this.readLegacyEntities(stream);
+  }
 }
-export class Save3 extends SaveVersion {
+
+/** v3 — team plans (raw int config) + legacy groups. Java: Save3.java L17-29. */
+export class Save3 extends LegacySaveVersion {
   constructor() { super(3); }
+
+  override readEntities(stream: ByteBuf): void {
+    readSave3TeamPlans(stream);
+    this.readLegacyEntities(stream);
+  }
 }
 
 export const versionArray: SaveVersion[] = [

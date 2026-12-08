@@ -707,6 +707,19 @@ export class ConstructBuild extends Building {
     if (block === null || block.requirements.length === 0) return;
 
     const font = Core.fonts?.get('outline');
+    if (font === undefined) return;
+
+    // W17-A11 (R9-13): Java in-world text protocol (Block.drawPlaceText,
+    // world/Block.java L538-560): the outline font is measured AND drawn at
+    // 1/4/Scl.scl(1) scale with integer positions off, then restored — the
+    // arc Font is a UI-space 18px font, so drawing it in world space at scale
+    // 1.0 rendered the counts ~4x too large (the "text too large" report;
+    // W15-F3's info-box wrap patch never touched this in-world row). Same
+    // protocol as production.ts drawPlaceTextColored (the port's DrawPlaceText).
+    const ints = font.usesIntegerPositions();
+    font.setUseIntegerPositions(false);
+    font.data.setScale(1 / 4 / 1); // Java: 1f / 4f / Scl.scl(1f); Scl.scl(1)==1
+
     const y = this.y + (block.size * tilesize) / 2 + 4;
     let totalWidth = 0;
     const drawn: { region: TextureRegion; text: string; width: number }[] = [];
@@ -716,26 +729,33 @@ export class ConstructBuild extends Building {
       const region = findRegion(stack.item.icon());
       if (region === null) continue;
       const text = `${this.itemsLeft[i] ?? 0}`;
-      const tw = font !== undefined ? font.getWidth(text) : 0;
+      const tw = font.getWidth(text); // measures at the current (1/4) scale
       drawn.push({ region, text, width: tw });
       totalWidth += region.width * Draw.scl + 2 + tw + 8;
     }
-    if (drawn.length === 0) return;
-    totalWidth -= 8;
 
-    let x = this.x - totalWidth / 2;
-    for (const d of drawn) {
-      const size = d.region.width * Draw.scl;
-      Draw.color(1, 1, 1, 1);
-      Draw.rect(d.region, x + size / 2, y);
-      if (font !== undefined && d.text.length > 0) {
-        // W14-A4: drawWorld — world pass is y-up; plain font.draw (y-down UI
-        // variant) rendered these counts vertically mirrored.
-        font.drawWorld(d.text, x + size + 2, y + font.capHeight / 2, Color.white, Align.left);
+    if (drawn.length > 0) {
+      totalWidth -= 8;
+
+      let x = this.x - totalWidth / 2;
+      for (const d of drawn) {
+        const size = d.region.width * Draw.scl;
+        Draw.color(1, 1, 1, 1);
+        Draw.rect(d.region, x + size / 2, y);
+        if (d.text.length > 0) {
+          // W14-A4: drawWorld — world pass is y-up; plain font.draw (y-down UI
+          // variant) rendered these counts vertically mirrored. capHeight is
+          // already 1/4-scaled here, centering the text on the icon row.
+          font.drawWorld(d.text, x + size + 2, y + font.capHeight / 2, Color.white, Align.left);
+        }
+        x += size + 2 + d.width + 8;
       }
-      x += size + 2 + d.width + 8;
+      Draw.color();
     }
-    Draw.color();
+
+    // Java Block.drawPlaceText restore tail (L558-560).
+    font.setUseIntegerPositions(ints);
+    font.data.setScale(1);
   }
 }
 

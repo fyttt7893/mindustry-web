@@ -25,7 +25,7 @@
  * javaDialogStyle()). The Database/ContentInfo dialog lives in dialogs-info.ts.
  */
 import { Core } from '@/game/core';
-import { Group, Align } from '@/game/arc/scene/element';
+import { Group, Align, Element } from '@/game/arc/scene/element';
 import type { Scene } from '@/game/arc/scene/scene';
 import { Table, Stack } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
@@ -38,7 +38,7 @@ import {
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { TextureRegionDrawable, ColorDrawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
-import { Vec2, Scl } from '@/game/arc/util/math';
+import { Vec2, Scl, Mathf } from '@/game/arc/util/math';
 import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
 import { Pixmap } from '@/game/arc/graphics/pixmap';
@@ -60,11 +60,11 @@ import type { GameMap } from '@/game/mindustry/maps/maps';
 import { SaveIO } from '@/game/mindustry/io/saveio';
 import type { SaveMeta } from '@/game/mindustry/io/saveio';
 import { Team } from '@/game/mindustry/core/teams';
-import { startGame, loadSave, quitToMenu, bindWorldGenerator, InvalidMapError } from '@/game/mindustry/core/game';
+import { startGame, loadSave, quitToMenu, bindWorldGenerator, InvalidMapError, control } from '@/game/mindustry/core/game';
 import { generateWorld } from '@/game/mindustry/gen/generators';
 import type { GenOptions } from '@/game/mindustry/gen/generators';
 import { UI, buttonOf, labelStyle } from './ui';
-import { Styles, Pal, defFont } from './styles';
+import { Styles, Pal, defFont, outlineFont, atlasDrawable } from './styles';
 import { Icon, Iconc } from './icons';
 import { loadBundles } from '@/game/mindustry/core/bundles';
 import { renderer } from '@/game/mindustry/graphics/renderer';
@@ -72,9 +72,10 @@ import { WarningBar } from '@/game/mindustry/core/loadrenderer';
 import { soundctl } from '@/game/mindustry/audio/soundctl';
 import {
   testProxyConnection, DEFAULT_PROXY_URL, fetchCommunityServers, communityServersFetched,
-  cachedCommunityGroups, classifyNetError, getUsid, joinConnect, ServerGroup,
-  type Host, type JoinConnectController,
+  cachedCommunityGroups, classifyNetError, getUsid, joinNet, normalizeBridgeError, ServerGroup,
+  type Host, type JoinController,
 } from '@/game/mindustry/net/net-client';
+import { formatByteCount, kickReasonQuiet, type KickReasonName } from '@/game/mindustry/net/packet-io';
 import { Time } from '@/game/arc/util/time';
 import { content, ContentType, UnlockableContent } from '@/game/mindustry/core/content';
 import type { SectorPreset, Planet } from '@/game/mindustry/type/types';
@@ -2032,6 +2033,10 @@ class MapPlayDialogImpl extends BaseDialog {
   private rules = new GameRules();
   private lastMap: GameMap | null = null;
   private onModeSelected: ((mode: Gamemode) => void) | null = null;
+  // W17-A12 (R9-21): Java MapPlayDialog.show(map, playtesting) (L39-41) —
+  // the editor's Play Test passes true; the Play button forwards it to
+  // control.playMap → state.playtestingMap (Control.java L419).
+  private playtesting = false;
 
   constructor() {
     super('', javaDialogStyle());
@@ -2048,10 +2053,11 @@ class MapPlayDialogImpl extends BaseDialog {
     });
   }
 
-  /** MapPlayDialog.show(map) — rebuilds the whole dialog for this map. */
-  showMap(map: GameMap, onModeSelected?: (mode: Gamemode) => void): void {
+  /** MapPlayDialog.show(map[, playtesting]) — rebuilds the whole dialog for this map. */
+  showMap(map: GameMap, onModeSelected?: (mode: Gamemode) => void, playtesting = false): void {
     this.lastMap = map;
     if (onModeSelected != null) this.onModeSelected = onModeSelected;
+    this.playtesting = playtesting;
     this.rebuild(map);
 
     this.pack();
@@ -2138,7 +2144,7 @@ class MapPlayDialogImpl extends BaseDialog {
       // The catch keeps a failed load from stranding the player (see
       // recoverFromMapLoadError header — LoadDialog.java L256-260 +
       // Maps.java L295-311).
-      startGame(map, { rules: this.rules, mode: this.selectedGamemode })
+      startGame(map, { rules: this.rules, mode: this.selectedGamemode, playtesting: this.playtesting })
         .catch(recoverFromMapLoadError);
     }).size(210, 64);
   }
@@ -2767,6 +2773,18 @@ class PausedDialogImpl extends BaseDialog {
       // explicit — the idempotent state.set(State.menu).
       void (async () => {
         const { logic } = await import('@/game/mindustry/game/logic');
+        // W17-A12 (R9-21): Java PausedDialog.runExitSave (L192-199) — a
+        // PLAYTEST session returns to the EDITOR, not the menu
+        // (checkPlaytest L167-175: logic.reset + ui.editor
+        // .resumeAfterPlaytest, which re-opens the saved playtest map). This
+        // is the vanilla "editor persistence" path: the playtest saved the
+        // map before launching, so nothing is lost.
+        if (state.playtestingMap != null) {
+          const testing = state.playtestingMap;
+          logic.reset();
+          const { resumeAfterPlaytest } = await import('@/game/mindustry/ui/dialogs-editor');
+          if (await resumeAfterPlaytest(testing)) return;
+        }
         logic.reset();
         await quitToMenu();
         UI.showMenu();
@@ -2945,17 +2963,120 @@ class PaletteDialog extends Dialog {
 }
 
 /**
+ * mindustry.ui.Bar (Bar.java, W17-A8) — the progress bar of the connect
+ * overlay: black Tex.bar background, Tex.barTop fill lerping toward the
+ * fraction (0.15 delta), a blink flash when the value decreases (0.2 delta),
+ * and the outline-font percentage text centered on top.
+ */
+class MindustryBar extends Element {
+  private fraction: (() => number) | null = null;
+  private barName = '';
+  private value = 0;
+  private lastValue = 0;
+  private blink = 0;
+  private readonly blinkColor = new Color();
+
+  /** Bar.reset(value): cancels the animation (value = lastValue = blink = v). */
+  reset(value: number): void {
+    this.value = value;
+    this.lastValue = value;
+    this.blink = value;
+  }
+
+  /** Bar.set(Prov\<String\>, Floatp, Color). */
+  set(name: () => string, fraction: () => number, color: Color): void {
+    this.fraction = fraction;
+    this.lastValue = fraction();
+    this.blinkColor.setc(color);
+    this.color.setc(color);
+    this.update(() => {
+      this.barName = name();
+    });
+  }
+
+  /** Bar.snap(): jump the animation to the current fraction. */
+  snap(): void {
+    if (this.fraction !== null) {
+      this.lastValue = this.value = this.fraction();
+    }
+  }
+
+  /** Bar.flash(). */
+  flash(): void {
+    this.blink = 1;
+  }
+
+  draw(_batch: SpriteBatch): void {
+    void _batch;
+    if (this.fraction === null) return;
+    const bar = atlasDrawable('bar'); // Tex.bar
+    const top = atlasDrawable('bar-top'); // Tex.barTop
+    if (bar == null || top == null) return;
+
+    let computed = Mathf.clamp(this.fraction());
+    if (this.lastValue > computed) {
+      this.blink = 1;
+      this.lastValue = computed;
+    }
+    if (Number.isNaN(this.lastValue)) this.lastValue = 0;
+    if (!Number.isFinite(this.lastValue)) this.lastValue = 1;
+    if (Number.isNaN(this.value)) this.value = 0;
+    if (!Number.isFinite(this.value)) this.value = 1;
+    if (Number.isNaN(computed)) computed = 0;
+    if (!Number.isFinite(computed)) computed = 1;
+
+    this.blink = Mathf.lerpDelta(this.blink, 0, 0.2);
+    this.value = Mathf.lerpDelta(this.value, computed, 0.15);
+
+    // Java: Draw.colorl(0.1f); Draw.alpha(parentAlpha); bar.draw(...)
+    Draw.color(0.1, 0.1, 0.1, this.parentAlpha);
+    bar.draw(_batch, this.x, this.y, this.width, this.height);
+    // Java: Draw.color(color, blinkColor, blink)
+    const mix = this.blink;
+    Draw.color(
+      this.color.r + (this.blinkColor.r - this.color.r) * mix,
+      this.color.g + (this.blinkColor.g - this.color.g) * mix,
+      this.color.b + (this.blinkColor.b - this.color.b) * mix,
+      this.parentAlpha,
+    );
+    const topWidth = this.width * this.value;
+    const topRegion = Core.atlas?.opt('bar-top');
+    if (topRegion != null && topWidth > topRegion.width) {
+      top.draw(_batch, this.x, this.y, topWidth, this.height);
+    } else if (topWidth > 0 && topRegion != null) {
+      // Java scissors the bar-top region to topWidth (ScissorStack); the port
+      // draws a left-clipped sub-region instead — identical pixels.
+      const clip = new TextureRegion();
+      clip.set(topRegion);
+      const frac = topRegion.width > 0 ? topWidth / topRegion.width : 0;
+      clip.u2 = clip.u + (clip.u2 - clip.u) * frac;
+      clip.width = topWidth;
+      new TextureRegionDrawable(clip).draw(_batch, this.x, this.y, topWidth, this.height);
+    }
+
+    Draw.color();
+    const font = outlineFont(); // Fonts.outline
+    if (this.barName.length > 0) {
+      font.draw(this.barName, this.x + this.width / 2, this.y + this.height / 2, Color.white, Align.center);
+    }
+  }
+}
+
+/**
  * Java ui.loadfrag (LoadingFragment.java) — the full-screen connect overlay:
- * black8 backdrop, 133 spacer, WarningBar, status label, WarningBar, invisible
- * progress-bar cell, cancel button (visible only via setButton — JoinDialog's
- * connect() uses it). Built here because the port's world-load fragment is
- * private to loadrenderer.ts (cross-file patch noted in W15-D1.md).
+ * black8 backdrop, 133 spacer, WarningBar, status label, WarningBar, the
+ * progress Bar cell (invisible until showProgressBar), cancel button (visible
+ * only via setButton — JoinDialog's connect() uses it). Built here because the
+ * port's world-load fragment is private to loadrenderer.ts (cross-file patch
+ * noted in W15-D1.md).
  */
 class ConnectingOverlay extends Table {
   private readonly nameLabel: Label;
   private readonly cancelButton: TextButton;
+  private readonly bar: MindustryBar;
   private cancelListener: (() => void) | null = null;
   private fading = false;
+  private progValue = 0;
 
   constructor() {
     super();
@@ -2967,8 +3088,10 @@ class ConnectingOverlay extends Table {
     this.nameLabel = new Label('', Styles.outlineLabel);
     this.add(this.nameLabel).pad(10).row();
     this.add(new WarningBar()).growX().height(24).row();
-    // Java: Bar().pad(3).padTop(6).size(500, 40).visible(false) — cell keeps space
-    this.add().pad(3).padTop(6).size(500, 40).row();
+    // Java: bar = t.add(new Bar()).pad(3).padTop(6).size(500f, 40f).visible(false)
+    this.bar = new MindustryBar();
+    this.bar.visible = false;
+    this.add(this.bar).pad(3).padTop(6).size(500, 40).row();
     this.cancelButton = new TextButton(bundleGet('cancel'), Styles.defaultt as TextButtonStyle);
     this.cancelButton.clicked(() => {
       this.cancelListener?.();
@@ -3005,6 +3128,7 @@ class ConnectingOverlay extends Table {
   show(text: string): void {
     this.cancelButton.visible = false;
     this.cancelListener = null;
+    this.bar.visible = false; // Java show(): bar.visible = false
     this.fading = false;
     this.color.a = 1;
     this.nameLabel.setText(text);
@@ -3023,6 +3147,39 @@ class ConnectingOverlay extends Table {
   setButton(listener: () => void): void {
     this.cancelButton.visible = true;
     this.cancelListener = listener;
+  }
+
+  /** Java showProgressBar() (L74-77). */
+  showProgressBar(): void {
+    if (!this.bar.visible) {
+      this.setProgressProvider(() => `${Math.trunc(this.progValue * 100)}%`, () => this.progValue);
+    }
+  }
+
+  /** Java showingProgress(). */
+  showingProgress(): boolean {
+    return this.bar.visible;
+  }
+
+  /** Java setProgress(Floatp) (L58-63): bar.reset(0) + visible + set(...). */
+  setProgressProvider(name: () => string, fraction: () => number): void {
+    this.bar.reset(0);
+    this.bar.visible = true;
+    this.bar.set(name, fraction, Pal.accent);
+  }
+
+  /** Java setProgress(float) (L69-72): stores the value, initializing the
+   *  provider on the first call. */
+  setProgress(progress: number): void {
+    this.progValue = progress;
+    if (!this.bar.visible) {
+      this.setProgressProvider(() => `${Math.trunc(this.progValue * 100)}%`, () => this.progValue);
+    }
+  }
+
+  /** Java snapProgress() → bar.snap(). */
+  snapProgress(): void {
+    this.bar.snap();
   }
 
   /** Java hide(): fadeOut(0.5f). */
@@ -3084,7 +3241,11 @@ class JoinDialogImpl extends BaseDialog {
   private serverSearch = '';
   private totalHosts = 0;
   private discoverTimer: ReturnType<typeof setTimeout> | null = null;
-  private connectController: JoinConnectController | null = null;
+  private connectController: JoinController | null = null;
+  /** Java JoinDialog lastIp/lastPort (reconnect L616-633). */
+  private lastIp: string | null = null;
+  private lastPort = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly overlay = new ConnectingOverlay();
   private cardStyle!: TextButtonStyle;
 
@@ -3592,15 +3753,19 @@ class JoinDialogImpl extends BaseDialog {
     }
   }
 
-  // -- connect (Java connect L588-614 / safeConnect L637-644 / NetClient) -----
+  // -- connect (Java connect L588-614 / safeConnect L637-644 / reconnect
+  //    L616-633 / NetClient handlers) ------------------------------------------
 
-  /** Java JoinDialog.connect (L588-614). */
+  /** Java JoinDialog.connect (L588-614) — full join via the arcnet client. */
   private connect(ip: string, port: number): void {
     // Java L589-592: name check
     if (Vars.player.name.trim().length === 0) {
       UI.showInfo(bundleGet('noname'));
       return;
     }
+
+    this.lastIp = ip;
+    this.lastPort = port;
 
     // Java L594-599: ui.loadfrag.show("@connecting") + cancel → disconnectQuietly
     this.overlay.show(bundleGet('connecting'));
@@ -3614,31 +3779,11 @@ class JoinDialogImpl extends BaseDialog {
 
     // Java L603: Time.runTask(2f, ...) — 2 ticks
     setTimeout(() => {
-      // Java L604-605: logic.reset(); net.reset() — nothing to reset from the
-      // menu; net-client world loading is W4-N.
-      // netClient.beginConnecting() + net.connect(...) → the WS bridge:
-      this.connectController = joinConnect(ip, port, {
-        onEstablish: () => {
-          // Java NetClient L93: ui.loadfrag.show("@connecting.establish")
-          this.overlay.setText(bundleGet('connecting.establish'));
-        },
-        onServerData: () => {
-          // world stream / kick invoke began — opaque until W4-N
-        },
-        onDisconnected: () => {
-          // Java NetClient Disconnect handler (L128-149): reason dialog + hide
-          this.overlay.hide();
-          UI.showText(bundleGet('disconnect'), bundleGet('disconnect.closed'));
-        },
-        onFail: (raw) => {
-          // Java Net.showError (net/Net.java L96-142): map the raw error to a
-          // bundle message and show "[scarlet]connectfail\n\n[accent]{error}"
-          const kind = classifyNetError(raw);
-          console.warn('[join] connect failed:', raw);
-          this.overlay.hide();
-          UI.showText('', bundleFormat('connectfail', [bundleGet(kind)]));
-        },
-      }, {
+      // Java L604-605: logic.reset(); net.reset() — a clean slate for the
+      // join (double-join resets any previous connection; net-client closes
+      // the old WebSocket itself).
+      state.reset();
+      this.connectController = joinNet(ip, port, {
         // Java NetClient ConnectPacket build (core/NetClient.java L105-118)
         version: Version.build,
         versionType: Version.type,
@@ -3648,8 +3793,131 @@ class JoinDialogImpl extends BaseDialog {
         uuid: platform.getUUID(),
         mobile: Vars.mobile,
         color: packRgba(Vars.player.color),
+      }, {
+        // arc Connect event (RegisterUDP confirmed — the ConnectPacket was
+        // already sent by the client). NetClient.java L93-99.
+        onEstablish: () => {
+          this.overlay.setText(bundleGet('connecting.establish'));
+          this.overlay.setButton(() => {
+            this.overlay.hide();
+            this.connectController?.cancel();
+          });
+        },
+        // StreamBegin(type=world): NetClient.java L155-167 — showProgressBar,
+        // setProgress(0)+snap, "@receiving.world" with the byte count.
+        onWorldStreamBegin: (total) => {
+          this.overlay.showProgressBar();
+          this.overlay.setProgress(0);
+          this.overlay.snapProgress();
+          this.overlay.setText(bundleFormat('receiving.world', [formatByteCount(total)]));
+        },
+        // StreamChunk: Net.java L300-307 — setProgress(builder.progress())+snap.
+        onWorldStreamProgress: (got, total) => {
+          if (this.overlay.showingProgress()) {
+            this.overlay.setProgress(total > 0 ? got / total : 0);
+            this.overlay.snapProgress();
+          }
+        },
+        // WorldStream complete → NetworkIO.loadWorld + finishConnecting both
+        // ran in the client (connectConfirm sent, state already playing).
+        // NetClient.java L145-153 + L683-696.
+        onWorldLoaded: (viewPos) => {
+          // Java finishConnecting: ui.join.hide(); post(ui.loadfrag::hide)
+          this.hide();
+          this.addDialog.hide();
+          this.overlay.hide();
+          // Java relies on the server's respawn/setPosition packets for the
+          // player unit; the port has no in-world sync yet, so the loadSave
+          // enter-world steps run instead (documented deviation): HUD switch +
+          // control.begin (input/camera/unit setup), then the camera goes to
+          // the net player position (the Java analog is Call.setPosition).
+          const scene = Core.scene;
+          if (scene != null) UI.hideAll(scene);
+          UI.showHUD();
+          control.begin();
+          const unit = Vars.player.unit as { x?: number; y?: number } | null;
+          if (unit != null && typeof unit.x === 'number' && typeof unit.y === 'number') {
+            unit.x = viewPos.x;
+            unit.y = viewPos.y;
+          }
+          renderer.camera.position.set(viewPos.x, viewPos.y);
+          renderer.clamp();
+          renderer.camera.update();
+          console.log('[join] world loaded; entered server world at', viewPos.x.toFixed(1), viewPos.y.toFixed(1));
+        },
+        // Call.kick(KickReason) — NetClient.java L401-413. The client already
+        // disconnected quietly; Java: logic.reset + (serverRestarting →
+        // reconnect) + reason dialog + loadfrag.hide.
+        onKickReason: (reason) => {
+          state.reset();
+          this.overlay.hide();
+          const name = reason as KickReasonName;
+          if (name === 'serverRestarting') {
+            this.reconnect();
+            return;
+          }
+          if (!kickReasonQuiet(name)) {
+            const extra = bundleGet(`server.kicked.${name}.text`, '');
+            if (extra.length > 0) {
+              UI.showText(bundleGet(`server.kicked.${name}`), extra);
+            } else {
+              UI.showText(bundleGet('disconnect'), bundleGet(`server.kicked.${name}`));
+            }
+          }
+        },
+        // Call.kick(String) — NetClient.java L415-420.
+        onKickString: (text) => {
+          state.reset();
+          this.overlay.hide();
+          UI.showText(bundleGet('disconnect'), text);
+        },
+        // arc Disconnect event — NetClient.java L128-149: logic.reset, name
+        // and color reloaded from settings, loadfrag hidden after 3s (the
+        // overlay fades on its own), reason dialog.
+        onDisconnected: (reason) => {
+          state.reset();
+          Vars.player.name = appSettings().getString('name', '');
+          Vars.player.color.rgba8888(appSettings().getInt('color-0', 0xffa108ff));
+          this.overlay.hide();
+          const title = reason === 'closed' ? bundleGet('disconnect.closed')
+            : reason === 'timeout' ? bundleGet('disconnect.timeout')
+              : bundleGet('disconnect.error');
+          UI.showText(title, bundleGet('disconnect.closed'));
+        },
+        // Net.showError (net/Net.java L96-142): map the raw error to a bundle
+        // message and show "[scarlet]connectfail\n\n[accent]{error}".
+        onFail: (raw) => {
+          const kind = classifyNetError(normalizeBridgeError(raw));
+          console.warn('[join] connect failed:', raw, '→', kind);
+          this.overlay.hide();
+          UI.showText('', bundleFormat('connectfail', [bundleGet(kind)]));
+        },
       });
     }, (2 / 60) * 1000);
+  }
+
+  /**
+   * Java JoinDialog.reconnect (L616-633): show "@reconnecting" and retry every
+   * second until the server is reachable. The reachability gate is vanilla's
+   * net.pingHost — a UDP probe (ArcNetProvider.pingHostImpl L278-292) that is
+   * impossible in a browser; the port retries after 1s without the gate
+   * (documented deviation — the cancel button still aborts).
+   */
+  private reconnect(): void {
+    if (this.lastIp == null || this.lastIp.length === 0) return;
+    this.overlay.show(bundleGet('reconnecting'));
+    if (this.reconnectTimer != null) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.lastIp != null) this.connect(this.lastIp, this.lastPort);
+    }, 1000);
+    this.overlay.setButton(() => {
+      this.overlay.hide();
+      if (this.reconnectTimer != null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+    });
   }
 
   /** Java safeConnect (L637-644). */
