@@ -102,6 +102,29 @@ export interface AtlasPageInfo {
   wrapY: TextureWrapName;
 }
 
+// W18-B1 (audit of the W18-A3 atlasUiPx change): splits/pads stay RAW
+// texture px — the exact mirror of arc AtlasRegion.splits/pads
+// (TextureAtlas.java L347-355 reads them verbatim into int[]). Do NOT divide
+// them by devicePixelRatio here:
+//  1. Java's ninepatch border is NOT a fixed physical size either — arc
+//     TextureAtlas.drawable(name) L240 wraps every split region in
+//     `new ScaledNinePatchDrawable(patch, drawableScale)`, whose scale is
+//     `Scl.scl(multiplier)` (ScaledNinePatchDrawable.java L7/L14) — so a
+//     `button` border on Android dpr 3 draws at 12×Scl.scl(1) = 24 PHYSICAL
+//     px (= 8 CSS px in this port's space), not 12 physical (4 CSS).
+//     Dividing by dpr here AND missing the Scaled wrapper would leave borders
+//     2× thinner than vanilla; the mobile fix is the ScaledNinePatchDrawable
+//     wrapper in drawable.ts + styles.ts atlasDrawable (landed together with
+//     this revert).
+//  2. NinePatch.draw uses splits for BOTH the destination border size AND
+//     the source UV fractions (`left / region.width`, drawable.ts L265-268) —
+//     exactly like Java, where texture px == UI units on every native
+//     backend. Storing ÷dpr values here corrupted the source fractions
+//     (button middle sampled 28/36 of the texture instead of 12/36).
+//  3. Desktop/web must stay dpr-invariant (arc Scl.java L29 ignores density
+//     on desktop; same invariant as font.ts rasterScaleDpr) — an
+//     unconditional ÷dpr shrank borders on Windows 125-150% scaling desktops.
+
 /**
  * Parses `.aatls` bytes → { pages: PageInfo[], regions: AtlasRegion[] }.
  * Format: "AATLS" + version byte, then per page: marker(1) str(image) s(w) s(h) b(min) b(mag) b(wrapX) b(wrapY) i(count),

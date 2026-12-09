@@ -55,7 +55,7 @@ import { Core } from '@/game/core';
 import { Table } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
 import { BaseDialog, Dialog } from '@/game/arc/scene/dialog';
-import { Label, TextField, TextButton, Button, ButtonGroup, ScrollPane } from '@/game/arc/scene/widgets';
+import { Label, TextField, TextButton, Button, ButtonGroup, ScrollPane, Image } from '@/game/arc/scene/widgets';
 import type { TextButtonStyle } from '@/game/arc/scene/widgets';
 import { Element, Align, ClickListener } from '@/game/arc/scene/element';
 import { Vec2 } from '@/game/arc/util/math';
@@ -71,7 +71,10 @@ import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { Team } from '@/game/mindustry/core/teams';
 import { state, State, Gamemode, GameRules } from '@/game/mindustry/core/state';
-import { TechTree, contentUnlocked, unlockContent, hasSectorBase, parseSectorKey, presetHasBase } from '@/game/mindustry/game/research';
+import {
+  TechTree, contentUnlocked, unlockContent, hasSectorBase, parseSectorKey, presetHasBase,
+  isSectorCaptured, bestCoreSize, sectorWave,
+} from '@/game/mindustry/game/research';
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { SectorPreset } from '@/game/mindustry/type/types';
 import type { Planet } from '@/game/mindustry/type/types';
@@ -294,15 +297,14 @@ class CampaignSector implements SectorLike {
     this.id = tile.id;
     this.generateEnemyBase = planet.name === 'serpulo' && SERPULO_ATTACK_SECTORS.has(tile.id);
     this.captureWave = preset != null ? (PRESET_CAPTURE_WAVE[preset.name] ?? 0) : 0;
-    // Java Planet.updateSectorThreat: clamp(preset.difficulty / 10) for
-    // requireUnlock presets; 0.3..1.2 procedural otherwise (fresh state: 0.5)
-    this.threat = preset != null
-      ? Mathf.clamp(preset.difficulty / 10, 0, 1)
-      : 0.5;
+    // final threat assignment happens in CampaignPlanet.updateBaseCoverage
+    // below (Java Planet.init L467-471 — once, with fresh-save semantics)
+    this.threat = 0.5;
   }
 
   readonly id: number;
-  readonly threat: number;
+  /** Java Sector.threat — mutable, written by Planet.updateBaseCoverage. */
+  threat: number;
 
   /** Java Sector.hasBase (Sector.java L135-137): an active save with a core,
    *  EXCLUDING the currently-played sector while game-over. Port analog: the
@@ -331,8 +333,49 @@ class CampaignSector implements SectorLike {
       || (this.preset != null && this.captureWave === 0);
   }
 
-  /** Java Sector.isCaptured (fresh-save subset: nothing is captured). */
-  isCaptured(): boolean { return false; }
+  /** Java Sector.isBeingPlayed (Sector.java L148-151): state.isGame &&
+   *  rules.sector == this && !gameOver && !net.client (no net on the port;
+   *  the sector encoding is "planetName-sectorId", state.ts). */
+  isBeingPlayed(): boolean {
+    return state.isGame && !state.gameOver
+      && state.rules.sector === `${this.planet.name}-${this.id}`;
+  }
+
+  /** Java Sector.isAttacked (Sector.java L129-132): beingPlayed → waves ||
+   *  attackMode; else save != null && (info.waves || info.attack) &&
+   *  info.hasCore. Port analog: a base that is not captured yet (info.waves
+   *  is the un-captured save state — SectorInfo.write L166-186). */
+  isAttacked(): boolean {
+    if (this.isBeingPlayed()) return state.rules.waves || state.rules.attackMode;
+    return this.hasBase() && !this.isCaptured();
+  }
+
+  /** Java Sector.isCaptured (Sector.java L181-184): beingPlayed → !waves &&
+   *  !attackMode; else save != null && !info.waves && !info.attack. Port: the
+   *  persisted capture flag (research.isSectorCaptured, written by
+   *  Logic.sectorCapture → captureSector). */
+  isCaptured(): boolean {
+    if (this.isBeingPlayed()) return !state.rules.waves && !state.rules.attackMode;
+    return isSectorCaptured(this.planet.name, this.id);
+  }
+
+  /** SerpuloPlanetGenerator.allowNumberedLaunch (L91-93): a launch SOURCE
+   *  for numbered sectors — hasBase, not under attack, and a size>=4 core
+   *  (coreFoundation=4 / coreNucleus=5, Blocks.java L3147/L3160) either in
+   *  the banked save (info.bestCoreType) or live while being played. */
+  allowNumberedLaunch(): boolean {
+    return this.hasBase() && !this.isAttacked()
+      && (bestCoreSize(this.planet.name, this.id) >= 4
+        || (this.isBeingPlayed() && this.liveCoresHaveFoundation()));
+  }
+
+  /** Java: state.rules.defaultTeam.cores().contains(b -> b.block.size >= 4). */
+  private liveCoresHaveFoundation(): boolean {
+    for (const b of state.rules.defaultTeam.cores()) {
+      if (b.block != null && b.block.size >= 4) return true;
+    }
+    return false;
+  }
 
   /** SectorLike.hasPreset. */
   hasPreset(): boolean { return this.preset != null; }
@@ -408,6 +451,29 @@ class CampaignPlanet {
       // the live content-unlock + sector-base state instead.
       if (preset.alwaysUnlocked) this.selectablePresets.add(preset.name);
     }
+    // Java Planet.init (Planet.java L467-471): after all sectors exist,
+    // updateBaseCoverage() assigns each sector's threat.
+    this.updateBaseCoverage();
+  }
+
+  /** Java Planet.updateBaseCoverage (Planet.java L386-402): threat from
+   *  nearby enemy bases — presets keep clamp(difficulty / 10); procedural
+   *  sectors get clamp(sum / 5, 0.3, 1.2) where sum starts at 1, +0.9 per
+   *  adjacent generateEnemyBase neighbor and +0.88 when the sector itself
+   *  has an enemy base (fresh-save hasEnemyBase — no dynamic save clause,
+   *  exactly like Java's init-time call). */
+  updateBaseCoverage(): void {
+    for (const sector of this.sectors) {
+      let sum = 1;
+      for (const t of sector.tile.tiles) {
+        const other = t != null ? this.sectors[t.id] : null;
+        if (other != null && other.generateEnemyBase) sum += 0.9;
+      }
+      if (sector.hasEnemyBase()) sum += 0.88;
+      sector.threat = sector.preset == null || (!sector.preset.requireUnlock && sector.preset.difficulty === 0)
+        ? Math.max(Math.min(sum / 5, 1.2), 0.3)
+        : Mathf.clamp(sector.preset.difficulty / 10, 0, 1);
+    }
   }
 
   texture: TextureRegion | null = null;
@@ -474,6 +540,11 @@ const OUTLINE_COLOR = Pal.accent.cpy().aof(1);
 const HOVER_COLOR = Pal.accent.cpy().aof(0.5);
 const BORDER_COLOR = Pal.accent.cpy().aof(0.3);
 const SHADOW_COLOR = new Color(0, 0, 0, 0.7);
+/** Vars.iconSmall (v159.7: 8*3) — the sector-list preset icons. */
+const ICON_SMALL = 8 * 3;
+/** Java Pal.remove (Pal.java: Color.valueOf("e55454")) — not on the port's
+ *  Pal subset; local constant for the attacked-sector warning pulse. */
+const PAL_REMOVE = new Color().setHex('#e55454');
 /** PlanetRenderer.outlineRad — the sector grid shell radius multiplier. */
 const OUTLINE_RAD = 1.17;
 
@@ -623,6 +694,69 @@ function createPlanets(): CampaignPlanet[] {
 }
 
 const planets = createPlanets();
+
+// ---------------------------------------------------------------------------
+// Java Sector.makeRect (Sector.java L255-302) — the REAL SectorRect basis for
+// numbered-sector generation (World.loadSector → generator.generate). arc's
+// Plane is not ported; its set/project is inlined below (libGDX semantics).
+// ---------------------------------------------------------------------------
+
+/** The makeRect result the generator needs (rotation is render-only). */
+interface SectorRectBasis {
+  radius: number;
+  center: Vec3;
+  top: Vec3;
+  right: Vec3;
+}
+
+/** arc Plane: set(p1,p2,p3) → normal/d; project(v) = v − normal·(v·normal + d). */
+class SectorPlane {
+  private readonly normal = new Vec3();
+  private d = 0;
+
+  set(p1: Vec3, p2: Vec3, p3: Vec3): this {
+    // normal = (p2 − p1) × (p3 − p1), normalized; d = −normal·p1
+    this.normal.setv(p2).sub(p1).crs(new Vec3().setv(p3).sub(p1)).nor();
+    this.d = -this.normal.dot(p1);
+    return this;
+  }
+
+  project(v: Vec3, out: Vec3): Vec3 {
+    return out.setv(v).sub(new Vec3().setv(this.normal).scl(v.dot(this.normal) + this.d));
+  }
+}
+
+/** Java Sector.makeRect (L255-282) from the Ptile corners (unit-sphere grid;
+ * planet radius scales every corner, L256-259). */
+function sectorRect(tile: Ptile, planetRadius: number): SectorRectBasis {
+  const corners = tile.corners.map((c) => c.v.cpy().setLength(planetRadius));
+  if (corners.length < 5) {
+    // Java L46-48: the empty tile's special rect (defensive — the campaign
+    // planets always have corners)
+    return { radius: 1, center: new Vec3(), top: new Vec3(0, 1, 0), right: new Vec3(1, 0, 0) };
+  }
+  // L261-266: center = corner average
+  const center = new Vec3();
+  for (const c of corners) center.add(c);
+  center.scl(1 / corners.length);
+  // L267-268: radius of the circumscribed circle
+  const radius = center.dst(corners[0]!) * 0.98;
+  // L270-275: tangent basis on the corner plane
+  const plane = new SectorPlane().set(corners[0]!, corners[2]!, corners[4]!);
+  const top = plane.project(new Vec3().setv(center).add(0, 1, 0), new Vec3())
+    .sub(center).setLength(radius);
+  const right = plane.project(center.cpy().rotate(V3_Y, -4), new Vec3())
+    .sub(center).setLength(radius);
+  return { radius, center, top, right };
+}
+
+/** Java PlanetGenerator.getSectorSize (L175-180): even(rect.radius ×
+ *  getSizeScl()) — serpulo 3200, erekir 2000·1.07·6/5 (its override). */
+function sectorSizeInTiles(rect: SectorRectBasis, planet: CampaignPlanet): number {
+  const sizeScl = planet.name === 'erekir' ? (2000 * 1.07 * 6) / 5 : 3200;
+  const res = Math.trunc(rect.radius * sizeScl);
+  return res % 2 === 0 ? res : res + 1;
+}
 
 // ---------------------------------------------------------------------------
 // the sun + solar system (Java Planets.sun — backdrop of the first-run
@@ -886,6 +1020,10 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
 
   readonly sectorTop = new Table();
   private readonly expandTable = new Table();
+  /** Java PlanetDialog fields (L63-66): sectorsShown / searchText / notifs. */
+  private sectorsShown = false;
+  private searchText = '';
+  private notifs: Table | null = null;
   private readonly hoverLabel = new Label('');
   private mainView: PlanetView | null = null;
   /** W12-F3 P1/D5: BaseDialog.java L27-39 wasPaused capture — the planet
@@ -1039,9 +1177,9 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
       planetTable.background(Styles.pane).row();
     }
 
-    // expandTable (sector notifications — only with bases; empty here)
-    this.expandTable.clearChildren();
-    this.expandTable.setVisible(false);
+    // expandTable (Java PlanetDialog.setup tail → rebuildExpand, L768-770:
+    // the top-right sector list — visible once the planet has a base)
+    this.rebuildExpand();
 
     // Java: planet selection table visible unless in select mode
     planetSelect.setVisible(() => this.mode !== 'select');
@@ -1055,6 +1193,136 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     ).grow();
 
     this.updateSelected();
+  }
+
+  // -- expandTable (Java rebuildExpand/rebuildList, PlanetDialog.java L771-866) --
+
+  /** Java PlanetDialog.rebuildExpand (L771-800): the top-right sector list —
+   *  only when the planet has a base. (The Java collapser widget is not on
+   *  the port's arc; a visibility-toggled table carries the same state.) */
+  private rebuildExpand(): void {
+    const c = this.expandTable;
+    c.clearChildren();
+    // Java: visible(() -> !(graphics.isPortrait() && mobile) && mode !=
+    // planetLaunch) — desktop port: mode check only.
+    c.setVisible(() => this.mode !== 'planetLaunch');
+    if (!this.planet.sectors.some((s) => s.hasBase())) return;
+
+    const attacked = this.planet.sectors.filter((s) => s.isAttacked()).length;
+
+    // sector notifications & search
+    c.top().right();
+    c.defaults().width(290);
+
+    const label = bundleGet('sectorlist') + (attacked === 0 ? ''
+      : `\n[red]⚠[lightgray] ${bundleFormatLocal('sectorlist.attacked', [`[red]${attacked}[]`])}`);
+    const cell = textIconButton(c, label, Icon.downOpen, Styles.squareTogglet as TextButtonStyle, () => {
+      this.sectorsShown = !this.sectorsShown;
+    }).height(60);
+    cell.update((b) => {
+      // Java .checked(...) + the image drawable flip (downOpen ↔ upOpen)
+      b.setChecked(this.sectorsShown);
+      const image = b.getChildren()[0];
+      if (image instanceof Image) {
+        image.setDrawable(this.sectorsShown ? Icon.upOpen : Icon.downOpen);
+      }
+    });
+    const button = cell.get();
+    if (button != null) { button.left(); button.margin(7); }
+    c.row();
+
+    // Java: c.collapser(t -> { t.background(Styles.black8); notifs = t;
+    // rebuildList(); }, false, () -> sectorsShown).padBottom(64f)
+    const collapsed = new Table((t) => {
+      t.background(Styles.black8);
+      this.notifs = t;
+      this.rebuildList();
+    });
+    collapsed.setVisible(() => this.sectorsShown);
+    c.add(collapsed).padBottom(64).row();
+  }
+
+  /** Java PlanetDialog.rebuildList (L802-866): the searched, sorted list of
+   *  base sectors. Sort: !isAttacked first, then timePlayed desc (the port
+   *  has no per-sector playtime — the wave bank stands in, stable order). */
+  private rebuildList(): void {
+    const notifs = this.notifs;
+    if (notifs == null) return;
+    notifs.clearChildren();
+
+    const all = this.planet.sectors.filter((s) => s.hasBase());
+    all.sort((a, b) => (a.isAttacked() === b.isAttacked() ? 0 : (a.isAttacked() ? 1 : -1))
+      || sectorWave(b.planet.name, b.id) - sectorWave(a.planet.name, a.id));
+
+    const pane = new ScrollPane(new Table(), Styles.smallPane);
+    const p = pane.getWidget() as Table;
+
+    const readd = (): void => {
+      const con = p.getCells().length > 1 ? (p.getCells()[1]!.get() as Table) : null;
+      if (con == null) return;
+      con.clearChildren();
+      for (const sec of all) {
+        if (sec.hasBase() && (this.searchText.length === 0
+          || sec.name().toLowerCase().includes(this.searchText.toLowerCase()))) {
+          const rowCell = con.button((t) => {
+            t.marginRight(10);
+            t.left();
+            t.defaults().growX();
+
+            t.table((head) => {
+              head.left().defaults();
+
+              if (sec.isAttacked()) {
+                // pulsing warning icon (accent → remove lerp)
+                head.image(Icon.warningSmall ?? Icon.warning).update((i) => {
+                  i.color.setc(Pal.accent).lerp(PAL_REMOVE, Mathf.absin(Time.time, 9, 1));
+                }).padRight(4);
+              } else if (sec.preset != null && sec.preset.requireUnlock) {
+                head.image(presetIcon(sec.preset.name) ?? Icon.terrain).size(ICON_SMALL).padRight(4);
+              }
+
+              head.add(sec.name()).growX().wrap();
+            }).growX().row();
+
+            if (sec.isAttacked()) {
+              this.addSurvivedInfo(sec, t, true);
+            }
+          }, Styles.underlineb, () => {
+            this.lookAt(sec);
+            this.selectSector(sec);
+          });
+          rowCell.margin(8).marginLeft(13).marginBottom(6).marginTop(6).padBottom(3).padTop(3).growX();
+          rowCell.update((b) => b.setChecked(this.selected === sec));
+          con.row();
+        }
+      }
+
+      if (con.getChildren().length === 0) {
+        con.add(bundleGet('none.found')).pad(10);
+      }
+    };
+
+    // search row + content table (Java L819-835)
+    p.table((s) => {
+      s.image(Icon.zoom).padRight(4);
+      s.field(this.searchText, (t) => {
+        this.searchText = t;
+        readd();
+      }).growX().height(50);
+    }).growX().row();
+    const conCell = p.table().growX();
+    (conCell.get() as Table).touchable = 'enabled';
+    readd();
+
+    notifs.add(pane).grow();
+  }
+
+  /** Java addSurvivedInfo (PlanetDialog.java L1213-1216): "@sectors.underattack"
+   *  (wrap only affects label wrapping in the list rows). */
+  private addSurvivedInfo(_sector: CampaignSector, table: Table, wrap: boolean): void {
+    if (!wrap) {
+      table.add(bundleGet('sectors.underattack')).row();
+    }
   }
 
   /** Java viewPlanet(planet, false) (PlanetDialog.java L887-904). */
@@ -1143,13 +1411,31 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
           && (!(node.parent.content instanceof SectorPreset) || presetHasBase(node.parent.content.name)))
       );
     }
-    // Java: PlanetGenerator.allowLanding (PlanetGenerator.java L54-57) —
-    // allowLaunchToNumbered && (hasBase || near().contains(Sector::hasBase)).
-    // hasBase is dead here (L1131 already returned true), so the ADJACENCY
-    // term is what unlocks serpulo's numbered expansion sectors next to
-    // captured bases. (mode is never planetLaunch in the port — no
-    // allowAcceleratorLanding branch.)
+    // Java L433-434: generator.allowLanding — serpulo OVERRIDES it
+    // (SerpuloPlanetGenerator.allowLanding, L96-98): allowLaunchToNumbered &&
+    // (hasBase || near().contains(this::allowNumberedLaunch)) — the
+    // ADJACENCY term needs a size>=4 core (foundation) in the neighboring
+    // base, NOT a bare hasBase (L91-93). hasBase is dead here (L1131 already
+    // returned true), so the adjacency term is what unlocks serpulo's
+    // numbered expansion sectors next to captured bases. (mode is never
+    // planetLaunch on the port — no allowAcceleratorLanding branch.)
+    if (this.planet.name === 'serpulo') {
+      return this.planet.allowLaunchToNumbered
+        && (sector.hasBase() || this.nearAllowNumberedLaunch(sector));
+    }
+    // PlanetGenerator.allowLanding (PlanetGenerator.java L54-57) — erekir:
+    // allowLaunchToNumbered=false → numbered sectors are never selectable.
     return this.planet.allowLaunchToNumbered && (sector.hasBase() || this.nearHasBase(sector));
+  }
+
+  /** near().contains(allowNumberedLaunch) — the serpulo override's adjacency
+   *  term (SerpuloPlanetGenerator L97). */
+  private nearAllowNumberedLaunch(sector: CampaignSector): boolean {
+    for (const t of sector.tile.tiles) {
+      const other = t != null ? sector.planet.sectors[t.id] : null;
+      if (other != null && other.allowNumberedLaunch()) return true;
+    }
+    return false;
   }
 
   /** Java selectSector(sector). */
@@ -1183,6 +1469,7 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
           showTextInput(bundleGet('sectors.rename'), bundleGet('name'), 32, sector.name(), (v) => {
             sector.customName = v;
             this.updateSelected();
+            this.rebuildList();
           });
         }).size(40).padLeft(4);
       }
@@ -1191,27 +1478,37 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     stable.image(Styles.whiteui, Pal.accent).fillX().height(3).pad(3).row();
 
     // threat line / locked objectives (Java L1284-1300: locked sectors show
-    // the "@complete" tech objectives instead of the threat)
+    // the "@complete" tech objectives instead of the threat — ALL uncompleted
+    // objectives, each with an ok/cancel icon, Java L1290-1297)
     const locked = this.isLocked(sector);
     if (locked) {
       stable.table((r) => {
         r.add(bundleGet('complete')).colspan(2).left();
         r.row();
-        // Objectives.SectorComplete.display (Objectives.java L80-82):
-        // "Capture <parent preset>" — the dominant first objective
-        const parentName = PRESET_TECH_PARENTS[sector.preset!.name];
-        if (parentName != null) {
-          r.add(`> ${bundleFormatLocal('requirement.capture', [bundleGet(`sector.${parentName}.name`, parentName)])}`)
-            .color(Color.lightGray.cpy()).left();
-          r.row();
+        const reg = sector.presetContent();
+        const node = reg != null ? TechTree.node(reg) : null;
+        if (node != null) {
+          for (const o of node.objectives) {
+            if (o.complete()) continue;
+            r.add(`> ${o.display(node)}`).color(Color.lightGray.cpy()).left();
+            r.image(o.complete() ? Icon.ok : Icon.cancel,
+              o.complete() ? Color.lightGray.cpy() : Color.scarlet.cpy()).padLeft(3);
+            r.row();
+          }
         }
       }).row();
     } else if (!sector.hasBase()) {
       stable.add(`${bundleGet('sectors.threat')} [accent]${sector.displayThreat()}`).row();
     }
 
-    // Java L1307-1309: enemy-base line
-    if (!sector.hasBase() && sector.hasEnemyBase()) {
+    // Java L1306-1314: under-attack / vulnerable / enemy-base lines
+    if (sector.isAttacked()) {
+      // addSurvivedInfo (L1213-1216, wrap=false): "@sectors.underattack"
+      stable.add(bundleGet('sectors.underattack')).row();
+    } else if (sector.hasBase() && loadCampaignRules(this.planet).sectorInvasion
+      && this.nearFind(sector, (s) => s.hasEnemyBase() && (s.preset == null || !s.preset.requireUnlock)) != null) {
+      stable.add(bundleGet('sectors.vulnerable')).row();
+    } else if (!sector.hasBase() && sector.hasEnemyBase()) {
       stable.add(bundleGet('sectors.enemybase')).row();
     }
 
@@ -1264,7 +1561,7 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
   /** Java Sector.isBeingPlayed — the port's sector encoding is
    *  "planetName-sectorId" (state.ts); no gameOver/net on this port. */
   isBeingPlayed(sector: CampaignSector): boolean {
-    return state.isGame && state.rules.sector === `${sector.planet.name}-${sector.id}`;
+    return sector.isBeingPlayed();
   }
 
   /**
@@ -1303,10 +1600,53 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     const preset = sector.preset;
 
     if (preset == null) {
-      // numbered sector: Java world.loadSector generates it with the planet
-      // generator (World.java L265-296) — not ported; Java throws "Sector …
-      // has no generator or preset defined" in the equivalent situation.
-      showInfo(bundleGet('sector.nopreset', `[accent]${sector.name()}[white] — sector generation is not available on the web port (no planet generator).`));
+      // Numbered (procedural) sector — Java World.loadSector (World.java
+      // L265-296): the planet GENERATOR produces the map — size =
+      // PlanetGenerator.getSectorSize (even(rect.radius·3200)), rand seeded
+      // with sector.id (PlanetGenerator.generate L188), difficulty =
+      // sector.threat — and World.setSectorRules applies the planet
+      // ruleSetter + campaign difficulty + the sector identity BEFORE the
+      // generation (the port's system stage assigns state.rules first, so the
+      // generator tail lands on the same rules object). Driven through the
+      // SerpuloPlanetGenerator port (gen/generators.ts) via startGame's W4-G
+      // binding with the REAL SectorRect basis (sectorRect above).
+      const rect = sectorRect(sector.tile, 1);
+      const size = sectorSizeInTiles(rect, planet);
+      const rules = new GameRules();
+      this.applyPlanetRuleSetter(planet, rules);
+      applyCampaignRules(planet, rules);
+      rules.sector = `${planet.name}-${sector.id}`;
+      // World.setSectorRules: state.rules.cloudColor = sector.planet.landCloudColor
+      {
+        const cplanet = content.getByName<Planet>(ContentType.planet, planet.name);
+        if (cplanet !== null) rules.cloudColor.setc(cplanet.landCloudColor);
+      }
+      // Java sector.planet.setLastSector(sector) (Planet.java L466)
+      Core.settings?.putInt(`${planet.name}-last-sector`, sector.id);
+
+      this.hide();
+      const { startGame } = await import('@/game/mindustry/core/game');
+      const { beginLaunchSequence } = await import('@/game/mindustry/game/launchanim');
+      await new Promise<void>((resolve) => {
+        beginLaunchSequence(() => {
+          void startGame(null, {
+            rules,
+            mode: Gamemode.survival,
+            width: size,
+            height: size,
+            sectorGen: {
+              planet: planet.name === 'erekir' ? 'erekir' : 'serpulo',
+              sectorId: sector.id,
+              difficulty: sector.threat,
+              center: { x: rect.center.x, y: rect.center.y, z: rect.center.z },
+              top: { x: rect.top.x, y: rect.top.y, z: rect.top.z },
+              right: { x: rect.right.x, y: rect.right.y, z: rect.right.z },
+              // Java World.setSectorRules L311: "<planet>; Sector <id>"
+              mapName: `${bundleGet(`planet.${planet.name}.name`, planet.name)}; Sector ${sector.id}`,
+            },
+          }).then(resolve, resolve);
+        });
+      });
       return;
     }
 
@@ -1327,25 +1667,7 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
       // button + risk of spawning the dormant Serpulo wave list).
       // Java: PlanetDialog.LaunchSector → map.rules(); port: W11-A7d routed patch.
       const rules = map.rulesBase(new GameRules());
-      // planet ruleSetter (Planet.applyRules → Planets.java L74-84/L141-147).
-      // W11-D2: erekir MUST use its own setter (malis wave team, fog, no
-      // derelictRepair) — the old port hardcoded Serpulo's for both planets.
-      rules.placeRangeCheck = false;
-      rules.coreDestroyClear = true;
-      if (planet.name === 'erekir') {
-        // Planets.java erekir ruleSetter L74-84
-        rules.waveTeam = Team.malis;
-        rules.hideSpawns = false;
-        rules.fog = true;
-        rules.staticFog = true;
-        rules.lighting = false;
-        rules.onlyDepositCore = true;
-      } else {
-        // Planets.java serpulo ruleSetter L141-147
-        rules.waveTeam = Team.crux;
-        rules.hideSpawns = true;
-        rules.derelictRepair = true;
-      }
+      this.applyPlanetRuleSetter(planet, rules);
       // campaign difficulty (CampaignRules.apply — Planet.applyRules path)
       applyCampaignRules(planet, rules);
       // Sector identity (World.setSectorRules: state.rules.sector = sector;
@@ -1392,6 +1714,30 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
       // Java maps.tryCatchMapError → ui.showException("@editor.errorload", …)
       console.error('[campaign] sector launch failed', e);
       showInfo(`${bundleGet('editor.errorload', 'Error loading file.')}\n[gray]${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /** Planets.java ruleSetters — erekir L74-84 / serpulo L141-147 (Java
+   *  Planet.applyRules → ruleSetter for BOTH preset launches and numbered
+   *  sector generation via World.setSectorRules). W11-D2: erekir MUST use
+   *  its own setter (malis wave team, fog, no derelictRepair) — the old port
+   *  hardcoded Serpulo's for both planets. */
+  private applyPlanetRuleSetter(planet: CampaignPlanet, rules: GameRules): void {
+    rules.placeRangeCheck = false;
+    rules.coreDestroyClear = true;
+    if (planet.name === 'erekir') {
+      // Planets.java erekir ruleSetter L74-84
+      rules.waveTeam = Team.malis;
+      rules.hideSpawns = false;
+      rules.fog = true;
+      rules.staticFog = true;
+      rules.lighting = false;
+      rules.onlyDepositCore = true;
+    } else {
+      // Planets.java serpulo ruleSetter L141-147
+      rules.waveTeam = Team.crux;
+      rules.hideSpawns = true;
+      rules.derelictRepair = true;
     }
   }
 
@@ -1447,6 +1793,18 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
    *  view to the sun instead). */
   show(): Dialog {
     loadPlanetTextures(); // no-op when already loaded (or retry after GL boot)
+    // Java show() L246-249: the planet of the sector being played is viewed
+    // by default (and persisted as lastplanet).
+    {
+      const key = parseSectorKey(state.rules.sector);
+      if (key !== null) {
+        const played = planets.find((p) => p.name === key.planet);
+        if (played != null && played !== this.planet) {
+          this.planet = played;
+          Core.settings?.putString('lastplanet', played.name);
+        }
+      }
+    }
     // Java: planets/state available from here on
     this.renderer3d = ensureSolarSystem();
     this.mode = 'look';
@@ -1653,14 +2011,85 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     }
   }
 
-  /**
-   * Java PlanetDialog.findLauncher (PlanetDialog.java L437-444), fresh-save
-   * branch: the launch sector is the last-played sector of this planet.
-   */
+  /** Java PlanetDialog.findLauncher (PlanetDialog.java L437-444):
+   *  launchSector = the sector currently being played (show() L263 — null
+   *  after game over); the planet generator's findLaunchCandidate resolves
+   *  the actual source, falling back to the played sector when it is not
+   *  under attack. (mode is never planetLaunch on the port.) */
   private findLauncher(to: CampaignSector): CampaignSector | null {
-    if (to.planet !== this.planet) return null;
-    const last = this.getLastSector();
-    return last === to ? null : last;
+    const launchSector = this.currentLaunchSector();
+    const actual = launchSector != null && launchSector.planet === to.planet ? launchSector : null;
+    const candidate = this.findLaunchCandidate(to, actual);
+    return candidate == null && actual != null && !actual.isAttacked() ? actual : candidate;
+  }
+
+  /** Java show() L263: `launchSector = state.gameOver ? null :
+   *  Vars.state.getSector()` — the CampaignSector being played, if any. */
+  private currentLaunchSector(): CampaignSector | null {
+    if (!state.isGame || state.gameOver) return null;
+    const key = parseSectorKey(state.rules.sector);
+    if (key === null) return null;
+    const planet = planets.find((p) => p.name === key.planet);
+    return planet?.sectors[key.id] ?? null;
+  }
+
+  /** Java PlanetGenerator.findLaunchCandidate (PlanetGenerator.java L62-90)
+   *  with the SerpuloPlanetGenerator override (L101-111): numbered
+   *  destinations (no preset / !requireUnlock) launch from an adjacent
+   *  allowNumberedLaunch sector; presets use the base rule (nearest base not
+   *  under attack — the port performs no launch-loadout deduction, so the
+   *  item-check branch of the base impl collapses to its else path). */
+  private findLaunchCandidate(to: CampaignSector, selected: CampaignSector | null): CampaignSector | null {
+    if (to.planet.name === 'serpulo' && (to.preset == null || !to.preset.requireUnlock)) {
+      if (selected != null && this.isNear(selected, to) && selected.allowNumberedLaunch()) {
+        return selected;
+      }
+      return this.nearFind(to, (s) => s.allowNumberedLaunch());
+    }
+    // base impl else-branch (PlanetGenerator.java L75-90)
+    const launchSector = selected != null && selected.planet === to.planet
+      && selected.hasBase() && !selected.isAttacked() ? selected : null;
+    if (this.isNear(launchSector, to)) return launchSector;
+    let launchFrom = launchSector;
+    if (launchFrom == null || to.preset == null) {
+      launchFrom = this.nearFind(to, (s) => s.hasBase() && !s.isAttacked());
+      if (launchFrom == null && to.preset != null) {
+        if (launchSector != null) return launchSector;
+        // planet.sectors.min(hasBase && !attacked, dst2 to destination)
+        launchFrom = this.nearestBase(to);
+      }
+    }
+    return launchFrom;
+  }
+
+  /** Java Sector.isNear(other) (Sector.java L70-77) — null-safe contains. */
+  private isNear(sector: CampaignSector | null, other: CampaignSector): boolean {
+    if (sector == null) return false;
+    for (const t of sector.tile.tiles) {
+      if (t != null && sector.planet.sectors[t.id] === other) return true;
+    }
+    return false;
+  }
+
+  /** Seq.find over the destination's adjacent tiles (Sector.near()). */
+  private nearFind(to: CampaignSector, pred: (s: CampaignSector) => boolean): CampaignSector | null {
+    for (const t of to.tile.tiles) {
+      const other = t != null ? to.planet.sectors[t.id] : null;
+      if (other != null && pred(other)) return other;
+    }
+    return null;
+  }
+
+  /** planet.sectors.min(hasBase && !isAttacked, dst2 to destination). */
+  private nearestBase(to: CampaignSector): CampaignSector | null {
+    let best: CampaignSector | null = null;
+    let bestDst = Infinity;
+    for (const s of to.planet.sectors) {
+      if (!s.hasBase() || s.isAttacked()) continue;
+      const d = s.tile.v.dst2(to.tile.v);
+      if (d < bestDst) { bestDst = d; best = s; }
+    }
+    return best;
   }
 
   /** PlanetGenerator.getLockedText (PlanetGenerator.java L46-48) with the

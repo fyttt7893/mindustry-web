@@ -74,6 +74,7 @@ import type { Unit } from '@/game/mindustry/entities/unit';
 import { Fx, Pal } from '@/game/mindustry/entities/effects';
 import { invalidateTarget, findDamagedTile, targetHitSize } from '@/game/mindustry/ai/aicontroller';
 import type { Teamc } from '@/game/mindustry/ai/aicontroller';
+import { isUnitCommandable } from '@/game/mindustry/ai'; // W18-A6: UnitComp.isCommandable (validate loop)
 import { activelyBuilding } from '@/game/mindustry/ai/plans';
 import { Predict } from '@/game/mindustry/entities/predict';
 import { renderer } from '@/game/mindustry/graphics/renderer';
@@ -197,14 +198,16 @@ export class MobileInput implements GestureListener {
   /** L77 — control building last tapped. */
   private buildingTapped: Building | null = null;
 
-  /** removals animation — Java BuildPlan.animScale (BuildPlan.java L33) is
-   *  lerped to 0 (drawBottom L366, 0.2) while Block.drawPlan SHRINKS the ghost
-   *  (`Draw.scl *= plan.animScale`, Block.java L834-837) — a scale-out, not an
-   *  alpha fade. Port BuildPlan has no animScale field (inputhandler.ts is
-   *  shared) so this parallel per-plan map is the animScale stand-in:
-   *  update() lerps it 1→0 and drawMobileOverlays brackets impl.drawPlan with
-   *  `Draw.scl *= value` exactly like Java (W17-A1 R9-34; was an alpha fade). */
-  private readonly removalAlpha = new Map<BuildPlan, number>();
+  /** removals animation — Java lerps BuildPlan.animScale (BuildPlan.java
+   *  L33) to 0 (drawBottom L366, 0.2) while Block.drawPlan SHRINKS the ghost
+   *  (`Draw.scl *= plan.animScale`, Block.java L834-837) — a scale-out, not
+   *  an alpha fade. W18-A1 item 34: BuildPlan now HAS the animScale field
+   * (inputhandler.ts, Java default 0) and the pop-in lerp lives in the
+   * shared selectPlans draw pass (Java drawOverSelect L418-436 + the drawPlan
+   * override L465-474), so removals read plan.animScale DIRECTLY — the old
+   * parallel removalAlpha map (W17-A1 stand-in, always starting at 1) is
+   * gone: a plan cancel-tapped mid-pop-in now shrinks from its CURRENT
+   * scale, exactly like Java. */
 
   /** The gesture engine — InputHandler.add() L2242: `new GestureDetector(20,
    *  0.5f, 0.3f, 0.15f, this)` (Mindustry-custom constants). */
@@ -263,7 +266,6 @@ export class MobileInput implements GestureListener {
     this.lastBlock = null;
     this.lastZoom = -1;
     this.removals.length = 0;
-    this.removalAlpha.clear();
   }
 
   private registerOverlays(): void {
@@ -287,7 +289,6 @@ export class MobileInput implements GestureListener {
     if (state.isMenu) {
       impl.selectPlans.length = 0;
       this.removals.length = 0;
-      this.removalAlpha.clear();
       impl.mode = PlaceMode.none;
       this.manualShooting = false;
       return;
@@ -319,10 +320,11 @@ export class MobileInput implements GestureListener {
     }
 
     // validate commanding units (L800): Java drops !allowCommand() too —
-    // the port's lazy-CommandAI equivalent is `u.player == null`.
+    // W18-A6: !allowCommand() = !isCommandable() (UnitComp.java L498-506),
+    // the port's registry equivalent (ai/index.ts isUnitCommandable).
     for (let i = impl.selectedUnits.length - 1; i >= 0; i--) {
       const u = impl.selectedUnits[i];
-      if (u.player != null || !u.isValid() || u.team !== Vars.player.team) {
+      if (!isUnitCommandable(u) || !u.isValid() || u.team !== Vars.player.team) {
         impl.selectedUnits.splice(i, 1);
       }
     }
@@ -400,16 +402,14 @@ export class MobileInput implements GestureListener {
 
     // remove place plans that have disappeared (L900-907) — Java lerps
     // plan.animScale to 0 (drawBottom L366: lerpDelta(animScale, 0, 0.2)) and
-    // update drops the plan at ≤0.0001 (L903); the port's removalAlpha map is
-    // the animScale stand-in (see field comment) — same constants.
+    // update drops the plan at ≤0.0001 (L903) — the shared BuildPlan field
+    // (see the removals comment at the field decl), same constants.
     for (let i = this.removals.length - 1; i >= 0; i--) {
       const plan = this.removals[i];
-      const alpha = this.removalAlpha.get(plan) ?? 1;
-      const next = Mathf.lerpDelta(alpha, 0, 0.2);
-      this.removalAlpha.set(plan, next);
+      const next = Mathf.lerpDelta(plan.animScale, 0, 0.2);
+      plan.animScale = next;
       if (next <= 0.0001) {
         this.removals.splice(i, 1);
-        this.removalAlpha.delete(plan);
       }
     }
 
@@ -531,7 +531,6 @@ export class MobileInput implements GestureListener {
     if (idx >= 0) plans.splice(idx, 1);
     if (!plan.breaking) {
       this.removals.push(plan);
-      if (!this.removalAlpha.has(plan)) this.removalAlpha.set(plan, 1);
     }
   }
 
@@ -1167,7 +1166,7 @@ export class MobileInput implements GestureListener {
     for (const plan of this.removals) {
       const tile = plan.tile();
       if (tile === null) continue;
-      const animScale = this.removalAlpha.get(plan) ?? 1;
+      const animScale = plan.animScale;
       if (plan.breaking) {
         this.impl.drawSelected(plan.x, plan.y, tile.block, Pal.remove);
       } else if (plan.block !== null) {
@@ -1392,14 +1391,16 @@ export class MobileInput implements GestureListener {
     for (const r of impl.selectPlans) {
       if (!r.breaking) {
         this.removals.push(r);
-        if (!this.removalAlpha.has(r)) this.removalAlpha.set(r, 1);
       }
     }
     impl.selectPlans.length = 0;
     this.selecting = false;
   }
 
-  /** The cancel button (buildUI L284-291): clear building + placement. */
+  /** The cancel button (buildUI L284-291): clear building + placement.
+   *  W18-A1: verbatim body — the old extra `lastPlaced = null` is gone
+   *  (Java never clears it; the draw gate below already requires the plan
+   *  to be a live selectPlan, so behavior is identical). */
   cancelPressed(): void {
     const impl = this.impl;
     const unit = impl.playerUnit();
@@ -1409,7 +1410,6 @@ export class MobileInput implements GestureListener {
     impl.selectPlans.length = 0;
     impl.mode = PlaceMode.none;
     impl.block = null;
-    this.lastPlaced = null;
   }
 
   /** The command button (buildUI L308-315). W18-A6: exit-clearing removed —

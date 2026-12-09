@@ -90,6 +90,17 @@ export interface GenerateWorldOptions {
   height: number;
   seed: number;
   planet?: string;
+  /** Campaign sector identity (W18-A10 — Java World.loadSector): the
+   *  generator uses sector.id as the rand seed, sector.threat as the
+   *  difficulty and the REAL SectorRect basis instead of a synthesized
+   *  patch. Flows verbatim into GenOptions.sector (gen/generators.ts). */
+  sector?: {
+    id: number;
+    difficulty: number;
+    center: { x: number; y: number; z: number };
+    top: { x: number; y: number; z: number };
+    right: { x: number; y: number; z: number };
+  };
 }
 
 export type GenerateWorldFn = (opts: GenerateWorldOptions) => Promise<void>;
@@ -170,6 +181,25 @@ export interface StartGameOptions {
   mode?: Gamemode;
   /** Playtesting an editor map (skips save registration). */
   playtesting?: boolean;
+  /** Campaign numbered-sector generation (W18-A10 — Java World.loadSector,
+   *  World.java L265-296): drives the bound planet generator with the sector
+   *  identity + real SectorRect; mapName becomes state.map.name (Java
+   *  World.setSectorRules L311: "<planet>; Sector <id>"). */
+  sectorGen?: SectorGenOptions;
+}
+
+/** The campaign sector-generation payload (see StartGameOptions.sectorGen). */
+export interface SectorGenOptions {
+  planet: 'serpulo' | 'erekir';
+  sectorId: number;
+  /** Java Sector.threat — the generator difficulty. */
+  difficulty: number;
+  /** Java SectorRect basis (Sector.makeRect): center + tangent top/right. */
+  center: { x: number; y: number; z: number };
+  top: { x: number; y: number; z: number };
+  right: { x: number; y: number; z: number };
+  /** state.map.name for the run. */
+  mapName: string;
 }
 
 /**
@@ -238,6 +268,14 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
               width: opts.width ?? 250,
               height: opts.height ?? 250,
               seed: opts.seed ?? Math.floor(Math.random() * 100000),
+              planet: opts.sectorGen?.planet,
+              sector: opts.sectorGen != null ? {
+                id: opts.sectorGen.sectorId,
+                difficulty: opts.sectorGen.difficulty,
+                center: opts.sectorGen.center,
+                top: opts.sectorGen.top,
+                right: opts.sectorGen.right,
+              } : undefined,
             });
             generated = true;
           }
@@ -264,7 +302,7 @@ export async function startGame(map: GameMap | null, opts: StartGameOptions = {}
 
         state.map = loadedMap !== null
           ? { name: loadedMap.name(), tags: Object.fromEntries(loadedMap.tags), width: loadedMap.width, height: loadedMap.height, spawns: loadedMap.spawns, teams: loadedMap.teams.size }
-          : { name: 'Generated Map', tags: {} };
+          : { name: opts.sectorGen?.mapName ?? 'Generated Map', tags: {} };
 
         // Java World.loadMap L358-392 (non-headless): invalidMap reset per
         // load, then the core-count validation — no defaultTeam cores &&

@@ -104,3 +104,27 @@ input/inputhandler.ts, entities control AI. Cross-task: hud.ts hooks → A4.
       retrying periodically)
 - [ ] LIVE mobile verification
 - [ ] Final report → W18-A6.md
+
+### Session-3 (R4 re-dispatch) findings + fixes
+- STATIC FIX LANDED (commandable test 1:1): new `isUnitCommandable(unit)` in
+  ai/index.ts (Java UnitComp.isCommandable/allowCommand, UnitComp.java
+  L498-506 — v159.7: both `controller instanceof CommandAI`). The port's old
+  `u.player == null` approximation WRONGLY classified units with an installed
+  hard non-CommandAI controller as commandable: evoke/incite/emanate
+  (BuilderAI all teams, UnitTypes.java L4342/L4408/L4487), manifold (CargoAI,
+  L4569), precept (AssemblerAI, L4596). Applied at every gate:
+  - inputhandler.ts: validate loop (DesktopInput L313), G select-all
+    (DesktopInput L324), control-group invalid removal (L388),
+    selectedCommandUnits/selectedCommandUnit (InputHandler L2209-2215 /
+    L2174-2180), commandUnits filter (InputHandler L313-315).
+  - commandmode.ts: setUnitCommand (InputHandler L422 `controller()
+    instanceof CommandAI`) + setUnitStance (L456) — getOrAssignCommandAI can
+    no longer overwrite an installed BuilderAI/CargoAI controller.
+  - mobileinput.ts: validate loop (MobileInput L800).
+- Cursor audit: DesktopInput.java L867-884 (command-mode targetCursor incl.
+  canTarget check + commandQueue keyTap) — port inputhandler.ts L1179-1197
+  1:1 (verified this session).
+- HudFragment.java: NO command-mode references (command UI is all in
+  PlacementFragment.java → commandmode.ts). No hud.ts cross-task items.
+- Browser auto-launch STILL failing (system thread exhaustion, ~833/925);
+  background retry loop running (W18-A6-browser-retry.log).

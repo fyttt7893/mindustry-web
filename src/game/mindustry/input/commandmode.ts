@@ -66,6 +66,7 @@ import { control } from '@/game/mindustry/input/inputhandler';
 import {
   CommandAI, UnitCommands, UnitStances, unitCommandByName, typeCommands,
   itemStance, allItemStances, stanceCompatible, getUnitAI, getOrAssignCommandAI,
+  isUnitCommandable,
 } from '@/game/mindustry/ai';
 import type { UnitCommandDef, UnitStanceDef } from '@/game/mindustry/ai';
 import { Icon } from '@/game/mindustry/ui/icons';
@@ -270,11 +271,14 @@ export function allowStance(unit: Unit, stance: UnitStanceDef): boolean {
  */
 export function setUnitCommand(units: readonly Unit[], command: UnitCommandDef): void {
   for (const unit of units) {
-    // Java L426-428: getByID(id) + team + controller instanceof CommandAI +
-    // type.allowCommand — the port installs the CommandAI lazily; a unit
-    // whose type does not allow the command is skipped BEFORE installing.
+    // Java L422: getByID(id) + team + `unit.controller() instanceof
+    // CommandAI` + type.allowCommand — W18-A6: the controller gate is
+    // ai/index.ts isUnitCommandable (no controller installed = commandable
+    // under the lazy install; an installed non-CommandAI controller —
+    // evoke/manifold provs, LogicAI — is not). A unit whose type does not
+    // allow the command is skipped BEFORE installing.
     if (unit.player != null || !unit.isValid() || unit.team !== Vars.player.team) continue;
-    if (isLogicControlled(unit)) continue; // Java L428: controller not CommandAI
+    if (!isUnitCommandable(unit)) continue;
     if (!allowCommand(unit, command)) continue;
     const ai = getOrAssignCommandAI(unit);
     if (ai == null) continue;
@@ -308,8 +312,10 @@ export function setUnitCommand(units: readonly Unit[], command: UnitCommandDef):
  */
 export function setUnitStance(units: readonly Unit[], stance: UnitStanceDef, enable: boolean): void {
   for (const unit of units) {
+    // Java L456: team + `unit.controller() instanceof CommandAI` — W18-A6:
+    // isUnitCommandable (see setUnitCommand above).
     if (unit.player != null || !unit.isValid() || unit.team !== Vars.player.team) continue;
-    if (isLogicControlled(unit)) continue; // Java L452: controller not CommandAI
+    if (!isUnitCommandable(unit)) continue;
     const ai = getOrAssignCommandAI(unit);
     if (ai == null) continue;
     unit.controller = 'ai'; // port-only: tick the ai/ registry controller

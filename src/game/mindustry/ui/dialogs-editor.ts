@@ -539,6 +539,17 @@ class MapEditor {
     this.tags.clear();
     for (const [k, v] of map.tags) this.tags.set(k, v);
     if (map.fi !== null) {
+      // Java MapEditor.beginEdit (MapEditor.java L58) loads through the
+      // editor's OWN plain WorldContext (MapEditor.Context, L26/L412-437) —
+      // generation filters NEVER run on editor loads; they only apply to
+      // play loads via World.filterContext (World.java L336-338). The port's
+      // MapIO.loadMap upgrades world.context to a FilterContext only while
+      // !state.isEditor (mapio.ts loadMap gate) — so flag the editor session
+      // BEFORE the load to keep the plain context (without this, the first
+      // "Open In Editor" after a menu load re-ran the default ore/decoration
+      // filters over the saved tiles). The load itself replaces state.rules
+      // with the map's saved rules, and the flag is re-set right below.
+      state.rules.editor = true;
       await MapIO.loadMap(map.fi, world.context);
     }
     // web-port: keep buildings inert (Java uses EditorTiles that never create
@@ -1859,7 +1870,17 @@ class MapViewInput extends InputListener {
     super();
   }
 
-  touchDown(_event: InputEvent, x: number, y: number, _pointer: number, button: KeyCode | null): boolean {
+  touchDown(_event: InputEvent, x: number, y: number, pointer: number, button: KeyCode | null): boolean {
+    // Java MapView.java L67-69: only the PRIMARY pointer drives the editor —
+    // a second finger (pinch/multi-touch) is ignored entirely (return false
+    // so the scene may forward it, e.g. to the dialog's GestureListener).
+    if (pointer !== 0) return false;
+    // Java MapView.java L71-73: desktop — exotic non-mouse buttons (back/
+    // forward, &c.) are consumed without starting a tool stroke.
+    if (button !== null && !isMobile() && button !== KeyCode.mouseLeft &&
+      button !== KeyCode.mouseMiddle && button !== KeyCode.mouseRight) {
+      return true;
+    }
     return this.view.onDown(x, y, button);
   }
 
@@ -1867,7 +1888,13 @@ class MapViewInput extends InputListener {
     this.view.onDrag(x, y);
   }
 
-  touchUp(_event: InputEvent, x: number, y: number, _pointer: number, _button: KeyCode | null): void {
+  touchUp(_event: InputEvent, x: number, y: number, _pointer: number, button: KeyCode | null): void {
+    // Java MapView.java L106-108: the same non-mouse-button gate as
+    // touchDown — an exotic button release must not end a stroke or flush.
+    if (button !== null && !isMobile() && button !== KeyCode.mouseLeft &&
+      button !== KeyCode.mouseMiddle && button !== KeyCode.mouseRight) {
+      return;
+    }
     this.view.onUp(x, y);
   }
 

@@ -1,0 +1,619 @@
+     1→/**
+     2→ * Logic — port of mindustry.core.Logic (v159.7): THE per-frame game driver.
+     3→ *
+     4→ * SOURCES: /home/z/mindustry-ref/mindustry/core/src/mindustry/core/Logic.java
+     5→ *          (update / updateEntities / checkGameState / play / reset / runWave)
+     6→ *          + GameState.update wave-timer semantics (already in core/state.ts).
+     7→ *
+     8→ * Call `logic.update()` every frame while the app is running (menu included;
+     9→ * it no-ops outside a game). The launcher calls BOTH `control.update()`
+    10→ * (input, every frame) and `logic.update()` (game tick).
+    11→ *
+    12→ * DEVIATIONS (documented):
+    13→ * - Java merges entity updates through the generated Groups (updatePooling /
+    14→ *   all/unit/build/bullet passes). The port's entity classes each have a
+    15→ *   single merged update(), so systems run ONCE per frame in the Mindustry
+    16→ *   order: buildings → power graphs → units → bullets → effects.
+    17→ * - Weather is not ported (later waves); fog-of-war data IS ported
+    18→ *   (fogControl.update below, W14-FOG1); world processors run via
+    19→ *   the LExecutor (W10); in-map objectives + campaign capture ARE ported
+    20→ *   (objectivesRuntime / sectorCapture below).
+    21→ * - Per-entity update errors are caught + logged once instead of killing the
+    22→ *   frame loop (web-port robustness during parallel development).
+    23→ * - checkGameState fires the port's WinEvent/LoseEvent in addition to the
+    24→ *   faithful GameOverEvent (task contract).
+    25→ * - The minimap is updated by the renderer (renderer.update() already calls
+    26→ *   minimap.update()), not by the logic tick.
+    27→ * - W11-A7d: the old W3-a deviation (beginRun forcing `waveTimer = true`
+    28→ *   when waves are enabled) is REMOVED — it broke the vanilla campaign wave
+    29→ *   pacing: campaign maps embed `waveTimer:false` deliberately, and the
+    30→ *   TUTORIAL re-enables it (Ground Zero: Timer objectives fire spawnWave/
+    31→ *   allowWaves flags → world processors run `setrule waveTimer true` —
+    32→ *   processor #2 code in the groundZero msav; The Onset never enables it:
+    33→ *   its spawns list is dormant, waves:false). Custom games get waveTimer
+    34→ *   from the mode preset instead (dialogs.ts map.applyRules(mode) —
+    35→ *   Java MapPlayDialog L52 / Map.applyRules L87-92, exact).
+    36→ */
+    37→import { Time } from '@/game/arc/util/time';
+    38→import { Log } from '@/game/arc/util/struct';
+    39→import { Mathf } from '@/game/arc/util/math';
+    40→import { state, State, GameRules, GameStats, GameMapInfo } from '@/game/mindustry/core/state';
+    41→import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent, WorldLoadEvent, SectorCaptureEvent } from '@/game/mindustry/core/events';
+    42→import { Team } from '@/game/mindustry/core/teams';
+    43→import { Vars } from '@/game/mindustry/core/vars';
+    44→import { world } from '@/game/mindustry/world/world';
+    45→import { Groups } from '@/game/mindustry/entities/groups';
+    46→import { Effect } from '@/game/mindustry/entities/effects';
+    47→import { Pathfinder } from '@/game/mindustry/ai/pathfinder';
+    48→import { PowerGraph } from '@/game/mindustry/world/power';
+    49→import type { Building } from '@/game/mindustry/world/building';
+    50→import { CoreBuild } from '@/game/mindustry/world/blocks/storage';
+    51→import { waves, updateTeamUnitStats } from '@/game/mindustry/game/waves';
+    52→import { fogControl } from '@/game/mindustry/game/fogcontrol';
+    53→import { control } from '@/game/mindustry/input/inputhandler';
+    54→import { content, ContentType } from '@/game/mindustry/core/content';
+    55→import type { Item, Planet, SectorPreset } from '@/game/mindustry/type/types';
+    56→import type { Block } from '@/game/mindustry/world/block';
+    57→import { objectivesRuntime } from '@/game/mindustry/logic/mapobjectives';
+    58→import { captureSector, parseSectorKey, hasSectorItems, loadSectorItems, bankOnRunEnd } from '@/game/mindustry/game/research';
+    59→// W14-A3: core launch/landing cutscene system (Control.java Trigger.newGame
+    60→// landing listener + PlanetDialog launch sequence live in launchanim.ts —
+    61→// importing it registers the Trigger.newGame listener).
+    62→import '@/game/mindustry/game/launchanim';
+    63→import { renderer } from '@/game/mindustry/graphics/renderer';
+    64→
+    65→const failedEntities = new Set<number>();
+    66→
+    67→/** Runs `run` and logs the first error per entity id (never kills the loop). */
+    68→function guarded(id: number, run: () => void): void {
+    69→  try {
+    70→    run();
+    71→  } catch (err) {
+    72→    if (!failedEntities.has(id)) {
+    73→      failedEntities.add(id);
+    74→      Log.err('logic', `entity #${id} update failed: ${err instanceof Error ? err.message : String(err)}`);
+    75→    }
+    76→  }
+    77→}
+    78→
+    79→class LogicImpl {
+    80→  // -------------------------------------------------------------------------
+    81→  // main tick (Logic.update)
+    82→  // -------------------------------------------------------------------------
+    83→
+    84→  update(): void {
+    85→    if (!state.isGame) return;
+    86→
+    87→    // Java Control.java L726-728: "cannot launch while paused" — a paused
+    88→    // game auto-resumes while a launch/landing cutscene plays (the cutscene
+    89→    // needs Time to advance; landTime only ticks unpaused).
+    90→    if (state.isPaused && renderer.isCutscene()) {
+    91→      state.set(State.playing);
+    92→    }
+    93→
+    94→    // Java Control.java L739-741: campaign sectors are always paused once the
+    95→    // game is in the afterGameOver state (GameOverDialog.show sets it) — the
+    96→    // world freezes behind the dialog until the player leaves via Continue.
+    97→    if (state.isCampaign && state.afterGameOver) {
+    98→      state.set(State.paused);
+    99→    }
+   100→
+   101→    // enemy count (Java: state.enemies = Groups.unit.count(...); clientside)
+   102→    let enemies = 0;
+   103→    for (const unit of Groups.unit.all) {
+   104→      if (unit.team === state.rules.waveTeam && !unit.dead) enemies++;
+   105→    }
+   106→    state.enemies = enemies;
+   107→
+   108→    if (!state.isPaused) {
+   109→      Events.fireTrigger(Trigger.beforeGameUpdate);
+   110→
+   111→      const delta = Time.delta;
+   112→      // Java: state.tick += deltaTime(seconds) * 60f — ours is already ticks
+   113→      state.tick += Number.isFinite(delta) ? delta : 0;
+   114→      state.updateId++;
+   115→
+   116→      // team stats (Java: state.teams.updateTeamStats() + Groups iteration)
+   117→      state.teams.updateTeamStats();
+   118→      updateTeamUnitStats();
+   119→
+   120→      // Java: Logic.java L525-527 — `if(state.rules.fog){ fogControl.update(); }`
+   121→      // right after team stats (the port's updateTeamStats + updateTeamUnitStats
+   122→      // pair is Java's single Teams.updateTeamStats; fog sees fresh unit lists).
+   123→      if (state.rules.fog) {
+   124→        fogControl.update();
+   125→      }
+   126→
+   127→      // Java: Time.update() runs inside Logic.update before the entity passes
+   128→      // (the web launcher's rAF loop already advanced Time; headless tests call
+   129→      // Time.update() themselves).
+   130→
+   131→      // wave timer + runWave (GameState.update — fires WaveEvent)
+   132→      state.update();
+   133→      waves.update();
+   134→
+   135→      // Java: Pathfinder runs on a dedicated thread with a per-update budget;
+   136→      // this port recomputes dirty flow fields synchronously, throttled.
+   137→      Pathfinder.update();
+   138→
+   139→      // Java Logic.java L581-583: objectives update after the team-AI pass
+   140→      // and BEFORE updateEntities — so world processors (buildings, updated
+   141→      // below) observe this tick's flagsAdded only next tick, like vanilla.
+   142→      if (!state.isEditor) {
+   143→        objectivesRuntime.update();
+   144→      }
+   145→
+   146→      this.updateEntities();
+   147→
+   148→      Events.fireTrigger(Trigger.afterGameUpdate);
+   149→    }
+   150→
+   151→    // Java: runStateCheck = !net.client() && !world.isInvalidMap() && !state.isEditor() && state.rules.canGameOver
+   152→    if (!world.isInvalidMap() && !state.isEditor && state.rules.canGameOver) {
+   153→      this.checkGameState();
+   154→    }
+   155→  }
+   156→
+   157→  // -------------------------------------------------------------------------
+   158→  // entities (Logic.updateEntities)
+   159→  // -------------------------------------------------------------------------
+   160→
+   161→  protected updateEntities(): void {
+   162→    // Java Logic.updateEntities order: units → power graphs → buildings →
+   163→    // bullets (+ collide) — effects are part of Java's Groups.all, running
+   164→    // before units; the port's merged entity updates keep the same relative
+   165→    // order and append the flat effect list at the end.
+   166→
+   167→    // units (Java: Groups.unit.update()) — snapshot: updates can spawn/remove
+   168→    const units = Groups.unit.all.slice();
+   169→    for (let i = 0; i < units.length; i++) {
+   170→      const unit = units[i];
+   171→      // Java Groups.unit.update runs DEAD-but-added units until remove():
+   172→      // UnitComp's wreck fall simulation (unit.ts updateUnitCompTail,
+   173→      // UnitComp.java L783-810) needs these frame updates. updateController
+   174→      // is already gated on !dead inside Unit.update (UnitComp.java L839).
+   175→      if (!unit.added) continue;
+   176→      guarded(unit.id, () => unit.update());
+   177→    }
+   178→
+   179→    if (!state.isEditor) {
+   180→      // power graphs (Java: Groups.powerGraph.update())
+   181→      const graphs = new Set<PowerGraph>();
+   182→      for (const build of world.builds()) {
+   183→        if (build.power !== null && build.power.graph !== null) graphs.add(build.power.graph);
+   184→      }
+   185→      for (const graph of graphs) {
+   186→        graph.update();
+   187→      }
+   188→
+   189→      // buildings (Java: Groups.build.update())
+   190→      const builds = world.builds();
+   191→      for (let i = 0; i < builds.length; i++) {
+   192→        const build = builds[i];
+   193→        if (build.dead || !build.added) continue;
+   194→        guarded(build.id, () => build.update());
+   195→      }
+   196→    }
+   197→
+   198→    // bullets (Java: Groups.bullet.update() + collide(); collision runs inside
+   199→    // update() here — same hitbox math, same frame)
+   200→    const bullets = Groups.bullet.all.slice();
+   201→    for (let i = 0; i < bullets.length; i++) {
+   202→      const bullet = bullets[i];
+   203→      if (bullet.dead || !bullet.added) continue;
+   204→      guarded(bullet.id, () => bullet.update());
+   205→    }
+   206→
+   207→    // effects (Java: Groups.all includes effect states; ours is a flat list)
+   208→    Effect.update();
+   209→  }
+   210→
+   211→  // -------------------------------------------------------------------------
+   212→  // game over / win (Logic.checkGameState + Call.gameOver)
+   213→  // -------------------------------------------------------------------------
+   214→
+   215→  protected checkGameState(): void {
+   216→    // Java Logic.checkGameState (L327-373): campaign maps do not have a
+   217→    // 'win' state — killing the wave team CAPTURES the sector instead.
+   218→    if (state.isCampaign) {
+   219→      // gameover only when cores are dead (L330-333)
+   220→      if (state.teams.playerCores().length === 0 && !state.gameOver) {
+   221→        state.gameOver = true;
+   222→        Events.fire(new GameOverEvent(state.rules.waveTeam));
+   223→      }
+   224→
+   225→      // check if there are no enemy spawns (L335-339)
+   226→      if (state.rules.waves &&
+   227→        waves.getSpawns().length + state.teams.get(state.rules.waveTeam).cores.length <= 0) {
+   228→        state.rules.waves = false;
+   229→      }
+   230→
+   231→      // win wave finished, or attack-mode sector cleared (L341-358)
+   232→      if (
+   233→        (state.rules.waves && state.enemies === 0 && state.rules.winWave > 0 &&
+   234→          state.wave >= state.rules.winWave && !waves.isSpawning()) ||
+   235→        (state.rules.attackMode && !state.rules.waveTeam.isAlive())
+   236→      ) {
+   237→        // no preset with attackAfterWaves exists in the port's preset table
+   238→        this.sectorCapture();
+   239→      }
+   240→      return;
+   241→    }
+   242→
+   243→    if (!state.rules.attackMode && state.teams.playerCores().length === 0 && !state.gameOver) {
+   244→      this.gameOver(state.rules.waveTeam);
+   245→    } else if (state.rules.attackMode) {
+   246→      // count # of teams alive
+   247→      let countAlive = 0;
+   248→      let left: Team | null = null;
+   249→      for (const data of state.teams.getActive()) {
+   250→        if (data.isAlive() && data.team !== Team.derelict) {
+   251→          countAlive++;
+   252→          if (left === null) left = data.team;
+   253→        }
+   254→      }
+   255→
+   256→      if ((countAlive <= 1 || (!state.rules.pvp && state.rules.defaultTeam.core() === null)) && !state.gameOver) {
+   257→        this.gameOver(left ?? Team.derelict);
+   258→      }
+   259→    } else if (!state.gameOver && state.rules.waves &&
+   260→      (state.enemies === 0 && state.rules.winWave > 0 && state.wave >= state.rules.winWave && !waves.isSpawning())) {
+   261→      this.gameOver(state.rules.defaultTeam);
+   262→    }
+   263→  }
+   264→
+   265→  /** Logic.gameOver (remote → client side). */
+   266→  gameOver(winner: Team): void {
+   267→    state.stats.wavesLasted = state.wave;
+   268→    state.gameOver = true;
+   269→    state.won = Vars.player.team === winner;
+   270→    Events.fire(new GameOverEvent(winner));
+   271→    // port-added convenience events (task contract)
+   272→    Events.fire(state.won ? new WinEvent() : new LoseEvent());
+   273→  }
+   274→
+   275→  /**
+   276→   * Logic.sectorCapture (Logic.java L394-425, @Remote server): the sector has
+   277→   * been conquered — waves get disabled, the capture is recorded (SectorCapture
+   278→   * event → research auto-unlocks + the HUD "Sector Captured!" announce),
+   279→   * attack mode ends, world processors are disabled and the in-map objectives
+   280→   * are cleared. Java also re-saves the sector base here (control.saves
+   281→   * .saveSector); the port's capture marking (markSectorBase) already covers
+   282→   * the persistence-relevant part.
+   283→   */
+   284→  sectorCapture(): void {
+   285→    // the sector has been conquered - waves get disabled
+   286→    state.rules.waves = false;
+   287→
+   288→    if (state.rules.sector === null) {
+   289→      // disable attack mode
+   290→      state.rules.attackMode = false;
+   291→      return;
+   292→    }
+   293→
+   294→    const current = parseSectorKey(state.rules.sector);
+   295→    // wasCaptured = true + Events.fire(SectorCaptureEvent) (research.ts
+   296→    // captureSector — the port's Sector.info analog).
+   297→    if (current !== null) captureSector(current.planet, current.id);
+   298→
+   299→    // disable attack mode
+   300→    state.rules.attackMode = false;
+   301→
+   302→    // map is over, no more world processor objective stuff
+   303→    state.rules.disableWorldProcessors = true;
+   304→
+   305→    // Call.clearObjectives (NetClient.java L452-455)
+   306→    objectivesRuntime.clearObjectives();
+   307→  }
+   308→
+   309→  // -------------------------------------------------------------------------
+   310→  // run setup (Logic.play / Logic.reset / runWave)
+   311→  // -------------------------------------------------------------------------
+   312→
+   313→  /**
+   314→   * Logic.play: sets state to playing, initializes the wave timer, adds the
+   315→   * loadout items to cores and heals all cores. Assumes the world is loaded.
+   316→   */
+   317→  play(): void {
+   318→    state.set(State.playing);
+   319→    // grace period of 2x wave time before the game starts
+   320→    state.wavetime = (state.rules.initialWaveSpacing <= 0 ? state.rules.waveSpacing * 2 : state.rules.initialWaveSpacing) *
+   321→      (state.isCampaign ? state.campaignWaveTimeMultiplier : 1);
+   322→    state.stats = new GameStats();
+   323→    Events.fire(new PlayEvent());
+   324→    // Java PlayEvent listener (Logic.java L91-102, fired above): weather
+   325→    // cooldown shuffle (type/weather.ts) + "//tick resets on new save play"
+   326→    // — the tag-loaded tick (e.g. GZ's saved 338.16) starts the run at 0.
+   327→    state.tick = 0;
+   328→
+   329→    // add starting items (Java Logic.java L276-289). Campaign skip gate
+   330→    // (Logic.java L277):
+   331→    //   !state.isCampaign() || !sector.planet.allowLaunchLoadout
+   332→    //   || (sector.preset != null && sector.preset.addStartingItems)
+   333→    // — serpulo (allowLaunchLoadout = true, Planets.java L140) does NOT get
+   334→    // the default loadout (the launch dialog's chosen loadout is used there
+   335→    // in vanilla) except for presets with addStartingItems (groundZero,
+   336→    // SectorPresets.java L24); erekir (Planet default false) and custom games
+   337→    // always get it. The port resolves planet/preset from the sector key
+   338→    // ("planetName-sectorId") via the content tables, same convention as
+   339→    // research.presetHasBase.
+   340→    const sectorKey = parseSectorKey(state.rules.sector);
+   341→    let addLoadout = true;
+   342→    if (state.isCampaign && sectorKey !== null) {
+   343→      const planet = content.getByName<Planet>(ContentType.planet, sectorKey.planet);
+   344→      const preset = (content.byType(ContentType.sector) as SectorPreset[])
+   345→        .find((p) => p.planet !== null && p.planet.name === sectorKey.planet && p.sector === sectorKey.id) ?? null;
+   346→      addLoadout = !(planet !== null && planet.allowLaunchLoadout) || (preset !== null && preset.addStartingItems);
+   347→    }
+   348→    // W12-F7b C7 / W13-A1 re-entry gate: a banked item storage for this
+   349→    // sector means it was played before (bank written on run end, research.ts
+   350→    // ResetEvent listener). Java re-entry loads the sector SAVE instead of
+   351→    // running the fresh-sector path — Control.playSector (Control.java
+   352→    // L452-458) slot.load()s the save (buildings + core items) and never
+   353→    // calls logic.play(), so the loadout is NOT re-applied. The gate MUST be
+   354→    // bank-key existence (settings.has), NOT hasSectorBase — the PlayEvent
+   355→    // listener above already marked the base BEFORE this block runs, so a
+   356→    // hasSectorBase gate would skip the loadout on FIRST entry too and starve
+   357→    // fresh sectors (F7b hazard #1).
+   358→    const bankExists = state.isCampaign && sectorKey !== null && hasSectorItems(sectorKey.planet, sectorKey.id);
+   359→    if (addLoadout && !bankExists) {
+   360→      for (const data of state.teams.getActive()) {
+   361→        if (data.hasCore()) {
+   362→          const core = data.core() as Building;
+   363→          if (core.items === null) continue;
+   364→          core.items.clear();
+   365→          for (const stack of state.rules.loadout) {
+   366→            const item = content.getByName<Item>(ContentType.item, stack.item);
+   367→            if (item == null) continue;
+   368→            // make sure to cap storage
+   369→            core.items.add(item, Math.min(stack.amount, core.getMaximumAccepted(item) - core.items.get(item)));
+   370→          }
+   371→        }
+   372→      }
+   373→    }
+   374→
+   375→    // Re-entry: restore the banked core items. The port re-loads the preset
+   376→    // map instead of a sector save, so the bank (written when the previous
+   377→    // run ended) is re-seeded here. Java equivalent = loading the save's core
+   378→    // ItemModule / SectorInfo.updateState (SectorInfo.java L186-194):
+   379→    // `entity.items.clear(); entity.items.add(items); clamp to
+   380→    // storageCapacity` — clear first so the fresh map's authored core items
+   381→    // never stack on top of the bank (F7b hazard #2: loadout skipped, or the
+   382→    // items would double).
+   383→    if (bankExists && sectorKey !== null) {
+   384→      const bank = loadSectorItems(sectorKey.planet, sectorKey.id);
+   385→      // Java reads state.rules.defaultTeam.core() (Team.items(), Team.java
+   386→      // L83-85) — the ONE shared core module (CoreBuild.onProximityUpdate
+   387→      // shares `items` across all the team's cores), which is also what the
+   388→      // bank was snapshotted from.
+   389→      const core = state.rules.defaultTeam.core() as Building | null;
+   390→      if (core !== null && core.items !== null) {
+   391→        const storageCapacity = (core as unknown as { storageCapacity?: number }).storageCapacity ?? 0;
+   392→        core.items.clear();
+   393→        for (const name of Object.keys(bank)) {
+   394→          const item = content.getByName<Item>(ContentType.item, name);
+   395→          if (item == null) continue;
+   396→          // Java: items.add clamped to storageCapacity (SectorInfo L193-194)
+   397→          core.items.add(item, Math.max(Math.min(bank[name] ?? 0, storageCapacity - core.items.get(item)), 0));
+   398→        }
+   399→      }
+   400→    }
+   401→
+   402→    // heal all cores on game start
+   403→    for (const data of state.teams.getActive()) {
+   404→      for (const core of data.cores as Building[]) {
+   405→        core.heal();
+   406→      }
+   407→    }
+   408→  }
+   409→
+   410→  /**
+   411→   * Begins a run on the CURRENTLY LOADED world (startGame/MapIO/generateWorld
+   412→   * must have run first). Resets logic-owned state, applies the rules, plays
+   413→   * the loadout, spawns the player and hooks up control + music.
+   414→   */
+   415→  beginRun(map: GameMapInfo | null = null, rules: GameRules | null = null): void {
+   416→    if (rules !== null) state.rules = rules;
+   417→    // Java fires WorldLoadEvent (Logic.java L96-125 campaign overrides) with
+   418→    // the sector already set; our event fires earlier, so run the body here
+   419→    // where the FINAL rules are assigned (W12-R7 D2).
+   420→    applyCampaignOverrides();
+   421→    if (map !== null) state.map = map;
+   422→    // NOTE: no waveTimer forcing here — Java Logic.play (L267-275) only sets
+   423→    // the grace-period wavetime. Campaign maps keep their authored
+   424→    // `waveTimer:false` (the tutorial's world processors enable it — see the
+   425→    // header note); custom games already carry the mode preset's waveTimer
+   426→    // (dialogs.ts applyRules).
+   427→    state.gameOver = false;
+   428→    state.won = false;
+   429→    state.wave = 1;
+   430→
+   431→    Events.fire(new SaveLoadEvent(false));
+   432→
+   433→    this.play();
+   434→
+   435→    // player unit + camera + input reset (Control/InputHandler.begin)
+   436→    control.begin();
+   437→
+   438→    // music switch (SoundControl-lite; soundctl owns the full manager)
+   439→    //
+   440→    // W15-F1 re-entry gate: Java fires Trigger.newGame ONLY on the fresh-sector
+   441→    // / new-map paths — Control.playMap (L414: every custom game + editor
+   442→    // playtest) and Control.playNewSector (L586: first arrival at a sector —
+   443→    // L584 saves.saveSector creates the sector save right there). The sector
+   444→    // RE-ENTRY path (Control.playSector L452-551, `slot != null` save-load
+   445→    // branch) NEVER fires it — no landing cutscene, no prebuildBase fly-in, no
+   446→    // respawn delay, game music starts immediately. The port has no sector
+   447→    // saves; the research bank is the save-existence equivalent (bankOnRunEnd
+   448→    // writes it at every run end, removes it on a LOST run so a lost sector
+   449→    // re-enters fresh-with-cutscene — the same proxy logic.play's loadout
+   450→    // gate uses, W13-A1), so a banked campaign sector = Java's save-load
+   451→    // re-entry = do not fire newGame (launchanim's landing listener stays
+   452→    // silent; prebuildBase blocks stand as-placed like a loaded save).
+   453→    {
+   454→      const sectorKey = parseSectorKey(state.rules.sector);
+   455→      if (!(sectorKey !== null && hasSectorItems(sectorKey.planet, sectorKey.id))) {
+   456→        Events.fireTrigger(Trigger.newGame);
+   457→      }
+   458→    }
+   459→  }
+   460→
+   461→  /** Logic.runWave (state.runWave already routes to the WaveSpawner). */
+   462→  runWave(): void {
+   463→    state.runWave();
+   464→    // the waveSpawn sound fires from the WaveEvent listener (Java Control),
+   465→    // see waves.ts — playing it here as well would double it.
+   466→  }
+   467→
+   468→  /** Logic.skipWave. */
+   469→  skipWave(): void {
+   470→    this.runWave();
+   471→  }
+   472→
+   473→  /** Logic.reset: clear all entities + state, return to menu. */
+   474→  reset(): void {
+   475→    // W13-A1 (C7): bank the campaign sector's core items BEFORE the world is
+   476→    // cleared — world.clear() below unregisters the cores, so the ResetEvent
+   477→    // that state.reset() fires at the end would snapshot an empty team. Java
+   478→    // captures the sector save at every run end BEFORE Logic.reset runs
+   479→    // (Control.playSector L437-440 saves the current sector first;
+   480→    // Control.dispose saves on exit). Idempotent per run (run-key guard in
+   481→    // research.bankOnRunEnd), so the later ResetEvent is a no-op here.
+   482→    bankOnRunEnd();
+   483→    Groups.clear();
+   484→    Effect.clear();
+   485→    Pathfinder.clear();
+   486→    Time.clear();
+   487→    failedEntities.clear();
+   488→    world.clear();
+   489→    state.reset(); // fires ResetEvent + StateChangeEvent(menu)
+   490→  }
+   491→}
+   492→
+   493→/** The Logic singleton (`Vars.logic`). */
+   494→export const logic = new LogicImpl();
+   495→
+   496→// Pathfinder needs the wave spawner's spawn tiles for the default-team
+   497→// field (Java: spawner.getSpawns()); bound once at module load.
+   498→Pathfinder.bindSpawns(() => waves.getSpawns());
+   499→
+   500→// Java Logic static initializer, Events.on(WorldLoadEvent) campaign
+   501→// overrides (Logic.java L96-125): campaign sectors force the campaign rule
+   502→// set (no editing, processors not player-linkable) and apply the planet's
+   503→// enemy modifiers — erekir: waveTeam malis buildSpeedMultiplier ×= 0.4 +
+   504→// infinite items/fill (enemyInfiniteItems default true; Planets.java L74-84).
+   505→// W12-R7 D2: the port's world-load event fires BEFORE state.rules carries
+   506→// the sector (map-tag rules only), so this body ALSO runs from beginRun
+   507→// after the final rules assignment. Idempotent per Rules object — the
+   508→// multiplicative planet modifiers must not double-apply.
+   509→function applyCampaignOverrides(): void {
+   510→  if (!state.isCampaign) return;
+   511→  const rules = state.rules as GameRules & { __campaignOverridesApplied?: boolean };
+   512→  if (rules.__campaignOverridesApplied) return;
+   513→  rules.__campaignOverridesApplied = true;
+   514→
+   515→  // enable building AI on campaign unless the preset disables it
+   516→  rules.coreIncinerates = true;
+   517→  rules.infiniteResources = false;
+   518→  rules.allowEditRules = false;
+   519→  rules.allowEditWorldProcessors = false;
+   520→  rules.worldProcessorPlayerLink = false;
+   521→
+   522→  const planet = content.getByName<Planet>(ContentType.planet, state.getPlanet());
+   523→  if (planet != null) {
+   524→    const wave = rules.teams.get(rules.waveTeam);
+   525→    if (planet.enemyInfiniteItems) {
+   526→      wave.infiniteResources = true;
+   527→      wave.fillItems = true;
+   528→    }
+   529→    wave.buildSpeedMultiplier *= planet.enemyBuildSpeedMultiplier;
+   530→
+   531→    if (planet.enemyFactoryActivationDelay > 0 && wave.unitFactoryActivationDelay === 0) {
+   532→      wave.unitFactoryActivationDelay = planet.enemyFactoryActivationDelay;
+   533→    }
+   534→  }
+   535→}
+   536→
+   537→Events.on(WorldLoadEvent, applyCampaignOverrides);
+   538→
+   539→// ---------------------------------------------------------------------------
+   540→// W17-A12 (R9-24): Java Logic.java L133-166 — the SectorCaptureEvent listener.
+   541→// (1) the played sector's wave-team buildings turn derelict + its units die
+   542→//     (Teams.java TeamData.destroyToDerelict L328-362, scheduleDerelict
+   543→//     L396-409: privileged blocks stay, cores are killed, others become
+   544→//     Team.derelict with a 20% 0-6s delayed kill, units die within 0-5s);
+   545→// (2) the planet's sectorCaptureReplacements floors swap on capture
+   546→//     (Planets.java L158-161 — serpulo: metal-tiles-12→11, metal-tiles-6→10).
+   547→// Java additionally calls planet.generator.onSectorCaptured (procedural
+   548→// generator lifecycle) and increments PlanetStats.sectorsCaptured — neither
+   549→// is ported (no planet-generator sector hooks / planet stats); documented gaps.
+   550→// ---------------------------------------------------------------------------
+   551→
+   552→/** Teams.java TeamData.destroyToDerelict (L328-362) — wave-team wipe. */
+   553→function destroyToDerelict(team: Team): void {
+   554→  // no remaining blocks, cease building if applicable (L337: plans.clear())
+   555→  team.data().plans.length = 0;
+   556→
+   557→  // convert all team tiles to neutral, randomly killing them (L339-350)
+   558→  for (const b of world.builds()) {
+   559→    if (b.team !== team || b.block === null || b.block.privileged) continue;
+   560→
+   561→    if (b instanceof CoreBuild) {
+   562→      b.kill();
+   563→    } else {
+   564→      // scheduleDerelict (L396-409): batched Call.setTeams(..., derelict) —
+   565→      // every scheduled build switches team — plus Mathf.chance(0.2) delayed
+   566→      // kill. (The UnitPayload destroyPayload call is not ported: the payload
+   567→      // system has no destroyPayload hook yet.)
+   568→      b.changeTeam(Team.derelict);
+   569→      if (Mathf.random() < 0.2) {
+   570→        const build = b;
+   571→        Time.run(Mathf.random(0, 60 * 6), () => {
+   572→          if (!build.dead) build.kill();
+   573→        });
+   574→      }
+   575→    }
+   576→  }
+   577→
+   578→  // kill all units randomly (L352-358: Time.run(random(0, 60*5)) → u.kill())
+   579→  for (const u of Groups.unit.all.slice()) {
+   580→    if (u.team !== team) continue;
+   581→    const unit = u;
+   582→    Time.run(Mathf.random(0, 60 * 5), () => {
+   583→      if (unit.team === team && !unit.dead) unit.kill();
+   584→    });
+   585→  }
+   586→}
+   587→
+   588→Events.on(SectorCaptureEvent, (e) => {
+   589→  // singleplayer: the !net.client() guards are always true
+   590→  const ref = e.sector as { id?: number; planet?: string };
+   591→  const key = parseSectorKey(state.rules.sector);
+   592→  const played = key !== null && ref.id === key.id && state.isGame;
+   593→
+   594→  if (played) {
+   595→    destroyToDerelict(state.rules.waveTeam);
+   596→  }
+   597→
+   598→  // floor replacements (Java builds a block-id-keyed map when the indexer
+   599→  // reports the source floor present — a presence check, then eachTile)
+   600→  const planetName = ref.planet ?? (played ? key!.planet : null);
+   601→  if (planetName !== null) {
+   602→    const planet = content.getByName<Planet>(ContentType.planet, planetName);
+   603→    const replacements = planet?.sectorCaptureReplacements ?? {};
+   604→    const targets = new Map<string, Block>();
+   605→    for (const from of Object.keys(replacements)) {
+   606→      const to = content.getByName<Block>(ContentType.block, replacements[from]!);
+   607→      if (to !== null && to.isFloor()) targets.set(from, to);
+   608→    }
+   609→    if (targets.size > 0) {
+   610→      world.tiles.eachTile((t) => {
+   611→        const to = targets.get(t.floor.name);
+   612→        if (to !== undefined && to !== t.floor) t.setFloor(to);
+   613→      });
+   614→    }
+   615→  }
+   616→});
+   617→
+   618→export default logic;
+   619→

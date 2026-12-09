@@ -243,3 +243,79 @@ Unowned (I may fix): mindustry/core/events.ts, arc/scene/element.ts / group.ts
 - F19 CONFIRMED again from source: ScrollPane.java L80-83 enter→requestScroll
   UNCONDITIONAL (any pointer); TS gates pointer===-1 (mouse only). Mobile
   scroll-focus steal suppressed in TS — acceptable (no wheel on mobile).
+
+### RESUME POINT 2 (session 4 start — final session)
+- F27 fix confirmed COMMITTED in bce5da4 (element.ts:506/511 mobile gate present).
+- New JVMs cannot start in sandbox (pthread EAGAIN) → F24 packet IDs must be
+  verified by LIVE join to mserver (running, PID 14544, recent connects OK)
+  instead of javap disassembly.
+- Proxy :3001 healthz EMPTY at session start — restarting per brief.
+- TODO this session: re-audit CURRENT uncommitted input-stack diffs (inputhandler
+  +99, mobileinput +46, commandmode +16 — other agents edited after F34-F38),
+  packet-io byte-level checks (bun script), live: wheel/hasScroll sweep,
+  ScrollPane F33 drag-click, MP join, mobile F8 probe test. Then report.
+
+### W18 DIFF AUDIT round 2 (session 4 — current uncommitted working tree)
+- F39 [MED → CROSS-TASK A6] ai/index.ts unitAiFactories installs dedicated AI
+  for ALL teams for the six `aiController`-only overrides (crawler L653, oct
+  L1534, quell L4031, disrupt L4136, renale L4306, latum L4325 — all
+  playerControllable=true, default UnitType.java L185). Java UnitType.java
+  L281: player-team units of those types spawn with **CommandAI** →
+  COMMANDABLE; AI-team units get the aiController. Port: player-team
+  crawler/oct/quell/disrupt/renale/latum get SuicideAI/DefenderAI/etc. →
+  A6's new isUnitCommandable correctly reports the PORT state but the port
+  state deviates from Java: (a) command mode cannot select player-team
+  octs/quells/etc. (box-select + G select-all + setUnitCommand all gate on
+  isUnitCommandable), (b) player-team crawlers will actively suicide-bomb
+  and octs will DefenderAI-follow instead of idling like Java's CommandAI.
+  Fix (A6): team-split those factories like alpha/beta/gamma
+  (`oct: u => u.team.isAI() ? new DefenderAI() : new CommandAI()`).
+  Files: src/game/mindustry/ai/index.ts L61-85 + inputhandler/mobileinput/
+  commandmode gates (the gates themselves are correct once factories match).
+- F40 [OK] inputhandler.ts mobile selectPlans draw (A1 item 34): mobile branch
+  matches MobileInput.drawOverSelect L411-454 + drawPlan override L463-474
+  (double lerp 0.2/0.1-0.6 + second lerp to 1; breaking→Pal.remove
+  drawSelected; non-breaking→drawPlan + Pal.accent brackets; tile()==null
+  skip). Deviations: (a) TS skips the breaking-plan animScale lerp — unused
+  for breaking draws, no visual delta; (b) extra `!mtile.block.isAir()` guard
+  before the breaking drawSelected — Java would draw a 1x1 remove bracket on
+  air (edge case after the tile is destroyed mid-selection), negligible.
+  lastPlaced arrow/drawPlace/drawOverlapCheck/crosshair not in this branch —
+  pre-existing regions (W17 rotation arrow) — unchanged by the diff.
+- F41 [OK] mobileinput.ts animScale migration (A1 item 34): removals loop now
+  lerps plan.animScale 1→0 (MobileInput.java L900-907 exact), removalAlpha
+  map deleted; cancel-tapped-mid-pop-in now shrinks from current scale (Java
+  semantics). cancelPressed lastPlaced=null extra removed — Java buildUI
+  L284-291 indeed never clears lastPlaced (verified). isUnitCommandable swap
+  in validate loop matches MobileInput.java L800.
+- F42 [OK] commandmode.ts setUnitCommand/setUnitStance isUnitCommandable swap
+  matches InputHandler.java L422/L456 (controller instanceof CommandAI).
+- F43 [OK] hud.ts (A4 item 13): construct-site hover icon → current.fullIcon
+  = ConstructBuild.getDisplayIcon L188-190 via Block.getDisplayIcon L583-584.
+- F44 [OK] styles.ts + drawable.ts (B1): ScaledNinePatchDrawable matches arc
+  TextureAtlas.java L225-244 (split region → ScaledNinePatchDrawable(patch,
+  drawableScale)) — verified against the arc mirror source directly.
+
+### PACKET ID REGISTRY — F24 RESOLVED (byte-exact, from server jar bytecode)
+- Wrote a JVM class-file parser (agent-ctx/tmp-b2/ids.py; javap unavailable —
+  sandbox thread limits block new JVMs) and extracted Call.registerPackets()
+  registration order from mserver/server-release.jar mindustry/gen/Call.class
+  (v159.7 build=159.7 release, verified via version.properties). 159 indy
+  sites, stride 9 bytes ([ba idx 0000][b8 invokestatic][57 pop]), IDs = 6+idx.
+  Full table: agent-ctx/tmp-b2/packet-ids.txt. VERIFIED EXACT:
+  28 ClientSnapshotCallPacket, 33 ConnectConfirmCallPacket, 60 KickCallPacket,
+  61 KickCallPacket2, 117 SetPositionCallPacket, 133 StateSnapshotCallPacket
+  — all match packet-io.ts L34-42. Framework ids 0-5 re-verified vs Net.java
+  L46-56 (StreamBegin/StreamChunk/WorldStream/ConnectPacket/AssetRequirement
+  Stream/AssetStream). F24 downgraded from RISK to OK. Evidence also: live
+  joins in mserver log (23:49:06 connect, 40-50s sessions) + A5 progress
+  "full chain WS→proxy→arcnet→ConnectPacket→world stream→loadWorldFromZlib
+  →confirm(33)→onWorldLoaded" — loadWorld byte-parse success proves the
+  framing/LZ4/zlib/player/rules/map readers byte-exact against the real
+  v159.7 server.
+- F45 [OK] network-io.ts readNetPlayer field order cross-checked vs
+  NetworkIO.java loadWorld L71-106 chain (player.reset() missing = F25
+  confirmed on Java side, L91); the live world-stream load succeeding is the
+  round-trip proof F25 asked for (a field-order error would misparse the
+  subsequent readContentHeader → mismatch). Remaining F25 item: only the
+  player.reset() skip (LOW, A5).

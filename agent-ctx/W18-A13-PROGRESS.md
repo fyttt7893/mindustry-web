@@ -159,4 +159,16 @@ dialogs-editor.ts):
 ### Task 4 — remaining known gaps (REPORTED, not fixed)
 - Mobile editor gesture pan/pinch-zoom (MapView GestureListener L331-355, requires
   GestureDetector infra in the editor scene) — desktop unaffected; cross-task note.
-- touchDown `pointer != 0` multi-touch guard (Java L69-71) — desktop unaffected.
+
+### R4 session (re-dispatch #4)
+- Verified HEAD state: fogrenderer GC + blockconfig PlanConfigFragment + Task-4 MapView
+  rewrite are all committed in bce5da4 ("W18 in-flight"). Working tree has TWO other
+  agents' in-flight edits NOT mine: inputhandler.ts (+54 animScale/drawOverSelect —
+  A1 item-34) and dialogs-editor.ts (+11 beginEdit editor flag — A9 region). Left
+  untouched.
+- NEW FIX (MapView input guards, Java MapView.java L66-73 + L105-108, the
+  "multi-touch guard" flagged last session as reported-not-fixed):
+  - MapViewInput.touchDown: `pointer !== 0` → return false (L67-69) +
+    desktop exotic non-mouse button consumed → return true (L71-73).
+  - MapViewInput.touchUp: same non-mouse-button gate (L106-108).
+  (dialogs-editor.ts MapViewInput ~L1873-1899.)

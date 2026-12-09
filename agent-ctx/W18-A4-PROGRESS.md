@@ -104,3 +104,59 @@ unit cap always 0 (item 16). Owned: ui/blockinv.ts, ui/hud.ts.
   consumePowerBuffered(4000/50000) — port def matches ✓.
 
 (starting)
+
+## R4 (4th dispatch) — 00:10 Dec 9
+- Read brief + progress + landed diffs (all in commit bce5da4; tree clean).
+- Browser infra: pthread_create EAGAIN (threads 697/925) — chrome launches die.
+  Root cause confirmed via manual launch (exit 134, pthread_create errors).
+  Background retry loop started (agent-ctx/W18-A4-retry3.sh, 40x25s). 9 live
+  sibling session daemons (A1/A2/A5/A7/A14/B1/B2/C1) — NOT touched.
+- FIX LANDED (hud.ts displayBuilding ~L2622): construction-hover header icon.
+  Java Block.getDisplayIcon(Tile) L583-584 → tile.build.getDisplayIcon() →
+  ConstructBuild.getDisplayIcon L188-190 = current.fullIcon. Old port drew
+  build1's -ui region (ConstructBlock.generateIcons=false → no such atlas
+  region) → null icon. Now: cur = build.current → contentIconRegion('block',
+  cur.name) (the loadIcon/fullIcon chain), else blockUiRegion(block).
+  Item 13 (info-box part). Compile OK (dev.log clean).
+- Static audit item 16 complete: Rules defaults (unitCap=0, unitCapVariable=true
+  — state.ts L943/L1025) ✓; TeamData.unitCap getter (teams.ts L298-304, sums
+  core unitCapModifier: shard 8/foundation 16/nucleus 24/bastion-family 15 —
+  blocks.ts L3519-3588, blocks-def L3012 ctor 10) ✓; world.ts L106 + storage.ts
+  L98/164 registerCore on load/place ✓; unitsGetCap mirrors Java Units.getCap
+  L119-125 incl. campaign clause ✓; bar.unitcap = "{0} {1}/{2}" (zh L1291) ✓;
+  getUnicodeStr emoji chain (icons.ts L1382) ✓. No live root cause found yet
+  — NEED live test (factory hover units bar).
+- Static audit item 10: PowerNode bars chain (health, power(balance per-frame
+  — predecessor fix), batteries, connections) matches Java PowerNode.setBars
+  L112-141 1:1 (verified PowerGraph API power.ts L148-207: getPowerBalance/
+  LastPowerProduced/Needed/Stored/Capacity all present). PowerNode consumes
+  nothing (Java ctor L40: consumesPower=false) → no base power bar → order
+  health,power,batteries,connections ✓. Bundle strings verified (zh L1279-1299).
+
+## R4 live-test plan (once browser capacity frees)
+- Host kernel threads-max=925; nr_threads 912-922 (loadavg field 4). pthread/
+  posix_spawn EAGAIN system-wide; ~9 concurrent sibling agent chrome sessions
+  hold ~700 tasks in the shared cgroup. Dev server ALSO hitting EAGAIN (node
+  pthread_create; restarted by someone at 00:21/00:24 — NOT by me).
+- Retry loop 4 (load-aware, fires <880): agent-ctx/W18-A4-retry4.sh, log
+  W18-A4-retry.log. Predecessors' shots: 01-menu (menu ok) + 03 (map dialog);
+  everything else 2668B blank — NO live bar verification ever happened.
+- Expected Java bar chains for the test set (verified vs source this dispatch):
+  * power-node (own team): 生命值; 电力：+X/秒 (frac=produced/needed);
+    电力储存：N/M (frac=stored/cap); 连接数：L/10.
+  * battery: 生命值; 电力：N (bar.poweramount buffered, frac=status —
+    ConsumePower.buffered w/ capacity 4000; Battery.java has NO setBars).
+  * combustion-generator: 生命值; 电力输出：{0.0} (bar.poweroutput,
+    frac=productionEfficiency; ConsumeGenerator consumes flammable items).
+  * ground-factory: 生命值; 电力 (bar.power — consumePower(1.2) unbuffered
+    consumer w/ Java L709-710 full-when-idle override); 制造进度 (progress);
+    单位 {emoji} 0/{cap} (units — ITEM 16: cap must read 8 on shard-core map,
+    NOT 0) + the UnitFactoryBuild.display plan row (icon+name) appended.
+  * construction site (item 13): header = current.fullIcon + "{名称}（建造中）"
+    (block.constructing zh L1855); bars = 生命值 ONLY (ConstructBlock:
+    hasItems=false, consPower=null — health 10). No in-world text in vanilla
+    (drawPlaceText users grep'd: placement previews + logic/activation/core
+    deposit drawSelect — NOT construct sites; the port's requirements row is
+    a documented deviation, currently at Java 1/4 font scale since W17-A11).
+- Mobile spot-check after desktop: set device iPhone 16 → reload → factory
+  hover → bar labels visible (A14 font fix in bce5da4); report residuals.

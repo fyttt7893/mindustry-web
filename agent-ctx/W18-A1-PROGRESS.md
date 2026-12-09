@@ -106,3 +106,55 @@ vision JSONs + pixel diffs) — RECONSTRUCTED predecessor findings:
 - NEXT (blocked on browser): live probes for items 34/35/36 + OSK 20 +
   W16 long-press / W17 rotate-arrow regressions. Probe script:
   agent-ctx/tmp-w18a1-probe.js.
+
+(t5 — R4 re-dispatch ~23:40) Session resume. Tree state: input/ + widgets.ts changes from
+R1-R3 predecessors are COMMITTED in bce5da4 (W18 in-flight) — working tree src/ is CLEAN.
+git show bce5da4 confirms: mobileinput.ts diff = A6 command-mode only (do not touch);
+widgets.ts +12 = the inputmode mapping (W18-A1 comment, acquireHiddenInput L1616-1626);
+inputhandler.ts diff = A6/A9/A13 regions. A13's `pointer != 0` multi-touch guard: NOT
+present anywhere in src/ (grep clean) — nothing to re-verify, will note in report.
+gesturedetector.ts read fully — rawProcessor leg (R9-1 long-press release fix) intact,
+VelocityTracker/pinch/tap machine 1:1 vs GestureDetector.java.
+KEY JAVA DELTAS FOUND (t4 #2 confirmed by direct read):
+  - BuildPlan.animScale defaults 0 (BuildPlan.java L33); drawOverSelect lerps →1 (0.2)
+    for valid, →0.6 (0.1) for invalid (MobileInput.java L425-436); drawBottom lerps →0
+    (0.2) for removals + Block.drawPlan brackets Draw.scl *= animScale (Block.java
+    L834-837 — read directly, incl. Draw.reset() inside that does NOT touch scl).
+  - Port: removals shrink EXISTS (mobileinput drawMobileOverlays); selectPlans pop-in
+    does NOT exist (inputhandler.ts L4595-4598 draws full-size always).
+  - cancelPressed has extra lastPlaced=null vs Java buildUI L285-291 — remove for 1:1.
+INFRA: dev server 200 OK; 555MB avail (one stale chrome from another agent running).
+Next: mobile-emulation live repro of 34 (probe removals/alpha per frame), 35, 36, 20,
+then long-press + rotate-arrow regression checks.
+
+(t6 ~00:35) FIXES LANDED (all compile-checked via tsc --noEmit, dev.log clean):
+1. inputhandler.ts BuildPlan: added `animScale = 0` field (Java BuildPlan.java L33
+   default 0) — the rendering-scale field the whole item-34 animation family uses.
+2. inputhandler.ts shared selectPlans draw pass (was L4589-4599): MOBILE branch
+   (mobileInput != null) now 1:1 with Java MobileInput.drawOverSelect L414-448 +
+   the drawPlan override L465-474:
+   - tile()==null skip (out-of-bounds after shift-drag)
+   - BREAKING select plans draw Pal.remove brackets on the tile's CURRENT block
+     (old code drew a PLACE ghost of the block — wrong kind)
+   - non-breaking: animScale double-lerp (valid →1 @0.2 / invalid →0.6 @0.1, then
+     the override's second lerp →1 @0.1) → NEW pop-in animation for tapped plans
+     (previously full-size instantly)
+   - Draw.scl *= animScale bracket around drawPlan (Block.drawPlan L834-837)
+   - Pal.accent corner brackets on every non-breaking select plan (Java L473)
+   Desktop branch unchanged (Java DesktopInput.drawBottom L174-186 full-size).
+3. mobileinput.ts: removed the parallel removalAlpha map entirely — removals now
+   read/write plan.animScale directly (exactly Java drawBottom L366 + update
+   L903): update() lerps plan.animScale→0 (0.2) and drops at ≤0.0001; removePlan/
+   confirmPressed push without map init; drawMobileOverlays reads plan.animScale.
+   Net 1:1 gain: a plan cancel-tapped MID-POP-IN now shrinks from its CURRENT
+   scale (old map always restarted at 1).
+4. mobileinput.ts cancelPressed: removed the extra `lastPlaced = null` (Java
+   buildUI L284-291 body is clearBuilding+selectPlans.clear+mode=none+block=null
+   only — verified by direct read).
+INFRA SAGA (t5-t6): box hit GLOBAL thread cap (kernel threads-max=925; 5 other
+agents' chromes ~730 threads) → pthread_create EAGAIN box-wide → dev server died
+outright; bun relaunches failed; my chrome killed to free 88 threads; dev server
+recovered after rm -rf .next (turbopack had CACHED a panic: "Failed to write app
+endpoint /page" — css PostCSS node-pool spawn failed). Server 200 OK at 00:33.
+Browser: daemon+chrome relaunch racing memory with other agents; patient open
+loop running (/tmp/w18a1-open-loop2.sh → /tmp/w18a1-open2.log).

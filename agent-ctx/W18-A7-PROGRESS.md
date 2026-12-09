@@ -55,3 +55,22 @@ TASK: 挖东西的时候不能建东西吧？而且也没有飞船指向目标�
 - graphics/drawf.ts L413 buildBeam
 - renderer.ts L788: this.units.drawBuildBeams() wired
 NEXT: live verification (boot Erekir sector, mine + build concurrently, screenshot beams).
+
+## R4 (re-dispatch) — code-state re-audit before live run
+- Previous rounds' beam code is COMMITTED in `bce5da4` (working tree clean for my files).
+  - drawf.ts L418-469 buildBeam = Java Drawf.java L131-158 1:1 (corner sort desc angleDist,
+    findClosest, animateShields tri fan, 2-line fallback). ✔
+  - unitrenderer.ts L576-664 drawBuildBeams→drawBuilding→drawBuildingBeam = BuilderComp L317-380
+    1:1 (buildSpeed>0 gate, lastActive fade, focusLen=buildBeamOffset+absin(3,0.6), stroke1
+    Pal.remove|Pal.accent, alpha=buildAlpha, fade square, Fill.squareRot focus square rot+45). ✔
+  - unit.ts L887-988 BuilderComp state (buildAlpha/lastActiveBuild/lastBuildSize,
+    updateBuildVisual, playerBuilderProbe wiring) + L1419-1428 mining() = MinerComp L35-37. ✔
+  - inputhandler.ts L3742-3760 tryBeginMine/tryStopMine = InputHandler L2044-2068 (mineTile set
+    WITHOUT clearing plans); L3815 playerActivelyBuilding; L4668-4679 mining-beam pass gated
+    `!u.mining()` → build wins; L5400-5419 drawMiningBeam = UnitType L1607-1628. ✔
+  - Java re-read confirmed (R4): BuilderComp.updateBuildLogic NEVER checks mineTile (building
+    proceeds while mineTile set); MinerComp.update L91 `else if(mining() && ...)` pauses
+    mineTimer; UnitType.draw L1473/1478 order: drawBuilding (if buildSpeed>0) then drawMining
+    (if unit.mining()). Exclusivity = BUILDING WINS, mining pauses (incl. beam + progress).
+- W18-A7 png artifacts: only menu/campaign navigation shots exist (01-menu … 07-planet2) —
+  NO in-sector screenshots yet. Live verification still TODO → running it now.

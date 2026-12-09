@@ -28,3 +28,25 @@
   (base unrotated + top at rot*90) — verify live (item 14).
 - Next: live reproduction in browser (boot :3000), Erekir map for items 11/12/14/31,
   Serpulo for 22/23/29.
+
+## R4 (re-dispatch) log
+- 3rd agent died pre-fix: git tree clean (only bce5da4 in-flight commit from others:
+  batch/region/shaders UV highp + quarter-texel 1x1 inset — B1's work). NO distribution.ts
+  changes landed. 3rd agent's r3-* screenshots = menu navigation only (last = blank white
+  r3-state.png 20:40).
+- C1 comparator read (W18-C1-PROGRESS.md tail): Autotiler+blendFinder+getTiling EXACT;
+  ItemSource limit 60/20 wrong (Java 100 → 5x slow), produced() missing, drawPlanConfig
+  missing; Conveyor per-item deterministic Draw.z L174-175 missing (item 22 candidate);
+  floor blend logic OK (item 23 = UV/atlas); building.ts relativeToEdge computes THIS
+  block's edge (port compensates via relativeToEdgeOf in distribution.ts — OK for ducts).
+- StaticMeshRenderer (floor cache) reuses the shared sprite-batch shader program →
+  B1's highp fix automatically covers cached floor meshes too.
+- Code verified present & 1:1 already: DuctBuild draw/accept/handle (L1593-1761),
+  DuctRouterBuild (L2583-2706), drawDuctPlanRegion + getPlanTiling ghost path
+  (distribution.ts L1362-1436; inputhandler.ts L4857-4873 dispatch), handlePlacementLine
+  duct → calculateBridgesDirection(ductBridge, hasJunction=false, avoid=Duct|Stack|Conv)
+  (inputhandler.ts L2860-2864) = Java Duct.java L123-128.
+- Confirmed missing (to fix): ConveyorBuild.draw per-item z (distribution.ts L457-472);
+  ItemSourceBuild.updateTile limit hardcoded 60/20 (L3124) + produced() + drawPlanConfig.
+- Booting live session now (Erekir: 11/12/14/31 + 29; Serpulo: 22/23).
+- hmr-block-test 00:02:25

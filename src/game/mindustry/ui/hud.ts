@@ -2619,9 +2619,21 @@ class PlacementFragment {
     // block.uiIcon (the -ui atlas region, NOT the full sprite — W12-R3 D2) /
     // BuildingComp.getDisplayName L1546-1553, i.e. the derelict
     // "\n<block.derelict>" suffix or the enemy-team emoji suffix).
+    // W18-A4 R4 (item 13): a CONSTRUCTION site resolves through
+    // ConstructBuild.getDisplayIcon L188-190 = current.fullIcon (the FULL
+    // sprite — Block.getDisplayIcon(Tile) L583-584 dispatches to
+    // tile.build.getDisplayIcon()); the old port drew build1's -ui region,
+    // which does not exist in the atlas (ConstructBlock.generateIcons=false)
+    // — so the hover header for a building under construction showed NO icon
+    // at all. getDisplayName is already the ConstructBuild override
+    // ("{0}（建造中）" — ConstructBuild.getDisplayName L183-185).
     const header = table.table().growX().left().get();
     header.left();
-    header.add(new Image(this.blockUiRegion(block), 'fit')).size(8 * 4);
+    const cur = build instanceof ConstructBuild ? build.current : null;
+    const headerRegion: TextureRegion | null = cur != null
+      ? contentIconRegion('block', cur.name)
+      : this.blockUiRegion(block);
+    header.add(new Image(headerRegion, 'fit')).size(8 * 4);
     labelStyle(labelWrapProv(header, () => build.getDisplayName()).left().width(190).padLeft(5),
       Styles.defaultLabel);
 

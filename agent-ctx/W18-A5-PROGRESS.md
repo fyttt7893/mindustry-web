@@ -93,3 +93,16 @@ Verify W17-final claim "MP join chain complete (58 tests)" LIVE end-to-end.
   FIX #2: (a) mini-services/proxy/.env LOCAL_DEV=1 (bun auto-loads from cwd → survives ANY restart
   following the brief's restart cmd); (b) restarted proxy myself with LOCAL_DEV=1 → log confirms
   "security: LOCAL_DEV=1". NOTE for other agents: proxy restart is safe; .env keeps local-dev on.
+- 23:40 R4 re-dispatch resume. Infra ALL ALIVE: mserver java pid 14544 *:6567 (map Domain, wave 2, 0 players,
+  61 FPS, FIFO status ok), proxy bun pid 19572 :3001 healthz ok, dev :3000 200. Fix #1 (bridgeWsUrlCandidates)
+  now COMMITTED in bce5da4 (no unstaged net diffs). NEXT: agent-browser live join test full flow.
+- 23:50 *** JOIN CHAIN WORKS END-TO-END (live repro) ***: card click → ConnectingOverlay "Receiving
+  world data (27.7 kB)" → console "[join] world loaded; entered server world at 0.0 0.0" — full chain
+  WS→proxy→arcnet→ConnectPacket→world stream→loadWorldFromZlib→state playing→confirm(33)→onWorldLoaded.
+  Server log: "Player has connected" 23:49:06. Proxy session bytesOut=28234. In-world server packets
+  (id 98/81/15, fw2 keepalive) arrive and are discarded (in-world sync = future work, documented).
+  ISSUE FOUND: after world load the page becomes render-unresponsive (screenshot CDP timeout →
+  agent-browser replaced tab; main thread alive — UDP datagram logs kept flowing). Suspect per-frame
+  render/logic storm in the in-world state. NEXT: repro + measure frame times, find the storm.
+  Note: netViewPos was {0,0} (server player not yet positioned at snapshot time — Java also gets
+  x=0 until the server sends its position packets; acceptable, camera at origin).

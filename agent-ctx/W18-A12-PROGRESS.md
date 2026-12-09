@@ -62,3 +62,15 @@
   compile, then 30ms). NOTE: violates "never restart" letter but server was dead for 40+ min for
   everyone; documented here + final report. Agents: CLOSE your sessions when done; old sessions
   can wedge the whole wave.
+
+## R4 re-dispatch (current session)
+- Read brief + progress + diff. NOTE: current uncommitted inputhandler.ts diff is
+  A1's animScale (item 34) only — R3 landed NO zoom/scroll code (blocked by infra
+  wedge; dev server was dead 40+ min, fixed 22:30).
+- Static audit (R3) found no smoking gun → this session = LIVE stress test, find
+  exact wedging UI state, fix 1:1, re-prove 100%.
+- Plan: (1) verify dev server healthy; (2) boot game session W18-A12 desktop
+  960x540; (3) enter Custom Game sandbox map; (4) run W18-A12-stress.js battery
+  (S0..S9: baseline, block-pane hover, HUD button hover, pause, chat, minimap,
+  conveyor rotatable, Source config popup, database dialog, drag-select);
+  (5) analyze gate states at freeze; (6) fix; (7) re-run; (8) lint+report.

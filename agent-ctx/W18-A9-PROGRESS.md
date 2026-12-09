@@ -68,3 +68,21 @@ Java re-verified this session (mindustry/editor/MapEditorDialog.java):
 - tryExit() L789-795: showConfirm("@confirm","@editor.unsaved") → logic.reset(); hide().
 - playtest() L377-389: save() → playtestDialog.playListener=this::hide; show(map,true).
 - resumeAfterPlaytest(map) L370-372: beginEditMap(map.file).
+
+## R4 re-dispatch — code state audit (all landed, bce5da4 + W17 commits)
+- WIP snapshot wiring ALL present in tree (committed bce5da4, dialogs-editor.ts):
+  scheduleWipSnapshot on mutate/beginEditPixmap/generate/resize/sector-generate/
+  MapInfo fields + sub-dialogs hidden/save-success; clearWipSnapshot on beginEdit/
+  beginEditMap/tryExit-confirm; tryResumeEditorSession on EditorMapsDialogImpl.show;
+  pagehide+visibilitychange flush; quiet beginEditMap 2-arg. NOTHING uncommitted to
+  dialogs-editor.ts (git diff HEAD clean — earlier agents' work was committed).
+- inputhandler.ts uncommitted diff = A1's animScale item-34 work (NOT canBreak);
+  canBreak sites all verified in tree: 2090 breakAt / 2110 tryBreakBlock / 2336-2342
+  validBreak (Build.java L316-320) / 3198+3208 removeSelection / 3361 workPlan /
+  5131 drawBreakSelection. plans.ts:337 team-param validBreak + 395 breaking init;
+  builder-ai.ts:155. mobileinput.ts:770 (Java L701), 1384 (Java L251-253).
+  storage.ts:297 coreCanBreak=state.isEditor (CoreBlock.java L172-175);
+  logicblocks.ts:1234/1249 logicCanBreak/logicAccessibleCanBreak (L114-121).
+- resumeAfterPlaytest (W17-A12) at dialogs-editor.ts:3924 → beginEditMap(map) 1:1.
+
+## R4 LIVE verification log (agent-browser --session W18-A9, 960x540)

@@ -166,7 +166,7 @@ import { settings } from '@/game/arc/settings';
 import { Color } from '@/game/arc/graphics/color';
 import { contentUnlockedNow, placementUnlocked } from '@/game/mindustry/game/research';
 import { fogControl } from '@/game/mindustry/game/fogcontrol'; // W14-FOG3 G4: Build.validPlace static-fog term
-import { getOrAssignCommandAI, getUnitAI, CommandAI, CommandGroup, UnitCommands, collisionLayer } from '@/game/mindustry/ai'; // W10-C4b-R2 Diff A: command mode → CommandAI
+import { getOrAssignCommandAI, getUnitAI, isUnitCommandable, CommandAI, CommandGroup, UnitCommands, collisionLayer } from '@/game/mindustry/ai'; // W10-C4b-R2 Diff A: command mode → CommandAI (W18-A6: isUnitCommandable — UnitComp.isCommandable)
 // W17-A7: drawCommanded ground/flying passes queue at the renderer's static-Z
 // boundaries (blockrenderer queueZDraw flushes at Layer.groundUnit / bullet).
 import { queueZDraw } from '@/game/mindustry/graphics/blockrenderer';
@@ -220,6 +220,13 @@ export class BuildPlan {
   /** Whether construction has started for this plan. */
   initialized = false;
   stuck = false;
+
+  /** Java BuildPlan.animScale (BuildPlan.java L33, default 0): the visual
+   *  scale used only for rendering — MobileInput lerps it 0→1 for newly
+   *  tapped select plans (the pop-in) and →0 for cancelled ones (the
+   *  shrink-out); Block.drawPlan multiplies Draw.scl by it (Block.java
+   *  L834-837). W18-A1 item 34. */
+  animScale = 0;
 
   /** ConstructBuild accounting state. */
   acc: number[] = [];
@@ -898,14 +905,16 @@ class InputHandlerImpl {
 
       // W17-A7: Java DesktopInput.java L312-329 — validate the commanding
       // units every frame (L313: !allowCommand || !isValid() || wrong team;
-      // allowCommand = CommandAI controller — the port's lazy CommandAI
-      // equivalent is `u.player == null`) then selectAllUnits: G
-      // (Binding.selectAllUnits, Binding.java L43) selects every commandable
-      // controlSelectGlobal unit; Alt held (selectAcrossScreen, L46) limits
-      // the box to the camera bounds instead.
+      // W18-A6: allowCommand → ai/index.ts isUnitCommandable, see below)
+      // then selectAllUnits: G (Binding.selectAllUnits, Binding.java L43)
+      // selects every commandable controlSelectGlobal unit; Alt held
+      // (selectAcrossScreen, L46) limits the box to the camera bounds instead.
       for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
         const su = this.selectedUnits[i]!;
-        if (su.player != null || !su.isValid() || su.team !== Vars.player.team) {
+        // W18-A6: !allowCommand() = !isCommandable() in v159.7 (UnitComp.java
+        // L498-506 — both `controller instanceof CommandAI`); the port's
+        // registry equivalent is isUnitCommandable (ai/index.ts).
+        if (!isUnitCommandable(su) || !su.isValid() || su.team !== Vars.player.team) {
           this.selectedUnits.splice(i, 1);
         }
       }
@@ -923,7 +932,9 @@ class InputHandlerImpl {
             }
           } else {
             for (const su of Vars.player.team.data().units) {
-              if (su.player == null && su.isValid() && su.type.controlSelectGlobal) {
+              // W18-A6: Java L324 `unit.isCommandable()` — the registry
+              // equivalent (UnitComp.java L504-506).
+              if (isUnitCommandable(su) && su.isValid() && su.type.controlSelectGlobal) {
                 this.selectedUnits.push(su as Unit);
               }
             }
@@ -986,10 +997,11 @@ class InputHandlerImpl {
             group.push(...selectedUnitIds);
           }
 
-          // L385-392: remove invalid units (isCommandable = !player here)
+          // L385-392: remove invalid units (Java L388 !u.isCommandable() —
+          // W18-A6: the registry equivalent, ai/index.ts isUnitCommandable)
           for (let j = group.length - 1; j >= 0; j--) {
             const u = Groups.unit.all.find((g) => g.id === group[j]);
-            if (u == null || u.player != null || !u.isValid()) group.splice(j, 1);
+            if (u == null || !isUnitCommandable(u) || !u.isValid()) group.splice(j, 1);
           }
 
           // L394-418: replace the selection with the group
@@ -3906,15 +3918,16 @@ class InputHandlerImpl {
   /** Java InputHandler.selectedCommandUnits (L2209-2215): the player-team
    *  unit tree intersect grown by rad=4/side (x-2 … x+w+6) minus
    *  !isCommandable units. Port: unit-group iteration; isCommandable (Java:
-   *  controller instanceof CommandAI) maps to `u.player == null` — the port
-   *  installs a unit's CommandAI lazily on its first order (getOrAssignCommandAI),
-   *  so a never-commanded own unit is still selectable, exactly like Java's
-   *  every-unit-has-a-CommandAI controller prov. */
+   *  controller instanceof CommandAI) maps to ai/index.ts isUnitCommandable —
+   *  no controller installed (the port installs a unit's CommandAI lazily on
+   *  its first order, getOrAssignCommandAI) or an installed CommandAI, but
+   *  NOT an installed hard non-CommandAI controller (evoke/manifold/prebuild
+   *  all-team provs). */
   selectedCommandUnits(x: number, y: number, w: number, h: number, pred?: (u: Unit) => boolean): Unit[] {
     const out: Unit[] = [];
     const x0 = x - 2, y0 = y - 2, x1 = x + w + 6, y1 = y + h + 6;
     for (const u of Groups.unit.all) {
-      if (u.team !== Vars.player.team || !u.isValid() || u.player != null) continue;
+      if (u.team !== Vars.player.team || !u.isValid() || !isUnitCommandable(u)) continue;
       if (u.x < x0 || u.x > x1 || u.y < y0 || u.y > y1) continue;
       if (pred !== undefined && !pred(u)) continue;
       out.push(u);
@@ -3928,7 +3941,7 @@ class InputHandlerImpl {
     let best: Unit | null = null;
     let bestScore = 0;
     for (const u of Groups.unit.all) {
-      if (u.team !== Vars.player.team || !u.isValid() || u.player != null) continue;
+      if (u.team !== Vars.player.team || !u.isValid() || !isUnitCommandable(u)) continue;
       if (u.x < x - 2 || u.x > x + 2 || u.y < y - 2 || u.y > y + 2) continue;
       const score = Mathf.dst(u.x, u.y, x, y) - u.hitSize / 2;
       if (best === null || score < bestScore) {
@@ -4058,7 +4071,9 @@ class InputHandlerImpl {
    *  commandQueue, a position commandPosition / commandQueue; multi-unit
    *  non-queued orders get a formation group per physics layer (L369-397). */
   private commandUnits(selected: Unit[], teamTarget: Teamc | null, posTarget: Vec2, queueCommand: boolean): void {
-    const units = selected.filter((u) => u.isValid() && u.player == null);
+    // W18-A6: Java L313-315 validates `u.allowCommand()` inside the loop —
+    // the registry equivalent (UnitComp.java L499-501).
+    const units = selected.filter((u) => u.isValid() && isUnitCommandable(u));
     if (units.length === 0) return;
 
     // Java L323-327
@@ -4586,13 +4601,54 @@ class InputHandlerImpl {
       }
     }
 
-    // schematic placement ghosts (Java DesktopInput.drawBottom L174-186: each
-    // selectPlan is drawn with its own validPlace tint; the drawOverPlan
-    // config-top overlay pass is not ported)
+    // schematic placement ghosts. Desktop: Java DesktopInput.drawBottom
+    // L174-186 — each selectPlan is drawn with its own validPlace tint; the
+    // drawOverPlan config-top overlay pass follows below. Mobile (W18-A1
+    // item 34): Java MobileInput.drawOverSelect L414-448 — breaking select
+    // plans draw Pal.remove brackets (the drawPlan override L465-474 draws
+    // the CURRENT tile block's brackets, never a place ghost), non-breaking
+    // plans lerp animScale (0→1 pop-in for newly tapped plans, BuildPlan
+    // default 0 — BuildPlan.java L33) and draw at Draw.scl *= animScale
+    // (Block.drawPlan L834-837) followed by the Pal.accent brackets.
     {
       // W17-A4: Java drawPlan(plan) → plan.block.drawPlan(plan, allPlans, …).
       const selectGhostPlans = this.allGhostPlans();
+      const mi = this.mobileInput;
       for (const plan of this.selectPlans) {
+        if (mi !== null) {
+          // Java MobileInput.drawOverSelect L417-418: tile() null (out of
+          // bounds after a shift-drag) skips the plan entirely.
+          const mtile = plan.tile();
+          if (mtile === null) continue;
+          if (plan.breaking) {
+            // Java MobileInput.drawPlan override L466-469: `if(plan.breaking)
+            // drawSelected(plan.x, plan.y, plan.tile().block(), Pal.remove)`.
+            // (Desktop never queues breaking select plans — removeSelection
+            // flush=false breaks instantly, InputHandler.java L1891-1892.)
+            if (!mtile.block.isAir()) {
+              this.drawSelected(plan.x, plan.y, mtile.block, Pal.remove);
+            }
+            continue;
+          }
+          if (plan.block === null) continue;
+          // Java L418-423: the valid/invalid animScale lerp (1 @0.2 / 0.6
+          // @0.1), then the drawPlan override's SECOND lerp to 1 (L468) —
+          // the vanilla double-lerp sequence, kept exactly (an invalid plan
+          // settles ≈0.81, a valid one pops 0→1 in ~0.3s).
+          const mvalid = this.validPlace(plan.x, plan.y, plan.block, plan.rotation);
+          plan.animScale = Mathf.lerpDelta(plan.animScale, mvalid ? 1 : 0.6, mvalid ? 0.2 : 0.1);
+          plan.animScale = Mathf.lerpDelta(plan.animScale, 1, 0.1);
+          // Block.drawPlan L834-837: prevScale = Draw.scl; Draw.scl *=
+          // plan.animScale; …; Draw.scl = prevScale.
+          const prevScl = Draw.scl;
+          Draw.scl = prevScl * plan.animScale;
+          this.drawPlan(plan.x, plan.y, plan.block, plan.rotation, mvalid, { plan, list: selectGhostPlans });
+          Draw.scl = prevScl;
+          // Java MobileInput.drawPlan override L473: every non-breaking
+          // select plan carries the accent corner brackets.
+          this.drawSelected(plan.x, plan.y, plan.block, Pal.accent);
+          continue;
+        }
         const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
         this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid, { plan, list: selectGhostPlans });
       }
@@ -5230,9 +5286,10 @@ class InputHandlerImpl {
 
     if (this.commandMode) {
       // happens sometimes (Java L1242-1244): drop non-commandable selections
+      // — !allowCommand() = !isCommandable() (W18-A6, UnitComp.java L498-506).
       for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
         const u = this.selectedUnits[i]!;
-        if (u.player != null || !u.isValid() || u.team !== Vars.player.team) {
+        if (!isUnitCommandable(u) || !u.isValid() || u.team !== Vars.player.team) {
           this.selectedUnits.splice(i, 1);
         }
       }

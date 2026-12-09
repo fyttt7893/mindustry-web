@@ -87,3 +87,10 @@ Task: Item 9 (pre-JS loading splash must match Java LoadRenderer 1:1) + Item 19
   L2192+ sets selection anchor on touchDown L2234-2238; keyDown shift+arrows L2298-2309.
   Static code looks complete → suspect live-path breakage (style instance without
   selection, keyboardFocus, or hidden-input path). LIVE TEST NEXT.
+
+## Round 4 (re-dispatch #2) — LIVE TESTS
+- State: previous rounds landed page.tsx --s ladder + widgets.ts inputmode (committed
+  bce5da4). Splash static/canvas verified EXACT rounds 1-2 (desktop + iPhone16/dpr3).
+  Remaining: (a) rapid 0-2s open screenshots desktop+mobile (item 9 fresh-page check),
+  (b) --s ladder verification at dpr2 device, (c) item 19 LIVE selection test
+  (focus via eval → select → screenshot → pixel-check #989AA4 highlight + caret).
