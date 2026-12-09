@@ -44,7 +44,10 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
     "no-useless-escape": "off",
   },
 }, {
-  ignores: ["node_modules/**", ".next/**", "out/**", "build/**", "next-env.d.ts", "examples/**", "skills", "upload/**", "tmp-tests/**", "tool-results/**", "agent-ctx/**", "download/**", "mini-services/**", "public/**", "db/**", "prisma/**"]
+  // W18-FIN: `.next*/**` (was `.next/**`) — also covers the `.next.bak-w18b3`
+  // crash-recovery backup dir left by W18-B3 (05:47 FUSE crash); its compiled
+  // chunks broke `bun run lint` with 27 phantom errors.
+  ignores: ["node_modules/**", ".next*/**", "out/**", "build/**", "next-env.d.ts", "examples/**", "skills", "upload/**", "tmp-tests/**", "tool-results/**", "agent-ctx/**", "download/**", "mini-services/**", "public/**", "db/**", "prisma/**"]
 }];
 
 export default eslintConfig;

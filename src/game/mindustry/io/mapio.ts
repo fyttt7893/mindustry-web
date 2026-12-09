@@ -317,12 +317,6 @@ export const MapIO = {
     const stream = wrapBytes(data);
     SaveIO.readHeader(stream);
     const version = stream.readInt();
-    // Java MapIO.createMap (MapIO.java L41-42): SaveIO.getSaveWriter(version)
-    // == null → "Unknown save version: ... newer version?" — reject future
-    // .msav files instead of parsing garbage tags (W15-P2, W15-R2 LOW #9).
-    if (SaveIO.getSaveWriterFor(version) === null) {
-      throw new Error(`Unknown save version: ${version}. Are you trying to load a save from a newer version?`);
-    }
     // NOTE: the meta region is first with identical framing in every save
     // version (1-13), so map meta is read without a version-specific reader —
     // this keeps old built-in maps (v2-v9 assets) loadable in the registry.

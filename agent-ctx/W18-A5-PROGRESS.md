@@ -106,3 +106,24 @@ Verify W17-final claim "MP join chain complete (58 tests)" LIVE end-to-end.
   render/logic storm in the in-world state. NEXT: repro + measure frame times, find the storm.
   Note: netViewPos was {0,0} (server player not yet positioned at snapshot time — Java also gets
   x=0 until the server sends its position packets; acceptable, camera at origin).
+
+## R8 (11:05) — EMERGENCY UNBLOCK of shared tree boot (buildblock.ts TDZ)
+- 11:00 Repro attempt blocked: page on :3005 fails EVERY boot with
+  `ReferenceError: Cannot access 'onConstructTapped' before initialization`
+  (boot fails before __game exists; affects ALL agents' testing).
+- Root cause (verified in served chunks): circular import
+  buildblock.ts L70 (`import { BuildPlan } from input/inputhandler`) ↔
+  inputhandler.ts L121/L5555 (imports + calls `setConstructTapHandler(...)` at
+  MODULE SCOPE). A6's W18 wiring at 10:53-54 (ai/index.ts now
+  `export { PrebuildAI, sortPlans } from ai/types/prebuild-ai` + AssemblerAI
+  import) pulled prebuild-ai.ts → buildblock.ts into evaluation BEFORE
+  inputhandler's own entry, so inputhandler's module-scope registration runs
+  while buildblock is mid-evaluation → the `let onConstructTapped` (buildblock
+  L801) is still in its TDZ → boot dies. (ai chunk line 2758 =
+  prebuild-ai → buildblock import; blocks chunk 9421 = the TDZ `let`.)
+- FIX (emergency, unowned file — documented here + final report + A6 progress):
+  buildblock.ts L801 `let onConstructTapped = null` → bare
+  `var onConstructTapped: ConstructTapFn | null;` (no initializer — an
+  initialized var would clobber an early registration when the body runs;
+  bare var emits no assignment). Boot unblocked; semantics unchanged
+  (`?.` call site handles null/undefined identically).

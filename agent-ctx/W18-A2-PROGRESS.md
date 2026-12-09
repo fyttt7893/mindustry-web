@@ -82,3 +82,13 @@
   edits to my-project/src live there; cp -aln for NEW files). :3005 = HTTP 200 ✓.
 - git log head = b15f4d7; R6 fixes confirmed in working tree via grep
   (itemsPerSecond ?? 100 at distribution.ts L3134).
+
+## R8 (final round, W18-A2+A14) — 2025-07-19
+- Plan: (1) LIVE-VERIFY on :3005 — Erekir items 11/12/14/31 + Serpulo 22/23/29
+  (screenshots r8-*); (2) FIX C1 worklist top items in distribution.ts:
+  P1#1 DirectionalUnloader stub (Java L93-167), P2#4 ItemBridge checkDump rel!=rel2 +
+  drawSelect/drawInput/drawConfigure/onConfigureBuildTapped + Point2-relative config(),
+  P2#5 ConveyorBuild.unitOn, P2#6 RouterBuild controlled-unit branch; (3) final report
+  W18-A2.md. C1 table says items fixed by R6 are landed (conveyor z, ItemSource rate +
+  drawPlanConfig, duct/conduit/router drawPlanRegion, bridges, autotiler).
+- Infra: :3005 HTTP 200 ✓; :3000 curl 000 dead; memory 599MB free (single session).

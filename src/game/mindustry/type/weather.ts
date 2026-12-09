@@ -35,14 +35,13 @@
  *    crashing. Once env-binding switches to createWeatherState(), instance()
  *    can revert to find-only.
  *  - Layering: Java draws drawOver at Layer.weather (130, above flying units
- *    115, buildBeam 122 and shields 125) and drawUnder at Layer.debris (20,
- *    below blocks). Both passes are queued at their layer via drawZ since
- *    W12-R9b C6: weather-over flushes in the exact Java order (the renderer's
- *    late flushZ runs after overlayUI/buildBeam/shields). weather-under is
- *    z-tagged but still flushed LATE (above the block passes) — the renderer
- *    pipeline (graphics/renderer.ts, unowned here) needs a
- *    flushZUpTo(Layer.debris)-style boundary inside blocks.draw to land it;
- *    splashes/fires/puddles therefore still render above ground units.
+ *    115) and drawUnder at Layer.debris (20, below blocks). The renderer
+ *    pipeline (graphics/renderer.ts, unowned here) only exposes the
+ *    `renderer.drawOverlays` hook (post-flying-unit, z=120): everything is
+ *    drawn there — weather-over is z-correct, splashes/fires/puddles render
+ *    above ground units instead of below. Renderer owner: insert a
+ *    `drawWeatherRender(false)`-style under-pass between `this.blocks.draw()`
+ *    and `this.units.drawUnder()` for exact layering.
  *  - Weather update runs on Trigger.afterGameUpdate (fires after entity
  *    updates; Java runs updateWeather before entity updates) — one-frame
  *    ordering difference only.
@@ -71,7 +70,6 @@ import { world } from '@/game/mindustry/world/world';
 import { Groups } from '@/game/mindustry/entities/groups';
 import { ArcRand } from '@/game/mindustry/entities/effects';
 import { renderer } from '@/game/mindustry/graphics/renderer';
-import { drawZ, Layer } from '@/game/mindustry/graphics/layer';
 import { Weathers } from '@/game/mindustry/content/weathers';
 import { Liquids } from '@/game/mindustry/content/liquids';
 import { Weather, ParticleWeather, RainWeather } from '@/game/mindustry/type/types';
@@ -269,10 +267,9 @@ function angleOf(x: number, y: number): number {
   return a;
 }
 
-/** Java arc Mathf.sin(x, scl, mag) — Mathf.java L90-92: sin(radians / scl) * mag
- *  (scl is in RADIANS, no 2π factor — the old 2π form oscillated ~6.3× too fast). */
+/** Java Mathf.sin(x, scl, mag). */
 function sinSclMag(x: number, scl: number, mag: number): number {
-  return Math.sin(x / scl) * mag;
+  return Math.sin(x / scl * Math.PI * 2) * mag;
 }
 
 // scratch (Java Tmp.r1/r2, Tmp.c1)
@@ -738,12 +735,6 @@ let weatherAlpha = 0;
 /**
  * The weather render pass. Called every rendered frame from
  * renderer.drawOverlays (see deviations: drawUnder should be below blocks).
- * Each pass is queued at its Java layer via drawZ (Weather.java L328-341):
- * drawOver at Layer.weather (130) — the renderer's late flushZ runs it after
- * overlayUI (120) / buildBeam (122) / shields (125), which is the exact Java
- * order (W12-R9b C6); drawUnder at Layer.debris (20) — z-tagged, but the
- * single late flush still executes it above the block passes (see the
- * deviations note in the module header).
  */
 export function drawWeatherRender(): void {
   weatherAlpha = Mathf.lerpDelta(weatherAlpha, 1, 0.08);
@@ -753,18 +744,14 @@ export function drawWeatherRender(): void {
   if (Core.settings !== null && !Core.settings.getBool('showweather', true)) return;
 
   for (const w of weatherStates) {
-    drawZ(Layer.debris, () => {
-      Draw.alpha(weatherAlpha * w.opacity * w.weather.opacityMultiplier);
-      drawWeatherUnder(w.weather, w);
-      Draw.reset();
-    });
+    Draw.alpha(weatherAlpha * w.opacity * w.weather.opacityMultiplier);
+    drawWeatherUnder(w.weather, w);
+    Draw.reset();
   }
   for (const w of weatherStates) {
-    drawZ(Layer.weather, () => {
-      Draw.alpha(weatherAlpha * w.opacity * w.weather.opacityMultiplier);
-      drawWeatherOver(w.weather, w);
-      Draw.reset();
-    });
+    Draw.alpha(weatherAlpha * w.opacity * w.weather.opacityMultiplier);
+    drawWeatherOver(w.weather, w);
+    Draw.reset();
   }
 }
 

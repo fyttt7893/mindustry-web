@@ -183,3 +183,17 @@ loop running (/tmp/w18a1-open-loop2.sh → /tmp/w18a1-open2.log).
 NEXT (blocked on chrome): in-game mobile repro 34/35/36 + OSK 20 + long-press
 release + rotate-arrow regressions, then remove W17-A9 TEMP PROBE
 (widgets.ts L1459-1462 console.info userActivation) after live OSK check.
+
+(t8 — R7 re-dispatch ~09:30) INFRA ROOT CAUSE OF THE "WEDGE" FOUND (blocks ALL agents):
+- Symptom: game page on :3005 hard-blocks ~3s after font precache (watchdog trace:
+  bundle/fonts fetch OK → Font.precacheCommon measureText run → silence; screenshot
+  CDP "Internal error"; eval timeout; A14/A5/A4/A11 boot shots 08:40-09:24 all blank).
+- Root cause: NOT a JS infinite loop — **OOM KILLER kills the game renderer mid-boot**
+  (dmesg: chrome killed at ~250-290MB RSS; box 4GB, next-server :3005 bloated to
+  1.12GB + 4-6 agent chromes; A14 PROGRESS documented the same at 08:41-09:02).
+- Diagnosis method (reusable, agent-ctx/tmp-w18a1/): CDP attach via chrome
+  remote-debugging port (found via ss) + Page.addScriptToEvaluateOnNewDocument
+  watchdog (fetch/console/measureText/texImage2D/OffscreenCanvas wrap) + poll race
+  until renderer dies → last-ops snapshot.
+- ACTION: restarting :3005 per brief command (A14 precedent, frees ~900MB) + relaunch
+  mobile session for item verification. Game boot needs ~300MB free renderer headroom.

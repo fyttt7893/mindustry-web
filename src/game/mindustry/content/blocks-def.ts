@@ -30,12 +30,9 @@ import {
   Env,
   TargetPriority,
 } from '../world/block';
-import { Vars } from '../core/vars';
 import type { Building } from '../world/building';
-import { Layer } from '../graphics/layer'; // W12-A3c P5
 import { Item, ItemStack, Liquid, StatusEffect } from '../type/types';
 import { content, ContentType } from '../core/content';
-import { Liquids } from './liquids';
 import { Color } from '../../arc/graphics/color';
 
 // ===========================================================================
@@ -165,13 +162,6 @@ export interface AmmoData {
   pierceDamageFactor?: number;
   /** damage scales with state timescale (continuous lasers). */
   timescaleDamage?: boolean;
-  /** BulletType.hitColor hex override (meltdown: Pal.meltdownHit — Blocks.java
-   *  L4334; consumed by turrets.ts muzzle FX + laser colors). */
-  hitColor?: string;
-  /** BulletType.chargeEffect — string[] = Java MultiEffect children fired
-   *  together (lancer: lancerLaserCharge + lancerLaserChargeBegin — Blocks.java
-   *  L3587); a bare string = a single Effect name. */
-  chargeEffect?: string | string[];
   /** incendiarism on hit (continuous lasers). */
   incendChance?: number;
   incendSpread?: number;
@@ -190,9 +180,6 @@ export interface AmmoData {
   despawnEffect?: string;
   shootEffect?: string;
   smokeEffect?: string;
-  /** BulletType.shootSound — wins over the block's shootSound (Turret.java L796,
-   *  e.g. breach carbide Sounds.shootBreachCarbide — Blocks.java L4411). */
-  shootSound?: string;
   spawnUnit?: string;
   /** laser/shrapnel/flame reach in world units (LaserBulletType.length etc). */
   length?: number;
@@ -222,12 +209,11 @@ export interface ShootPatternData {
   /** ShootHelix. */
   scl?: number;
   mag?: number;
-  /** ShootSummon(x, y, radius, spread) — the 4th ctor arg is the ±rotation
-   *  spread (ShootSummon.java L8-13: handler.shoot(..., Mathf.range(spread),
-   *  delay)), NOT a delay. */
+  /** ShootSummon(xScl, yScl, radius, delay). */
   xScl?: number;
   yScl?: number;
   radius?: number;
+  delay?: number;
 }
 
 // ===========================================================================
@@ -419,35 +405,6 @@ export class ConsumeLiquidFilterDef extends ConsumeLiquidBase {
 export class ConsumeCoolantDef extends ConsumeLiquidFilterDef {
   constructor(amount: number) {
     super((liquid) => liquid.coolant && !liquid.gas && liquid.temperature <= 0.5 && liquid.flammability < 0.1, amount);
-  }
-}
-
-/**
- * world.consumers.ConsumeLiquidFilter — the anonymous turret-ammo subclass
- * used by LiquidTurret.init (LiquidTurret.java L44-56: amount 1, EMPTY
- * update — no per-tick drain, ammo is spent by useAmmo on shoot) and
- * ContinuousLiquidTurret.init (ContinuousLiquidTurret.java L38-53: amount =
- * liquidConsumed 18/60, multiplier = 1/ammoMultiplier of the CURRENT
- * liquid's ammo type — `ammoTypes.get(b.liquids.current()) == null ? 1 :
- * 1/ammo.ammoMultiplier` — and a REAL per-tick drain while consuming). Both
- * override display(Stats) EMPTY (Stat.ammo lists the liquids instead).
- */
-export class ConsumeLiquidAmmoDef extends ConsumeLiquidFilterDef {
-  constructor(
-    liquidFilter: (liquid: Liquid) => boolean,
-    amount: number,
-    /** (liquid) → its ammo type's ammoMultiplier, or null when not an ammo liquid (multiplier stays 1). */
-    ammoMultiplierOf: ((liquid: Liquid) => number | null) | null = null,
-  ) {
-    super(liquidFilter, amount);
-    this.noStatDisplay = true;
-    if (ammoMultiplierOf !== null) {
-      // Java: the anonymous initializer block's multiplier lambda.
-      this.multiplier = (b) => {
-        const mult = b.liquids !== null ? ammoMultiplierOf(b.liquids.current()) : null;
-        return mult === null ? 1 : 1 / mult;
-      };
-    }
   }
 }
 
@@ -743,12 +700,6 @@ export class TallBlockDef extends PropBlock {
     this.clipSize = 90;
     this.customShadow = true;
   }
-
-  /** Java TallBlock.init (TallBlock.java L25-28): re-enable the buffer
-   *  shadow AFTER Block.init's customShadow→hasShadow=false (Block.java
-   *  L1369-1371) — crystal clusters cast 1px/tile buffer shadows (erekir).
-   *  Runs via the apply.ts content-init loop (`b.init()` for every block). */
-  init(): void { super.init(); this.hasShadow = true; }
 }
 
 /** Seaweed — animated underwater prop. */
@@ -1010,7 +961,7 @@ export class GenericDrill extends Block {
   drillEffectRnd = -1;
   drillEffectChance = 0.02;
   drillEffect = 'mine';
-  updateEffect = 'pulverizeSmall'; // Java: Drill.java L61 — Fx.pulverizeSmall (W13-R3 D5; 'pulverize' was the wrong default — mechanical/pneumatic drills puffed too big)
+  updateEffect = 'pulverize';
   updateEffectChance = 0.02;
   rotateSpeed = 2;
   drawRim = false;
@@ -1061,10 +1012,10 @@ export class BeamDrillBlock extends Block {
 
 /** BurstDrill — impact/eruption drill (Drill subclass). */
 export class BurstDrillBlock extends GenericDrill {
-  shake = 2; // Java BurstDrill.java L35 default (W12-F7b N5)
+  shake = 0;
   arrowOffset = 0;
   arrowSpacing = 4;
-  arrows = 3; // Java: BurstDrill.java L28 (impact-drill uses the default; eruption-drill overrides 2)
+  arrows = 1;
   /** Java: glowColor = arrowColor.cpy() (feb380). */
   glowColor = new Color().setHex('feb380');
 
@@ -1757,10 +1708,7 @@ export class VariableReactorBlock extends PowerGeneratorBlock {
   explosionDamage = 1500;
   explosionPuddles = 70;
   explosionPuddleRange = 48; // tilesize * 6
-  // Java: VariableReactor.java L49 (constructor) — flux reactors explode into
-  // slag puddles. Instances are only built during Blocks.load(), which runs
-  // after Liquids.load() in the boot sequence, so the registry object is live.
-  explosionPuddleLiquid: Liquid | null = Liquids.slag;
+  explosionPuddleLiquid: Liquid | null = null;
   explosionPuddleAmount = 100;
   explosionMinWarmup = 0;
 
@@ -1816,7 +1764,7 @@ export class PowerNodeBlock extends PowerBlockDef {
 
 /** LongPowerNode — beam link. */
 export class LongPowerNodeBlock extends PowerNodeBlock {
-  powerLayer = Layer.legUnit + 2; // Java Blocks.java L2677 (beam-link); Layer.legUnit = 75 (W12-A3c P5)
+  powerLayer = 0; // Layer.power
   laserColor2 = new Color().setHex('ffd9c2');
 
   constructor(name: string) {
@@ -2009,13 +1957,6 @@ export class WallBlock extends Block {
     this.priority = TargetPriority.wall;
     // it's a wall, of course it's supported everywhere
     this.envEnabled = Env.any;
-  }
-
-  init(): void {
-    // Java: Wall.java L73-74 — 2x2 walls use the dedicated wall explode sound
-    // (must run BEFORE Block.init's size-based default, which keeps it).
-    if (this.size === 2 && this.destroySound === null) this.destroySound = 'blockExplodeWall';
-    super.init();
   }
 }
 
@@ -2275,22 +2216,6 @@ export class BaseTurretBlock extends Block {
     this.group = BlockGroup.turrets;
     this.flags.add(BlockFlag.turret);
   }
-
-  init(): void {
-    // Java: BaseTurret.java L56-58 — every ground-capable turret keeps enemy
-    // buildings out of range + placeOverlapMargin (8*7 = 56; disable for
-    // air-only turrets, Turret.java L212-214). Runs BEFORE super.init()
-    // together with the fogRadius line so Block.init sees final values.
-    if (!this.disableOverlapCheck) {
-      this.placeOverlapRange = Math.max(this.placeOverlapRange, this.range + this.placeOverlapMargin);
-    }
-    // Java: BaseTurret.java L59 — every turret reveals fog by its range
-    // (÷ tilesize × fogRadiusMultiplier; scathe sets 0.4). Mathf.round(float)
-    // = round-half-up for these small positives → Math.round.
-    // (default -1 → e.g. duo 110/8 → 14).
-    this.fogRadius = Math.max(Math.round(this.range / Vars.tilesize * this.fogRadiusMultiplier), this.fogRadius);
-    super.init();
-  }
 }
 
 /** ReloadTurret. */
@@ -2359,10 +2284,6 @@ export class TurretBlock extends ReloadTurretBlock {
   smokeEffect: string | null = null;
   /** turret heat color (Java: Pal.turretHeat). */
   heatColor = new Color().setHex('ab3400');
-  /** DrawTurret.basePrefix (DrawTurret.java L27) — "reinforced-" on all erekir
-   *  turrets, so the base region falls back to reinforced-block-<size>
-   *  (DrawTurret.java L168-169; set per-block in content/blocks.ts). */
-  basePrefix = '';
   /** unit target sort (Java UnitSorts name). */
   unitSort = 'closest';
 
@@ -2381,16 +2302,6 @@ export class TurretBlock extends ReloadTurretBlock {
     this.regionRotated1 = 1;
     this.regionRotated2 = 2;
   }
-
-  init(): void {
-    // Java: Turret.java L212-214 — air-only turrets can't hit ground
-    // buildings, so their placement skips the enemy-overlap range check
-    // (consumed by BaseTurret.init L56-58 + Build.java L268 gate).
-    if (!this.targetGround) {
-      this.disableOverlapCheck = true;
-    }
-    super.init();
-  }
 }
 
 /** ItemTurret. */
@@ -2405,18 +2316,6 @@ export class ItemTurretBlock extends TurretBlock {
   /** Java ItemTurret.ammo(item, bulletType...) — data form. */
   ammo(item: Item, data: AmmoData): void {
     this.ammoTypes.set(item, data);
-  }
-
-  init(): void {
-    // Java: ItemTurret.java L94-96 — ground turrets' overlap range widens to
-    // the LONGEST ammo's range + rangeChange + margin (gated on targetGround
-    // because Turret.init sets disableOverlapCheck only afterwards).
-    if (this.targetGround) {
-      for (const data of this.ammoTypes.values()) {
-        this.placeOverlapRange = Math.max(this.placeOverlapRange, this.range + (data.rangeChange ?? 0) + this.placeOverlapMargin);
-      }
-    }
-    super.init();
   }
 }
 
@@ -2458,17 +2357,6 @@ export class LiquidTurretBlock extends TurretBlock {
   ammo(liquid: Liquid, data: AmmoData): void {
     this.ammoTypes.set(liquid, data);
   }
-
-  init(): void {
-    // Java: LiquidTurret.java L57-59 — same targetGround ammo loop as
-    // ItemTurret (wave/tsunami rangeChange ammo widens the overlap range).
-    if (this.targetGround) {
-      for (const data of this.ammoTypes.values()) {
-        this.placeOverlapRange = Math.max(this.placeOverlapRange, this.range + (data.rangeChange ?? 0) + this.placeOverlapMargin);
-      }
-    }
-    super.init();
-  }
 }
 
 /** ContinuousTurret — lustre. */
@@ -2500,28 +2388,11 @@ export class ContinuousLiquidTurretBlock extends ContinuousTurretBlock {
   ammo(liquid: Liquid, data: AmmoData): void {
     this.ammoTypes.set(liquid, data);
   }
-
-  init(): void {
-    // Java: ContinuousLiquidTurret.java L56-58 — same targetGround ammo loop
-    // as ItemTurret (sublimate: ozone 0, cyanogen +8 → 188 overlap range).
-    if (this.targetGround) {
-      for (const data of this.ammoTypes.values()) {
-        this.placeOverlapRange = Math.max(this.placeOverlapRange, this.range + (data.rangeChange ?? 0) + this.placeOverlapMargin);
-      }
-    }
-    super.init();
-  }
 }
 
 /** TractorBeamTurret — parallax. */
 export class TractorBeamTurretBlock extends BaseTurretBlock {
   retargetTime = 5;
-  /** Java retargets EVERY 5 ticks unconditionally (TractorBeamTurret.java
-   * L87 `timer(timerTarget, retargetTime)`) — the port runs the tractor's
-   * retarget through TurretBuild's target timer, so retargetTime maps onto
-   * Turret.targetInterval for BOTH branches (newTargetInterval stays
-   * undefined → falls through to this). */
-  targetInterval = 5;
   shootCone = 6;
   shootLength = 5;
   laserWidth = 0.6;
@@ -2609,12 +2480,6 @@ export class UnitFactoryBlock extends UnitBlockDef {
   regionSuffix = '';
   createSound = 'unitCreate';
   createSoundVolume = 1;
-
-  // Java: UnitFactory.java L136-139 — factories never output items back onto
-  // belts (payloads only); unloaders/junctions must not drain them.
-  outputsItems(): boolean {
-    return false;
-  }
 
   constructor(name: string) {
     super(name);
@@ -2726,20 +2591,6 @@ export class RepairTurretBlock extends BaseTurretBlock {
     this.envEnabled |= Env.space;
     this.ambientSound = 'beamHeal';
     this.ambientSoundVolume = 1;
-  }
-
-  init(): void {
-    // Java: RepairTurret.java L85-92. The acceptCoolant ConsumeCoolant booster
-    // (repair-turret only) is attached at def time in content/blocks.ts. The
-    // CONDITIONAL power consumer draws power ONLY while a repair target is
-    // held — `consumePowerCond(powerUse, (RepairPointBuild e) ->
-    // e.target != null)`; the condition reads RepairPointBuild.target
-    // structurally (no content→world/blocks import). efficiency stays
-    // power.status (unpowered repair points no longer repair), and the DB
-    // gains the powerUse row via the shared ConsumePower stat display.
-    this.consumePowerCond(this.powerUse, (e) => (e as { target?: unknown }).target != null);
-    this.updateClipRadius(this.repairRadius + Vars.tilesize);
-    super.init();
   }
 }
 
@@ -3014,19 +2865,7 @@ export class CoreBlockDef extends StorageBlock {
     this.drawDisabled = false;
     this.canOverdrive = false;
     this.commandable = true;
-  }
-
-  init(): void {
-    // Java: CoreBlock.java L154-161 — "assign to update clipSize internally":
-    // lightRadius is (re)assigned from size, the core fog reveal is
-    // lightRadius/8*3 + 13 tiles (bastion size 3 → 90/8*3 truncated = 33 +13
-    // = 46), and cores emit light. Runs BEFORE super.init() so Block.init's
-    // hasFogRadius flag check (>0) and lightClipSize (lightRadius*2) see the
-    // final values. (Constructor's fogRadius stays the Block default -1.)
-    this.lightRadius = 30 + 20 * this.size;
-    this.fogRadius = Math.max(this.fogRadius, Math.trunc(this.lightRadius / 8 * 3) + 13);
-    this.emitLight = true;
-    super.init();
+    this.fogRadius = 0;
   }
 }
 

@@ -16,8 +16,7 @@
  *   /home/z/mindustry-ref/mindustry/core/src/mindustry/world/Build.java
  *     (validPlaceIgnoreUnits / contactsShallows / validBreak)
  *   /home/z/mindustry-ref/mindustry/core/src/mindustry/world/blocks/ConstructBlock.java
- *     (construct/deconstruct item accounting — now in world/blocks/buildblock.ts,
- *      W11-A1; this file only drives the player unit's BuilderComp-lite)
+ *     (construct/deconstruct item accounting, inlined in the plan updater)
  *   /home/z/mindustry-ref/mindustry/core/src/mindustry/entities/comp/PlayerComp.java
  *     (player unit respawn) and BuilderComp.java (plan execution)
  *   /home/z/mindustry-ref/mindustry/core/src/mindustry/entities/units/BuildPlan.java
@@ -37,37 +36,22 @@
  *   (the arc port routes wheel events to the Scene only).
  * - Middle mouse: drag = camera pan, click (no drag) = pick block under
  *   cursor (Java: pick = mouseMiddle; pan = mouseForward/mouseBack buttons).
- * - Build plans are executed through REAL construction sites (W11-A1):
- *   a place/break plan is only a GHOST until the player unit comes within
- *   type.buildRange and the core has ≥1 of every requirement — then
- *   updateBuildPlans opens the ConstructBuild on its tile (Build.beginPlace /
- *   beginBreak → build1..16) and registers the unit as the site's builder
- *   (ONE active site at a time, like BuilderComp's single buildPlan() head;
- *   the site consumes requirements per frame at the sum of its builders'
- *   buildSpeeds — world/blocks/buildblock.ts, 1:1 ConstructBlock accounting).
- *   The old "core builder" that progressed plans without a world site was
- *   removed. The Sounds.loopBuild loop is not ported (no audio loop manager).
+ * - Build plans are executed by the "core builder" (this handler) instead of
+ *   physical builder units: progress, item accounting and refunds follow
+ *   ConstructBlock.construct/deconstruct exactly, with
+ *   `rules.buildSpeedMultiplier` and the plan-range check (buildRange).
  * - In sandbox (infiniteResources) placement/breaking is INSTANT (task
  *   simplification; Java keeps builder latency in sandbox).
- * - ESC is NOT a placement cancel — Java Binding.deselect = mouseRight only
- *   (Binding.java L19; DesktopInput L733-738); ESC is Binding.menu → the pause
- *   menu (Control.java L743-752, owned by hud.ts). The port-only ESC cancel
- *   was removed for 1:1 (W12-A8): in vanilla, ESC while placing opens the
- *   menu and the block STAYS selected behind it.
+ * - ESC only cancels placement/breaking/command mode — the pause menu is
+ *   owned by the HUD fragment (hud.ts handles the menu binding).
  * - Schematic PLACEMENT is ported (useSchematic/selectPlans, W10-G17-R2):
  *   the ghosts follow the cursor (DesktopInput L596-599), click stamps them
  *   (flushPlans), scroll rotates (rotatePlans), Z/X flips (flipPlans),
- *   right-click clears (DesktopInput L736-738 — deselect = mouseRight, ESC
- *   is the menu key, see above). Drag-select CREATION of
+ *   right-click/ESC clears (DesktopInput L736-738). Drag-select CREATION of
  *   schematics from the world (DesktopInput selectSchematics L768-788) and
  *   the floating "@schematic.add" save hint are not ported.
- * - Rotation is scroll-only, like Java (Binding.rotate = scroll axis,
- *   Binding.java L27): scroll rotates the ghost / rebuilds the dragged line
- *   (DesktopInput L832-844, first notch locks the line to the drag direction,
- *   L758-765); R (Binding.rotatePlaced) held + scroll quick-rotates the
- *   placed rotate+quickRotate block under the cursor (DesktopInput L894-896
- *   → InputHandler.rotateBlock L686-702) and suppresses zoom (L478-482).
- *   (The port's former R-alone rotate/quick-rotate was a deviation, W12-A8.)
+ * - R quick-rotates a placed block directly (Java: R held + scroll notch —
+ *   DesktopInput.java:894); plain scroll rotates the ghost, like Java.
  * - Line placement follows InputHandler.iterateLine: straight lines by
  *   default, L-Ctrl (Binding.diagonalPlacement) for diagonal placement with
  *   A* conveyor pathfinding ("conveyorpathfinding" default on) and
@@ -81,45 +65,19 @@
  */
 import { Core } from '@/game/core';
 import { KeyCode } from '@/game/arc/input/input';
-import { Mathf, Vec2, Rect } from '@/game/arc/util/math'; // W17-A7: Rect — camera.bounds (selectTypedUnits/selectAllUnits)
+import { Mathf, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
-import { SystemCursor, cursor as setCursor } from '@/game/arc/graphics/cursor';
-import type { Cursor } from '@/game/arc/graphics/cursor';
-import { Draw, Lines, Fill } from '@/game/arc/graphics/batch';
+import { Draw, Lines } from '@/game/arc/graphics/batch';
 import { getSound } from '@/game/arc/audio/audio';
-import { lastViewPos } from '@/game/mindustry/io/saveio';
-import { logicCutsceneState } from '@/game/mindustry/logic/env-binding'; // W12-R10 D1
 import { state } from '@/game/mindustry/core/state';
-import { Events, LineConfirmEvent, ResetEvent, BlockBuildBeginEvent, BuildRotateEvent, Trigger } from '@/game/mindustry/core/events'; // W17-A7: Trigger.unitCommandChange/Position/Attack
+import { Events, LineConfirmEvent, ResetEvent, BlockBuildBeginEvent, BlockBuildEndEvent } from '@/game/mindustry/core/events';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { world, World } from '@/game/mindustry/world/world';
 import type { FloorBlock } from '@/game/mindustry/world/tile';
 import { Geometry, Point2, Tile } from '@/game/mindustry/world/tile';
-import { ConveyorBuild, ConduitBuild, drawAutotilerPlanRegion } from '@/game/mindustry/world/blocks/distribution';
-// W17-A4: AutotilerPlan — the structural plan shape getTiling/drawPlanRegion
-// need (no import cycle: distribution.ts never imports this module).
-import type { AutotilerPlan } from '@/game/mindustry/world/blocks/distribution';
-// W11-A1c B2: the line-placement junction pass needs the transport block
-// families (Conveyor/Conduit getReplacement — Java Conveyor.java L112-121 /
-// Conduit.java L123-131).
-import { ConveyorBlock, ConduitBlock, GenericDrill, JunctionBlock, LiquidJunctionBlock, BaseTurretBlock, PowerNodeBlock, BeamNodeBlock, LightBlockDef, ItemBridgeBlock, DirectionBridgeBlock, DuctBridgeBlock, StackConveyorBlock, DuctBlock, FloorBlock as FloorBlockDef, OverlayFloorBlock } from '@/game/mindustry/content/blocks-def'; // W13-R2b D1 + W15-F7 line-mode families + W15-P1 (F8b) floor placement branch
-// W11-A1b ConstructBlock (build sites): the plan queue drives REAL world
-// construction sites — updateBuildPlans opens one lazily when the player unit
-// is in range (Build.beginPlace/beginBreak); the site owns the consumption
-// accounting (moved out of this file) and this handler registers the unit as
-// its builder (one active site at a time, like BuilderComp's plan head).
-import {
-  ConstructBuild,
-  constructFinish,
-  deconstructFinish,
-  placeBlockSite,
-  deconstructSite,
-  flipSiteToDeconstruct,
-  flipSiteToConstruct,
-  setConstructTapHandler,
-} from '@/game/mindustry/world/blocks/buildblock';
+import { ConveyorBuild, DuctBuild } from '@/game/mindustry/world/blocks/distribution';
 import { Blocks } from '@/game/mindustry/content/blocks';
 import { Liquids } from '@/game/mindustry/content/liquids';
 import { CoreBlockDef } from '@/game/mindustry/content/blocks-def';
@@ -129,23 +87,11 @@ import type { Building } from '@/game/mindustry/world/building';
 import { UnitTypes } from '@/game/mindustry/content/units';
 import type { UnitType } from '@/game/mindustry/content/units';
 import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
-import type { Unit, BuildPlanView } from '@/game/mindustry/entities/unit';
-// W17-A6 (R9-6a/R9-6b): the player unit's BuilderComp surface (Java keeps
-// plans ON player.unit(); this port keeps them on the input handler — the
-// probe bridges unit.activelyBuilding()/buildPlan() to impl).
-import { setPlayerBuilderProbe } from '@/game/mindustry/entities/unit';
+import type { Unit } from '@/game/mindustry/entities/unit';
 import { Fx, Pal } from '@/game/mindustry/entities/effects';
-import { Layer } from '@/game/mindustry/graphics/layer';
 import { findRegion } from '@/game/mindustry/world/blocks/behavior-bridge';
-// W12-A8: the ghost's block.drawPlace call (Java DesktopInput.java L211) —
-// Drill/BeamDrill/Pump placement previews (production.ts dispatch, W12-A4);
-// production does not import this module, so no cycle.
-import { drawBlockPlace, drillDrawPlanConfig } from '@/game/mindustry/world/blocks/production';
-import { drawPowerNodePlanConfigTop } from '@/game/mindustry/world/blocks/powerblocks'; // W12-A3c P4
-import { Drawf } from '@/game/mindustry/graphics/drawf'; // W12-F1 R6: canonical selected/dashLineDst
 import { renderer } from '@/game/mindustry/graphics/renderer';
-import { blockConfig, planConfig } from '@/game/mindustry/ui/blockconfig';
-import { blockInv } from '@/game/mindustry/ui/blockinv';
+import { blockConfig } from '@/game/mindustry/ui/blockconfig';
 // G17 (schematic placement): the tagged .msch config → runtime-value
 // converter + the Schematic type. dialogs-schematics already imports
 // `control` from this module (runtime-only, callback-deferred — see its
@@ -156,7 +102,6 @@ import { blockInv } from '@/game/mindustry/ui/blockinv';
 import { schemConfigValue, createSchematicFromWorld } from '@/game/mindustry/ui/dialogs-schematics';
 import type { Schematic } from '@/game/mindustry/ui/dialogs-schematics';
 import { bindControl } from '@/game/mindustry/core/game';
-import { MobileInput } from '@/game/mindustry/input/mobileinput'; // W14-M1: Control.java L371-375 mobile branch
 import { chatfrag, minimapfrag } from '@/game/mindustry/ui/hud';
 // (chatfrag/minimapfrag: hud.ts is already in this module's transitive import
 // graph via core/game → ui/ui → ui/hud, so these direct imports add no new
@@ -165,41 +110,23 @@ import { UI } from '@/game/mindustry/ui/ui';
 import { settings } from '@/game/arc/settings';
 import { Color } from '@/game/arc/graphics/color';
 import { contentUnlockedNow, placementUnlocked } from '@/game/mindustry/game/research';
-import { fogControl } from '@/game/mindustry/game/fogcontrol'; // W14-FOG3 G4: Build.validPlace static-fog term
-import { getOrAssignCommandAI, getUnitAI, isUnitCommandable, CommandAI, CommandGroup, UnitCommands, collisionLayer } from '@/game/mindustry/ai'; // W10-C4b-R2 Diff A: command mode → CommandAI (W18-A6: isUnitCommandable — UnitComp.isCommandable)
-// W17-A7: drawCommanded ground/flying passes queue at the renderer's static-Z
-// boundaries (blockrenderer queueZDraw flushes at Layer.groundUnit / bullet).
-import { queueZDraw } from '@/game/mindustry/graphics/blockrenderer';
-import type { Teamc } from '@/game/mindustry/ai/aicontroller'; // W12-R4 D9: commandTap attack target (Unit | Building)
+import { getOrAssignCommandAI, CommandGroup, UnitCommands, collisionLayer } from '@/game/mindustry/ai'; // W10-C4b-R2 Diff A: command mode → CommandAI
 
 const tilesize = Vars.tilesize;
 
 /** Java InputHandler.java L55 — playerSelectRange (desktop; mobile is 17). */
 const playerSelectRange = 11;
 
-/** Java PlaceMode (subset used by DesktopInput + the two MobileInput-only
- *  selection modes, MobileInput.java L539/L581/L590). */
+/** Java PlaceMode (subset used by DesktopInput). */
 export enum PlaceMode {
   none,
   placing,
   breaking,
-  /** MobileInput schematic drag-capture (long-press drag in schematic mode). */
-  schematicSelect,
-  /** MobileInput rubble-rebuild drag (rebuildArea not ported yet). */
-  rebuildSelect,
 }
 
 // ---------------------------------------------------------------------------
 // BuildPlan (mindustry.entities.units.BuildPlan)
 // ---------------------------------------------------------------------------
-
-/** A minimal rect (arc Rect equivalent) for placement-bounds math. */
-export interface BoundsRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
 
 /** A build plan — either a place plan (block != null) or a break plan. */
 export class BuildPlan {
@@ -210,23 +137,11 @@ export class BuildPlan {
   breaking: boolean;
   config: unknown = null;
 
-  /** Java BuildPlan.worldContext (BuildPlan.java): true in gameplay (only the
-   * schematic-icon FBO render sets false, Schematics.java L269) — getTiling's
-   * checkWorld flag for autotiler ghost blending. W17-A4. */
-  worldContext = true;
-
   /** Last progress (0..1 for place plans; 1..0 for break plans). */
   progress = 0;
   /** Whether construction has started for this plan. */
   initialized = false;
   stuck = false;
-
-  /** Java BuildPlan.animScale (BuildPlan.java L33, default 0): the visual
-   *  scale used only for rendering — MobileInput lerps it 0→1 for newly
-   *  tapped select plans (the pop-in) and →0 for cancelled ones (the
-   *  shrink-out); Block.drawPlan multiplies Draw.scl by it (Block.java
-   *  L834-837). W18-A1 item 34. */
-  animScale = 0;
 
   /** ConstructBuild accounting state. */
   acc: number[] = [];
@@ -250,20 +165,6 @@ export class BuildPlan {
     }
   }
 
-  /** Java BuildPlan.isDone (BuildPlan.java L150-161): a place plan is done
-   * when its tile already holds the same block at the same rotation; a break
-   * plan when the tile is air/floor. Read by the plan-config fragment's
-   * update guard (PlanConfigFragment.java L65). */
-  isDone(): boolean {
-    const tile = world.tile(this.x, this.y);
-    if (tile === null) return true;
-    const tblock = tile.block;
-    if (this.breaking) {
-      return tblock === Blocks.air || tblock === tile.floor;
-    }
-    return tblock === this.block && (tile.build === null || tile.build.rotation === this.rotation);
-  }
-
   /** Sets up the ConstructBlock-style accounting arrays for the requirements. */
   initAccumulators(): void {
     const reqs = this.block?.requirements ?? [];
@@ -281,80 +182,6 @@ export class BuildPlan {
   tile(): Tile | null {
     return world.tile(this.x, this.y);
   }
-
-  /** Java BuildPlan.isRotation (BuildPlan.java L71-75): this plan only rotates
-   *  an own-team block of the same type that is already placed (quickRotate
-   *  resolves it in placeAt — it needs no resources and no site). */
-  isRotation(team: Team): boolean {
-    if (this.breaking) return false;
-    const tile = this.tile();
-    return tile !== null && tile.team() === team && tile.block === this.block &&
-      tile.build !== null && tile.build.rotation !== this.rotation;
-  }
-
-  /** Java BuildPlan.isDerelictRepair (BuildPlan.java L77-81): this plan
-   *  repairs a derelict-team building of the same type (Build.beginPlace
-   *  L95-118 — instant, no resources). */
-  isDerelictRepair(): boolean {
-    if (this.breaking || !state.rules.derelictRepair) return false;
-    const tile = this.tile();
-    return tile !== null && tile.team() === Team.derelict && tile.block === this.block && tile.build !== null;
-  }
-
-  /** Java BuildPlan.bounds (BuildPlan.java L125-131): breaking → a zero-size
-   *  rect far away (never overlaps anything); place → the block's CENTERED
-   *  footprint rect (Block.bounds — Block.java L1010-1012 uses setCenter;
-   *  the port's Block.bounds sets the rect CORNER at the center instead —
-   *  a block.ts defect outside this file's ownership, so the Java-exact
-   *  centering lives here; see the W11-A1c report for the block.ts patch). */
-  bounds(out: BoundsRect): BoundsRect {
-    if (this.breaking || this.block === null) {
-      out.x = -100;
-      out.y = -100;
-      out.w = 0;
-      out.h = 0;
-      return out;
-    }
-    const s = this.block.size * tilesize;
-    out.x = this.x * tilesize + this.block.offset - s / 2;
-    out.y = this.y * tilesize + this.block.offset - s / 2;
-    out.w = s;
-    out.h = s;
-    return out;
-  }
-}
-
-/** Java Block.bounds (Block.java L1010-1012) — centered footprint rect. */
-function blockCenterBounds(block: Block, x: number, y: number, out: BoundsRect): BoundsRect {
-  const s = block.size * tilesize;
-  out.x = x * tilesize + block.offset - s / 2;
-  out.y = y * tilesize + block.offset - s / 2;
-  out.w = s;
-  out.h = s;
-  return out;
-}
-
-/** Module-level scratch rects (Java Tmp.r1/Tmp.r2 convention). */
-const tmpBounds1: BoundsRect = { x: 0, y: 0, w: 0, h: 0 };
-const tmpBounds2: BoundsRect = { x: 0, y: 0, w: 0, h: 0 };
-
-/**
- * Java Build.java L262: `type.bounds(tile.x, tile.y, Tmp.r1).grow(0.01f)
- * .contains(check.block.bounds(check.centerX(), check.centerY(), Tmp.r2))` —
- * arc Rect.grow(0.01) expands 0.005 per side and Rect.contains(Rect) is
- * STRICT (open interval on all four edges: both of the other rect's edges
- * must lie strictly inside this one).
- */
-function boundsGrowContains(type: Block, x: number, y: number, check: Tile): boolean {
-  const a = blockCenterBounds(type, x, y, tmpBounds1);
-  const b = blockCenterBounds(check.block, check.centerX(), check.centerY(), tmpBounds2);
-  const g = 0.005; // grow(0.01) — 0.005 per side
-  return (
-    b.x > a.x - g && b.x < a.x + a.w + g &&
-    b.x + b.w > a.x - g && b.x + b.w < a.x + a.w + g &&
-    b.y > a.y - g && b.y < a.y + a.h + g &&
-    b.y + b.h > a.y - g && b.y + b.h < a.y + a.h + g
-  );
 }
 
 /** A point on the placement line with its rotation. */
@@ -416,23 +243,8 @@ class InputHandlerImpl {
   private schemX = -1;
   private schemY = -1;
   /** Java InputHandler.java L97 lastSchematic — the schematic made by the last
-   * drag-selection (the floating "@schematic.add" save hint is not ported).
-   * W14-M1: public — MobileInput.hasSchematic() reads it (L274-276). */
-  lastSchematic: Schematic | null = null;
-
-  /**
-   * Java DesktopInput.java L43/45/63 (W12-F2 D8): the grabbed own plan being
-   * dragged (splan — armed by tapping an uninitialized plan, L711-715),
-   * whether it has been moved (movedPlan — suppresses the release
-   * move-to-front, L685), whether a break-plan delete hold is armed
-   * (deleting, L717/L749-756), and the mouse→plan grab offsets
-   * (buildPlanMouseOffsetX/Y keep the cursor anchored where it grabbed).
-   */
-  private splan: BuildPlan | null = null;
-  private movedPlan = false;
-  private deleting = false;
-  private buildPlanMouseOffsetX = 0;
-  private buildPlanMouseOffsetY = 0;
+   * drag-selection (the floating "@schematic.add" save hint is not ported). */
+  private lastSchematic: Schematic | null = null;
 
   /** Break-mode selection start. */
   breakX = -1;
@@ -444,38 +256,6 @@ class InputHandlerImpl {
   commandRectX = 0;
   commandRectY = 0;
   selectedUnits: Unit[] = [];
-  // W17-A7 — Java InputHandler.java L113 `tappedOne` (a completed TAP gesture,
-  // set in tap(), cleared at every select press) + L52 commandBuildings.
-  tappedOne = false;
-  commandBuildings: Building[] = [];
-  // W17-A7 — GestureDetector(20, 0.5f, 0.3f, 0.15f, this) tap emulation
-  // (InputHandler.java L2242; arc GestureDetector.java L173-198). The port's
-  // desktop input is poll-based, so the tap-rectangle/count state lives here:
-  // press screen pos, last-tap millis/x/y and the consecutive-tap count.
-  private cmdPressX = 0;
-  private cmdPressY = 0;
-  private cmdTapCount = 0;
-  private cmdLastTapMillis = 0;
-  private cmdLastTapX = 0;
-  private cmdLastTapY = 0;
-  // W18-A6 — Java InputHandler.java L115-116 `controlGroups` (unit-id groups
-  // bound to blockSelect01-10, num1..num9/num0) + DesktopInput.java L54-56
-  // `lastCtrlGroup`/`lastCtrlGroupSelectMillis` (double-tap camera center).
-  // reset() clears the groups (InputHandler.java L924 Arrays.fill(null)).
-  controlGroups: (number[] | null)[] = new Array<number[] | null>(10).fill(null);
-  private lastCtrlGroup = -1;
-  private lastCtrlGroupSelectMillis = 0;
-  /** Java InputHandler.java L65-76 controlGroupBindings — Binding.blockSelect01
-   *  .. blockSelect10 (num1..num9, num0 — Binding.java L75-84), in order. */
-  private static readonly ControlGroupKeys: readonly KeyCode[] = [
-    KeyCode.num1, KeyCode.num2, KeyCode.num3, KeyCode.num4, KeyCode.num5,
-    KeyCode.num6, KeyCode.num7, KeyCode.num8, KeyCode.num9, KeyCode.num0,
-  ];
-
-  /** Java DesktopInput.java L32-33 — current cursor type. */
-  cursorType: Cursor = SystemCursor.arrow;
-  /** Java DesktopInput.java L64 — whether a non-arrow cursor is currently applied. */
-  private changedCursor = false;
 
   /** The tapped building (UI config panels). */
   selected: Building | null = null;
@@ -500,10 +280,8 @@ class InputHandlerImpl {
    * click can never leave the weapons stuck firing (the "stray shooting"
    * bug: pollInputPlayer is skipped while the cursor is over the HUD, so a
    * mount.shoot that was set there stayed true forever).
-   * W14-M1: public — the mobile updateMovement drives it as the player's
-   * shooting STATE (MobileInput.java L1086/L1089/L1111).
    */
-  playerShooting = false;
+  private playerShooting = false;
 
   /** middle-mouse drag panning state. */
   private panDrag = false;
@@ -522,13 +300,6 @@ class InputHandlerImpl {
   private wheelAttached = false;
   private wheelHandler: ((e: WheelEvent) => void) | null = null;
 
-  /** W14-M1: the mobile input controller (Java Control.java L371-375 —
-   *  `mobile ? new MobileInput() : new DesktopInput()`). Created in begin()
-   *  when Vars.mobile; while non-null it owns update() and the gesture
-   *  handlers, and the DesktopInput poll chain below is skipped. The mode is
-   *  fixed per page load (?device= param / UA detection — reload to switch). */
-  mobileInput: MobileInput | null = null;
-
   constructor() {
     Events.on(ResetEvent, () => this.reset());
   }
@@ -542,7 +313,6 @@ class InputHandlerImpl {
     this.mode = PlaceMode.none;
     this.playerShooting = false;
     this.plans.length = 0;
-    this.activeSite = null; // stale site of the previous world (world reset)
     this.linePlans.length = 0;
     this.selectPlans.length = 0;
     this.selectX = this.selectY = this.breakX = this.breakY = -1;
@@ -558,59 +328,23 @@ class InputHandlerImpl {
     this.prevSelected = null;
     this.selectMillis = 0;
     this.isBuilding = true;
-    // Java clears a half-dragged splan via the menu transition
-    // (DesktopInput.updateState L958); begin() ≙ that transition here.
-    this.splan = null;
-    this.movedPlan = false;
-    this.deleting = false;
     this.clearUnit();
 
-    // W11-A1: resume build sites loaded from the save (ConstructBuild.write/
-    // read persists them) — re-queue the player's plans for every own site so
-    // the player unit can finish them (Java player plans are not serialized;
-    // the web port restores the queue from the sites so mid-construction
-    // saves continue — documented deviation)
-    for (const build of world.builds()) {
-      if (build instanceof ConstructBuild && build.team === Vars.player.team && build.plan !== null) {
-        this.plans.push(build.plan);
-      }
-    }
-
-    // W12-R7 D1: Java SaveVersion L168-171 restores the save's viewpos into
-    // the player position and camera ("Tmp.v1.tryFromString(map.get("viewpos"));
-    // Core.camera.position.set(Tmp.v1); player.set(Tmp.v1);"); Control.java
-    // L97-107 only falls back to the best core when the player position is
-    // still zero. Ground Zero starts at tile (103,46) — near the world
-    // processors + lead field — NOT at the core (129,55).
-    const view = lastViewPos;
-    const hasView = view !== null && (view.x !== 0 || view.y !== 0);
+    // camera to the core (Java: camera centered on the player spawn)
     const core = this.bestCore();
-    const cx = hasView ? view!.x : (core !== null ? core.x : world.unitWidth() / 2);
-    const cy = hasView ? view!.y : (core !== null ? core.y : world.unitHeight() / 2);
+    const cx = core !== null ? core.x : world.unitWidth() / 2;
+    const cy = core !== null ? core.y : world.unitHeight() / 2;
     renderer.camera.position.set(cx, cy);
     renderer.clamp();
     renderer.camera.update();
 
-    // initial player unit at the spawn position (Control.java L90-95 spawns
-    // the player's unit at the player position on PlayEvent)
+    // initial player unit at the core
     if (core !== null) {
-      this.respawnAt(core, cx, cy);
+      this.respawnAt(core);
     }
 
-    // W14-M1: the wheel handler (zoom/rotate, DesktopInput L478-482/L832-844)
-    // is desktop-only — MobileInput zooms by pinch gesture instead.
-    if (!Vars.mobile) this.attachWheel();
+    this.attachWheel();
     this.registerOverlays();
-
-    // W14-M1 (mode-selection section): Java Control.java L371-375 — mobile
-    // builds drive the game with MobileInput instead of DesktopInput. The
-    // mobile controller owns update() from the next frame on; the desktop
-    // wheel handler (zoom/rotate) is DesktopInput-only (MobileInput has no
-    // wheel handling — pinch zoom is a gesture).
-    if (Vars.mobile) {
-      if (this.mobileInput === null) this.mobileInput = new MobileInput(this);
-      this.mobileInput.begin();
-    }
   }
 
   reset(): void {
@@ -622,30 +356,16 @@ class InputHandlerImpl {
     this.schematicX = this.schematicY = -1;
     this.lastSchematic = null;
     this.selectedUnits.length = 0;
-    // Java clears a half-dragged splan via the menu transition
-    // (DesktopInput.updateState L958); reset() ≙ that transition here.
-    this.splan = null;
-    this.movedPlan = false;
-    this.deleting = false;
     this.commandMode = false;
     this.commandRect = false;
-    // W18-A6: Java InputHandler.java L921 — reset() also drops the selected
-    // commandable buildings; L924 nulls every control group.
-    this.commandBuildings.length = 0;
-    this.controlGroups.fill(null);
-    this.lastCtrlGroup = -1;
     this.selected = null;
     this.playerShooting = false;
     this.droppingItem = false;
     this.itemDepositCooldown = 0;
     this.clearUnit();
-    // W14-M1: full reset also drops the mobile gesture state (Java
-    // MobileInput.reset L756-759).
-    this.mobileInput?.reset();
   }
 
-  /** DesktopInput.updateState (L948-958) + the base InputHandler.updateState
-   *  (L1078-1084): menu clears placing state. */
+  /** DesktopInput.updateState: menu clears placing state. */
   updateState(): void {
     if (state.isMenu) {
       this.block = null;
@@ -657,13 +377,6 @@ class InputHandlerImpl {
       this.selected = null;
       this.selectedUnits.length = 0;
       this.selectPlans.length = 0;
-      // Java DesktopInput.java L950-958: the menu also drops the schematic
-      // bookkeeping, any item-drop gesture (W12-R4 D12 — without this, a unit
-      // dying mid-drop left droppingItem stuck, blocking canShoot until the
-      // next drop gesture) and a half-dragged plan (splan = null, L958).
-      this.lastSchematic = null;
-      this.droppingItem = false;
-      this.splan = null;
       // Java DesktopInput.java:469-470 — menu stops shooting
       if (Core.input === null || !Core.input.keyDown(KeyCode.mouseLeft)) {
         this.playerShooting = false;
@@ -679,35 +392,10 @@ class InputHandlerImpl {
     // Java InputHandler.java:949 — the deposit cooldown counts down every frame
     this.itemDepositCooldown -= Time.delta / 60;
 
-    // Java InputHandler.java:954-956 — a stale commandRect dies the frame
-    // command mode is off (a mid-drag mode flip must not leave the rect
-    // armed) (W12-R4 D12).
-    if (!this.commandMode) {
-      this.commandRect = false;
-    }
-
-    // Java InputHandler.java:982-984 — a dead player drops any item-drop
-    // gesture (droppingItem stuck true would block canShoot forever).
-    const puEarly = this.playerUnit();
-    if (puEarly === null || puEarly.dead) {
-      this.droppingItem = false;
-    }
-
     const input = Core.input;
     const scene = Core.scene;
 
     if (input === null) {
-      return;
-    }
-
-    // W14-M1 (mode-selection/event-routing section): in mobile mode the
-    // ENTIRE DesktopInput chain below (camera follow/WASD, keyboard
-    // keybinds, mouse pollInputPlayer, cursor state machine) is replaced by
-    // MobileInput.update() (Java Control.java L371-375). The controller also
-    // runs the shared tails (updatePlayer/updateBuildPlans/selectedUnits
-    // validation) itself, so nothing after this branch must run.
-    if (this.mobileInput !== null) {
-      this.mobileInput.update();
       return;
     }
 
@@ -782,23 +470,13 @@ class InputHandlerImpl {
       }
     }
 
-    // Java InputHandler.java L85 inputLocks + locked(): ALL camera motion is
-    // gated while a cutscene (renderer or logic) runs (DesktopInput L276-296)
-    // — otherwise the follow-camera fights the cutscene pan every frame
-    // (W12-R10 D1).
-    const camLocked = this.locked();
-    if (camLocked) {
-      // InputHandler L991-993: locked input clears ONLY the selected block
-      // (not the mode), each frame.
-      this.block = null;
-    }
-    if (!camLocked && this.panDrag && input.keyDown(KeyCode.mouseMiddle)) {
+    if (this.panDrag && input.keyDown(KeyCode.mouseMiddle)) {
       const sc = this.screenToWorldScale();
       renderer.camMove(-(input.mouseX - this.panLastX) * sc, (input.mouseY - this.panLastY) * sc);
       // Java DesktopInput.java L261-263: manual pan detaches the camera from
       // the player (panning = true) so it stays where it was dragged
       this.panning = true;
-    } else if (!camLocked && playerAlive && !state.isPaused && !this.panning) {
+    } else if (playerAlive && !state.isPaused && !this.panning) {
       // camera follows the player unit (DesktopInput smooth camera;
       // Java DesktopInput.java L283-290 — no field/dialog guard: the camera
       // keeps following while a dialog/chat is open. W10-R1 L5.)
@@ -807,7 +485,7 @@ class InputHandlerImpl {
       renderer.camera.position.y += (unit.y - renderer.camera.position.y) * lerp;
       renderer.clamp();
       renderer.camera.update();
-    } else if (!camLocked && !hasField) {
+    } else if (!hasField) {
       // WASD (+ arrows — PORT DEVIATION: Java's moveX/moveY axis is WASD
       // only, Binding.java L10-11; arrows are directional block-select keys
       // in PlacementFragment.gridUpdate, not ported) pan the camera when
@@ -850,10 +528,35 @@ class InputHandlerImpl {
     // (L583 `if(scene.hasField()) return;`) — typing in chat must never
     // rotate, clear plans or toggle command mode (W10-R1 H2). `hasField`
     // above already combines hasField() || hasDialog().
-    // (ESC is deliberately NOT handled here: Java DesktopInput has no
-    // ESC placement cancel — Binding.deselect = mouseRight, ESC = menu.)
+
+    // ESC cancels placement (the pause menu itself is owned by the HUD —
+    // Control.java L743; gated so ESC while typing only closes the chat)
+    if (input.keyTap(KeyCode.escape) && !hasField) {
+      if (this.isPlacing() || this.isUsingSchematic() || this.mode === PlaceMode.breaking || this.commandMode || this.commandRect) {
+        this.cancelPlace();
+        this.mode = PlaceMode.none;
+        this.commandMode = false;
+        this.commandRect = false;
+      }
+    }
 
     if (!hasField) {
+      // R = rotate ghost / quick-rotate placed block (Binding.rotatePlaced)
+      if (input.keyTap(KeyCode.r)) {
+        const placed = world.build(this.cursorTileX(), this.cursorTileY());
+        const pb = placed !== null ? placed.block : null;
+        if (!this.isPlacing() && pb !== null && pb.rotate && pb.quickRotate && placed!.team === Vars.player.team) {
+          placed!.rotation = Mathf.mod(placed!.rotation + 1, 4);
+          placed!.updateProximity();
+          placed!.noSleep();
+          Fx.rotateBlock.at(placed!.x, placed!.y, pb.size);
+          getSound('blockRotate').play(1, 0, 1 + Mathf.range(0.1));
+        } else if (this.isPlacing()) {
+          this.rotation = Mathf.mod(this.rotation + 1, 4);
+          this.updateLinePlans();
+        }
+      }
+
       // E = pause/resume building, Q = clear plans (Bindings)
       // Java DesktopInput.java:667-674 — resuming building also stops shooting
       if (input.keyTap(KeyCode.e)) {
@@ -875,161 +578,22 @@ class InputHandlerImpl {
         if (input.keyTap(KeyCode.x)) this.flipPlans(this.selectPlans, false);
       }
 
-      // shift = command mode (Binding.commandMode = shiftLeft, Binding.java L39)
-      // Java DesktopInput.java:300-310 — command mode can only activate while
-      // input is NOT locked (cutscene), no block is selected for placement
-      // and the unit does not boost on the same key; otherwise it is forced
-      // OFF (and closed dialogs/fields turn it off too). L300-302 also
-      // disable the mode when the live unit can boost AND commandMode shares
-      // its key with boost (both shiftLeft, Binding.java L15/L39) — boosting
-      // wins. W12-R9b N1: the !locked() half of the gate.
-      // W18-A6 1:1 fix: L303-307 — the "commandmodehold" setting (default
-      // TRUE, SettingsMenuDialog.java L417 checkPref) makes the mode a HOLD:
-      // commandMode = keyDown(commandMode) EVERY frame, so the mode lives
-      // exactly as long as shift is held; only when the user disables the
-      // setting does it become a tap toggle. Exiting the mode does NOT clear
-      // selectedUnits on desktop (Java L308-310 only assigns commandMode —
-      // MobileInput L802-805 is the variant that clears, and the port's
-      // mobile handler already does).
-      const boostUnit = this.playerUnit();
-      const boostConflict = boostUnit !== null && !boostUnit.dead && boostUnit.type.canBoost;
-      if (!this.locked() && this.block === null && !boostConflict) {
-        if (settings.getBool('commandmodehold', true)) {
-          this.commandMode = input.keyDown(KeyCode.shiftLeft);
-        } else if (input.keyTap(KeyCode.shiftLeft)) {
+      // shift tap = command mode toggle (Binding.commandMode)
+      // Java DesktopInput.java:300-310 — command mode can only toggle while
+      // no block is selected for placement; otherwise it is forced OFF (and
+      // closed dialogs/fields turn it off too).
+      if (this.block === null) {
+        if (input.keyTap(KeyCode.shiftLeft)) {
           this.commandMode = !this.commandMode;
+          if (!this.commandMode) {
+            this.commandRect = false;
+            this.selectedUnits.length = 0;
+          }
         }
       } else if (this.commandMode) {
-        this.commandMode = false; // Java L308-310 (desktop keeps the selection)
-      }
-
-      // W17-A7: Java DesktopInput.java L312-329 — validate the commanding
-      // units every frame (L313: !allowCommand || !isValid() || wrong team;
-      // W18-A6: allowCommand → ai/index.ts isUnitCommandable, see below)
-      // then selectAllUnits: G (Binding.selectAllUnits, Binding.java L43)
-      // selects every commandable controlSelectGlobal unit; Alt held
-      // (selectAcrossScreen, L46) limits the box to the camera bounds instead.
-      for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
-        const su = this.selectedUnits[i]!;
-        // W18-A6: !allowCommand() = !isCommandable() in v159.7 (UnitComp.java
-        // L498-506 — both `controller instanceof CommandAI`); the port's
-        // registry equivalent is isUnitCommandable (ai/index.ts).
-        if (!isUnitCommandable(su) || !su.isValid() || su.team !== Vars.player.team) {
-          this.selectedUnits.splice(i, 1);
-        }
-      }
-      // W18-A6: the whole select/stance key block is gated by commandMode &&
-      // !hasField() && !hasDialog() in Java (L315) — hasField/hasDialog are
-      // this block's enclosing guards.
-      if (this.commandMode) {
-        if (input.keyTap(KeyCode.g)) {
-          this.selectedUnits.length = 0;
-          this.commandBuildings.length = 0;
-          if (input.keyDown(KeyCode.altLeft)) {
-            const r = renderer.camera.bounds(new Rect());
-            for (const su of this.selectedCommandUnits(r.x, r.y, r.width, r.height)) {
-              if (su.type.controlSelectGlobal) this.selectedUnits.push(su);
-            }
-          } else {
-            for (const su of Vars.player.team.data().units) {
-              // W18-A6: Java L324 `unit.isCommandable()` — the registry
-              // equivalent (UnitComp.java L504-506).
-              if (isUnitCommandable(su) && su.isValid() && su.type.controlSelectGlobal) {
-                this.selectedUnits.push(su as Unit);
-              }
-            }
-          }
-        }
-
-        // W18-A6: Java DesktopInput.java L346-358 — selectAllUnitFactories
-        // (H, Binding.java L44): select EVERY own commandable building;
-        // Alt held (selectAcrossScreen) retains only the ones overlapping
-        // the camera bounds (Rect.overlaps(x, y, w, h) — the building box is
-        // centered on its position with its hitSize).
-        if (input.keyTap(KeyCode.h)) {
-          this.selectedUnits.length = 0;
-          this.commandBuildings.length = 0;
-          for (const build of Vars.player.team.data().buildings) {
-            if (build.isCommandable()) this.commandBuildings.push(build as Building);
-          }
-          if (input.keyDown(KeyCode.altLeft)) {
-            const r = renderer.camera.bounds(new Rect());
-            // retainAll(b -> r.overlaps(b.x - hs/2, b.y - hs/2, hs, hs))
-            for (let bi = this.commandBuildings.length - 1; bi >= 0; bi--) {
-              const b = this.commandBuildings[bi]!;
-              const hs = b.hitSize();
-              if (!(r.x < b.x - hs / 2 + hs && r.x + r.width > b.x - hs / 2
-                && r.y < b.y - hs / 2 + hs && r.y + r.height > b.y - hs / 2)) {
-                this.commandBuildings.splice(bi, 1);
-              }
-            }
-          }
-        }
-
-        // W18-A6: Java DesktopInput.java L360-420 — control groups: the ten
-        // blockSelect01-10 bindings (num1..num9, num0 — Binding.java L75-84)
-        // recall a saved unit-id group; Ctrl held (createControlGroup =
-        // controlLeft, L41) re-records the current selection into the group
-        // instead (distinctcontrolgroups default true removes the ids from
-        // every other group). A group recall within 400ms of the same key
-        // centers the camera on the group's centroid (panning = true).
-        for (let gi = 0; gi < InputHandlerImpl.ControlGroupKeys.length; gi++) {
-          if (!input.keyTap(InputHandlerImpl.ControlGroupKeys[gi]!)) continue;
-
-          // create control group if it doesn't exist yet (L363-364)
-          if (this.controlGroups[gi] == null) this.controlGroups[gi] = [];
-          const group = this.controlGroups[gi]!;
-          const creating = input.keyDown(KeyCode.controlLeft);
-
-          // L370-383: take the current selection
-          if (creating) {
-            group.length = 0;
-            const selectedUnitIds = this.selectedUnits.map((u) => u.id);
-            if (settings.getBool('distinctcontrolgroups', true)) {
-              for (const cg of this.controlGroups) {
-                if (cg == null) continue;
-                for (const id of selectedUnitIds) {
-                  const idx = cg.indexOf(id);
-                  if (idx !== -1) cg.splice(idx, 1);
-                }
-              }
-            }
-            group.push(...selectedUnitIds);
-          }
-
-          // L385-392: remove invalid units (Java L388 !u.isCommandable() —
-          // W18-A6: the registry equivalent, ai/index.ts isUnitCommandable)
-          for (let j = group.length - 1; j >= 0; j--) {
-            const u = Groups.unit.all.find((g) => g.id === group[j]);
-            if (u == null || !isUnitCommandable(u) || !u.isValid()) group.splice(j, 1);
-          }
-
-          // L394-418: replace the selection with the group
-          if (group.length > 0 && !creating) {
-            this.selectedUnits.length = 0;
-            this.commandBuildings.length = 0;
-            for (const id of group) {
-              const unit = Groups.unit.all.find((g) => g.id === id);
-              if (unit != null) this.selectedUnits.push(unit);
-            }
-
-            // double tap to center camera (L406-415)
-            if (this.lastCtrlGroup === gi && Time.timeSinceMillis(this.lastCtrlGroupSelectMillis) < 400) {
-              let totalX = 0, totalY = 0;
-              for (const unit of this.selectedUnits) {
-                totalX += unit.x;
-                totalY += unit.y;
-              }
-              this.panning = true;
-              renderer.camera.position.set(
-                totalX / this.selectedUnits.length,
-                totalY / this.selectedUnits.length,
-              );
-            }
-            this.lastCtrlGroup = gi;
-            this.lastCtrlGroupSelectMillis = Time.millis();
-          }
-        }
+        this.commandMode = false;
+        this.commandRect = false;
+        this.selectedUnits.length = 0;
       }
     }
 
@@ -1056,284 +620,32 @@ class InputHandlerImpl {
     const cursorY = this.cursorTileY();
     const overUI = scene !== null && scene.hasMouse();
 
-    // Java DesktopInput.java:469-475 + 503-510 — with a menu/dialog open,
-    // update() EARLY-RETURNS before the poll chain (the mode-reset block
-    // above is that early return's body; the port keeps the rest of update()
-    // running — camera, cursor, build plans — as its established structure).
-    // Past that, the poll chain is gated ONLY on player.dead() (and input
-    // locks, which don't exist here): NOT on state.isPaused() and NOT on
-    // scene.hasMouse(). Every individual TAP carries its own
-    // !scene.hasMouse() check (L695/L739); RELEASES do not — releasing LMB
-    // over the HUD must still flush a dragged line/selection (W12-R4 D6: the
-    // old !overUI && !isPaused gate left drags armed when the release
-    // happened over the HUD, froze schematic ghosts over the HUD and made
-    // paused plan-queuing impossible — vanilla allows both).
-    if (!(scene !== null && scene.hasDialog())) {
-      // Java DesktopInput.java L503-510: while input-locked (cutscene) the
-      // poll chain is skipped entirely — cursor goes arrow and NO player
-      // taps/grabs/placements run (W12-R12 3a); pollInputNoPlayer only when
-      // dead AND unlocked.
-      if (this.locked()) {
-        this.cursorType = SystemCursor.arrow;
-      } else if (!playerAlive) {
-        this.pollInputNoPlayer();
-      } else {
-        this.pollInputPlayer(cursorX, cursorY);
-      }
-    }
-
-    // -- cursor state machine (Java DesktopInput.java L503-525) ----------------
-    this.updateCursorType();
-    if (!overUI && !minimapfrag.shown()) {
-      // Java L517-518: apply every frame while the scene doesn't own the
-      // mouse (Graphics.cursor dedupes by identity).
-      setCursor(this.cursorType);
-      this.changedCursor = this.cursorType !== SystemCursor.arrow;
-    } else {
-      // Java L519-524: the scene/minimap owns the mouse — reset to arrow once.
-      this.cursorType = SystemCursor.arrow;
-      if (this.changedCursor) {
-        setCursor(SystemCursor.arrow);
-        this.changedCursor = false;
-      }
+    if (!overUI && !state.isPaused) {
+      this.pollInputPlayer(cursorX, cursorY);
+    } else if (!overUI && state.isPaused) {
+      this.pollInputNoPlayer();
     }
 
     // build plans progress (Java: the player unit's BuilderComp)
     this.updateBuildPlans();
 
     // validate selected units (Java removes invalid ones) — filter IN PLACE:
-    // `control.selectedUnits` exports this exact array reference. W17-A7: the
-    // !allowCommand half of Java DesktopInput.java L313 (player-possessed
-    // units have no CommandAI) is folded in here too.
+    // `control.selectedUnits` exports this exact array reference
     for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
       const u = this.selectedUnits[i];
-      if (u.player != null || !u.isValid() || u.team !== Vars.player.team) {
+      if (!u.isValid() || u.team !== Vars.player.team) {
         this.selectedUnits.splice(i, 1);
       }
     }
-
-    // W17-A7: Java Renderer.java L368 `control.input.drawCommanded()` —
-    // queues the three Draw.draw passes of InputHandler.drawCommanded
-    // (L1208-1220): Layer.groundUnit-1 (ground rings, UNDER ground units),
-    // Layer.plans (flying rings, over darkness) and Layer.overlayUI (the
-    // attack-target markers — kept in draw() below). The port's inputhandler
-    // update runs BEFORE renderer.draw each frame (launcher.ts L487 → L502),
-    // so queueing here lands the passes at the renderer's static-Z flush
-    // boundaries (queueZDraw 59 flushes at flushStaticZ(Layer.groundUnit),
-    // 85 at flushStaticZ(Layer.bullet) — Java order darkness(80) < plans(85)
-    // < bullet(100); flyingUnitLow(90) is a documented two-queue residual).
-    if (this.commandMode && !state.isMenu) {
-      this.drawCommanded();
-    }
-  }
-
-  // -- cursor (DesktopInput cursor state machine; A5 owns this section) -------
-
-  /**
-   * DesktopInput cursor resolution — the pollInputPlayer tail
-   * (DesktopInput.java L846-892) plus the dead/locked branch (L503-507).
-   * Lives here and not inside pollInputPlayer because the port skips
-   * pollInputPlayer while the cursor is over UI or the game is paused, while
-   * Java resolves cursorType every frame the player is alive; the apply gate
-   * in update() then resets to arrow whenever the scene owns the mouse
-   * (Java L516-525), so the visible result is identical.
-   */
-  private updateCursorType(): void {
-    const unit = this.playerUnit();
-    // Java DesktopInput.java L503-507: player.dead() || locked -> arrow
-    // (W12-R12 3b completes R10-D1's landing).
-    if (unit === null || unit.dead || this.locked()) {
-      this.cursorType = SystemCursor.arrow;
-      return;
-    }
-
-    const cursor = this.cursorTile();
-
-    // Java DesktopInput.java L848 — reset first, then the condition chain.
-    this.cursorType = SystemCursor.arrow;
-
-    if (cursor !== null) {
-      // Java L851-853: interactable building -> its cursor.
-      if (cursor.build !== null && cursor.build.interactable(Vars.player.team)) {
-        this.cursorType = this.buildCursor(cursor.build);
-      }
-
-      // Java L855-857: derelict repair (canRepairDerelict already checks the
-      // player is alive; !player.dead() && player.unit().canBuild() here).
-      if (this.canRepairDerelict(cursor) && unit.canBuild()) {
-        this.cursorType = UI.repairCursor ?? SystemCursor.arrow;
-      }
-
-      // Java L859-861: placing a block (player.isBuilder() = unit.canBuild(),
-      // PlayerComp.java L107-109) or stamping a schematic.
-      if ((this.isPlacing() && unit.canBuild()) || this.selectPlans.length > 0) {
-        this.cursorType = SystemCursor.hand;
-      }
-
-      // Java L863-865: mineable tile (canMine checks !scene.hasMouse()
-      // itself, InputHandler.java L2084).
-      if (!this.isPlacing() && this.canMine(cursor)) {
-        this.cursorType = UI.drillCursor ?? SystemCursor.arrow;
-      }
-
-      // Java L867-884: command mode attack target — an enemy building (in
-      // sight, not fogged) or a targetable enemy unit under the mouse.
-      if (this.commandMode && this.selectedUnits.length > 0) {
-        // Java DesktopInput L869: !cursor.build.inFogTo(player.team()) term.
-        let canAttack = cursor.build !== null && !cursor.build.inFogTo(Vars.player.team)
-          && cursor.build.team !== Vars.player.team;
-        if (!canAttack) {
-          const mouse = this.mouseWorld();
-          const enemy = this.selectedEnemyUnit(mouse.x, mouse.y);
-          if (enemy !== null) {
-            // Java UnitComp.canTarget (UnitComp.java L508-510):
-            // enemy.checkTarget(sel.type.targetAir, sel.type.targetGround).
-            canAttack = this.selectedUnits.some((u) => enemy.checkTarget(u.type.targetAir, u.type.targetGround));
-          }
-        }
-        if (canAttack) {
-          this.cursorType = UI.targetCursor ?? SystemCursor.arrow;
-        }
-      }
-
-      // Java L886-888: hovering one of the player's build plans.
-      if (this.getPlan(cursor.x, cursor.y) !== null && this.mode === PlaceMode.none) {
-        this.cursorType = SystemCursor.hand;
-      }
-
-      // Java L890-892: item-carrying player unit under the mouse.
-      const tapMouse = this.mouseWorld();
-      if (this.canTapPlayer(tapMouse.x, tapMouse.y)) {
-        this.cursorType = UI.unloadCursor ?? SystemCursor.arrow;
-      }
-    }
-  }
-
-  /**
-   * Java BuildingComp.getCursor (BuildingComp.java L1689-1691) — hand over
-   * configurable interactable buildings — with the per-block overrides that
-   * exist in the port: ConstructBuild (ConstructBlock.java L198-200 — always
-   * hand when interactable). Other vanilla overrides (Door L138-140,
-   * MessageBlock L167-169, LogicBlock L467-469, Reconstructor L193-195 and
-   * the unported campaign blocks LandingPad/Accelerator/LaunchPad) can be
-   * added by their Building subclasses via the optional getCursor() hook.
-   */
-  private buildCursor(build: Building): Cursor {
-    const hook = (build as { getCursor?: () => Cursor }).getCursor;
-    if (typeof hook === 'function') return hook.call(build);
-    if (build instanceof ConstructBuild) {
-      return build.interactable(Vars.player.team) ? SystemCursor.hand : SystemCursor.arrow;
-    }
-    const block = build.block;
-    return block !== null && block.configurable && build.interactable(Vars.player.team)
-      ? SystemCursor.hand
-      : SystemCursor.arrow;
-  }
-
-  /**
-   * Java InputHandler.selectedEnemyUnit(x, y) (InputHandler.java L2182-2194):
-   * the enemy unit inside the 4x4 world-unit box at (x, y), nearest by
-   * dst - hitSize/2. Java queries each enemy team's unit quadtree; the port
-   * iterates the unit group (no per-team trees) and skips the fog filter
-   * (no fog of war).
-   */
-  private selectedEnemyUnit(x: number, y: number): Unit | null {
-    const rad = 4;
-    let best: Unit | null = null;
-    let bestScore = 0;
-    for (const u of Groups.unit.all) {
-      if (u.team === Vars.player.team || u.dead) continue;
-      if (u.x < x - rad / 2 || u.x > x + rad / 2 || u.y < y - rad / 2 || u.y > y + rad / 2) continue;
-      const score = Mathf.dst(u.x, u.y, x, y) - u.hitSize / 2;
-      if (best === null || score < bestScore) {
-        best = u;
-        bestScore = score;
-      }
-    }
-    return best;
-  }
-
-  /** Java InputHandler.getPlan(x, y) (InputHandler.java L1634-1636). */
-  getPlan(x: number, y: number): BuildPlan | null {
-    return this.getPlanRect(x, y, 1, null);
-  }
-
-  /**
-   * Java InputHandler.getPlan(x, y, size, skip) (InputHandler.java
-   * L1638-1669): the first player plan (then selectPlan) whose block rect
-   * overlaps the size×size tile rect centered on tile (x, y).
-   * W14-M1: public — MobileInput's flushSelectPlans/confirm use it (Java
-   * InputHandler.flushSelectPlans L1798-1812).
-   */
-  getPlanRect(x: number, y: number, size: number, skip: BuildPlan | null): BuildPlan | null {
-    // Java: r2.setSize(tilesize * size); r2.setCenter(x*ts + offset, y*ts + offset)
-    const offset = ((size + 1) % 2) * tilesize / 2;
-    const cx = x * tilesize + offset;
-    const cy = y * tilesize + offset;
-    const half = (tilesize * size) / 2;
-
-    const test = (plan: BuildPlan): boolean => {
-      if (plan === skip) return false;
-      const other = plan.tile();
-      if (other === null) return false;
-
-      // Java: r1 — the plan's block rect (breaking plans use the CURRENT
-      // block on the tile).
-      let bx = 0;
-      let by = 0;
-      let bw = 0;
-      if (!plan.breaking) {
-        const b = plan.block!;
-        bw = b.size * tilesize;
-        bx = other.worldx() + b.offset - bw / 2;
-        by = other.worldy() + b.offset - bw / 2;
-      } else {
-        const b = other.block;
-        bw = b.size * tilesize;
-        bx = other.worldx() + b.offset - bw / 2;
-        by = other.worldy() + b.offset - bw / 2;
-      }
-
-      // Java: r2.overlaps(r1).
-      return cx + half > bx && cx - half < bx + bw && cy + half > by && cy - half < by + bw;
-    };
-
-    const unit = this.playerUnit();
-    if (unit !== null && !unit.dead) {
-      for (const plan of this.plans) {
-        if (test(plan)) return plan;
-      }
-    }
-
-    for (const plan of this.selectPlans) {
-      if (test(plan)) return plan;
-    }
-    return null;
   }
 
   // -- mouse handling (DesktopInput.pollInputPlayer subset) -------------------
 
   private pollInputNoPlayer(): void {
     const input = Core.input;
-    const scene = Core.scene;
     if (input === null) return;
-    // Java DesktopInput.java:565-580 — dead player: a left tap (not over UI)
-    // starts a command drag in command mode, otherwise taps the tile's
-    // building (tileAt = world.tile(tileX, tileY), InputHandler.java L2093).
-    if (input.keyTap(KeyCode.mouseLeft) && !(scene !== null && scene.hasMouse())) {
-      // W17-A7: Java DesktopInput.java L566-567 — every select press clears
-      // tappedOne; the press position feeds the tap-rectangle test on release.
-      this.tappedOne = false;
-      this.cmdPressX = input.mouseX;
-      this.cmdPressY = input.mouseY;
-      const selected = world.tile(this.cursorTileX(), this.cursorTileY());
-      if (this.commandMode) {
-        this.commandRect = true;
-        this.commandRectX = this.mouseWorld().x;
-        this.commandRectY = this.mouseWorld().y;
-      } else if (selected !== null) {
-        this.tileTapped(selected.build);
-      }
+    if (input.keyTap(KeyCode.mouseLeft)) {
+      this.tileTapped(world.build(this.cursorTileX(), this.cursorTileY()));
     }
   }
 
@@ -1341,22 +653,16 @@ class InputHandlerImpl {
     const input = Core.input;
     const scene = Core.scene;
     if (input === null) return;
-    // Java DesktopInput.java:583 — a focused text field swallows every player
-    // tap (dialogs are already handled by the update() hasField gate).
-    if (scene !== null && scene.hasField()) return;
     const overUI = scene !== null && scene.hasMouse();
 
     const unit = this.playerUnit();
-    // Java DesktopInput.java:588 — the RAW cursor tile (no block-offset snap;
-    // used by the schematic follow/capture branches below).
-    const rawCursorX = World.toTile(this.mouseWorld().x);
-    const rawCursorY = World.toTile(this.mouseWorld().y);
 
     // Java DesktopInput.java:596-599 — schematic ghosts follow the raw cursor
     // tile: the plans (and the origin) shift by the cursor delta each frame.
+    // (cursorTile == Java rawCursor here — see the useSchematic note.)
     if (this.selectPlans.length > 0) {
-      const shiftX = rawCursorX - this.schematicX;
-      const shiftY = rawCursorY - this.schematicY;
+      const shiftX = cursorX - this.schematicX;
+      const shiftY = cursorY - this.schematicY;
       if (shiftX !== 0 || shiftY !== 0) {
         for (const s of this.selectPlans) {
           s.x += shiftX;
@@ -1365,27 +671,6 @@ class InputHandlerImpl {
         this.schematicX += shiftX;
         this.schematicY += shiftY;
       }
-    }
-
-    // Java DesktopInput.java:653-661 — the grabbed plan (splan) follows the
-    // mouse every frame: tile = round((mouseWorld + grabOffset) / tilesize);
-    // any tile change flags movedPlan (suppresses the release move-to-front).
-    if (this.splan !== null) {
-      const sx = Math.round((this.mouseWorld().x + this.buildPlanMouseOffsetX) / tilesize);
-      const sy = Math.round((this.mouseWorld().y + this.buildPlanMouseOffsetY) / tilesize);
-      if (this.splan.x !== sx || this.splan.y !== sy) {
-        this.splan.x = sx;
-        this.splan.y = sy;
-        this.movedPlan = true;
-      }
-    }
-
-    // Java DesktopInput.java:663-665 — line plans die the moment placement
-    // ends, every frame (W12-R4 D4c: without this, a UI deselect mid-drag
-    // leaves stale line ghosts forever — only cancelPlace/begin/release
-    // cleared them before).
-    if (this.block === null || this.mode !== PlaceMode.placing) {
-      this.linePlans.length = 0;
     }
 
     if (this.mode === PlaceMode.placing && this.isPlacing() && this.selectX !== -1 &&
@@ -1406,20 +691,11 @@ class InputHandlerImpl {
       if (unit !== null && !unit.dead) unit.mineTile = null;
     }
 
-    // W17-A7: Java DesktopInput.java L920-929 (touchDown) — Binding.commandQueue
-    // (mouseMiddle, Binding.java L40) taps a QUEUED command while commanding.
-    // (The keyTap variant L881-883 only fires for non-mouse rebinds — default
-    // is a mouse key, so touchDown is the live path.)
-    if (input.keyTap(KeyCode.mouseMiddle) && this.commandMode && !(scene !== null && scene.hasMouse())) {
-      const m = this.mouseWorld();
-      this.commandTap(m.x, m.y, true);
-    }
-
     // Java DesktopInput.java:613-616 — F (Binding.schematicSelect) starts a
     // schematic drag-selection at the raw cursor (not while breaking)
     if (input.keyTap(KeyCode.f) && !(scene !== null && scene.hasKeyboard()) && this.mode !== PlaceMode.breaking) {
-      this.schemX = rawCursorX;
-      this.schemY = rawCursorY;
+      this.schemX = cursorX;
+      this.schemY = cursorY;
     }
 
     // Java DesktopInput.java:618-632 — on F release (no line placement in
@@ -1429,7 +705,7 @@ class InputHandlerImpl {
     if (!(scene !== null && scene.hasKeyboard()) && this.selectX === -1 && this.selectY === -1 &&
       this.schemX !== -1 && this.schemY !== -1) {
       if (input.keyRelease(KeyCode.f)) {
-        this.lastSchematic = createSchematicFromWorld(this.schemX, this.schemY, rawCursorX, rawCursorY);
+        this.lastSchematic = createSchematicFromWorld(this.schemX, this.schemY, cursorX, cursorY);
         this.useSchematic(this.lastSchematic);
         if (this.selectPlans.length === 0) {
           this.lastSchematic = null;
@@ -1441,20 +717,15 @@ class InputHandlerImpl {
 
     // left press
     if (input.keyTap(KeyCode.mouseLeft) && !overUI) {
-      // Java DesktopInput.java:697 — the tapped plan (used by the splan/deleting
-      // branches below).
-      const tapPlan = this.getPlan(cursorX, cursorY);
       if (input.keyDown(KeyCode.mouseRight)) {
         // both buttons: cancel (Java DesktopInput line 699)
         this.mode = PlaceMode.none;
         this.overrideLineRotation = false;
       } else if (this.selectPlans.length > 0) {
-        // Java DesktopInput.java:701-703 — click STAMPS the schematic: every
+        // Java DesktopInput.java:701-702 — click STAMPS the schematic: every
         // valid ghost is queued (flushPlans) and the ghosts STAY active, so
-        // the schematic can be placed repeatedly until deselected. movedPlan
-        // = true keeps the release from also re-queueing a plan to the front.
+        // the schematic can be placed repeatedly until deselected.
         this.flushPlans(this.selectPlans);
-        this.movedPlan = true;
       } else if (this.isPlacing()) {
         // begin line placement
         this.selectX = cursorX;
@@ -1463,25 +734,7 @@ class InputHandlerImpl {
         this.lastLineY = cursorY;
         this.mode = PlaceMode.placing;
         this.updateLinePlans();
-      } else if (tapPlan !== null && !tapPlan.breaking && this.mode === PlaceMode.none &&
-        !tapPlan.initialized && tapPlan.progress <= 0) {
-        // Java DesktopInput.java:711-715 — tap an own UNSTARTED plan (mode
-        // none, not yet initialized, no progress) → grab it for dragging
-        // (splan); the grab offsets anchor the cursor where it grabbed.
-        this.splan = tapPlan;
-        this.movedPlan = false;
-        this.buildPlanMouseOffsetX = tapPlan.x * tilesize - this.mouseWorld().x;
-        this.buildPlanMouseOffsetY = tapPlan.y * tilesize - this.mouseWorld().y;
-      } else if (tapPlan !== null && tapPlan.breaking) {
-        // Java DesktopInput.java:716-717 — tapped a BREAK plan: holding the
-        // button deletes it (see the deleting hold below).
-        this.deleting = true;
       } else if (this.commandMode) {
-        // W17-A7: Java DesktopInput.java L696 + L718-721 — the select press
-        // clears tappedOne and arms the command rect at the mouse world pos.
-        this.tappedOne = false;
-        this.cmdPressX = input.mouseX;
-        this.cmdPressY = input.mouseY;
         this.commandRect = true;
         this.commandRectX = this.mouseWorld().x;
         this.commandRectY = this.mouseWorld().y;
@@ -1520,20 +773,6 @@ class InputHandlerImpl {
       this.selectMillis = Time.millis();
       this.prevSelected = world.tile(cursorX, cursorY);
     } else if (input.keyRelease(KeyCode.mouseLeft)) {
-      // Java DesktopInput.java:682-693 — on select release (not over UI), a
-      // TAPPED (not dragged) own plan under the cursor moves to the FRONT of
-      // the build queue (movedPlan is set by splan drags and schematic
-      // stamps). Runs before the flush below, like Java's standalone block.
-      if (!overUI) {
-        const frontPlan = this.getPlan(cursorX, cursorY);
-        if (frontPlan !== null && !this.movedPlan) {
-          const fi = this.plans.indexOf(frontPlan);
-          if (fi !== -1) {
-            this.plans.splice(fi, 1);
-            this.plans.unshift(frontPlan);
-          }
-        }
-      }
       // shooting state is cleared in update() (DesktopInput.java:512-514);
       // updateMovement pushes it into the weapons every frame
       if (this.mode === PlaceMode.placing && this.isPlacing()) {
@@ -1546,35 +785,6 @@ class InputHandlerImpl {
       this.selectY = -1;
       this.overrideLineRotation = false;
 
-      // W17-A7: GestureDetector tap emulation — arc GestureDetector.java
-      // L173-198 (tap rectangle half-size 20px, count interval 0.5s; detector
-      // params from InputHandler.java L2242) + Java DesktopInput.tap
-      // (L901-917): a select press+release inside the tap rectangle and not
-      // over UI is a TAP — tappedOne is set (selectUnitsRect then skips the
-      // box select), a second tap within the window double-selects the type,
-      // a single tap toggles the tapped unit / building.
-      if (this.commandMode && this.commandRect) {
-        const tapX = input.mouseX;
-        const tapY = input.mouseY;
-        if (Math.abs(tapX - this.cmdPressX) < 20 && Math.abs(tapY - this.cmdPressY) < 20
-          && !(scene !== null && scene.hasMouse())) {
-          this.tappedOne = true;
-          if (Time.millis() - this.cmdLastTapMillis > 500
-            || Math.abs(tapX - this.cmdLastTapX) >= 20 || Math.abs(tapY - this.cmdLastTapY) >= 20) {
-            this.cmdTapCount = 0;
-          }
-          this.cmdTapCount++;
-          this.cmdLastTapMillis = Time.millis();
-          this.cmdLastTapX = tapX;
-          this.cmdLastTapY = tapY;
-          if (this.cmdTapCount >= 2) {
-            this.selectTypedUnits();
-          } else {
-            this.tapCommandUnit();
-          }
-        }
-      }
-
       if (this.commandRect) {
         this.selectUnitsRect();
       }
@@ -1585,25 +795,6 @@ class InputHandlerImpl {
       const selTile = world.tile(cursorX, cursorY);
       const dropMouse = this.mouseWorld();
       this.tryDropItems(selTile !== null ? selTile.build : null, dropMouse.x, dropMouse.y);
-
-      // Java DesktopInput.java:796-810 (the select half of the combined
-      // L773 release block) — finalizing a dragged plan (splan): dropped
-      // onto another plan → the dragged one is REMOVED from the queue (the
-      // red brackets in the draw pass preview exactly this).
-      this.finalizeSplan();
-    }
-
-    // Java DesktopInput.java:749-756 — holding select after tapping a BREAK
-    // plan (deleting armed by the tap) removes that break plan from the
-    // queue; any other state disarms deleting for the next frame.
-    if (input.keyDown(KeyCode.mouseLeft) && this.mode === PlaceMode.none && !this.isPlacing() && this.deleting) {
-      const delPlan = this.getPlan(cursorX, cursorY);
-      if (delPlan !== null && delPlan.breaking) {
-        const di = this.plans.indexOf(delPlan);
-        if (di !== -1) this.plans.splice(di, 1);
-      }
-    } else {
-      this.deleting = false;
     }
 
     // right press: cancel placement OR begin breaking / command order
@@ -1611,11 +802,8 @@ class InputHandlerImpl {
       if (this.isPlacing()) {
         this.cancelPlace();
       } else if (this.selectPlans.length > 0) {
-        // Java DesktopInput.java:736-738 — deselect clears the schematic
-        // ghosts AND lastSchematic (a later plain right-drag break must not
-        // re-enter placement with the STALE schematic)
+        // Java DesktopInput.java:736-738 — deselect clears the schematic ghosts
         this.selectPlans.length = 0;
-        this.lastSchematic = null;
       } else if (this.commandMode) {
         this.commandTap(this.mouseWorld().x, this.mouseWorld().y);
       } else {
@@ -1630,19 +818,10 @@ class InputHandlerImpl {
     }
 
     if (input.keyRelease(KeyCode.mouseRight)) {
-      // Java DesktopInput.java:773/789 — EITHER release (select OR breakBlock)
-      // deposits/drops the carried stack after a tap on the player unit
-      // (W12-R4 D17: the port only handled the left release).
-      {
-        const selTile = world.tile(cursorX, cursorY);
-        const dropMouse = this.mouseWorld();
-        this.tryDropItems(selTile !== null ? selTile.build : null, dropMouse.x, dropMouse.y);
-      }
-
       // Java DesktopInput.java:779-783 — releasing the break drag with F held
       // captures the dragged area as a schematic before anything breaks
       if (this.mode === PlaceMode.breaking && input.keyDown(KeyCode.f)) {
-        this.lastSchematic = createSchematicFromWorld(this.schemX, this.schemY, rawCursorX, rawCursorY);
+        this.lastSchematic = createSchematicFromWorld(this.schemX, this.schemY, cursorX, cursorY);
         this.schemX = -1;
         this.schemY = -1;
       }
@@ -1661,19 +840,12 @@ class InputHandlerImpl {
       }
       this.breakX = -1;
       this.breakY = -1;
-
-      // Java DesktopInput.java:796-810 (the breakBlock half of the combined
-      // L773 release block) — finalizing a dragged plan (splan) on the
-      // right-button release too.
-      this.finalizeSplan();
     }
 
-    // (Middle-click PICK is owned by the build bar: Java routes the
-    // eyedropper through PlacementFragment.updatePick, called from the
-    // fragment's per-frame gridUpdate (PlacementFragment.java L180-182/
-    // L744-748, ported in ui/hud.ts W12-A8) — it re-selects the block AND
-    // its config, and switches the bar to the picked block's category.
-    // Middle-click DRAG stays here (camera pan, port deviation.)
+    // middle click without drag: pick block under cursor
+    if (input.keyTap(KeyCode.mouseMiddle) && !overUI) {
+      this.pickBlockAt(this.cursorTile());
+    }
     if (input.keyRelease(KeyCode.mouseMiddle)) {
       this.panDrag = false;
       this.midMoved = false;
@@ -1687,36 +859,6 @@ class InputHandlerImpl {
     if (this.playerShooting && (!this.canShoot() || (unit !== null && !unit.canShoot()))) {
       this.playerShooting = false;
     }
-  }
-
-  /**
-   * Java DesktopInput.java:796-810 — the splan finalize half of the combined
-   * L773 release block (fires on select OR breakBlock release): a dragged
-   * plan dropped onto another plan (getPlan with itself skipped) is REMOVED
-   * from the queue (delete-on-collision); ctrl+drop opens the PLAN config
-   * table (PlanConfigFragment.showConfig — W18-A13 port in ui/blockconfig.ts;
-   * Java L803-805 inv.hide + config.hideConfig + planConfig.showConfig);
-   * without ctrl the plan config hides. splan is cleared either way.
-   * Seq.remove(splan, true) = identity remove (indexOf).
-   */
-  private finalizeSplan(): void {
-    if (this.splan === null) return;
-    if (this.splan.block !== null &&
-      this.getPlanRect(this.splan.x, this.splan.y, this.splan.block.size, this.splan) !== null) {
-      const si = this.plans.indexOf(this.splan);
-      if (si !== -1) this.plans.splice(si, 1);
-    }
-    const input = Core.input;
-    if (input !== null && input.ctrl()) {
-      // Java L803-805: ctrl+drop → configure the UNPLACED plan pre-placement.
-      blockInv.hide();
-      blockConfig.hideConfig();
-      planConfig.showConfig(this.splan);
-    } else {
-      // Java L806-807.
-      planConfig.hide();
-    }
-    this.splan = null;
   }
 
   /**
@@ -1737,33 +879,20 @@ class InputHandlerImpl {
 
   /**
    * Java DesktopInput.java:298 — `shouldShoot = !scene.hasMouse() && !locked
-   * && !state.isEditor()` (W12-R9b N1: the locked() half landed with R10-D1's
-   * inputLocks — cutscenes must not start shooting).
+   * && !state.isEditor()` (no input locks exist in this port).
    */
   private shouldShoot(): boolean {
     const scene = Core.scene;
-    return !(scene !== null && scene.hasMouse()) && !this.locked() && !state.isEditor;
+    return !(scene !== null && scene.hasMouse()) && !state.isEditor;
   }
 
   /**
    * Java UnitComp.prefRotation (L194-202) — preferred facing when not aiming
-   * at the cursor: the plan being built (rotateToBuilding types, e.g. mechs —
-   * W12-R4 D15: the port's builders faced their movement instead of the
-   * site), else mining target, else movement heading (omni), else keep.
+   * at the cursor: mining target, else movement heading (omni), else keep.
+   * (The port runs build plans on the core builder, not the unit, so the
+   * activelyBuilding branch never applies to the player.)
    */
-  prefRotation(unit: Unit): number {
-    if (this.playerActivelyBuilding() && unit.type.rotateToBuilding) {
-      // Java angleTo(buildPlan()) — the plan under construction: the ACTIVE
-      // SITE, else the queue head (plan drawx = x·ts + block.offset).
-      if (this.activeSite !== null) {
-        return unit.angleTo(this.activeSite.x, this.activeSite.y);
-      }
-      const plan = this.plans[0];
-      if (plan != null) {
-        const off = plan.block !== null ? plan.block.offset : 0;
-        return unit.angleTo(plan.x * tilesize + off, plan.y * tilesize + off);
-      }
-    }
+  private prefRotation(unit: Unit): number {
     if (unit.mineTile != null) {
       return unit.angleTo(unit.mineTile.worldx(), unit.mineTile.worldy());
     }
@@ -1790,19 +919,6 @@ class InputHandlerImpl {
     this.movement.set(xa, ya);
     if (!this.movement.isZero()) {
       this.movement.nor().scl(speed);
-    }
-    // Java DesktopInput.java:990-992 — Binding.mouseMove (mouseBack) steers
-    // toward the cursor while held: movement += (mouse − player)·(speed/25),
-    // capped at speed (arc Vec2.limit, W12-R4 D17).
-    if (input.keyDown(KeyCode.mouseBack)) {
-      const m = this.mouseWorld();
-      this.movement.x += (m.x - unit.x) * (speed / 25);
-      this.movement.y += (m.y - unit.y) * (speed / 25);
-      const ml = this.movement.len();
-      if (ml > speed) {
-        this.movement.x = (this.movement.x / ml) * speed;
-        this.movement.y = (this.movement.y / ml) * speed;
-      }
     }
 
     const mouse = this.mouseWorld();
@@ -1833,10 +949,9 @@ class InputHandlerImpl {
     this.mode = block === null ? PlaceMode.none : PlaceMode.placing;
     if (block !== null) {
       this.commandMode = false;
-      // Java DesktopInput.java:610-612 (clearBuilding || isPlacing()) — picking
-      // a block clears the schematic ghosts + lastSchematic
+      // Java DesktopInput.java:610-612 — picking a block clears the schematic
+      // ghosts (isPlacing() branch of the per-frame selectPlans reset)
       this.selectPlans.length = 0;
-      this.lastSchematic = null;
     }
   }
 
@@ -2028,86 +1143,69 @@ class InputHandlerImpl {
   }
 
   /**
-   * Places the current block (or the given one) at tile coords (Java
-   * DesktopInput click → flushPlans → player.unit().addBuild(plan) — the
-   * construction SITE is created lazily by updateBuildPlans when the builder
-   * is in range, like BuilderComp L163-189). Sandbox instant-finish goes
-   * through the SAME plan queue (Java BuilderComp L101-104: instant =
-   * rules.instantBuild && rules.infiniteResources processes every plan per
-   * frame; each site finishes in its first updateTile — infinite resources
-   * finish immediately, ConstructBlock.java L308). Only instantBuild BLOCKS
-   * (floors/environment) skip the site entirely (Build.beginPlace L129-134)
-   * — plus the port-only editor shortcut (the editor skips the building
-   * update pass, so a site would never progress).
+   * Places the current block (or the given one) at tile coords.
+   * Sandbox (infiniteResources) places instantly; normal mode queues a
+   * BuildPlan that consumes core items over time.
    */
   placeAt(x: number, y: number, block: Block | null = this.block, rotation = this.rotation): void {
     if (block === null) return;
-    // Java flushPlans/flushPlansReverse (L1814/L1825) validate with
-    // validPlace(x, y, block, rotation, null, TRUE) — unit overlap is skipped
-    // when flushing a drag (units standing on the line must not block the
-    // queue); the own-plans check still applies.
-    if (!this.validPlace(x, y, block, rotation, null, true)) return;
+    if (!this.validPlace(x, y, block, rotation)) return;
 
     const team = Vars.player.team;
     const tile = world.tile(x, y);
     if (tile === null) return;
 
-    // quick-rotate existing same block (Java Build.beginPlace L82-92 — note:
-    // no `rotate` conjunct; a same-block placement of a quickRotate block is
-    // a rotation, never a site)
-    if (tile.team() === team && tile.block === block && tile.build !== null && block.quickRotate) {
-      const prevRotation = tile.build.rotation;
+    // quick-rotate existing same block (Build.beginPlace branch)
+    if (tile.team() === team && tile.block === block && tile.build !== null && block.quickRotate && block.rotate) {
       tile.build.rotation = Mathf.mod(rotation, 4);
       tile.build.updateProximity();
       tile.build.noSleep();
       Fx.rotateBlock.at(tile.build.x, tile.build.y, block.size);
-      Events.fire(new BuildRotateEvent(tile.build, null, prevRotation));
       getSound('blockRotate').play(1, 0, 1 + Mathf.range(0.1));
       return;
     }
 
-    // Java Build.beginPlace L129-134: instantBuild BLOCKS complete
-    // immediately — begin event + placeBegan + constructFinish, no site.
-    // (Port-only: state.isEditor — see the method comment.)
-    if (block.instantBuild || state.isEditor) {
-      Events.fire(new BlockBuildBeginEvent(tile, team, null, false));
-      block.placeBegan(tile, tile.block);
-      constructFinish(new BuildPlan(x, y, rotation, block), team);
+    // break props in the way (Build.beginPlace)
+    tile.getLinkedTilesAsCons(block, (t) => {
+      if (!t.block.isAir() && t.block.alwaysReplace) {
+        t.remove();
+      }
+    });
+
+    if (this.instantBuild()) {
+      this.finishPlace(new BuildPlan(x, y, rotation, block));
       return;
     }
 
-    // queue the plan (Java player.unit().addBuild — BuildPlan already on this
-    // tile replaces the old one; a duplicate for the same tile+block is not
-    // re-queued)
+    // queue the plan (player.unit().addBuild)
     const plan = new BuildPlan(x, y, rotation, block);
+    plan.initAccumulators();
     if (!this.plans.some((p) => p.x === x && p.y === y && !p.breaking && p.block === block)) {
       this.plans.push(plan);
     }
   }
 
-  /**
-   * Breaks the building at tile coords (Java queues a BREAK plan — the
-   * deconstruction site is created lazily by updateBuildPlans when the
-   * builder is in range: Build.beginBreak; sandbox deconstruction finishes
-   * instantly in the site's first updateTile, like Java).
-   */
+  /** Breaks the building at tile coords (refund in sandbox). */
   breakAt(x: number, y: number): void {
     if (!this.validBreak(x, y)) return;
     const tile = world.tileBuilding(x, y);
     if (tile === null) return;
-    const team = Vars.player.team;
 
-    // port-only: the editor skips the building update pass (logic.ts), so a
-    // deconstruction site would never progress — break directly there.
-    if (state.isEditor) {
-      deconstructFinish(tile.x, tile.y, team);
+    if (this.instantBuild()) {
+      this.finishBreak(tile.x, tile.y);
       return;
     }
 
     const plan = new BuildPlan(tile.x, tile.y);
+    plan.initAccumulators();
+    plan.progress = 1;
     if (!this.plans.some((p) => p.x === tile.x && p.y === tile.y && p.breaking)) {
       this.plans.push(plan);
     }
+  }
+
+  private instantBuild(): boolean {
+    return state.rules.infiniteResources || state.rules.instantBuild || state.isEditor;
   }
 
   /** InputHandler.tryBreakBlock. */
@@ -2115,87 +1213,16 @@ class InputHandlerImpl {
     if (this.validBreak(x, y)) this.breakAt(x, y);
   }
 
-  /**
-   * Java InputHandler.rotateBlock (L686-702, the Call.rotateBlock remote) —
-   * quick-rotate a placed building in place: rotation ±1, proximity update,
-   * wake, FX + sound, BuildRotateEvent. Triggered by R (Binding.rotatePlaced)
-   * held + a scroll notch over an own rotate+quickRotate building
-   * (DesktopInput.java L894-896).
-   */
-  rotateBlockPlaced(build: Building, direction: boolean): void {
-    if (build == null) return;
-    const previous = build.rotation;
-    build.rotation = Mathf.mod(build.rotation + (direction ? 1 : -1), 4);
-    build.updateProximity();
-    build.noSleep();
-    Fx.rotateBlock.at(build.x, build.y, build.block!.size);
-    getSound('blockRotate').play(1, 0, 1 + Mathf.range(0.1));
-    Events.fire(new BuildRotateEvent(build, this.playerUnit(), previous));
-  }
-
   // -- placement validity (Build.validPlaceIgnoreUnits subset) -----------------
 
-  /** Build.validPlace (L168-175): validPlaceIgnoreUnits + checkNoUnitOverlap.
-   * (Java drawBuildPlans L1453 validates queued plans with the STATIC
-   * Build.validPlace — WITHOUT InputHandler's own-queued-plans check — so the
-   * queued ghost tint is this, not the full validPlace below. Java
-   * BuildTurret.java L163/L209 uses the static form too — defense.ts callers
-   * should use this (W12-F2 report patch).) */
-  buildValidPlace(x: number, y: number, type: Block, rotation: number): boolean {
-    return this.validPlaceIgnoreUnits(x, y, type, rotation) && this.checkNoUnitOverlap(type, x, y);
-  }
-
-  /** Java InputHandler.validPlace(x, y, type, rotation, ignore, ignoreUnits)
-   * (L2349-2387): Build.validPlace (or the ignoreUnits variant when flushing
-   * line/schematic plans, L1814/L1825/L1798) + the own-queued-plans overlap
-   * check (L2365-2385, W12-R4 D5): with plans queued, a non-breaking plan
-   * whose block rect overlaps the new footprint invalidates the placement
-   * UNLESS the new type can replace it at the exact same tile (vpPredicate
-   * L2360-2363). Affects the ghost tint, line/schematic previews and
-   * flushPlans — the port showed valid where vanilla shows red. */
-  validPlace(x: number, y: number, type: Block, rotation: number, ignore: BuildPlan | null = null, ignoreUnits = false): boolean {
-    // Java Build.validPlace = validPlaceIgnoreUnits && checkNoUnitOverlap
-    if (!(ignoreUnits
-      ? this.validPlaceIgnoreUnits(x, y, type, rotation)
-      : this.buildValidPlace(x, y, type, rotation))) {
-      return false;
-    }
-
-    const unit = this.playerUnit();
-    if (unit !== null && unit.canBuild() && this.plans.length > 0) {
-      const s = type.size * tilesize;
-      const fx = x * tilesize + type.offset - s / 2;
-      const fy = y * tilesize + type.offset - s / 2;
-      for (const plan of this.plans) {
-        // vpPredicate (L2360-2363): plan != ignore (the DRAGGED plan passes
-        // itself as ignore — DesktopInput L157) && !plan.breaking &&
-        // !(canReplace(plan.block) && same tile)
-        if (plan === ignore || plan.breaking || plan.block === null) continue;
-        if (type.canReplace(plan.block) && plan.x === x && plan.y === y) continue;
-        plan.bounds(tmpBounds1);
-        const r = tmpBounds1;
-        // arc QuadTree.find → Rect.overlaps (strict)
-        if (r.x < fx + s && r.x + r.w > fx && r.y < fy + s && r.y + r.h > fy) return false;
-      }
-    }
-
-    return true;
-  }
-
-  /** Build.validPlaceIgnoreUnits — the shared body of validPlace (BuilderComp
-   *  L164 re-validates placement WITHOUT unit overlap before beginPlace;
-   *  units are checked separately so a blocked site can rotate its plan to
-   *  the back of the queue instead of dropping it). */
-  private validPlaceIgnoreUnits(x: number, y: number, type: Block, rotation: number): boolean {
+  validPlace(x: number, y: number, type: Block, rotation: number): boolean {
     if (type === null) return false;
     const team = Vars.player.team;
 
-    // visibility + banned blocks (Java checkVisible branch — Build.java
-    // L194-196: !type.environmentBuildable() also refuses placement, e.g.
-    // erekir-only blocks on serpulo maps. W15-P1 (F8b patch #3).)
+    // visibility + banned blocks (Java checkVisible branch)
     if (!state.rules.editor) {
       const visible = type.buildVisibility !== BuildVisibility.hidden || state.rules.revealedBlocks.has(type.name);
-      if (!visible || !type.environmentBuildable() || state.rules.isBannedBlock(type.name)) return false;
+      if (!visible || state.rules.isBannedBlock(type.name)) return false;
     }
 
     // enemy core build radius (Java checkCoreRadius / anyEnemyCoresWithinBuildRadius)
@@ -2215,16 +1242,6 @@ class InputHandlerImpl {
     if (tile === null) return false;
 
     if (!type.canPlaceOn(tile, team, rotation)) return false;
-
-    // Java Build.java L224-227: floors have different checks — an overlay
-    // replaces the overlay layer, other floors the floor layer; the same
-    // floor already being there → invalid (early return skips the building
-    // checks below). Port: isFloor()/isOverlay() are block.ts stubs, so
-    // instanceof the blocks-def classes (NOT a block.ts↔blocks-def import
-    // cycle). W15-P1 (F8b patch #1).
-    if (type instanceof FloorBlockDef) {
-      return type instanceof OverlayFloorBlock ? tile.overlay !== type : tile.floor !== type;
-    }
 
     // darkness check
     if (!type.ignoreBuildDarkness && world.getDarkness(x, y) >= 3) return false;
@@ -2246,30 +1263,12 @@ class InputHandlerImpl {
         if (
           check === null || // nothing there
           (type.size === 2 && world.getDarkness(wx, wy) >= 3) ||
-          // Java Build.java L252: can't build in undiscovered static fog
-          // (W14-FOG3 G4; false when the fog rule is off → unchanged).
-          (state.rules.staticFog && state.rules.fog && !fogControl.isDiscovered(team, wx, wy)) ||
           ((check.floor as FloorBlock).isDeep?.() === true && !type.floating && !type.requiresWater && !type.placeableLiquid) || // deep water
           (!state.rules.derelictRepair && check.team() === Team.derelict && check.build !== null) ||
           (type === check.block && check.build !== null && rotation === check.build.rotation && type.rotate) || // same block, same rotation
           !check.interactable(team) || // cannot interact
           (!check.floor.placeableOn && !type.ignoreBuildDarkness) || // solid floor
-          !( // Java Build.java L260-262: (can-replace OR can-be-replaced OR
-            // derelict-same-type OR same-type-in-construction) AND the placed
-            // block's (grown) bounds contain the existing block's bounds
-            (
-              type.canReplace(check.block) ||
-              (check.build !== null && check.build.canBeReplaced(type)) ||
-              check.block.isAir() || check.block.alwaysReplace ||
-              (type === check.block && team !== Team.derelict && check.team() === Team.derelict) || // replace derelict block of same type
-              // "same type in construction" — re-dragging/re-placing over an
-              // in-progress site of the SAME block is valid (extends a
-              // conveyor line through its own site, re-queues a stalled one)
-              (check.build instanceof ConstructBuild && check.build.current === type &&
-                check.centerX() === tile.x && check.centerY() === tile.y)
-            ) &&
-            boundsGrowContains(type, tile.x, tile.y, check)
-          ) || // no replacement
+          !(type.canReplace(check.block) || (check.build !== null && check.build.canBeReplaced(type)) || check.block.isAir() || check.block.alwaysReplace) || // no replacement
           (type.requiresWater && (check.floor as FloorBlock).liquidDrop !== Liquids.water) // requires water but none found
         ) {
           return false;
@@ -2277,14 +1276,8 @@ class InputHandlerImpl {
       }
     }
 
-    // Java: Build.java L268-271 — placeRangeCheck rules (erekir) forbid
-    // placement within an enemy building's placeOverlapRange + 4 (the red
-    // brackets drawOverlapCheck already draws). checkCoreRadius is always
-    // true here (the core-radius block above runs unconditionally ≙ Java's
-    // validPlace passing checkCoreRadius=true).
-    if (state.rules.placeRangeCheck && !state.isEditor && this.getEnemyOverlap(type, team, x, y) !== null) {
-      return false;
-    }
+    // Java Build.validPlace = validPlaceIgnoreUnits && checkNoUnitOverlap
+    if (!this.checkNoUnitOverlap(type, x, y)) return false;
 
     return true;
   }
@@ -2366,7 +1359,7 @@ class InputHandlerImpl {
   /** InputHandler.overrideLineRotation (DesktopInput scroll-during-line lock). */
   private overrideLineRotation = false;
 
-  updateLinePlans(): void {
+  private updateLinePlans(): void {
     this.linePlans.length = 0;
     if (this.block === null || this.selectX === -1) return;
     const cursorX = this.cursorTileX();
@@ -2378,70 +1371,6 @@ class InputHandlerImpl {
       // Java updateLine: rotation follows the last placed line piece
       this.rotation = l.rotation;
     }
-
-    // Java InputHandler.updateLine L1952-1961 (the "blockreplace" setting,
-    // default ON, registered by the settings dialog — dialogs.ts checkPref):
-    // per plan, block.getReplacement(plan, linePlans) — a conveyor/conduit
-    // line crossing a PERPENDICULAR existing line at a position with line
-    // plans continuing on both sides becomes a JUNCTION (Ducts never replace
-    // in v159.7 — the junctionReplacement assignment is commented out,
-    // Duct.java L69) — and then block.handlePlacementLine(linePlans), the
-    // per-family bridge pass (W15-F7: calculateBridges + the ItemBridge link
-    // configs, see handlePlacementLine below).
-    if (settings.getBool('blockreplace', true)) {
-      for (const plan of this.linePlans) {
-        const replace = this.lineReplacement(plan);
-        if (replace !== null && replace !== plan.block && contentUnlockedNow(replace)) {
-          plan.block = replace;
-        }
-      }
-      this.handlePlacementLine();
-    }
-  }
-
-  /**
-   * Block.getReplacement (Block.java L790-792) returns `this` by default;
-   * the vanilla overrides are Conveyor.getReplacement (Conveyor.java
-   * L112-121) and Conduit.getReplacement (Conduit.java L123-131). The
-   * junctionReplacement field + this logic live on the block classes in
-   * Java; the port's block defs are outside this file's ownership, so the
-   * dispatch is here (exact Java logic, same conditions):
-   *   cont(d4(req.rotation)) && cont(d4(req.rotation - 2)) &&
-   *   the tile's existing block is a conveyor/conduit rotated PERPENDICULAR
-   *   (mod(existingBuild.rotation - req.rotation, 2) == 1)
-   * where cont(p) = a line plan exists at the neighbor position (the Java
-   * instanceof conjunct is on req.block — constant true per family).
-   */
-  private lineReplacement(plan: BuildPlan): Block | null {
-    const block = plan.block;
-    if (block === null) return null;
-    const conveyor = block instanceof ConveyorBlock;
-    const conduit = !conveyor && block instanceof ConduitBlock;
-    if (!conveyor && !conduit) return block; // Java default: `this`
-
-    // Java Conveyor.init L67 / Conduit.init L64 (reinforced-conduit overrides
-    // it in Blocks.java L2425; ducts have none — Duct.java L69).
-    const junction: Block | null = conveyor
-      ? Blocks.junction
-      : (block as ConduitBlock & { junctionReplacement?: Block | null }).junctionReplacement ?? Blocks.liquidJunction;
-    if (junction == null) return block;
-
-    // cont(p): any line plan at the neighbor position (Java: the plan set is
-    // checked with req.block's family as a constant conjunct)
-    const cont = (rot: number): boolean => {
-      const p = Geometry.d4[Mathf.mod(rot, 4)];
-      return this.linePlans.some((o) => o.x === plan.x + p.x && o.y === plan.y + p.y);
-    };
-    if (!cont(plan.rotation) || !cont(plan.rotation - 2)) return block;
-
-    // the EXISTING block must be a perpendicular conveyor/conduit
-    const tile = world.tile(plan.x, plan.y);
-    if (tile === null || tile.build === null) return block;
-    const existing = conveyor
-      ? tile.block instanceof ConveyorBlock
-      : tile.block instanceof ConduitBlock;
-    if (!existing) return block;
-    return Mathf.mod(tile.build.rotation - plan.rotation, 2) === 1 ? junction : block;
   }
 
   /** InputHandler.iterateLine. */
@@ -2449,10 +1378,6 @@ class InputHandlerImpl {
     const block = this.block;
     const input = Core.input;
     let diagonal = input !== null && input.keyDown(KeyCode.controlLeft);
-    // Java InputHandler.iterateLine L2432-2434: the mobile "swapdiagonal"
-    // setting flips diagonal mode (SettingsMenuDialog.java L567 forces the
-    // setting off on desktop, so this only ever fires on mobile).
-    if (Vars.mobile && settings.getBool('swapdiagonal', false)) diagonal = !diagonal;
     if (block !== null && block.swapDiagonalPlacement) diagonal = !diagonal;
 
     let endRotation = -1;
@@ -2461,14 +1386,12 @@ class InputHandlerImpl {
 
     let points: { x: number; y: number }[];
     if (diagonal && (block === null || block.allowDiagonal)) {
-      // Placement.upgradeLine (Java InputHandler.java L2443-2445: start AND end
-      // are ChainedBuildings — NOT "have a next": dragging along a chain to
-      // its TIP (end has no next) still upgrades, W12-R4 D14) + canReplace on
-      // both ends.
+      // Placement.upgradeLine: drag along an existing conveyor/duct chain
+      const chainedStart = startBuild !== null && this.chainNext(startBuild) !== null;
       if (
-        block !== null && this.isChained(startBuild) && this.isChained(endBuild) &&
-        endBuild!.block !== null && startBuild!.block !== null &&
-        block.canReplace(endBuild!.block!) && block.canReplace(startBuild!.block!)
+        block !== null && chainedStart && endBuild !== null && this.chainNext(endBuild) !== null &&
+        endBuild.tile !== null && startBuild!.tile !== null &&
+        block.canReplace(endBuild.block!) && block.canReplace(startBuild!.block!)
       ) {
         points = this.upgradeLine(startX, startY, endX, endY);
       } else {
@@ -2480,22 +1403,12 @@ class InputHandlerImpl {
       points = this.normalizeLine(startX, startY, endX, endY);
     }
 
-    // Java L2455-2460: endRotation = end.rotation when the second-to-last
-    // point is not a chained building (isChained, not chainNext).
-    if (points.length > 1 && this.isChained(endBuild)) {
+    if (points.length > 1 && endBuild !== null && this.chainNext(endBuild) !== null) {
       const secondToLast = points[points.length - 2];
       const prevBuild = world.build(secondToLast.x, secondToLast.y);
-      if (!this.isChained(prevBuild)) {
-        endRotation = endBuild!.rotation;
+      if (prevBuild === null || this.chainNext(prevBuild) === null) {
+        endRotation = endBuild.rotation;
       }
-    }
-
-    // Java InputHandler.iterateLine L2462-2464: block.changePlacementPath(points,
-    // rotation, diagonal) — the per-block line path transform (W15-F7). Vanilla
-    // overrides: power nodes / beam nodes / lights / bridges place SPARSELY
-    // (Placement.calculateNodes) instead of filling every tile of the line.
-    if (block !== null) {
-      this.changePlacementPath(points, block, this.rotation, diagonal);
     }
 
     const angle = Angles2.angle(startX, startY, endX, endY);
@@ -2523,10 +1436,7 @@ class InputHandlerImpl {
 
       const next = i === points.length - 1 ? null : points[i + 1];
       let rotation = baseRotation;
-      // Java L2484: `!ignoreLineRotation || mobile` — on mobile even
-      // ignoreLineRotation blocks (turrets, BeamDrill, WallCrafter) keep the
-      // per-segment line rotation; the ignore applies on desktop only.
-      if ((!this.overrideLineRotation || diagonal) && !(block !== null && block.ignoreLineRotation && !Vars.mobile)) {
+      if ((!this.overrideLineRotation || diagonal) && !(block !== null && block.ignoreLineRotation)) {
         let result = baseRotation;
         if (next !== null) {
           result = Tile.relativeToCoords(point.x, point.y, next.x, next.y);
@@ -2544,357 +1454,6 @@ class InputHandlerImpl {
       out.push({ x: point.x, y: point.y, rotation });
     }
     return out;
-  }
-
-  /**
-   * Java InputHandler.iterateLine L2462-2464 → block.changePlacementPath(points,
-   * rotation, diagonal) dispatch (W15-F7). Vanilla overrides:
-   * - PowerNode.java L179-181: Placement.calculateNodes with
-   *   overlaps(world.tile(p), world.tile(o)) — PowerNode.overlaps(Tile, Tile)
-   *   (L216-219). A power node drag places SPARSELY LINKED nodes, not a solid
-   *   line (round-8 item 10).
-   * - BeamNode.java L108-112: same, but ONLY when !diagonal, with a Chebyshev
-   *   range + size - 1 predicate.
-   * - LightBlock.java L55-58: circle with placeRadius2 = pow(radius*0.7/ts, 2)*3.
-   * - ItemBridge.java L193-195 and DirectionBridge.java L90-92 (duct bridges,
-   *   DuctBridge extends DirectionBridge): Chebyshev <= range — bridge drags
-   *   place only the two ends + intermediate nodes that can span the gaps.
-   * All other blocks keep the raw normalized line (Block.changePlacementPath
-   * is a no-op).
-   */
-  private changePlacementPath(points: { x: number; y: number }[], block: Block, rotation: number, diagonal: boolean): void {
-    if (block instanceof PowerNodeBlock) {
-      // PowerNode.overlaps(Tile, Tile) — circle(src.worldx()+offset,
-      // src.worldy()+offset, laserRange*ts) vs rect centered
-      // other.worldx()+offset with THIS block's size (Java L218 quirk: the
-      // other node's rect uses the placed block's size/offset, not its own);
-      // a null tile on either side counts as overlapping (L217).
-      const range = block.laserRange * tilesize;
-      const size = block.size * tilesize;
-      this.calculateNodes(points, block, rotation, (p, o) => {
-        if (world.tile(p.x, p.y) === null || world.tile(o.x, o.y) === null) return true;
-        return circleRectOverlap(
-          p.x * tilesize + block.offset, p.y * tilesize + block.offset, range,
-          o.x * tilesize + block.offset - size / 2, o.y * tilesize + block.offset - size / 2, size, size
-        );
-      });
-    } else if (block instanceof BeamNodeBlock) {
-      // Java BeamNode: `if(!diagonal)` — a Ctrl-drag keeps the raw line.
-      if (!diagonal) {
-        const range = block.range + block.size - 1;
-        this.calculateNodes(points, block, rotation, (p, o) => Math.max(Math.abs(p.x - o.x), Math.abs(p.y - o.y)) <= range);
-      }
-    } else if (block instanceof LightBlockDef) {
-      const placeRadius2 = Math.pow((block.radius * 0.7) / tilesize, 2) * 3;
-      this.calculateNodes(points, block, rotation, (p, o) => {
-        const dx = p.x - o.x, dy = p.y - o.y;
-        return dx * dx + dy * dy <= placeRadius2;
-      });
-    } else if (block instanceof DirectionBridgeBlock) {
-      // DirectionBridge.java L31 `public int range = 4;` — the Java class
-      // default; the port's ItemBridgeBlock base inits range = 0 and the
-      // duct-bridge def does not override it, so the class default is applied
-      // here (Java DuctBridge inherits 4).
-      const range = block.range > 0 ? block.range : 4;
-      this.calculateNodes(points, block, rotation, (p, o) => Math.max(Math.abs(p.x - o.x), Math.abs(p.y - o.y)) <= range);
-    } else if (block instanceof ItemBridgeBlock) {
-      // ItemBridge family: bridge-conveyor / phase-conveyor / bridge-conduit /
-      // phase-conduit (all set `range` in their defs). DirectionBridge is a
-      // separate Java hierarchy (handled above).
-      const range = block.range;
-      this.calculateNodes(points, block, rotation, (p, o) => Math.max(Math.abs(p.x - o.x), Math.abs(p.y - o.y)) <= range);
-    }
-  }
-
-  /**
-   * Placement.calculateNodes (Placement.java L92-125) — "calculates optimal
-   * node placement for nodes with spacing. Used for bridges and power nodes."
-   * Keeps the first/last points and any validPlace point of the line, then
-   * greedily links each kept node to the FURTHEST later node that overlaps it.
-   * Mutates `points` in place (Java clears + refills the same Seq).
-   */
-  private calculateNodes(points: { x: number; y: number }[], block: Block, rotation: number,
-    overlapper: (point: { x: number; y: number }, other: { x: number; y: number }) => boolean): void {
-    // Java L96: base.selectFrom(points, p == first || p == peek || validPlace)
-    const base = points.filter(
-      (p) => p === points[0] || p === points[points.length - 1] || this.validPlace(p.x, p.y, block, rotation)
-    );
-    const result: { x: number; y: number }[] = [];
-    let addedLast = false;
-
-    let i = 0;
-    outer: while (i < base.length) {
-      const point = base[i];
-      result.push(point);
-      if (i === base.length - 1) addedLast = true;
-
-      // find the furthest node that overlaps this one (Java L106-115)
-      for (let j = base.length - 1; j > i; j--) {
-        if (overlapper(point, base[j])) {
-          // add node to list and start searching for node that overlaps the next one
-          i = j;
-          continue outer;
-        }
-      }
-
-      // if it got here, that means nothing was found. try to proceed to the next node anyway
-      i++;
-    }
-
-    if (!addedLast && base.length > 0) result.push(base[base.length - 1]);
-
-    points.length = 0;
-    points.push(...result);
-  }
-
-  /** Placement.isSidePlace (Placement.java L127-129). */
-  private isSidePlace(plans: BuildPlan[]): boolean {
-    return plans.length > 1 &&
-      Mathf.mod(Tile.relativeToCoords(plans[0].x, plans[0].y, plans[1].x, plans[1].y) - plans[0].rotation, 2) === 1;
-  }
-
-  /**
-   * Java ItemBridge.positionsValid (ItemBridge.java L157-164; DirectionBridge
-   * L198-206 — identical bodies): same row/column and within the bridge's
-   * range. `range` here follows the Java class defaults (DirectionBridge
-   * fields default to 4, ItemBridge to its per-block value).
-   */
-  private bridgePositionsValid(bridge: Block, x1: number, y1: number, x2: number, y2: number): boolean {
-    const range = bridge instanceof DirectionBridgeBlock ? (bridge.range > 0 ? bridge.range : 4) : (bridge as ItemBridgeBlock).range;
-    if (x1 === x2) {
-      return Math.abs(y1 - y2) <= range;
-    } else if (y1 === y2) {
-      return Math.abs(x1 - x2) <= range;
-    }
-    return false;
-  }
-
-  /**
-   * The shared placeable predicate of Placement.calculateBridges (ItemBridge
-   * variant L143-145, DirectionBridge variant L218-220): a plan is placeable
-   * when validPlace (or the same block is already there — "don't count the
-   * same block as inaccessible") AND it is not a mis-rotated avoid-family
-   * building (everything except the first plan).
-   */
-  private bridgePlaceable(plans: BuildPlan[], plan: BuildPlan, avoid: (b: Block) => boolean): boolean {
-    const tile = plan.tile();
-    const build = world.build(plan.x, plan.y);
-    return (
-      (this.validPlace(plan.x, plan.y, plan.block!, plan.rotation) || (tile !== null && tile.block === plan.block)) &&
-      !(plan !== plans[0] && build !== null && build.rotation !== plan.rotation && avoid(tile!.block))
-    );
-  }
-
-  /**
-   * Placement.calculateBridges(plans, ItemBridge bridge, hasJunction, avoid)
-   * (Placement.java L131-208) — converts the unplaceable stretches of a
-   * dragged conveyor/conduit line into bridge-conveyor links: both gap ends
-   * become the bridge block and the near end (or far end, `rotated`) carries
-   * the relative Point2 link config. Mutates `plans` in place (plans.set).
-   */
-  private calculateBridges(plans: BuildPlan[], bridge: ItemBridgeBlock, hasJunction: boolean, avoid: (b: Block) => boolean): void {
-    if (this.isSidePlace(plans) || plans.length === 0) return;
-
-    // check for orthogonal placement + unlocked state (Java L138-141)
-    if (!(plans[0].x === plans[plans.length - 1].x || plans[0].y === plans[plans.length - 1].y) || !contentUnlockedNow(bridge)) {
-      return;
-    }
-
-    const placeable = (plan: BuildPlan): boolean => this.bridgePlaceable(plans, plan, avoid);
-
-    const result: BuildPlan[] = [];
-
-    // Java L148: the first plan's tile faces the LAST plan (relative +2) →
-    // the FAR end gets the link config instead of the near one.
-    const firstTile = plans[0].tile();
-    const rotated = firstTile !== null &&
-      firstTile.absoluteRelativeTo(plans[plans.length - 1].x, plans[plans.length - 1].y) === Mathf.mod(plans[0].rotation + 2, 4);
-
-    let i = 0;
-    outer: while (i < plans.length) {
-      const cur = plans[i];
-      result.push(cur);
-
-      // gap found (Java L156)
-      if (i < plans.length - 1 && placeable(cur) && !placeable(plans[i + 1])) {
-        let wereSame = true;
-
-        // find the closest valid position within range
-        for (let j = i + 1; j < plans.length; j++) {
-          const other = plans[j];
-
-          // out of range now, set to current position and keep scanning forward for next occurrence
-          if (!this.bridgePositionsValid(bridge, cur.x, cur.y, other.x, other.y)) {
-            // add 'missed' conveyors
-            for (let k = i + 1; k < j; k++) {
-              result.push(plans[k]);
-            }
-            i = j;
-            continue outer;
-          } else if (placeable(other)) {
-            if (wereSame && hasJunction) {
-              // the gap is fake, it's just conveyors that can be replaced with junctions
-              i++;
-              continue outer;
-            } else {
-              // found a link, assign bridges
-              cur.block = bridge;
-              other.block = bridge;
-              if (rotated) {
-                other.config = new Point2(cur.x - other.x, cur.y - other.y);
-              } else {
-                cur.config = new Point2(other.x - cur.x, other.y - cur.y);
-              }
-
-              i = j;
-              continue outer;
-            }
-          }
-
-          if (other.tile() !== null && !avoid(other.tile()!.block)) {
-            wereSame = false;
-          }
-        }
-
-        // if it got here, that means nothing was found. this likely means there's a bunch of stuff at the end; add it and bail out
-        for (let j = i + 1; j < plans.length; j++) {
-          result.push(plans[j]);
-        }
-        break;
-      } else {
-        i++;
-      }
-    }
-
-    plans.length = 0;
-    plans.push(...result);
-  }
-
-  /**
-   * Placement.calculateBridges(plans, DirectionBridge bridge, hasJunction,
-   * avoid) (Placement.java L210-276) — the duct-bridge variant: same gap
-   * scan, but the linked plans only become the bridge block (duct bridges
-   * auto-link by rotation; no config assignment, no `rotated` case).
-   */
-  private calculateBridgesDirection(plans: BuildPlan[], bridge: DirectionBridgeBlock, hasJunction: boolean, avoid: (b: Block) => boolean): void {
-    if (this.isSidePlace(plans) || plans.length === 0) return;
-
-    // check for orthogonal placement + unlocked state (Java L213-216)
-    if (!(plans[0].x === plans[plans.length - 1].x || plans[0].y === plans[plans.length - 1].y) || !contentUnlockedNow(bridge)) {
-      return;
-    }
-
-    const placeable = (plan: BuildPlan): boolean => this.bridgePlaceable(plans, plan, avoid);
-
-    const result: BuildPlan[] = [];
-
-    let i = 0;
-    outer: while (i < plans.length) {
-      const cur = plans[i];
-      result.push(cur);
-
-      // gap found (Java L230)
-      if (i < plans.length - 1 && placeable(cur) && !placeable(plans[i + 1])) {
-        let wereSame = true;
-
-        // find the closest valid position within range
-        for (let j = i + 1; j < plans.length; j++) {
-          const other = plans[j];
-
-          // out of range now, set to current position and keep scanning forward for next occurrence
-          if (!this.bridgePositionsValid(bridge, cur.x, cur.y, other.x, other.y)) {
-            // add 'missed' conveyors
-            for (let k = i + 1; k < j; k++) {
-              result.push(plans[k]);
-            }
-            i = j;
-            continue outer;
-          } else if (placeable(other)) {
-            if (wereSame && hasJunction) {
-              // the gap is fake, it's just conveyors that can be replaced with junctions
-              i++;
-              continue outer;
-            } else {
-              // found a link, assign bridges
-              cur.block = bridge;
-              other.block = bridge;
-              i = j;
-              continue outer;
-            }
-          }
-
-          if (other.tile() !== null && !avoid(other.tile()!.block)) {
-            wereSame = false;
-          }
-        }
-
-        // if it got here, that means nothing was found. this likely means there's a bunch of stuff at the end; add it and bail out
-        for (let j = i + 1; j < plans.length; j++) {
-          result.push(plans[j]);
-        }
-        break;
-      } else {
-        i++;
-      }
-    }
-
-    plans.length = 0;
-    plans.push(...result);
-  }
-
-  /**
-   * Java InputHandler.updateLine L1960 → block.handlePlacementLine(linePlans)
-   * dispatch (W15-F7). Vanilla overrides:
-   * - Conveyor.java L94-98 (incl. ArmoredConveyor; StackConveyor extends Block
-   *   in Java — no pass): bridges = itemBridge, junction = junction →
-   *   calculateBridges(itemBridge, hasJunction, avoid = Conveyor).
-   * - Duct.java L123-127 (duct/large-duct; OverflowDuct extends Block — no
-   *   pass): bridge = ductBridge, junctionReplacement is commented out in
-   *   v159.7 → hasJunction FALSE, avoid = Duct | StackConveyor | Conveyor.
-   * - Conduit.java L140-148: rotBridge (reinforced-bridge-conduit, a
-   *   DirectionBridge) when set, else bridgeConduit; hasJunction TRUE, avoid
-   *   = Conduit.
-   * - ItemBridge.java L182-190 (bridge-conveyor / phase-conveyor /
-   *   bridge-conduit / phase-conduit): consecutive in-range plans get the
-   *   relative Point2 link config. DirectionBridge (duct bridges) has NO
-   *   handlePlacementLine in Java — they auto-link by rotation.
-   */
-  private handlePlacementLine(): void {
-    const block = this.block;
-    const plans = this.linePlans;
-    if (block === null || plans.length === 0) return;
-
-    if (block instanceof ConveyorBlock) {
-      // Java Conveyor.init L67-68: junctionReplacement = Blocks.junction,
-      // bridgeReplacement = Blocks.itemBridge; hasJunctionReplacement =
-      // junctionReplacement != null → true.
-      this.calculateBridges(plans, Blocks.itemBridge, true, (b) => b instanceof ConveyorBlock);
-    } else if (block instanceof DuctBlock) {
-      // Java Duct.init L68: bridgeReplacement = Blocks.ductBridge; Duct.java
-      // L125: hasJunction = junctionReplacement != null && ... → false.
-      this.calculateBridgesDirection(plans, Blocks.ductBridge, false,
-        (b) => b instanceof DuctBlock || b instanceof StackConveyorBlock || b instanceof ConveyorBlock);
-    } else if (block instanceof ConduitBlock) {
-      // Java Conduit.java L143-147: the rotBridge (reinforced conduit only,
-      // wired in blocks.ts) when it is a DirectionBridge, else the plain
-      // bridgeReplacement (init L65 → bridgeConduit); hasJunction hardcoded
-      // true; avoid = Conduit.
-      const rot = (block as ConduitBlock & { rotBridgeReplacement?: Block | null }).rotBridgeReplacement ?? null;
-      if (rot instanceof DirectionBridgeBlock) {
-        this.calculateBridgesDirection(plans, rot, true, (b) => b instanceof ConduitBlock);
-      } else {
-        this.calculateBridges(plans, Blocks.bridgeConduit, true, (b) => b instanceof ConduitBlock);
-      }
-    } else if (block instanceof ItemBridgeBlock && !(block instanceof DirectionBridgeBlock)) {
-      // Java ItemBridge.handlePlacementLine L182-190.
-      for (let i = 0; i < plans.length - 1; i++) {
-        const cur = plans[i];
-        const next = plans[i + 1];
-        if (this.bridgePositionsValid(block, cur.x, cur.y, next.x, next.y)) {
-          cur.config = new Point2(next.x - cur.x, next.y - cur.y);
-        }
-      }
-    }
   }
 
   /** Placement.normalizeLine — two points into one straight line, no diagonals. */
@@ -2964,32 +1523,17 @@ class InputHandlerImpl {
     return points;
   }
 
-  /** Java `instanceof ChainedBuilding` — the chained block family of the
-   *  port (ConveyorBuild + ConduitBuild; DuctBuild is NOT chained,
-   *  Conduit.java L155 vs Duct.java L130 — W11-R2b B5). A TYPE test only:
-   *  it does not require a next building to exist (unlike chainNext). */
-  private isChained(build: Building | null): boolean {
-    return build instanceof ConveyorBuild || build instanceof ConduitBuild;
-  }
-
-  /** Placement.upgradeLine (Placement.java L77-89) — follow an existing
-   *  chained conveyor/duct line. */
+  /** Placement.upgradeLine — follow an existing chained conveyor/duct line. */
   private upgradeLine(startX: number, startY: number, endX: number, endY: number): { x: number; y: number }[] {
     const points: { x: number; y: number }[] = [];
     let build = world.build(startX, startY);
     points.push({ x: startX, y: startY });
     const closed = new Set<number>();
-    // Java L83: `build instanceof ChainedBuilding && (tile != end) &&
-    // closed.add(id)` — the next-null check is INSIDE the loop (L84): a broken
-    // chain falls back to pathfinding, reaching the TIP returns the points.
     while (
-      this.isChained(build) && build!.tile !== null &&
-      (build!.tile.x !== endX || build!.tile.y !== endY) && !closed.has(build!.id)
+      build !== null && this.chainNext(build) !== null && build.tile !== null &&
+      (build.tile.x !== endX || build.tile.y !== endY) && !closed.has(build.id)
     ) {
-      closed.add(build!.id);
-      if (this.chainNext(build) === null) {
-        return this.pathfindLine(true, startX, startY, endX, endY);
-      }
+      closed.add(build.id);
       build = this.chainNext(build);
       if (build === null || build.tile === null) break;
       points.push({ x: build.tile.x, y: build.tile.y });
@@ -3001,20 +1545,11 @@ class InputHandlerImpl {
     return points;
   }
 
-  /** ChainedBuilding.next() — the chained continuation of a conveyor/conduit. */
+  /** ChainedBuilding.next() — the chained continuation of a conveyor/duct. */
   private chainNext(build: Building | null): Building | null {
-    // Java ChainedBuilding family (iterateLine upgradeLine/endRotation):
-    // ConveyorBuild and ConduitBuild implement it; DuctBuild does NOT
-    // (Conduit.java L155 vs Duct.java L130 — W11-R2b B5: the old code had
-    // them swapped, leaving the conduit line-chain dead).
     if (build instanceof ConveyorBuild) return build.nextc;
-    if (build instanceof ConduitBuild) {
-      // Java ConduitBuild.next() (Conduit.java L261-267): the faced building
-      // if it is a ConduitBuild — NO team check (W12-R4 D14).
-      if (build.tile === null) return null;
-      const d = Geometry.d4[build.rotation];
-      const front = world.build(build.tile.x + d.x, build.tile.y + d.y);
-      return front instanceof ConduitBuild ? front : null;
+    if (build instanceof DuctBuild) {
+      return build.next instanceof DuctBuild && build.next.team === build.team ? build.next : null;
     }
     return null;
   }
@@ -3157,9 +1692,9 @@ class InputHandlerImpl {
   private flushPlans(plans: BuildPlan[]): void {
     for (const plan of plans) {
       if (plan.block === null) continue;
-      // Java flushSelectPlans/flushPlans (L1798/L1825): ignoreUnits = true.
-      if (!this.validPlace(plan.x, plan.y, plan.block, plan.rotation, null, true)) continue;
+      if (!this.validPlace(plan.x, plan.y, plan.block, plan.rotation)) continue;
       const copy = new BuildPlan(plan.x, plan.y, plan.rotation, plan.block, plan.config);
+      copy.initAccumulators();
       if (!this.plans.some((p) => p.x === copy.x && p.y === copy.y && !p.breaking && p.block === copy.block)) {
         this.plans.push(copy);
       }
@@ -3178,423 +1713,280 @@ class InputHandlerImpl {
     return { x1, y1, x2, y2 };
   }
 
-  /** Java InputHandler.removeSelection (L1870-1921): break every breakable
+  /** Java InputHandler.removeSelection (L1870-1876): break every breakable
    * building in the (per-axis clamped) drag rectangle and drop overlapping
    * place plans. DesktopInput passes maxSchematicSize while a schematic
-   * drag (F held) is armed. flush=true (the boolean overload, L1875-1877 —
-   * used by MobileInput's line-break release, MobileInput.java L577) does
-   * NOT break instantly: it queues breaking BuildPlans into selectPlans for
-   * the mobile confirm-✓ flow (MobileInput.java L251-253 breaks them via
-   * tryBreakBlock) and additionally drops overlapping PLACE plans from
-   * selectPlans (L1911-1920 — desktop flush=false never touches selectPlans
-   * there). W17-A13. */
-  removeSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number = InputHandlerImpl.maxLength, flush = false): void {
+   * drag (F held) is armed. */
+  removeSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number = InputHandlerImpl.maxLength): void {
     ({ x1, y1, x2, y2 } = this.clampSelection(x1, y1, x2, y2, maxLength));
-    // Java normalizeArea L446-455: swap to min-corner (W12-R4 D1)
-    if (x2 < x1) { const t = x2; x2 = x1; x1 = t; }
-    if (y2 < y1) { const t = y2; y2 = y1; y1 = t; }
-    const minX = x1, maxX = x2, minY = y1, maxY = y2;
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
 
     for (let x = minX; x <= maxX; x++) {
       for (let y = minY; y <= maxY; y++) {
-        if (!flush) {
-          // Java L1891-1892: desktop breaks instantly (tryBreakBlock itself
-          // re-checks validBreak, InputHandler.java L2342-2346)
-          if (this.validBreak(x, y)) {
-            this.tryBreakBlock(x, y);
-          }
-        } else {
-          // W17-A13 — Java L1887-1895: world.tileBuilding resolves a
-          // multi-block building to its ORIGIN tile; a breaking BuildPlan is
-          // queued at the origin unless one is already queued on that exact
-          // tile (identity compare, like Java's r.tile() == tile).
-          const tile = world.tileBuilding(x, y);
-          if (tile === null) continue;
-          if (this.validBreak(tile.x, tile.y)
-            && !this.selectPlans.some((r) => r.tile() === tile)) {
-            this.selectPlans.push(new BuildPlan(tile.x, tile.y));
-          }
+        if (this.validBreak(x, y)) {
+          this.tryBreakBlock(x, y);
         }
       }
     }
 
-    // remove overlapping place plans (Java InputHandler.removeSelection
-    // L1899-1920): a plan is dropped when its BLOCK-BOUNDS rect overlaps the
-    // selection rect — 1x1 queued plans one tile OUTSIDE the break-drag
-    // survive, ≥3x3 partially-overlapping plans do not (the old ±1-tile
-    // point window got both wrong).
-    // Java Placement.normalizeArea (L446-455) SWAPS the endpoints so x≤x2,
-    // y≤y2 before InputHandler reads them — the rect is always a
-    // positive-extent min-corner rect (W12-R4 D1; the old "vanilla quirk"
-    // comment misread normalizeArea and kept negative extents, letting
-    // reversed drags skip plans vanilla cancels).
-    const selX = Math.min(x1, x2) * tilesize;
-    const selY = Math.min(y1, y2) * tilesize;
-    const selW = Math.abs(x2 - x1) * tilesize;
-    const selH = Math.abs(y2 - y1) * tilesize;
+    // remove overlapping place plans (in-place to keep the exported reference)
     for (let i = this.plans.length - 1; i >= 0; i--) {
       const plan = this.plans[i];
-      if (plan.breaking || plan.block === null) continue;
-      plan.bounds(tmpBounds1);
-      const r = tmpBounds1;
-      // arc Rect.overlaps (strict)
-      if (r.x < selX + selW && r.x + r.w > selX && r.y < selY + selH && r.y + r.h > selY) {
+      if (plan.breaking) continue;
+      if (plan.x >= minX - 1 && plan.x <= maxX + 1 && plan.y >= minY - 1 && plan.y <= maxY + 1) {
         this.plans.splice(i, 1);
-      }
-    }
-
-    // W17-A13 — Java L1911-1920: while flushing, overlapping PLACE plans are
-    // also dropped from the PENDING selectPlans queue (the breaking plans
-    // queued above are `breaking` and survive); desktop (flush=false) never
-    // touches selectPlans here — "don't remove plans on desktop, where
-    // flushing is false".
-    if (flush) {
-      for (let i = this.selectPlans.length - 1; i >= 0; i--) {
-        const sp = this.selectPlans[i];
-        if (sp.breaking || sp.block === null) continue;
-        sp.bounds(tmpBounds1);
-        const r2 = tmpBounds1;
-        if (r2.x < selX + selW && r2.x + r2.w > selX && r2.y < selY + selH && r2.y + r2.h > selY) {
-          this.selectPlans.splice(i, 1);
-        }
-      }
-    }
-
-    // Java L1925-1935: drop overlapping TEAM rebuild plans (ghost blocks;
-    // block.bounds(plan.x, plan.y) — the centered form).
-    {
-      const data = Vars.player.team.data();
-      for (let i = data.plans.length - 1; i >= 0; i--) {
-        const bp = data.plans[i];
-        const b = bp.block as Block | null;
-        if (b === null) continue;
-        const r = blockCenterBounds(b, bp.x, bp.y, tmpBounds2);
-        if (r.x < selX + selW && r.x + r.w > selX && r.y < selY + selH && r.y + r.h > selY) {
-          bp.removed = true;
-          data.plans.splice(i, 1);
-        }
       }
     }
   }
 
-  // -- build plan progress (Java BuilderComp.updateBuildLogic) ------------------
+  // -- build plan progress (BuilderComp + ConstructBuild.construct) ------------
 
-  /** The construction site the player builder is currently working (Java
-   *  BuilderComp's active plan — updateBuildPlans rotates to it each frame).
-   *  W17-A6: public — the player-builder probe (setPlayerBuilderProbe at the
-   *  bottom of this file) reads it for unit.activelyBuilding()/buildPlan(). */
-  activeSite: ConstructBuild | null = null;
+  updateBuildPlans(): void {
+    if (!this.isBuilding || this.plans.length === 0) return;
 
-  /**
-   * Java BuilderComp.validatePlans (L57-74): drop plans whose target is gone
-   * or already satisfied (break plan on air / place plan whose block is
-   * already there with the requested rotation).
-   */
-  private validatePlans(): void {
-    for (let i = this.plans.length - 1; i >= 0; i--) {
+    const team = Vars.player.team;
+    const core = this.bestCore();
+    const unit = this.playerUnit();
+    const infinite = state.rules.infiniteResources || state.rules.editor;
+    let count = 0;
+    const maxPerFrame = infinite ? this.plans.length : 10;
+
+    for (let i = 0; i < this.plans.length && count < maxPerFrame;) {
       const plan = this.plans[i];
       const tile = world.tile(plan.x, plan.y);
-      const block = plan.breaking ? null : plan.block;
-      if (
-        tile === null ||
-        (plan.breaking && tile.block.isAir()) ||
-        (block !== null && tile.block === block &&
-          (!block.rotate || (tile.build !== null && tile.build.rotation === plan.rotation)))
-      ) {
+      count++;
+
+      if (tile === null || plan.block === null) {
         this.plans.splice(i, 1);
+        continue;
       }
-    }
-  }
 
-  /**
-   * Java BuilderComp.shouldSkip (L246-251): whether this plan should be
-   * passed over in favor of a later one — it is STUCK (progress not moving
-   * AND the core lacks the full requirements) or the core holds under
-   * min(amount, 15) of a requirement that still costs something. Rotation
-   * and derelict-repair plans need no resources — never skipped (Java
-   * plan.isRotation(team) / plan.isDerelictRepair()).
-   */
-  private shouldSkip(plan: BuildPlan, core: Building): boolean {
-    if (state.rules.infiniteResources || state.rules.editor || plan.breaking || plan.block === null ||
-      plan.isRotation(Vars.player.team) || plan.isDerelictRepair()) return false;
-    const items = core.items;
-    if (items === null) return false;
-    const reqs = plan.block.requirements;
-    // Java: plan.stuck && !core.items.has(plan.block.requirements) (the
-    // ItemStack[] overload = has ALL of them)
-    if (plan.stuck && !reqs.every((r) => items.has(r.item, r.amount))) return true;
-    // Java: !core.items.has(i.item, Math.min(i.amount, 15)) &&
-    //       Mathf.round(i.amount * buildCostMultiplier) > 0
-    return reqs.some((r) =>
-      !items.has(r.item, Math.min(r.amount, 15)) &&
-      Math.round(r.amount * state.rules.buildCostMultiplier) > 0);
-  }
+      // range check (BuilderComp: the builder unit must be within buildRange)
+      if (unit !== null && !unit.dead && !infinite && !state.isEditor &&
+        !unit.within(plan.x * tilesize, plan.y * tilesize, unit.type.buildRange)) {
+        i++;
+        continue;
+      }
 
-  /** Drop a plan from the queue (Java plans.removeFirst()/remove(plan)). */
-  /**
-   * Java InputHandler.java L91 + isDroppingItem() — public state read by the
-   * mobile pan gesture (MobileInput.java L952: panning is blocked while an
-   * item-drop gesture is armed). W14-M1.
-   */
-  isDroppingItem(): boolean {
-    return this.droppingItem;
-  }
-
-  private removePlan(plan: BuildPlan): void {
-    const i = this.plans.indexOf(plan);
-    if (i !== -1) this.plans.splice(i, 1);
-  }
-
-  /**
-   * Create/match the construction site for ONE plan (Java BuilderComp
-   * L163-218 — one iteration of the build loop). Returns the site the builder
-   * should work on, or null (unusable plans are dropped from the queue; a
-   * plan waiting for resources stays queued).
-   */
-  private workPlan(plan: BuildPlan, team: Team, core: Building | null, infinite: boolean): ConstructBuild | null {
-    const tile = world.tile(plan.x, plan.y);
-    if (tile === null) {
-      this.removePlan(plan); // (validatePlans removed these; defensive)
-      return null;
-    }
-
-    const site = tile.build instanceof ConstructBuild ? tile.build : null;
-
-    if (site === null) {
-      // -- no site yet: create it (Java Call.beginPlace / Call.beginBreak)
       if (plan.breaking) {
-        if (!plan.initialized && this.validBreak(plan.x, plan.y)) {
-          const made = deconstructSite(plan.x, plan.y, team);
-          if (made !== null) {
-            plan.initialized = true;
-            return made;
+        if (!plan.initialized) {
+          if (!this.validBreak(plan.x, plan.y)) {
+            this.plans.splice(i, 1);
+            continue;
           }
-          // instantDeconstruct consumed the plan's target — drop it
-          this.removePlan(plan);
-          return null;
+          Events.fire(new BlockBuildBeginEvent(tile, team, null, true));
+          plan.initialized = true;
         }
-        // Java L192-194: not a valid break → drop the plan
-        this.removePlan(plan);
-        return null;
-      }
-
-      const block = plan.block;
-      if (block === null || plan.initialized) {
-        // the site was destroyed mid-build — nothing left to build
-        this.removePlan(plan);
-        return null;
-      }
-
-      // Java L161 allowBuildCurrent: unlocked + placeable (the editor and
-      // the wave team bypass this)
-      const allow = state.rules.editor || placementUnlocked(block);
-      // Java L164: validPlaceIgnoreUnits (re-validate the CURRENT tile)
-      if (!allow || !this.validPlaceIgnoreUnits(plan.x, plan.y, block, plan.rotation)) {
-        this.removePlan(plan);
-        return null;
-      }
-
-      // Java L165: a unit standing on the footprint blocks the site —
-      // rotate the plan to the BACK of the queue (L184-189)
-      if (!this.checkNoUnitOverlap(block, plan.x, plan.y)) {
-        this.removePlan(plan);
-        this.plans.push(plan);
-        return null;
-      }
-
-      // Java L166-172: hasAll — infinite, a rotation plan (quickRotate is
-      // resolved in placeAt, but one can still arrive via schematics), a
-      // DERELICT REPAIR (Build.beginPlace L95-118 — no items needed), or the
-      // core has at least 1 of every requirement
-      // (Math.min(round(amount * buildCostMultiplier), 1))
-      const hasAll = infinite || plan.isRotation(team) ||
-        (tile.team() === Team.derelict && tile.block === block && tile.build !== null &&
-          block.allowDerelictRepair && state.rules.derelictRepair) ||
-        core === null || core.items === null || block.requirements.every((s) =>
-        core.items!.has(s.item, Math.min(Math.round(s.amount * state.rules.buildCostMultiplier), 1)));
-
-      if (!hasAll) {
-        plan.stuck = true; // Java L181-183: wait for resources, try next plan
-        return null;
-      }
-      plan.stuck = false;
-
-      const made = placeBlockSite(plan, team);
-      if (made !== null) {
-        plan.initialized = true;
-        return made;
-      }
-      this.removePlan(plan);
-      return null;
-    }
-
-    // -- site exists: match it against the plan
-    if (site.team !== team && site.team !== Team.derelict) {
-      // Java L196: enemy site → useless plan (a DERELICT site stays workable)
-      this.removePlan(plan);
-      return null;
-    }
-    if (!plan.breaking && site.deconstruct) {
-      if (site.current === plan.block) {
-        // Java L196 lets a place plan through when cb.current == current.block:
-        // placing the SAME block over its own deconstruction site RESUMES
-        // construction (ConstructBuild.construct flips the mode — see
-        // flipSiteToConstruct; the accumulators are kept)
-        flipSiteToConstruct(site, plan);
-        plan.initialized = true;
+        // Java BuilderComp: bs = 1 / (buildTime * rules.buildCostMultiplier) * buildSpeed
+        const amount = (1 / Math.max(plan.block.buildTime * state.rules.buildCostMultiplier, 1)) * state.rules.buildSpeed(team);
+        this.deconstructPlan(plan, core, amount);
       } else {
-        // a different block's decon site — nothing left to build
-        this.removePlan(plan);
-        return null;
+        if (!plan.initialized) {
+          if (!this.validPlace(plan.x, plan.y, plan.block, plan.rotation)) {
+            this.plans.splice(i, 1);
+            continue;
+          }
+          // make sure there's at least 1 item of each type first
+          const hasAll = infinite || (core !== null && core.items !== null &&
+            plan.block.requirements.every((s) => core.items!.has(s.item, Math.min(Math.round(s.amount * state.rules.buildCostMultiplier), 1))));
+          if (!hasAll) {
+            plan.stuck = true;
+            i++;
+            continue;
+          }
+          Events.fire(new BlockBuildBeginEvent(tile, team, null, false));
+          plan.initialized = true;
+        }
+        const amount = (1 / Math.max(plan.block.buildTime * state.rules.buildCostMultiplier, 1)) * state.rules.buildSpeed(team);
+        this.constructPlan(plan, core, amount);
       }
-    } else if (plan.breaking && !site.deconstruct) {
-      // breaking a build SITE reverses it (refund what was consumed) —
-      // Java: the builder calls entity.deconstruct, whose wasConstructing
-      // branch resets the accumulators (flipSiteToDeconstruct)
-      flipSiteToDeconstruct(site);
-      plan.initialized = true;
-    } else if (!plan.breaking && site.plan !== null && site.plan.block !== plan.block) {
-      // Java L196: cb.current != current.block — a different block's site
-      this.removePlan(plan);
-      return null;
-    }
 
-    // this is the plan the builder works on this tick (Java: buildPlan())
-    return site;
+      // finished plans are removed by construct/deconstruct; otherwise advance
+      if (this.plans[i] === plan) i++;
+    }
   }
 
-  /**
-   * Java BuilderComp.updateBuildLogic (L76-223): the plan queue is the player
-   * unit's; construction SITES (ConstructBuild) do the requirement accounting
-   * in their own updateTile (world/blocks/buildblock.ts). This pass:
-   *  - validates plans (validatePlans above),
-   *  - picks the first plan that is within type.buildRange and NOT shouldSkip
-   *    (Java L114-146 rotates the queue; when EVERY plan is skippable the
-   *    CLOSEST in-range one is worked anyway — Java rotates bestIndex to the
-   *    head and processes it),
-   *  - creates the site LAZILY when the core has at least 1 of every
-   *    requirement (Java L163-189: hasAll → Call.beginPlace/beginBreak —
-   *    before that the plan is only a ghost),
-   *  - registers the player unit as builder of exactly ONE site per frame —
-   *    a single builder works one block at a time (Java processes buildPlan()
-   *    — the head — once per tick; the port's per-frame amount is delta-
-   *    scaled in the site's updateTile, matching Java's buildCounter loop).
-   */
-  updateBuildPlans(): void {
-    const unit = this.playerUnit();
-    const clearActive = (): void => {
-      if (this.activeSite !== null) {
-        if (unit !== null && !unit.dead) this.activeSite.removeBuilder(unit);
-        this.activeSite = null;
+  /** ConstructBlock.checkRequired (v159.7). */
+  private checkRequired(
+    items: { get(item: { id: number }): number; remove(item: unknown, amount: number): void },
+    plan: BuildPlan, amount: number, remove: boolean,
+  ): number {
+    let maxProgress = amount;
+    const reqs = plan.block!.requirements;
+
+    for (let i = 0; i < reqs.length; i++) {
+      if (plan.itemsLeft[i] === 0) continue;
+
+      const sclamount = Math.round(state.rules.buildCostMultiplier * reqs[i].amount);
+      const required = Math.trunc(plan.acc[i]);
+
+      if (items.get(reqs[i].item) === 0 && sclamount !== 0) {
+        maxProgress = 0;
+      } else if (required > 0) {
+        const maxUse = Math.min(required, items.get(reqs[i].item));
+        const fraction = required === 0 ? 0 : maxUse / required;
+
+        maxProgress = Math.min(maxProgress, maxProgress * fraction);
+        plan.acc[i] -= maxUse;
+
+        if (remove) {
+          items.remove(reqs[i].item, maxUse);
+          plan.itemsLeft[i] -= maxUse;
+        }
       }
-    };
-
-    if (this.plans.length === 0) {
-      clearActive();
-      return;
     }
 
-    this.validatePlans();
-    if (this.plans.length === 0) {
-      clearActive();
-      return;
-    }
+    return maxProgress;
+  }
 
-    // Java L90: !updateBuilding || !canBuild() → return (E toggles isBuilding)
-    if (!this.isBuilding) {
-      clearActive();
-      return;
-    }
-    if (unit === null || unit.dead || !unit.added || !unit.canBuild()) {
-      this.activeSite = null; // the site's own prune drops dead/removed units
-      return;
-    }
-
-    const team = unit.team;
+  /** ConstructBuild.construct. */
+  private constructPlan(plan: BuildPlan, core: Building | null, amount: number): void {
+    const reqs = plan.block!.requirements;
     const infinite = state.rules.infiniteResources || state.rules.editor;
-    const core = team.data().core() as Building | null;
 
-    // Java L108: no core to build with (and not infinite) → nothing to do.
-    if (core === null && !infinite) return;
+    let maxProgress = (core === null || infinite) ? amount : this.checkRequired(core.items!, plan, amount, false);
 
-    // Java L101-104: sandbox instant-build (rules.instantBuild &&
-    // rules.infiniteResources — Gamemode.sandbox sets both) processes the
-    // ENTIRE queue in one update (maxPerFrame = plans.size): every site opens
-    // now and finishes in its own updateTile this same frame (infinite →
-    // construct/deconstruct finish on the first tick, ConstructBlock.java
-    // L308/L382). Non-instant pacing is the single-plan pass below (per
-    // frame — the port's buildCounter equivalent).
-    if (state.rules.instantBuild && state.rules.infiniteResources) {
-      for (const plan of [...this.plans]) {
-        if (this.plans.includes(plan)) this.workPlan(plan, team, core, infinite);
-      }
-      // sites finish without builders in infinite mode — drop any stale
-      // registration (validatePlans cleans the consumed plans next frame)
-      clearActive();
-      return;
+    for (let i = 0; i < reqs.length; i++) {
+      const reqamount = Math.round(state.rules.buildCostMultiplier * reqs[i].amount);
+      plan.acc[i] += Math.min(reqamount * maxProgress, reqamount - plan.totalAcc[i]);
+      plan.totalAcc[i] = Math.min(plan.totalAcc[i] + reqamount * maxProgress, reqamount);
     }
 
-    // Java L94: infinite resources → every plan is "in range".
-    const range = infinite ? Number.POSITIVE_INFINITY : unit.type.buildRange;
-    let next: ConstructBuild | null = null;
-    let nextPlan: BuildPlan | null = null;
+    if (!(core === null || infinite)) {
+      maxProgress = this.checkRequired(core.items!, plan, maxProgress, true);
+    }
 
-    // Java L114-146: the closest in-range plan (bestIndex) is the fallback
-    // when every plan is shouldSkip.
-    let best: BuildPlan | null = null;
-    let bestDst = Number.POSITIVE_INFINITY;
+    plan.progress = Mathf.clamp(plan.progress + maxProgress);
 
-    for (let i = 0; i < this.plans.length; i++) {
-      const plan = this.plans[i];
+    if (plan.progress >= 1 || infinite) {
+      let canFinish = true;
 
-      // Java L123-124: dst = plan.dst2(this); within = dst <= finalPlaceDst²
-      // (the plan's draw position includes block.offset — BuildPlan.drawx
-      // L142-147; break plans carry the target block, BuildPlan ctor L55-60)
-      const off = plan.block !== null ? plan.block.offset : 0;
-      const dst = Mathf.dst2(unit.x, unit.y, plan.x * tilesize + off, plan.y * tilesize + off);
-      if (!infinite && !(dst <= range * range)) continue; // Java L155
-
-      if (dst < bestDst) {
-        bestDst = dst;
-        best = plan;
+      if (!infinite && core !== null && core.items !== null) {
+        for (let i = 0; i < plan.itemsLeft.length; i++) {
+          if (plan.itemsLeft[i] > 0) {
+            if (core.items.has(reqs[i].item, plan.itemsLeft[i])) {
+              core.items.remove(reqs[i].item, plan.itemsLeft[i]);
+              plan.itemsLeft[i] = 0;
+            } else {
+              canFinish = false;
+              break;
+            }
+          }
+        }
       }
 
-      // Java L126: within && shouldSkip → keep the plan, try the next
-      if (!infinite && !plan.breaking && core !== null && this.shouldSkip(plan, core)) continue;
+      if (canFinish) {
+        this.finishPlace(plan);
+        const idx = this.plans.indexOf(plan);
+        if (idx !== -1) this.plans.splice(idx, 1);
+      }
+    }
+  }
 
-      const site = this.workPlan(plan, team, core, infinite);
-      if (site !== null) {
-        next = site;
-        nextPlan = plan;
-        break;
+  /** ConstructBuild.deconstruct. */
+  private deconstructPlan(plan: BuildPlan, core: Building | null, amount: number): void {
+    const block = plan.block!;
+    const reqs = block.requirements;
+    const deconstructMultiplier = state.rules.deconstructRefundMultiplier;
+
+    const clampedAmount = Math.min(amount, plan.progress);
+
+    for (let i = 0; i < reqs.length; i++) {
+      const reqamount = Math.round(state.rules.buildCostMultiplier * reqs[i].amount);
+      plan.acc[i] += Math.min(clampedAmount * deconstructMultiplier * reqamount, deconstructMultiplier * reqamount - plan.totalAcc[i]);
+      plan.totalAcc[i] = Math.min(plan.totalAcc[i] + reqamount * clampedAmount * deconstructMultiplier, reqamount);
+
+      const accumulated = Math.trunc(plan.acc[i]);
+
+      if (clampedAmount > 0 && accumulated > 0) {
+        if (core !== null && core.items !== null) {
+          const accepting = Math.min(accumulated, core.getMaximumAccepted(reqs[i].item) - core.items.get(reqs[i].item));
+          if (!state.rules.infiniteResources) core.items.add(reqs[i].item, accepting);
+          plan.itemsLeft[i] += accepting;
+          plan.acc[i] -= accepting;
+        } else {
+          plan.acc[i] -= accumulated;
+        }
       }
     }
 
-    // all plans were skippable/out-of-supply: work the closest in-range one
-    // anyway (Java L139-145 rotates bestIndex to the head, then processes it)
-    if (next === null && best !== null && this.plans.includes(best)) {
-      const site = this.workPlan(best, team, core, infinite);
-      if (site !== null) {
-        next = site;
-        nextPlan = best;
-      }
-    }
+    plan.progress = Mathf.clamp(plan.progress - amount);
 
-    // Java L220-221: current.stuck = progress didn't move this tick;
-    // current.progress = entity.progress (shouldSkip input for next frame)
-    if (next !== null && nextPlan !== null) {
-      nextPlan.stuck = Mathf.equal(nextPlan.progress, next.progressv);
-      nextPlan.progress = next.progressv;
-    }
-
-    // register/unregister the player as the site's builder (the site consumes
-    // at the sum of its builders' speeds in updateTile)
-    if (next !== this.activeSite) {
-      clearActive();
-      if (next !== null) {
-        next.addBuilder(unit);
-        this.activeSite = next;
+    if (plan.progress <= block.deconstructThreshold || state.rules.infiniteResources) {
+      if (core !== null && core.items !== null && !state.rules.infiniteResources) {
+        for (let i = 0; i < plan.itemsLeft.length; i++) {
+          const target = Math.round(reqs[i].amount * state.rules.buildCostMultiplier * deconstructMultiplier);
+          const remaining = target - plan.itemsLeft[i];
+          core.items.add(reqs[i].item, Mathf.clamp(remaining, 0, core.getMaximumAccepted(reqs[i].item) - core.items.get(reqs[i].item)));
+          plan.itemsLeft[i] = target;
+        }
       }
+
+      this.finishBreak(plan.x, plan.y);
+      const idx = this.plans.indexOf(plan);
+      if (idx !== -1) this.plans.splice(idx, 1);
+    }
+  }
+
+  /** ConstructBlock.constructFinish. */
+  private finishPlace(plan: BuildPlan): void {
+    const block = plan.block!;
+    const team = Vars.player.team;
+    const tile = world.tile(plan.x, plan.y);
+    if (tile === null) return;
+
+    tile.setBlock(block, team, plan.rotation);
+    // Java: ConstructBlock.constructed -> Call.constructFinish -> build.placed()
+    // (+ playerPlaced(config) when the last builder is the local player) —
+    // this drives PowerNode auto-linking, core registration hooks, etc.
+    if (tile.build !== null) {
+      tile.build.placed();
+      tile.build.playerPlaced(plan.config);
+    }
+    Events.fire(new BlockBuildEndEvent(tile, null, team, false, plan.config));
+    state.stats.placedBlockCount[block.name] = (state.stats.placedBlockCount[block.name] ?? 0) + 1;
+    state.stats.buildingsBuilt++;
+
+    Fx.placeBlock.at(tile.drawx(), tile.drawy(), block.size);
+    if (block.placeSound != null) getSound(block.placeSound).play(0.8);
+  }
+
+  /** ConstructBlock.deconstructFinish. */
+  private finishBreak(x: number, y: number): void {
+    const team = Vars.player.team;
+    const tile = world.tileBuilding(x, y);
+    if (tile === null) return;
+    const block = tile.block;
+
+    tile.remove();
+    Events.fire(new BlockBuildEndEvent(tile, null, team, true, null));
+    state.stats.buildingsDeconstructed++;
+
+    Fx.breakBlock.at(tile.drawx(), tile.drawy(), block.size);
+    if (block.breakSound != null) getSound(block.breakSound).play(0.8);
+  }
+
+  // -- block pick (middle mouse) ------------------------------------------------
+
+  private pickBlockAt(cursor: Tile | null): void {
+    if (cursor === null) return;
+    let block: Block | null = null;
+    if (cursor.build !== null) {
+      block = cursor.build.block;
+    } else if (!cursor.block.isAir() && cursor.block.breakable && !cursor.block.isStatic()) {
+      block = cursor.block;
+    }
+    // Java PlacementFragment.updatePick L164 — the eyedropper only selects
+    // blocks the player can actually place: visible + unlocked, or anything
+    // in the editor. (W10-A3 leftover; placementUnlocked = Java
+    // PlacementFragment.unlocked L779-781: contentUnlockedNow && placeablePlayer
+    // && environmentBuildable && supportsEnv.) Locked campaign blocks (e.g.
+    // middle-clicking a derelict/un-researched block) are NOT picked.
+    if (block !== null && !block.isAir() && (state.rules.editor || (block.isVisible() && placementUnlocked(block)))) {
+      this.pickBlock(block);
     }
   }
 
@@ -3609,32 +2001,23 @@ class InputHandlerImpl {
    * like the original.
    *
    * Port notes (documented deviations):
-   * - `planConfig.hide()` (L1974) is not ported (no plan-config UI);
-   *   commandBuildings.clear() (L1978) IS ported (W17-A7).
+   * - `planConfig.hide()` (L1974) and `commandBuildings` (L1978) are not
+   *   ported (no plan-config UI / no command building selection).
+   * - The synthetic-block item inventory `inv.showFor` (L2016-2022) is not
+   *   ported (no BlockInventoryFragment): those taps fall through to
+   *   shooting, like Java does for non-item buildings.
    * - `this.selected` (+ the accent square in drawOverlays) is a port-only
    *   bookkeeping of the last interactable tap; Java has no equivalent field.
-   * - The synthetic-block item inventory `inv.showFor` (L2016-2022) IS ported
-   *   (W15-F6): ui/blockinv.ts BlockInventoryFragment.
    */
-  tileTapped(build: Building | null): boolean {
-    // Java L1975-1979: ONLY a null build hides the fragments and consumes
-    // nothing (plus commandBuildings.clear() — W17-A7). A NON-interactable
-    // build (enemy building) falls through the chain below — a shown config
-    // fragment still consumes the tap (L1996-2005), it just never shows a
-    // new one (W12-R4 D11: the old combined guard hid the config panel on
-    // enemy-building taps where vanilla keeps it).
-    if (build === null) {
-      // Java L1974-1978: planConfig.hide() (W18-A13) + inv.hide() +
-      // config.hideConfig() + commandBuildings.clear().
+  private tileTapped(build: Building | null): boolean {
+    if (build === null || !build.interactable(Vars.player.team)) {
+      // Java L1975-1979: a tap on an empty (or enemy) tile hides the
+      // inventory + config fragments and consumes nothing.
       this.selected = null;
-      this.commandBuildings.length = 0; // W17-A7 (Java L1978)
-      planConfig.hide();
-      blockInv.hide();
       blockConfig.hideConfig();
       return false;
     }
-    const interactable = build.interactable(Vars.player.team);
-    this.selected = interactable ? build : null;
+    this.selected = build;
     const blk = build.block;
 
     let consumed = false;
@@ -3657,10 +2040,9 @@ class InputHandlerImpl {
     // Java L1984-1986: select building for commanding.
     if (build.isCommandable() && this.commandMode) {
       consumed = true;
-    } else if (blk !== null && blk.configurable && interactable) {
-      // Java L1987-1995 (`build.block.configurable && build.interactable(...)`):
-      // configurable buildings always consume the tap; the config fragment is
-      // shown when hidden, or when the currently shown
+    } else if (blk !== null && blk.configurable) {
+      // Java L1987-1995: configurable buildings always consume the tap; the
+      // config fragment is shown when hidden, or when the currently shown
       // building 'agrees' to switch to the tapped one (onConfigureBuildTapped).
       consumed = true;
       if ((!blockConfig.isShown() && build.shouldShowConfigure(Vars.player)) ||
@@ -3684,32 +2066,14 @@ class InputHandlerImpl {
       }
     }
 
-    // Java L2009-2011: call the tapped event on non-consumed INTERACTABLE
-    // taps only.
-    if (!consumed && interactable) {
+    // Java L2009-2011: call the tapped event on non-consumed taps.
+    if (!consumed) {
       build.tapped();
     }
 
-    // Java L2014-2026: consume the tap if the block consumes taps; otherwise
-    // an interactable SYNTHETIC block with items (core/factory/drill/
-    // conveyor/...) shows the BlockInventoryFragment — unless the tap was
-    // already consumed by a config fragment and the block doesn't allow
-    // inventory-while-configured (allowConfigInventory). Both guards include
-    // `interactable` in Java (L2014/L2016) — the previous port dropped it
-    // from the consumesTap branch (W15-F6 restore).
-    let showedInventory = false;
-    if (interactable && blk !== null && blk.consumesTap) {
+    // Java L2014-2015: consume the tap if the block consumes taps.
+    if (blk !== null && blk.consumesTap) {
       consumed = true;
-    } else if (interactable && blk !== null && blk.synthetic() && (!consumed || blk.allowConfigInventory)) {
-      if (blk.hasItems && build.items !== null && build.items.total > 0) {
-        blockInv.showFor(build);
-        consumed = true;
-        showedInventory = true;
-      }
-    }
-
-    if (!showedInventory) {
-      blockInv.hide();
     }
 
     return consumed;
@@ -3718,7 +2082,7 @@ class InputHandlerImpl {
   // -- player tap / mining / item drop (InputHandler.java L1968-2314) -----------
 
   /** Java InputHandler.checkConfigTap (L1968-1970). */
-  checkConfigTap(): boolean {
+  private checkConfigTap(): boolean {
     const sel = blockConfig.getSelected();
     const mouse = this.mouseWorld();
     return blockConfig.isShown() && sel !== null && sel.onConfigureTapped(mouse.x, mouse.y);
@@ -3744,9 +2108,8 @@ class InputHandlerImpl {
    */
   canTapPlayer(x: number, y: number): boolean {
     const unit = this.playerUnit();
-    // Java InputHandler.java L55: playerSelectRange = mobile ? 17 : 11 (W14-M1).
     return unit !== null && !unit.dead && unit.added &&
-      unit.within(x, y, Vars.mobile ? 17 : playerSelectRange) &&
+      unit.within(x, y, playerSelectRange) &&
       unit.stack.amount > 0 &&
       this.block === null;
   }
@@ -3816,33 +2179,28 @@ class InputHandlerImpl {
   }
 
   /**
-   * Java BuilderComp.activelyBuilding (BuilderComp.java L301-310): plans
+   * Java BuilderComp.activelyBuilding (BuilderComp.java L301-309): plans
    * exist, building is enabled (updateBuilding) and the builder is within
-   * buildRange of the active plan — editor / infinite resources are always "in
-   * range" (Java passes Float.MAX_VALUE). Port: the ACTIVE SITE (the plan
-   * updateBuildPlans is working on this frame) is always in range; otherwise
-   * fall back to the queue head like Java's buildPlan().
-   * W17-A6: public — the player-builder probe forwards to it.
+   * buildRange of the head plan — editor / infinite resources are always "in
+   * range" (Java passes Float.MAX_VALUE). Port deviation: the plan queue runs
+   * on this handler (core builder) instead of the unit, so the queue + the
+   * player unit's buildRange stand in for BuilderComp's own state.
    */
-  playerActivelyBuilding(): boolean {
-    if (!this.isBuilding) return false;
-    if (this.activeSite !== null) return true;
-    if (this.plans.length === 0) return false;
+  private playerActivelyBuilding(): boolean {
+    if (!this.isBuilding || this.plans.length === 0) return false;
     if (state.isEditor || state.rules.infiniteResources) return true;
     const unit = this.playerUnit();
     if (unit === null || unit.dead) return false;
     const plan = this.plans[0];
-    // Java: within(plan, buildRange) — the PLAN's draw position (drawx =
-    // x*ts + block.offset; break plans carry the target block)
-    const off = plan.block !== null ? plan.block.offset : 0;
-    return unit.within(plan.x * tilesize + off, plan.y * tilesize + off, unit.type.buildRange);
+    return unit.within(plan.x * tilesize, plan.y * tilesize, unit.type.buildRange);
   }
 
   /** Java InputHandler.tryRepairDerelict (L2070-2076): queue a rebuild plan. */
-  tryRepairDerelict(tile: Tile | null): boolean {
+  private tryRepairDerelict(tile: Tile | null): boolean {
     if (tile === null || !this.canRepairDerelict(tile)) return false;
     const build = tile.build!;
     const plan = new BuildPlan(build.tile!.x, build.tile!.y, build.rotation, build.block, build.config());
+    plan.initAccumulators();
     this.plans.push(plan);
     return true;
   }
@@ -3869,7 +2227,7 @@ class InputHandlerImpl {
    * transferInventory L512-530), else drop it on the ground (Java dropItem
    * L673-683: Fx.dropItem + clearItem — v159.7 spawns no pickup entity).
    */
-  tryDropItems(build: Building | null, x: number, y: number): void {
+  private tryDropItems(build: Building | null, x: number, y: number): void {
     const unit = this.playerUnit();
     if (unit === null || unit.dead) return; // Java: player.dead() → return
 
@@ -3913,222 +2271,68 @@ class InputHandlerImpl {
     return this.itemDepositCooldown <= 0;
   }
 
-  // -- command mode (InputHandler subset) — W17-A7 1:1 pass ---------------------
+  // -- command mode (InputHandler subset) ---------------------------------------
 
-  /** Java InputHandler.selectedCommandUnits (L2209-2215): the player-team
-   *  unit tree intersect grown by rad=4/side (x-2 … x+w+6) minus
-   *  !isCommandable units. Port: unit-group iteration; isCommandable (Java:
-   *  controller instanceof CommandAI) maps to ai/index.ts isUnitCommandable —
-   *  no controller installed (the port installs a unit's CommandAI lazily on
-   *  its first order, getOrAssignCommandAI) or an installed CommandAI, but
-   *  NOT an installed hard non-CommandAI controller (evoke/manifold/prebuild
-   *  all-team provs). */
-  selectedCommandUnits(x: number, y: number, w: number, h: number, pred?: (u: Unit) => boolean): Unit[] {
-    const out: Unit[] = [];
-    const x0 = x - 2, y0 = y - 2, x1 = x + w + 6, y1 = y + h + 6;
-    for (const u of Groups.unit.all) {
-      if (u.team !== Vars.player.team || !u.isValid() || !isUnitCommandable(u)) continue;
-      if (u.x < x0 || u.x > x1 || u.y < y0 || u.y > y1) continue;
-      if (pred !== undefined && !pred(u)) continue;
-      out.push(u);
-    }
-    return out;
-  }
-
-  /** Java InputHandler.selectedCommandUnit (L2174-2180): nearest commandable
-   *  own unit inside the 4x4 world box at (x, y), min by dst - hitSize/2. */
-  private selectedCommandUnit(x: number, y: number): Unit | null {
-    let best: Unit | null = null;
-    let bestScore = 0;
-    for (const u of Groups.unit.all) {
-      if (u.team !== Vars.player.team || !u.isValid() || !isUnitCommandable(u)) continue;
-      if (u.x < x - 2 || u.x > x + 2 || u.y < y - 2 || u.y > y + 2) continue;
-      const score = Mathf.dst(u.x, u.y, x, y) - u.hitSize / 2;
-      if (best === null || score < bestScore) {
-        best = u;
-        bestScore = score;
-      }
-    }
-    return best;
-  }
-
-  /** Java InputHandler.selectedCommandBuildings (L2196-2207): own-team
-   *  commandable buildings inside the (grown) rect. Port: world.builds(). */
-  private selectedCommandBuildings(x: number, y: number, w: number, h: number): Building[] {
-    const out: Building[] = [];
-    const x0 = x - 2, y0 = y - 2, x1 = x + w + 6, y1 = y + h + 6;
-    for (const b of world.builds()) {
-      if (b.team !== Vars.player.team || !b.isCommandable()) continue;
-      if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
-      out.push(b);
-    }
-    return out;
-  }
-
-  /** Java InputHandler.selectUnitsRect (L1092-1112): finalize the command
-   *  drag — box-select own units (multiUnitSelect() is false → the list is
-   *  cleared first, L1096-1101); when NO units match, commandable BUILDINGS
-   *  in the rect are selected instead (L1106-1108). A completed TAP
-   *  (tappedOne, set by the GestureDetector emulation) skips the selection. */
+  /** selectUnitsRect: box-select own commandable units. */
   selectUnitsRect(): void {
     if (this.commandMode && this.commandRect) {
-      if (!this.tappedOne) {
-        const mouse = this.mouseWorld();
-        this.selectedUnits.length = 0;
-        const units = this.selectedCommandUnits(this.commandRectX, this.commandRectY,
-          mouse.x - this.commandRectX, mouse.y - this.commandRectY);
-        this.commandBuildings.length = 0;
-        for (const u of units) this.selectedUnits.push(u);
-        if (this.selectedUnits.length === 0) {
-          const builds = this.selectedCommandBuildings(this.commandRectX, this.commandRectY,
-            mouse.x - this.commandRectX, mouse.y - this.commandRectY);
-          for (const b of builds) this.commandBuildings.push(b);
+      const mouse = this.mouseWorld();
+      const x = Math.min(this.commandRectX, mouse.x);
+      const y = Math.min(this.commandRectY, mouse.y);
+      const w = Math.abs(mouse.x - this.commandRectX);
+      const h = Math.abs(mouse.y - this.commandRectY);
+      this.selectedUnits.length = 0;
+      for (const u of Groups.unit.all) {
+        if (u.team !== Vars.player.team || !u.isValid()) continue;
+        if (u.x >= x - 4 && u.x <= x + w + 4 && u.y >= y - 4 && u.y <= y + h + 4) {
+          this.selectedUnits.push(u);
         }
-        Events.fireTrigger(Trigger.unitCommandChange);
       }
       this.commandRect = false;
     }
   }
 
-  /** Java InputHandler.selectTypedUnits (L1115-1125): double-click — select
-   *  every on-screen unit of the tapped unit's TYPE. */
-  selectTypedUnits(): void {
-    if (this.commandMode) {
-      const mouse = this.mouseWorld();
-      const unit = this.selectedCommandUnit(mouse.x, mouse.y);
-      if (unit != null) {
-        this.selectedUnits.length = 0;
-        const r = renderer.camera.bounds(new Rect());
-        const units = this.selectedCommandUnits(r.x, r.y, r.width, r.height, (u) => u.type === unit.type);
-        for (const u of units) this.selectedUnits.push(u);
-        Events.fireTrigger(Trigger.unitCommandChange);
+  /** commandTap: move/attack order for the selected units. */
+  commandTap(x: number, y: number): void {
+    if (this.selectedUnits.length === 0) return;
+
+    // attack an enemy unit under the cursor if present
+    let target: Unit | null = null;
+    for (const u of Groups.unit.all) {
+      if (u.team === Vars.player.team || u.dead) continue;
+      if (Mathf.dst2(u.x, u.y, x, y) <= Math.max(u.hitSize, 12) ** 2) {
+        target = u;
+        break;
       }
     }
-  }
 
-  /** Java InputHandler.tapCommandUnit (L1127-1156): single tap — toggle the
-   *  tapped unit in the selection; tapping a non-unit toggles own
-   *  commandable BUILDINGS (commandBuildings) and clears the unit selection. */
-  tapCommandUnit(): void {
-    if (this.commandMode) {
-      const mouse = this.mouseWorld();
-      const unit = this.selectedCommandUnit(mouse.x, mouse.y);
-      const build = world.buildWorld(mouse.x, mouse.y);
-      if (unit != null) {
-        const idx = this.selectedUnits.indexOf(unit);
-        if (idx === -1) {
-          this.selectedUnits.push(unit);
-        } else {
-          this.selectedUnits.splice(idx, 1);
-        }
-        this.commandBuildings.length = 0;
-      } else {
-        // deselect
-        this.selectedUnits.length = 0;
-        if (build !== null && build.team === Vars.player.team && build.isCommandable()) {
-          const bi = this.commandBuildings.indexOf(build);
-          if (bi !== -1) {
-            this.commandBuildings.splice(bi, 1);
-          } else {
-            this.commandBuildings.push(build);
-          }
-        } else {
-          this.commandBuildings.length = 0;
-        }
-      }
-      Events.fireTrigger(Trigger.unitCommandChange);
-    }
-  }
-
-  /** commandTap: move/attack order for the selected units.
-   *  Java InputHandler.commandTap (L1158-1198) — right-click / mobile order
-   *  tap; `queue` (Binding.commandQueue) appends to the command queue instead
-   *  of replacing the order. */
-  commandTap(x: number, y: number, queue = false): void {
-    if (!this.commandMode) return;
-
-    // Java L1169-1191 (W12-R4 D9): attack-target priority — the enemy
-    // BUILDING under the tap first (world.buildWorld), then the
-    // selectedEnemyUnit box; a null or same-team building falls through to
-    // the unit search.
-    if (this.selectedUnits.length > 0) {
-      let attack: Teamc | null = world.buildWorld(x, y);
-      if (attack === null || attack.team === Vars.player.team) {
-        attack = this.selectedEnemyUnit(x, y);
-      }
-      this.commandUnits(this.selectedUnits, attack, new Vec2(x, y), queue);
-    }
-
-    // Java L1194-1196: Call.commandBuilding — commanding selected factories.
-    if (this.commandBuildings.length > 0) {
-      this.commandBuilding(this.commandBuildings, new Vec2(x, y));
-    }
-  }
-
-  /** Java InputHandler.commandUnits (L309-405, the @Remote body — one batch,
-   *  the port has no 200-unit chunking): every selected unit gets a
-   *  CommandAI order — a valid enemy target becomes commandTarget /
-   *  commandQueue, a position commandPosition / commandQueue; multi-unit
-   *  non-queued orders get a formation group per physics layer (L369-397). */
-  private commandUnits(selected: Unit[], teamTarget: Teamc | null, posTarget: Vec2, queueCommand: boolean): void {
-    // W18-A6: Java L313-315 validates `u.allowCommand()` inside the loop —
-    // the registry equivalent (UnitComp.java L499-501).
-    const units = selected.filter((u) => u.isValid() && isUnitCommandable(u));
-    if (units.length === 0) return;
-
-    // Java L323-327
-    if (teamTarget != null) {
-      Events.fireTrigger(Trigger.unitCommandAttack);
-    } else {
-      Events.fireTrigger(Trigger.unitCommandPosition);
-    }
-
+    // Java InputHandler.commandUnits (L309-397): every selected unit gets a
+    // CommandAI order — a position becomes commandPosition, an enemy target
+    // commandTarget; multi-unit orders get a formation group (final batch).
+    const units = this.selectedUnits.filter((u) => u.isValid() && u.player == null);
     const groups = new Map<number, CommandGroup>();
-    let anyCommandedTarget = false;
 
     for (const u of units) {
       const ai = getOrAssignCommandAI(u);
       if (ai == null) continue;
       u.controller = 'ai'; // tick through the ai/ registry (Java controller prov)
 
-      // implicitly order it to move (Java L333-337)
+      // implicitly order it to move (Java L330-333)
       if (ai.command == null || ai.command.switchToMove) {
         ai.commandWith(UnitCommands.move);
       }
 
-      // Java L339-356: an enemy target only sticks when this unit can target
-      // it — UnitComp.canTarget(u) for units, targetGround for buildings;
-      // otherwise (or for positions) the order becomes a move/queue entry.
-      const targetIsUnit = (teamTarget as unknown as { type?: unknown } | null)?.type !== undefined;
-      const canAttackTarget = teamTarget != null && teamTarget.team !== Vars.player.team
-        && !(targetIsUnit && !(teamTarget as Unit).checkTarget(u.type.targetAir, u.type.targetGround))
-        && !(!targetIsUnit && !u.type.targetGround);
-
-      if (canAttackTarget) {
-        anyCommandedTarget = true;
-        if (queueCommand) {
-          ai.commandQueuePush(teamTarget);
-        } else {
-          ai.commandQueue.length = 0;
-          ai.commandTargetTo(teamTarget);
-        }
-      } else if (posTarget != null) {
-        if (queueCommand) {
-          ai.commandQueuePush(posTarget);
-        } else {
-          ai.commandQueue.length = 0;
-          ai.commandPositionTo(posTarget);
-        }
+      ai.commandQueue.length = 0;      // not a queued (shift) order
+      if (target !== null) {
+        ai.commandTargetTo(target);    // Java: commandTarget(teamTarget)
+      } else {
+        ai.commandPositionTo(new Vec2(x, y)); // Java: commandPosition(posTarget)
       }
 
-      if (ai.commandQueue.length <= 0) ai.group = null; // Java L359-361
-    }
+      if (ai.commandQueue.length <= 0) ai.group = null; // Java L361-363
 
-    // Java L369-390 (finalBatch): one group per collision layer, only for
-    // NON-queued multi-unit orders.
-    for (const u of units) {
-      const ai = getUnitAI(u);
-      if (ai instanceof CommandAI && ai.commandQueue.length === 0 && units.length > 1) {
+      // assign a formation group per collision layer (Java L371-393)
+      if (ai.commandQueue.length === 0 && units.length > 1) {
         let layer = collisionLayer(u);
         if (layer === -1) layer = 0;
         let group = groups.get(layer);
@@ -4138,50 +2342,14 @@ class InputHandlerImpl {
       }
     }
 
-    // Java L392-397 — formation dest = the target (attack target or position).
-    const targetAsVec = teamTarget != null ? new Vec2(teamTarget.x, teamTarget.y) : posTarget;
     for (const [layer, group] of groups) {
-      if (group.units.length > 0) group.calculateFormation(targetAsVec, layer);
+      if (group.units.length > 0) group.calculateFormation(new Vec2(x, y), layer);
     }
 
-    // Java L400-406: local player + not paused → the command click effect.
-    if (!state.isPaused) {
-      if (anyCommandedTarget && teamTarget != null) {
-        Fx.attackCommand.at(teamTarget.x, teamTarget.y);
-      } else {
-        Fx.moveCommand.at(posTarget.x, posTarget.y);
-      }
-    }
-  }
-
-  /** Java InputHandler.commandBuilding (L469-493, the @Remote body):
-   *  commanding selected commandable buildings (unit factories /
-   *  reconstructors) sets their rally point (build.onCommand → commandPos). */
-  private commandBuilding(buildings: Building[], target: Vec2): void {
-    for (const build of buildings) {
-      if (build == null || build.team !== Vars.player.team || !build.isCommandable()) continue;
-
-      // Java UnitFactoryBuild/ReconstructorBuild.onCommand (UnitFactory.java
-      // L259-261): commandPos = target — the port's rally-point fields
-      // (units.ts commandX/Y/Set) are set via structural duck-typing so this
-      // stays inside the command region (units.ts is not this task's file).
-      const cb = build as unknown as {
-        onCommand?: (t: Vec2) => void;
-        commandSet?: boolean; commandX?: number; commandY?: number;
-      };
-      if (typeof cb.onCommand === 'function') {
-        cb.onCommand(target);
-      } else if (typeof cb.commandX === 'number') {
-        cb.commandX = target.x;
-        cb.commandY = target.y;
-        cb.commandSet = true;
-      }
-
-      if (!state.isPaused) {
-        Fx.moveCommand.at(target.x, target.y);
-      }
-      // Java L490: Events.fire(new BuildingCommandEvent(...)) — no listener
-      // in the port, skipped.
+    if (target !== null) {
+      Fx.attackCommand.at(target.x, target.y);
+    } else {
+      Fx.moveCommand.at(x, y);
     }
   }
 
@@ -4204,18 +2372,6 @@ class InputHandlerImpl {
   }
 
   /** bestCore: largest core wins (PlayerComp.bestCore subset). */
-  /** Java InputHandler.java L85 inputLocks: renderer cutscene + logic
-   * cutscene lock ALL camera motion + block selection (W12-R10 D1). */
-  private readonly inputLocks: Array<() => boolean> = [
-    () => renderer.isCutscene(),
-    () => logicCutsceneState.active,
-  ];
-
-  /** Java InputHandler.locked() (L86-88). */
-  locked(): boolean {
-    return this.inputLocks.some((l) => l());
-  }
-
   bestCore(): Building | null {
     const cores = state.teams.playerCores() as Building[];
     if (cores.length === 0) return null;
@@ -4253,27 +2409,21 @@ class InputHandlerImpl {
     }
   }
 
-  /** Spawn the player unit at a core (CoreBlock.requestSpawn semantics).
-   *  Optional x/y overrides the spawn position (viewpos loads — W12-R7 D1). */
-  respawnAt(core: Building, x: number = core.x, y: number = core.y): void {
+  /** Spawn the player unit at a core (CoreBlock.requestSpawn semantics). */
+  respawnAt(core: Building): void {
     const block = core.block as Block & { unitType?: string | null };
     const typeName = block.unitType ?? 'alpha';
     const type = content.getByName<UnitType>(ContentType.unit, typeName) ?? UnitTypes.alpha;
     if (type == null) return;
 
-    const unit = type.spawn(Vars.player.team, x, y);
+    const unit = type.spawn(Vars.player.team, core.x, core.y);
     unit.spawnedByCore = true;
     unit.player = Vars.player;
     unit.controller = 'idle';
     this.setPlayerUnit(unit);
 
-    // Java CoreBlock.playerSpawn L94-100: Fx.spawn ONLY when core.wasVisible
-    // (ever seen by the player team — set by the renderer's visible-frame
-    // pass, W14-F6 B1) — NO sound. The coreLand play was a port addition
-    // doubling the landing cutscene's own coreLand.ogg (removed — W14-A3b P2).
-    if (core.wasVisible) {
-      Fx.spawn.at(x, y);
-    }
+    Fx.spawn.at(core.x, core.y);
+    getSound('coreLand').play(0.6);
   }
 
   // -- mouse helpers --------------------------------------------------------------
@@ -4292,44 +2442,6 @@ class InputHandlerImpl {
     return renderer.screenToWorld(sx, sy);
   }
 
-  /** Java arc Input.mouseWorld(x, y) (arc-core/src/arc/Input.java L36-44) —
-   *  screen coords → world WITHOUT reading the tracked mouse.
-   *  W15-P2 (W15-R3b MED #7): MobileInput gesture handlers must use the
-   *  EVENT coords (Java MobileInput.java L526/558/570/608/679 pass screenX/
-   *  screenY through); WebInput only tracks the PRIMARY pointer, so a
-   *  second-finger tap/touchUp would otherwise run at the other finger's
-   *  position. CSS-px local coords (gesturedetector localCoords) — same
-   *  space as input.mouseX/mouseY. */
-  mouseWorldAt(x: number, y: number): Vec2 {
-    const graphics = Core.graphics;
-    if (graphics === null) return new Vec2(world.unitWidth() / 2, world.unitHeight() / 2);
-    const app = Core.app as unknown as { canvas?: HTMLCanvasElement | null } | null;
-    const canvas = app?.canvas ?? null;
-    const cssW = canvas !== null && canvas.clientWidth > 0 ? canvas.clientWidth : graphics.width;
-    const cssH = canvas !== null && canvas.clientHeight > 0 ? canvas.clientHeight : graphics.height;
-    const sx = x * (graphics.width / Math.max(cssW, 1));
-    const sy = y * (graphics.height / Math.max(cssH, 1));
-    return renderer.screenToWorld(sx, sy);
-  }
-
-  /** Java InputHandler.tileX(cursorX)/tileY(cursorY) (L2105-2118) — event-coord
-   *  variants of cursorTileX/Y (same selectedBlock offset logic). */
-  tileXAt(x: number): number {
-    const off = this.block !== null && this.mode !== PlaceMode.breaking ? this.block.offset : 0;
-    return World.toTile(this.mouseWorldAt(x, 0).x - off);
-  }
-
-  /** Java InputHandler.tileY(cursorY) — see tileXAt. */
-  tileYAt(y: number): number {
-    const off = this.block !== null && this.mode !== PlaceMode.breaking ? this.block.offset : 0;
-    return World.toTile(this.mouseWorldAt(0, y).y - off);
-  }
-
-  /** Java InputHandler.tileAt(x, y) (L2092-2094): world.tile(tileX(x), tileY(y)). */
-  cursorTileAt(x: number, y: number): Tile | null {
-    return world.tile(this.tileXAt(x), this.tileYAt(y));
-  }
-
   /** world units per CSS pixel (middle-drag pan scale). */
   private screenToWorldScale(): number {
     const graphics = Core.graphics;
@@ -4341,36 +2453,23 @@ class InputHandlerImpl {
 
   /**
    * Java InputHandler.panCamera (InputHandler.java L2122-2126) + the
-   * DesktopInput override (DesktopInput.java L963-969): force the camera to a
+   * DesktopInput override (DesktopInput.java L965-969): force the camera to a
    * position AND set `panning` so the player-follow lerp doesn't pull it
-   * straight back. Java gates both on !locked() (W12-R12 3c: minimap clicks
-   * no longer fight the cutscene camera).
+   * straight back. (No inputLocks/locked() system in this port — always pan.)
    */
   panCamera(x: number, y: number): void {
-    if (this.locked()) return;
     this.panning = true;
     renderer.camera.position.set(x, y);
     renderer.clamp();
     renderer.camera.update();
   }
 
-  /** Java InputHandler.tileX (L2105-2110): while a block is selected for
-   *  placement (selectedBlock() = isPlacing() && mode != breaking,
-   *  DesktopInput L935-937) the cursor subtracts block.offset — for
-   *  even-size blocks (offset = ts/2, Block.java L761) the ghost lattice is
-   *  shifted half a tile (W12-R4 D7: 2x2/4x4 ghosts, line previews and
-   *  place-tap coords now snap like vanilla). Everything else — schematic
-   *  use (block == null), rotate/flip plans, break mode — is the raw tile,
-   *  matching Java's rawTileX/rawTileY (L2097-2103). */
   cursorTileX(): number {
-    const off = this.block !== null && this.mode !== PlaceMode.breaking ? this.block.offset : 0;
-    return World.toTile(this.mouseWorld().x - off);
+    return World.toTile(this.mouseWorld().x);
   }
 
-  /** Java InputHandler.tileY (L2112-2118) — see cursorTileX. */
   cursorTileY(): number {
-    const off = this.block !== null && this.mode !== PlaceMode.breaking ? this.block.offset : 0;
-    return World.toTile(this.mouseWorld().y - off);
+    return World.toTile(this.mouseWorld().y);
   }
 
   cursorTile(): Tile | null {
@@ -4392,82 +2491,41 @@ class InputHandlerImpl {
 
       const input = Core.input;
       const delta = e.deltaY > 0 ? -1 : 1; // Java axisTap(scroll): up = +1
-      // Java DesktopInput L478-482 — zoom == rotate (both are the scroll
-      // axis, Binding.java L27/L86), so the camera zoom gate is the exact
-      // Java conjunction: never while a scroll-focused widget has the wheel
-      // (the build-menu pane) unless the diagonal-placement key is held,
-      // never in chat, never while R (Binding.rotatePlaced) is held, and only
-      // when NOT placing a rotatable block / stamping schematic ghosts
-      // (those consume the notch as rotation below — Java L832-844).
-      const diagonal = input !== null && input.keyDown(KeyCode.controlLeft);
-      const rotatePlacedHeld = input !== null && input.keyDown(KeyCode.r);
-      if (
-        (scene === null || !scene.hasScroll() || diagonal) &&
-        !chatfrag.shown() &&
-        !rotatePlacedHeld &&
-        (diagonal || ((!this.isPlacing() || this.block === null || !this.block.rotate) && this.selectPlans.length === 0))
-      ) {
-        renderer.scaleCamera(delta); // Java DesktopInput L481 → Renderer L508-510: +1 = ×1.25, −1 = ×0.75 (W12-R4 D3)
-      }
+      if (this.isPlacing() && this.block !== null && this.block.rotate) {
+        this.rotation = Mathf.mod(this.rotation + delta, 4);
 
-      const cursorX = this.cursorTileX();
-      const cursorY = this.cursorTileY();
-
-      // Java DesktopInput.pollInputPlayer L583: `if(scene.hasField()) return;`
-      // — everything below (the drag-rotation lock, the rotate-axis bump and
-      // the R+scroll rotateBlockPlaced) lives inside pollInputPlayer, so a
-      // focused text field (chat input, search boxes) suppresses all of it
-      // (W15-F7). The zoom gate above is in update() and only checks chat /
-      // console fragments, so it stays.
-      const hasField = scene !== null && scene.hasField();
-
-      // Java DesktopInput.java:758-765 — the first scroll notch during a
-      // dragged line locks the line rotation to the drag direction (further
-      // notches rotate the whole line manually; reset on release). Java's
-      // `mode == placing` only ever holds DURING a press-drag (mode is none
-      // until the select tap); the port's pickBlock pre-sets mode = placing,
-      // so the drag state is `mode === placing && selectX !== -1` here —
-      // without the selectX guard a scroll right after selecting a block
-      // computed the angle from (-1,-1) and snapped the ghost to garbage
-      // (W12-A8 fix).
-      if (!hasField && this.mode === PlaceMode.placing && this.block !== null && this.selectX !== -1) {
+        // Java DesktopInput:758-765 — the first scroll notch during a dragged
+        // line locks the line rotation (to the drag direction); further notches
+        // rotate the whole line manually. Reset when the line is released.
+        const cursorX = this.cursorTileX();
+        const cursorY = this.cursorTileY();
         if (
-          !this.overrideLineRotation && !diagonal &&
+          this.mode === PlaceMode.placing && !this.overrideLineRotation &&
+          !(input !== null && input.keyDown(KeyCode.controlLeft)) &&
           (this.selectX !== cursorX || this.selectY !== cursorY)
         ) {
           const angle = Angles2.angle(this.selectX, this.selectY, cursorX, cursorY);
           this.rotation = Math.trunc((angle + 45) / 90) % 4;
           this.overrideLineRotation = true;
         }
-      }
 
-      // Java DesktopInput.java:832-844 — the rotate axis (scroll) bumps the
-      // global rotation (the ghost reads it; NOT gated on block.rotate in
-      // Java), rebuilds the dragged line, or rotates the schematic ghosts.
-      if (!hasField && !diagonal) {
-        this.rotation = Mathf.mod(this.rotation + delta, 4);
-        // Java DesktopInput.java L832-837: the same wheel bump also rotates
-        // the DRAGGED plan (W12-R12 1) — rotation during drag-move.
-        if (this.splan !== null) this.splan.rotation = Mathf.mod(this.splan.rotation + delta, 4);
-        if (this.isPlacing() && this.mode === PlaceMode.placing && this.selectX !== -1) {
-          this.updateLinePlans();
-        } else if (this.selectPlans.length > 0 && !chatfrag.shown()) {
-          this.rotatePlans(this.selectPlans, delta);
-        }
-      }
-
-      // Java DesktopInput.java:894-896 — R (Binding.rotatePlaced) held +
-      // scroll over an own rotatable quickRotate building (not placing)
-      // rotates it in place (Call.rotateBlock). Also inside pollInputPlayer
-      // → suppressed while a text field is focused.
-      if (!hasField && !this.isPlacing() && rotatePlacedHeld) {
-        const placed = world.build(cursorX, cursorY);
-        if (
-          placed !== null && placed.interactable(Vars.player.team) &&
-          placed.block !== null && placed.block.rotate && placed.block.quickRotate
-        ) {
-          this.rotateBlockPlaced(placed, delta > 0);
-        }
+        this.updateLinePlans();
+      } else if (this.selectPlans.length > 0 && !chatfrag.shown()) {
+        // Java DesktopInput.java:841-843 — the rotate axis (scroll) rotates
+        // the schematic ghosts (not while the chat fragment is shown)
+        this.rotatePlans(this.selectPlans, delta);
+      } else if (
+        // Java DesktopInput.java L478-482 — camera zoom is suppressed while
+        // the scene has a scroll-focused widget (e.g. the build-menu pane)
+        // unless the diagonal-placement key is held, and while the chat
+        // fragment is shown. (The ghost-rotate branch above matches Java
+        // L832-844, which has no such gates; chatfrag is imported from hud.ts
+        // — it is already in this module's transitive import graph via
+        // core/game → ui/ui, so this adds no new cycle; runtime-read only.)
+        (scene === null || !scene.hasScroll() || (input !== null && input.keyDown(KeyCode.controlLeft))) &&
+        !chatfrag.shown()
+      ) {
+        renderer.zoomBy(delta > 0 ? 1.25 : 0.8);
       }
     };
     canvas.addEventListener('wheel', this.wheelHandler, { passive: true });
@@ -4485,239 +2543,38 @@ class InputHandlerImpl {
   drawOverlays(): void {
     if (!state.isGame || Draw.batch === null) return;
 
-    // Java DesktopInput.drawTop L125-126: the cursor resets to arrow as soon
-    // as the scene has the mouse (draw runs after update in the frame).
-    if (this.cursorType !== SystemCursor.arrow && Core.scene !== null && Core.scene.hasMouse()) {
-      setCursor((this.cursorType = SystemCursor.arrow));
-    }
-
-    // build plan ghosts (Java InputHandler.drawBuildPlans L1438-1457): every
-    // queued plan draws with its live validity (validPlace || the same
-    // block's site already on the tile), EXCEPT plans that already progressed
-    // (> 0.01) and the plan of the ACTIVE site — the site renders those.
-    // W17-A4: Java drawBuildPlans passes `plan` + `allPlans` to every ghost
-    // draw (L1455) — cached per frame for the autotiler drawPlanRegion path.
-    const ghostPlans = this.allGhostPlans();
+    // build plan ghosts (Java drawBuildPlans)
     for (const plan of this.plans) {
-      const site = world.build(plan.x, plan.y);
-      // Java drawBuildPlans L1449: the ACTIVE plan is skipped only when
-      // initialized AND within buildRange (or editor) — the site renders
-      // those; an out-of-range active plan still ghosts (W12-R4 D17).
-      {
-        const u = this.playerUnit();
-        const isCurrent = u !== null && site !== null && site === this.activeSite;
-        if (plan.progress > 0.01 || (isCurrent && plan.initialized &&
-          (u!.within(plan.x * tilesize, plan.y * tilesize, u!.type.buildRange) || state.isEditor))) continue;
-      }
       if (plan.breaking) {
         this.drawBreaking(plan);
       } else {
-        // Java drawBuildPlans L1453 validates with the STATIC Build.validPlace
-        // — no own-plans overlap check (that check is on the ghost/line
-        // previews, not on already-queued plans).
-        const valid = this.buildValidPlace(plan.x, plan.y, plan.block!, plan.rotation) ||
-          (site instanceof ConstructBuild && site.current === plan.block);
-        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid, { plan, list: ghostPlans });
+        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, true);
       }
     }
 
-    // Java drawBuildPlans 2nd pass (InputHandler.java L1460-1474): config overlays
-    // (power-node link lasers) for non-breaking plans, searched in plans+selectPlans.
-    // W12-A3c P4a.
-    {
-      const all = [...this.plans, ...this.selectPlans];
-      for (const plan of this.plans) {
-        if (plan.progress > 0.01 || plan.breaking) continue;
-        Draw.mixcol(Color.white, 0.24 + Mathf.absin(Time.globalTime, 6, 0.28));
-        drawPowerNodePlanConfigTop(plan, all);
-        Draw.reset();
-      }
+    // placement line preview
+    for (const plan of this.linePlans) {
+      this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, true);
     }
 
-    // Java OverlayRenderer.drawBottom L84-88: drawBuildPlans (queued ghosts +
-    // config-top, drawn above) runs BEFORE input.drawBottom's splan block — the
-    // dragged plan paints OVER queued ghosts so its delete-preview brackets stay
-    // visible on overlap (W12-R12 2; F5/R9b's "drawn FIRST" was a misreading).
-    // rotation arrow + ghost with its own validity (the dragged plan is
-    // skipped in the own-plans overlap check — validPlace's ignore arg), then
-    // the corner brackets in accent, or remove-red when the release will
-    // DELETE it (it overlaps another plan — see finalizeSplan). Drawn FIRST,
-    // before the queued-plan ghosts, like Java. (W12-F2 D8.)
-    const splan = this.splan;
-    const sblock = splan !== null ? splan.block : null;
-    if (splan !== null && sblock !== null) {
-      const valid = this.validPlace(splan.x, splan.y, sblock, splan.rotation, splan);
-      if (sblock.rotate && sblock.drawArrow) {
-        this.drawArrow(sblock, splan.x, splan.y, splan.rotation, valid);
-      }
-      this.drawPlan(splan.x, splan.y, sblock, splan.rotation, valid, { plan: splan, list: this.allGhostPlans() });
-      this.drawSelected(splan.x, splan.y, sblock,
-        this.getPlanRect(splan.x, splan.y, sblock.size, splan) !== null ? Pal.remove : Pal.accent);
-    }
-
-    // Java DesktopInput.drawBottom L168-173 — hovering one of the player's
-    // plans (mode none, not placing) marks it with the accent brackets
-    // (breaking plans bracket the CURRENT block on their tile).
-    if (this.mode === PlaceMode.none && !this.isPlacing()) {
-      const plan = this.getPlan(this.cursorTileX(), this.cursorTileY());
-      if (plan !== null) {
-        if (plan.breaking) {
-          const tile = plan.tile();
-          if (tile !== null && !tile.block.isAir()) {
-            this.drawSelected(plan.x, plan.y, tile.block, Pal.accent);
-          }
-        } else if (plan.block !== null) {
-          this.drawSelected(plan.x, plan.y, plan.block, Pal.accent);
-        }
-      }
-    }
-
-    // placement line preview (Java DesktopInput.drawBottom L194-202: the
-    // loop is gated on `mode == placing && block != null` — during a drag
-    // ONLY the line draws; each plan with its own validPlace tint, and the
-    // LAST plan of a rotatable block's line gets the rotation arrow with
-    // Java's `block` (L197-198, not plan.block — differs only for
-    // junction-replaced tails). W12-R4 D4b/D17.)
-    if (this.mode === PlaceMode.placing && this.block !== null) {
-      // W17-A4: the line-preview ghost pass gets plan+allPlans like Java
-      // (DesktopInput.drawBottom L194-202 → InputHandler.drawPlan(plan)).
-      const lineGhostPlans = this.allGhostPlans();
-      for (let i = 0; i < this.linePlans.length; i++) {
-        const plan = this.linePlans[i];
-        if (i === this.linePlans.length - 1 && plan.block !== null && plan.block.rotate && plan.block.drawArrow) {
-          this.drawArrow(this.block, plan.x, plan.y, plan.rotation);
-        }
-        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation,
-          this.validPlace(plan.x, plan.y, plan.block!, plan.rotation), { plan, list: lineGhostPlans });
-      }
-
-      // Java DesktopInput L199 → drawOverPlan (L1839-1845): config overlays
-      // for line plans, valid/invalid tinted. W12-A3c P4b.
-      for (const plan of this.linePlans) {
-        const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
-        Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-        drawPowerNodePlanConfigTop(plan, this.linePlans);
-        Draw.reset();
-      }
-    }
-
-    // schematic placement ghosts. Desktop: Java DesktopInput.drawBottom
-    // L174-186 — each selectPlan is drawn with its own validPlace tint; the
-    // drawOverPlan config-top overlay pass follows below. Mobile (W18-A1
-    // item 34): Java MobileInput.drawOverSelect L414-448 — breaking select
-    // plans draw Pal.remove brackets (the drawPlan override L465-474 draws
-    // the CURRENT tile block's brackets, never a place ghost), non-breaking
-    // plans lerp animScale (0→1 pop-in for newly tapped plans, BuildPlan
-    // default 0 — BuildPlan.java L33) and draw at Draw.scl *= animScale
-    // (Block.drawPlan L834-837) followed by the Pal.accent brackets.
-    {
-      // W17-A4: Java drawPlan(plan) → plan.block.drawPlan(plan, allPlans, …).
-      const selectGhostPlans = this.allGhostPlans();
-      const mi = this.mobileInput;
-      for (const plan of this.selectPlans) {
-        if (mi !== null) {
-          // Java MobileInput.drawOverSelect L417-418: tile() null (out of
-          // bounds after a shift-drag) skips the plan entirely.
-          const mtile = plan.tile();
-          if (mtile === null) continue;
-          if (plan.breaking) {
-            // Java MobileInput.drawPlan override L466-469: `if(plan.breaking)
-            // drawSelected(plan.x, plan.y, plan.tile().block(), Pal.remove)`.
-            // (Desktop never queues breaking select plans — removeSelection
-            // flush=false breaks instantly, InputHandler.java L1891-1892.)
-            if (!mtile.block.isAir()) {
-              this.drawSelected(plan.x, plan.y, mtile.block, Pal.remove);
-            }
-            continue;
-          }
-          if (plan.block === null) continue;
-          // Java L418-423: the valid/invalid animScale lerp (1 @0.2 / 0.6
-          // @0.1), then the drawPlan override's SECOND lerp to 1 (L468) —
-          // the vanilla double-lerp sequence, kept exactly (an invalid plan
-          // settles ≈0.81, a valid one pops 0→1 in ~0.3s).
-          const mvalid = this.validPlace(plan.x, plan.y, plan.block, plan.rotation);
-          plan.animScale = Mathf.lerpDelta(plan.animScale, mvalid ? 1 : 0.6, mvalid ? 0.2 : 0.1);
-          plan.animScale = Mathf.lerpDelta(plan.animScale, 1, 0.1);
-          // Block.drawPlan L834-837: prevScale = Draw.scl; Draw.scl *=
-          // plan.animScale; …; Draw.scl = prevScale.
-          const prevScl = Draw.scl;
-          Draw.scl = prevScl * plan.animScale;
-          this.drawPlan(plan.x, plan.y, plan.block, plan.rotation, mvalid, { plan, list: selectGhostPlans });
-          Draw.scl = prevScl;
-          // Java MobileInput.drawPlan override L473: every non-breaking
-          // select plan carries the accent corner brackets.
-          this.drawSelected(plan.x, plan.y, plan.block, Pal.accent);
-          continue;
-        }
-        const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
-        this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid, { plan, list: selectGhostPlans });
-      }
-    }
-
-    // Java DesktopInput L177-187: schematic plans draw the over-config pass
-    // too. W12-A3c P4c.
+    // schematic placement ghosts (Java DesktopInput.drawBottom L174-186: each
+    // selectPlan is drawn with its own validPlace tint; the drawOverPlan
+    // config-top overlay pass is not ported)
     for (const plan of this.selectPlans) {
       const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
-      Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-      drawPowerNodePlanConfigTop(plan, [...this.selectPlans, ...this.linePlans]);
-      Draw.reset();
+      this.drawPlan(plan.x, plan.y, plan.block!, plan.rotation, valid);
     }
 
-    // Java OverlayRenderer.draw L153-157: the config-selected building draws its
-    // configure overlay (PowerNode link lines + linkable squares, transport2, ...).
-    // W12-A3c P2.
-    if (blockConfig.isShown()) {
-      const sel = blockConfig.getSelected();
-      if (sel !== null) sel.drawConfigure();
-    }
-
-    // ghost under cursor (Java DesktopInput.drawBottom L203-223 — the ELSE
-    // branch of the line-plan gate: the ghost only draws when NO line drag is
-    // armed (selectX == -1, W12-R4 D4a — with A8's pickBlock pre-setting
-    // mode = placing, the ghost used to draw DURING drags: double ghost + a
-    // double drawBlockPlace under the cursor): rotation arrow, the plan
-    // sprite with valid/invalid pulse, then the block's own drawPlace preview
-    // — dashed drill lines, potential links, ranges. NO selection square here
-    // in Java: brackets only mark placed/tapped buildings and hovered queue
-    // plans; the old port bracket was removed.)
-    // W14-M1: desktop-only — MobileInput has NO cursor ghost (its placement
-    // preview is the selectPlans ghost queue, MobileInput.drawOverSelect
-    // L414-448, drawn by the selectPlans loop above).
-    if (this.mobileInput === null && this.isPlacing() && this.block !== null && this.mode !== PlaceMode.breaking && this.selectX === -1) {
-      const rot = this.block.planRotation(this.rotation);
+    // ghost under cursor
+    if (this.isPlacing() && this.block !== null && this.mode !== PlaceMode.breaking) {
       const cx = this.cursorTileX();
       const cy = this.cursorTileY();
+      const valid = this.validPlace(cx, cy, this.block, this.rotation);
       if (this.block.rotate && this.block.drawArrow) {
-        this.drawArrow(this.block, cx, cy, rot);
+        this.drawArrow(this.block, cx, cy, this.rotation, valid);
       }
-      Draw.color();
-      const valid = this.validPlace(cx, cy, this.block, rot);
-      // W17-A4: no real plan here — Java uses the bplan scratch + allPlans
-      // (InputHandler.drawPlan L1855-1862); drawPlan's fallback does both.
-      this.drawPlan(cx, cy, this.block, rot, valid);
-      drawBlockPlace(this.block, cx, cy, rot, valid);
-
-      // Java DesktopInput L213-220 (W12-R4 D10): a saveConfig block's ghost
-      // also draws its plan-config overlay with the pulsing mixcol (bplan =
-      // a scratch plan carrying block.lastConfig; allPlans = player plans +
-      // selectPlans, InputHandler.allPlans L906-908). The per-block
-      // drawPlanConfig hook is duck-typed — no ported block implements it yet.
-      if (this.block.saveConfig) {
-        const hook = (this.block as { drawPlanConfig?: (plan: BuildPlan, all: BuildPlan[]) => void }).drawPlanConfig;
-        if (typeof hook === 'function') {
-          Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-          const bplan = new BuildPlan(cx, cy, rot, this.block);
-          bplan.config = this.block.lastConfig;
-          hook.call(this.block, bplan, [...this.plans, ...this.selectPlans]);
-          bplan.config = null;
-          Draw.reset();
-        }
-      }
-
-      // Java DesktopInput L222: after the ghost + drawPlace + saveConfig pass —
-      // brackets the enemy building whose no-build radius invalidates the
-      // placement (placeRangeCheck maps only — W12-F1 R6).
-      this.drawOverlapCheck(this.block, cx, cy, valid);
+      this.drawPlan(cx, cy, this.block, this.rotation, valid);
+      this.drawSelected(cx, cy, this.block, valid ? Pal.accent : Pal.remove);
     }
 
     // Java UnitType.draw (UnitType.java L1477-1479): every mining unit draws
@@ -4735,23 +2592,13 @@ class InputHandlerImpl {
       this.drawMiningBeam(u, px, py);
     }
 
-    // W17-A6 (R9-6b): the build beam moved to unitrenderer.drawBuildBeams —
-    // Java UnitType.draw L1473 `unit.drawBuilding()` per builder unit at
-    // Layer.buildBeam (122), called from renderer.ts after this overlay pass.
-    // (The old player-only overlay block — site-position beam with a
-    // hardcoded alpha pulse — was superseded by the full BuilderComp
-    // drawBuilding/drawBuildingBeam port incl. buildAlpha fade + lastActive
-    // continuation + AI-unit beams.)
-
-    // break selection (Java DesktopInput.java:134-137 — the preview clamps to
-    // maxSchematicSize while an F schematic-drag is armed, maxLength
-    // otherwise; useSelectPlans = false on desktop: schematic ghosts are NOT
-    // bracketed by the break preview)
+    // break selection (Java DesktopInput.java:135 — the preview clamps to
+    // maxSchematicSize while an F schematic-drag is armed, maxLength otherwise)
     if (this.mode === PlaceMode.breaking && this.breakX !== -1) {
       const bInput = Core.input;
       const schemDrag = bInput !== null && bInput.keyDown(KeyCode.f) && this.schemX !== -1 && this.schemY !== -1;
       this.drawBreakSelection(this.breakX, this.breakY, this.cursorTileX(), this.cursorTileY(),
-        schemDrag ? 64 : InputHandlerImpl.maxLength, false);
+        schemDrag ? 64 : InputHandlerImpl.maxLength);
     }
 
     // schematic drag-selection preview (Java DesktopInput.java L140-142: F
@@ -4765,197 +2612,39 @@ class InputHandlerImpl {
       }
     }
 
-    // W17-A7: Java InputHandler.drawUnitSelection (L1350-1375, called from
-    // OverlayRenderer.drawTop at Layer.overlayUI) — while dragging the
-    // command rect every candidate unit (building, when no units match)
-    // gets its drawCommand hexagon preview and the rect is FILLED
-    // (Fill.crect Pal.accent α0.3 — no outline); when merely hovering in
-    // command mode, the hovered unit gets a hexagon unless it is the only
-    // selected one.
-    if (this.commandRect && this.commandMode) {
+    // command mode rect + selected units
+    if (this.commandMode && this.commandRect) {
       const mouse = this.mouseWorld();
-      const x2 = mouse.x, y2 = mouse.y;
-      const units = this.selectedCommandUnits(this.commandRectX, this.commandRectY,
-        x2 - this.commandRectX, y2 - this.commandRectY);
-      for (const u of units) {
-        this.drawCommand(u);
-      }
-      if (units.length === 0) {
-        const builds = this.selectedCommandBuildings(this.commandRectX, this.commandRectY,
-          x2 - this.commandRectX, y2 - this.commandRectY);
-        for (const b of builds) {
-          this.drawCommandBuilding(b);
-        }
-      }
-
-      Draw.color(Pal.accent, 0.3);
-      Fill.crect(this.commandRectX, this.commandRectY, x2 - this.commandRectX, y2 - this.commandRectY);
-      Draw.reset();
+      this.drawSelectionRect(this.commandRectX, this.commandRectY, mouse.x, mouse.y);
+    }
+    for (const u of this.selectedUnits) {
+      this.drawCommand(u);
     }
 
-    if (this.commandMode && !this.commandRect) {
-      const mouse = this.mouseWorld();
-      const sel = this.selectedCommandUnit(mouse.x, mouse.y);
-      // Java L1371: !(!multiUnitSelect() && size==1 && contains) —
-      // multiUnitSelect() is false (L1088-1090).
-      if (sel !== null && !(this.selectedUnits.length === 1 && this.selectedUnits.includes(sel))) {
-        this.drawCommand(sel);
-      }
-    }
-
-    // Java drawCommanded (InputHandler.java L1210-1218): the ground/flying
-    // ring passes queue at their Draw.draw layers from update() (W17-A7);
-    // the overlayUI pass — drawCommandedTargets (L1222-1233) — stays here.
-    this.drawCommandedTargets();
-
-    // (No bracket for the last tapped building: Java DesktopInput draws
-    // drawSelected ONLY for hovered/moved build plans and schematics — the
-    // config table itself is the only tap feedback. The old port-only accent
-    // square on `this.selected` was removed for 1:1, W12-A8; the field stays
-    // as the selectedBuild() UI bookkeeping.)
-
-    // Java OverlayRenderer.draw L214-232: hovering one of the player's
-    // buildings (no placement block selected, mouse not over UI) draws its
-    // drawSelect overlay (PowerNode range circle, ConstructBuild
-    // requirements table, ...). W12-A3c P3 (replaces the ConstructBuild-only
-    // subset; drawDisabled when the block is disabled).
-    if (this.block === null && Core.scene !== null && !Core.scene.hasMouse()) {
-      const hovered = world.build(this.cursorTileX(), this.cursorTileY());
-      if (hovered !== null && hovered.team === Vars.player.team) {
-        hovered.drawSelect();
-        if (!hovered.enabled && hovered.block !== null && hovered.block.drawDisabled) hovered.drawDisabled();
-      }
+    // selected building square (BlockConfigFragment accent box)
+    if (this.selected !== null && this.selected.isValid()) {
+      this.drawSelected(this.selected.tile!.x, this.selected.tile!.y, this.selected.block ?? this.selected.tile!.block, Pal.accent);
     }
 
     Draw.reset();
   }
 
-  /**
-   * W17-A4: Java InputHandler.bplan (L1856 `bplan.set(x, y, rotation, block)`)
-   * — the scratch plan for ghost draws that have no real plan object
-   * (the desktop cursor ghost). Reused instance, like Java's field; created
-   * lazily (inputhandler is instantiated at module load, before some
-   * content bindings initialize).
-   */
-  private ghostScratchPlan: BuildPlan | null = null;
-
-  /** W17-A4: populate the scratch ghost plan (Java bplan.set). */
-  scratchPlan(x: number, y: number, block: Block, rotation: number): BuildPlan {
-    let p = this.ghostScratchPlan;
-    if (p === null) {
-      p = new BuildPlan(0, 0, 0, block);
-      this.ghostScratchPlan = p;
-    }
-    p.x = x;
-    p.y = y;
-    p.rotation = rotation;
-    p.block = block;
-    p.breaking = false;
-    p.config = null;
-    return p;
-  }
-
-  /**
-   * W17-A4: Java `allPlans` (InputHandler.createPlanLists L876-885) — every
-   * player plan that can contribute directionals to ghost tiling: the queue
-   * (playerPlanTree), the drag line (linePlans) and the schematic ghosts
-   * (selectPlanTree override), in Java query order. Rebuilt on demand; the
-   * draw passes cache it per frame.
-   */
-  allGhostPlans(): BuildPlan[] {
-    return [...this.plans, ...this.linePlans, ...this.selectPlans];
-  }
-
-  /**
-   * Java InputHandler.drawPlan(int x, int y, Block, int rotation) (L1855-1862)
-   * → Block.drawPlan (Block.java L830-838) + drawDefaultPlanRegion
-   * (L856-859): reset → white/red PULSING mixcol (valid ghosts pulse white
-   * 0.24→0.52, invalid red 0.4→0.68 — the old fixed 0.6 alpha + invalid-only
-   * tint was a deviation) → the full icon, rotated only when the block both
-   * rotates and rotateDraws.
-   *
-   * W17-A4 (R9-31/R9-14/R9-11): `planCtx` supplies the BuildPlan + the
-   * player's plan list for the autotiler families — Java always passes both
-   * (InputHandler.java L1851 `plan.block.drawPlan(plan, allPlans, valid)`;
-   * allPlans = queue + line + select plans, createPlanLists L876-885); without
-   * a plan object a scratch plan is used (Java `bplan.set(...)` L1856).
-   */
-  drawPlan(x: number, y: number, block: Block, rotation: number, valid: boolean, planCtx?: { plan: BuildPlan; list: BuildPlan[] }): void {
-    // Java Turret.drawPlanRegion (Turret.java L228-229) → DrawTurret.drawPlan
-    // (DrawTurret.java L65-71): base UNROTATED, preview/top at
-    // rotation*90−90 (turret sprites face UP; the generic rotation*90
-    // fullIcon path assumes right-facing icons and is 90° off for turrets —
-    // W13-R2b D1). Preview fallback = block.region (DrawTurret L148).
-    if (block instanceof BaseTurretBlock) {
-      Draw.color();
-      Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-      const wx = x * tilesize + block.offset, wy = y * tilesize + block.offset;
-      // Java DrawTurret.load L168-169 — base fallback is basePrefix +
-      // "block-" + size (erekir: reinforced-block-N), NOT the serpulo block-N.
-      const basePrefix = (block as unknown as { basePrefix?: string }).basePrefix ?? '';
-      const base = findRegion(`${block.name}-base`) ?? findRegion(`${basePrefix}block-${block.size}`);
-      if (base !== null) Draw.rect(base, wx, wy);
-      const rot = block.rotate ? rotation * 90 - 90 : 0;
-      const preview = findRegion(`${block.name}-preview`) ?? findRegion(block.name);
-      if (preview !== null) Draw.rect(preview, wx, wy, rot);
-      const top = findRegion(`${block.name}-top`);
-      if (top !== null) Draw.rect(top, wx, wy, rot);
-      Draw.reset();
-      return;
-    }
-
-    // W17-A4 — Java drawPlanRegion overrides for the autotiler families
-    // (Duct.java L73-84, Conveyor.java L72-79, Conduit.java L107-120,
-    // DuctRouter.java L60-63): the ghost picks the SAME blend variant the
-    // placed block would — getTiling over the plan list (directionals) + the
-    // world (worldContext), including the scl flips. Replaces the old fixed
-    // straight-sprite approximation (W15-P1).
-    {
-      const gname = block.name;
-      const isAutotiler = gname === 'duct' || gname === 'armored-duct' ||
-        gname === 'conveyor' || gname === 'titanium-conveyor' || gname === 'armored-conveyor' ||
-        gname === 'conduit' || gname === 'plated-conduit' || gname === 'reinforced-conduit' ||
-        gname === 'duct-router';
-      if (isAutotiler) {
-        // Java Block.drawPlan (Block.java L830-838): reset, pulsing mixcol, alpha 1.
-        Draw.reset();
-        Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-        const plan = planCtx?.plan ?? this.scratchPlan(x, y, block, rotation);
-        const list = planCtx?.list ?? this.allGhostPlans();
-        drawAutotilerPlanRegion(plan as AutotilerPlan, list as AutotilerPlan[]);
-        Draw.reset();
-        return;
-      }
-    }
-
-    // Java Block.drawDefaultPlanRegion (L856-868): Draw.rect(getPlanRegion(...))
-    // — the once-resolved fullIcon (loadIcon chain, W14-A7d), NOT the raw
-    // "block-<name>-full" name (missing for beam-node/power-node/walls/…).
-    const region = Drawf.planRegion(block);
+  /** InputHandler.drawPlan — ghost with valid/invalid tint. */
+  drawPlan(x: number, y: number, block: Block, rotation: number, valid: boolean): void {
+    const region = findRegion(block.icon());
     if (region === null) return;
 
     Draw.color();
-    Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-    Draw.rect(region, x * tilesize + block.offset, y * tilesize + block.offset,
-      !block.rotate || !block.rotateDraw ? 0 : rotation * 90);
-
-    // Java Block.drawDefaultPlanRegion (Block.java L856-868) ends with the
-    // drawPlanConfig(plan, list) dispatch (L867). Only Drill/BurstDrill
-    // override it (Drill.java L100-111): the ghost shows the mine item tint
-    // (Draw.tint keeps the pulsing mixcol above — W12-F1 R5).
-    if (block instanceof GenericDrill) {
-      drillDrawPlanConfig(block, x, y);
+    if (!valid) {
+      Draw.mixcol(Pal.breakInvalid, 0.4 + Mathf.absin(Time.globalTime, 6, 0.28));
     }
-
+    Draw.alpha(0.6);
+    Draw.rect(region, x * tilesize + block.offset, y * tilesize + block.offset, block.rotate ? rotation * 90 : 0);
     Draw.reset();
   }
 
-  /**
-   * Java InputHandler.drawArrow (L2399-2426) — the rotation-direction arrow:
-   * TWO passes (back color at y-1, then the main color). The 4-arg overload
-   * receives validity; the 3-arg one computes validPlace itself (L2399-2401).
-   */
-  drawArrow(block: Block, x: number, y: number, rotation: number, valid = this.validPlace(x, y, block, rotation)): void {
+  /** InputHandler.drawArrow — rotation direction arrow. */
+  drawArrow(block: Block, x: number, y: number, rotation: number, valid = true): void {
     const region = findRegion('place-arrow');
     if (region === null) return;
 
@@ -4965,133 +2654,38 @@ class InputHandlerImpl {
     const offsetx = x * tilesize + block.offset + dx * trns;
     const offsety = y * tilesize + block.offset + dy * trns;
 
-    Draw.color(!valid ? Pal.removeBack : Pal.accentBack);
-    Draw.rect(region, offsetx, offsety - 1, region.width * Draw.scl, region.height * Draw.scl, rotation * 90 - 90);
-
-    Draw.color(!valid ? Pal.remove : Pal.accent);
+    Draw.color(valid ? Pal.accent : Pal.remove);
     Draw.rect(region, offsetx, offsety, region.width * Draw.scl, region.height * Draw.scl, rotation * 90 - 90);
     Draw.reset();
   }
 
-  /**
-   * Java Drawf.selected(int x, int y, Block, Color) (Drawf.java L338-348):
-   * the four corner sprites of "block-select", one per d8edge direction
-   * (i*90° rotations, offset −max(size−1,0)/2·tilesize per axis) — the old
-   * hand-drawn rect + bracket lines were a port deviation (W12-A8).
-   */
+  /** InputHandler.drawSelected — outline square (block-select style). */
   drawSelected(x: number, y: number, block: Block, color = Pal.accent): void {
-    const region = findRegion('block-select');
-    if (region === null) return;
+    const trns = (block.size * tilesize) / 2;
+    const bx = x * tilesize + block.offset;
+    const by = y * tilesize + block.offset;
 
+    Lines.stroke(1);
+    Draw.color(color, 0.3);
+    Lines.rect(bx - trns, by - trns, trns * 2, trns * 2);
+    // corner brackets (full alpha, like the original select texture)
     Draw.color(color);
-    const offset = -Math.max(block.size - 1, 0) / 2 * tilesize;
-    for (let i = 0; i < 4; i++) {
-      const p = Geometry.d8edge[i];
-      Draw.rect(region,
-        x * tilesize + block.offset + offset * p.x,
-        y * tilesize + block.offset + offset * p.y, i * 90);
-    }
+    const b = 3 + block.size;
+    Lines.line(bx - trns, by - trns + b, bx - trns, by - trns);
+    Lines.line(bx - trns, by - trns, bx - trns + b, by - trns);
+    Lines.line(bx + trns - b, by + trns, bx + trns, by + trns);
+    Lines.line(bx + trns, by + trns, bx + trns, by + trns - b);
     Draw.reset();
   }
 
-  /**
-   * Java InputHandler.drawBreaking(BuildPlan) (L1491-1498): a queued BREAK
-   * plan brackets the CURRENT block on its tile (drawBreaking(x, y)); a
-   * non-breaking plan (own place plan / selectPlan overlapping a break drag)
-   * brackets the plan's own block — both via drawSelected in Pal.remove
-   * (W12-R4 D2: the old translucent red square was a different rendering
-   * system than Java's block-select corner sprites).
-   */
+  /** InputHandler.drawBreaking — red box on a break plan tile. */
   drawBreaking(plan: BuildPlan): void {
-    if (plan.breaking) {
-      this.drawBreakingTile(plan.x, plan.y);
-    } else if (plan.block !== null) {
-      this.drawSelected(plan.x, plan.y, plan.block, Pal.remove);
-    }
-  }
-
-  /** Java InputHandler.drawBreaking(int x, int y) (L1520-1526):
-   *  drawSelected with the tile's CURRENT block in Pal.remove. */
-  private drawBreakingTile(x: number, y: number): void {
-    const tile = world.tile(x, y);
+    const tile = plan.tile();
     if (tile === null) return;
-    this.drawSelected(x, y, tile.block, Pal.remove);
-  }
-
-  /**
-   * Java InputHandler.drawOverlapCheck (InputHandler.java L1499-1513): when a
-   * placement is invalid AND placeRangeCheck rules are on (erekir — serpulo's
-   * ruleSetter sets placeRangeCheck=false, Planets.java L143), brackets the
-   * enemy building whose no-build radius blocks the placement and draws the
-   * dashed Pal.remove line from the ghost's edge to the blocker's edge
-   * (Tmp.v1 = normalized cursor→blocker direction, L1504). Inert everywhere
-   * else (W12-F1 R6).
-   */
-  drawOverlapCheck(block: Block, cursorX: number, cursorY: number, valid: boolean): void {
-    if (!valid && state.rules.placeRangeCheck) {
-      const blocker = this.getEnemyOverlap(block, Vars.player.team, cursorX, cursorY);
-      if (blocker !== null && blocker.wasVisible) {
-        // Drawf.selected(blocker, Pal.remove) → the 4-arg tile form (Drawf.java
-        // L330-336 Building/Tile overloads).
-        Drawf.selected(blocker.tileX, blocker.tileY, blocker.block!, Pal.remove);
-        // Tmp.v1 (L1504): (cursorWorld + block.offset − blocker) × −1, normalized
-        // — the unit vector from the ghost center toward the blocker (arc
-        // Vec2.nor: a zero-length vector stays zero).
-        const vx = blocker.x - (cursorX * tilesize + block.offset);
-        const vy = blocker.y - (cursorY * tilesize + block.offset);
-        const len = Math.hypot(vx, vy);
-        const nx = len > 0 ? vx / len : 0;
-        const ny = len > 0 ? vy / len : 0;
-        Drawf.dashLineDst(Pal.remove,
-          cursorX * tilesize + block.offset + (nx * block.size * tilesize) / 2,
-          cursorY * tilesize + block.offset + (ny * block.size * tilesize) / 2,
-          blocker.x + (nx * -blocker.block!.size * tilesize) / 2,
-          blocker.y + (ny * -blocker.block!.size * tilesize) / 2,
-        );
-      }
-    }
-  }
-
-  /**
-   * Java Build.getEnemyOverlap (Build.java L275-277):
-   * `indexer.findEnemyTile(team, x*tilesize + block.size, y*tilesize +
-   * block.size, block.placeOverlapRange + 4f, b -> b.team.rules()
-   * .checkPlacement)` — the search center/`block.size` (NOT offset) is Java's
-   * literal expression, kept 1:1. The quadtree findEnemyTile is approximated
-   * with the port's standard buildings scan (turrets.ts findEnemyBuilding
-   * convention: skip own team + derelict, targetable only, dst − hitSize/2 <
-   * range, priority-then-closest — BlockIndexer.java L456-524 with
-   * UnitSorts.buildingDefault = b.block.priority; isDiscovered is always true
-   * in the port — fog wave not implemented).
-   */
-  private getEnemyOverlap(block: Block, team: Team, x: number, y: number): Building | null {
-    const range = block.placeOverlapRange + 4; // Build.java L276
-    const wx = x * tilesize + block.size;
-    const wy = y * tilesize + block.size;
-
-    let best: Building | null = null;
-    let bestDst = 0;
-    let bestPriority = 0;
-    for (const b of world.builds()) {
-      if (b.dead || !b.isValid()) continue;
-      if (b.team === team) continue;
-      if (b.team === Team.derelict && !state.rules.coreCapture) continue;
-      if (!b.team.rules().checkPlacement) continue; // the pred
-      if (!b.block!.targetable) continue; // findTile L510 (source == null)
-
-      const dx = b.x - wx, dy = b.y - wy;
-      const bdst = Math.sqrt(dx * dx + dy * dy) - b.hitSize() / 2;
-      if (bdst >= range) continue;
-
-      const priority = b.block!.priority;
-      // Java findTile: closer AND at least equal priority, or higher priority
-      if (best === null || (bdst < bestDst && bestPriority <= priority) || bestPriority < priority) {
-        best = b;
-        bestDst = bdst;
-        bestPriority = priority;
-      }
-    }
-    return best;
+    Draw.color(Pal.remove, 0.6);
+    Lines.stroke(1);
+    Lines.rect(tile.worldx() - tilesize / 2, tile.worldy() - tilesize / 2, tilesize, tilesize);
+    Draw.reset();
   }
 
   /** InputHandler.drawSelection (L1757-1795, the schematic-drag variant): a
@@ -5116,342 +2710,48 @@ class InputHandlerImpl {
     Draw.reset();
   }
 
-  /** InputHandler.drawBreakSelection (L1671-1673, 5-arg → useSelectPlans
-   *  = true). DesktopInput's drawTop call site (DesktopInput.java L134-137)
-   *  passes FALSE — the desktop break-drag preview brackets own plans and
-   *  team AI plans, not the schematic ghosts. */
-  drawBreakSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number = InputHandlerImpl.maxLength, useSelectPlans = true): void {
-    // Java InputHandler.drawBreakSelection (L1674-1722, W12-R4 D2): per
-    // BUILDING drawBreaking corner brackets (multiblock-deduped via
-    // world.tileBuilding), brackets on every own plan and team AI BlockPlan
-    // overlapping the drag rect, then the 2px double border. The rect comes
-    // from Placement.normalizeDrawArea(Blocks.air, …, 1f) (Placement.java
-    // L375-398 with the L446-455 min-corner swap): min corner − ts/2, size
-    // (Δ+1)·ts.
+  /** InputHandler.drawBreakSelection (L1671-1672) — red rects over the drag
+   * area, clamped per axis like removeSelection. */
+  drawBreakSelection(x1: number, y1: number, x2: number, y2: number, maxLength: number = InputHandlerImpl.maxLength): void {
     ({ x1, y1, x2, y2 } = this.clampSelection(x1, y1, x2, y2, maxLength));
-    if (x2 < x1) { const t = x2; x2 = x1; x1 = t; }
-    if (y2 < y1) { const t = y2; y2 = y1; y1 = t; }
+    const minX = Math.min(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxX = Math.max(x1, x2);
+    const maxY = Math.max(y1, y2);
 
-    // tile loop (Java dresult): one bracket per BUILDING, not per tile.
-    for (let x = x1; x <= x2; x++) {
-      for (let y = y1; y <= y2; y++) {
-        const tile = world.tileBuilding(x, y);
-        if (tile === null || !this.validBreak(tile.x, tile.y)) continue;
-        this.drawBreakingTile(tile.x, tile.y);
-      }
-    }
-
-    // Tmp.r1 — the normalized draw rect (world units).
-    const selX = x1 * tilesize - tilesize / 2;
-    const selY = y1 * tilesize - tilesize / 2;
-    const selW = (x2 - x1 + 1) * tilesize;
-    const selH = (y2 - y1 + 1) * tilesize;
-    const overlapsSel = (r: BoundsRect): boolean =>
-      r.x < selX + selW && r.x + r.w > selX && r.y < selY + selH && r.y + r.h > selY;
-
-    Draw.color(Pal.remove);
+    Draw.color(Pal.remove, 0.45);
     Lines.stroke(1);
-
-    // pass 1 (Java L1693-1697): own queued place plans overlapping the rect.
-    const unit = this.playerUnit();
-    if (unit !== null && !unit.dead) {
-      for (const plan of this.plans) {
-        if (plan.breaking || plan.block === null) continue;
-        if (overlapsSel(plan.bounds(tmpBounds1))) this.drawBreaking(plan);
-      }
-    }
-
-    // pass 2 (Java L1699-1707): schematic ghost plans (skipped on desktop —
-    // DesktopInput passes useSelectPlans = false).
-    if (useSelectPlans) {
-      for (const plan of this.selectPlans) {
-        if (plan.breaking || plan.block === null) continue;
-        if (overlapsSel(plan.bounds(tmpBounds1))) this.drawBreaking(plan);
-      }
-    }
-
-    // pass 3 (Java L1709-1714): team AI rebuild plans (BlockPlans) — the
-    // ghost blocks the drag would cancel.
-    {
-      const data = Vars.player.team.data();
-      for (const bp of data.plans) {
-        const b = bp.block as Block | null;
-        if (b === null) continue;
-        if (overlapsSel(blockCenterBounds(b, bp.x, bp.y, tmpBounds2))) {
-          this.drawSelected(bp.x, bp.y, b, Pal.remove);
+    for (let x = minX; x <= maxX; x++) {
+      for (let y = minY; y <= maxY; y++) {
+        const tile = world.tile(x, y);
+        if (tile === null) continue;
+        if (tile.breakable() || state.rules.allowEnvironmentDeconstruct) {
+          Lines.rect(x * tilesize - tilesize / 2, y * tilesize - tilesize / 2, tilesize, tilesize);
         }
       }
     }
-
-    // 2px double border (Java L1716-1721).
-    Lines.stroke(2);
-    Draw.color(Pal.removeBack);
-    Lines.rect(selX, selY - 1, selW, selH);
-    Draw.color(Pal.remove);
-    Lines.rect(selX, selY, selW, selH);
     Draw.reset();
   }
 
-  // W17-A7: drawSelectionRect removed — Java drawUnitSelection (L1364-1366)
-  // FILLS the command rect (Fill.crect Pal.accent α0.3), it does not outline
-  // it (drawSelection is the break/schematic box, a different method).
+  /** command-mode selection rectangle (drawSelection style). */
+  drawSelectionRect(x1: number, y1: number, x2: number, y2: number): void {
+    const x = Math.min(x1, x2);
+    const y = Math.min(y1, y2);
+    const w = Math.abs(x2 - x1);
+    const h = Math.abs(y2 - y1);
+    Draw.color(Pal.command, 0.35);
+    Lines.stroke(1);
+    Lines.rect(x, y, w, h);
+    Draw.reset();
+  }
 
-  /** Java InputHandler.drawCommand (L1200-1202) via Drawf.poly (Drawf.java
-   *  L452-458): a 6-side hexagon, 3px gray underlay + 1px main color, radius
-   *  hitSize/unitSelectRadScl + absin(4, 1) (unitSelectRadScl = 1, L56) —
-   *  selected units in Pal.remove, others accent (W12-R4 D13: the old port
-   *  drew a Pal.command circle). */
+  /** InputHandler.drawCommand — marker under a selected unit. */
   drawCommand(unit: Unit): void {
-    const radius = unit.hitSize + Mathf.absin(4, 1);
-    const color = this.selectedUnits.includes(unit) ? Pal.remove : Pal.accent;
-    Lines.stroke(3, Pal.gray);
-    Lines.poly(unit.x, unit.y, 6, radius + 1, 0);
-    Lines.stroke(1, color);
-    Lines.poly(unit.x, unit.y, 6, radius + 1, 0);
+    Draw.color(Pal.command, 0.6);
+    Lines.stroke(2);
+    const r = Math.max(unit.hitSize / 2 + 3, 6);
+    Lines.circle(unit.x, unit.y, r);
     Draw.reset();
-  }
-
-  /** W17-A7: Java InputHandler.drawCommand(Building) (L1204-1206) — the
-   *  building variant of the hexagon: a 4-side poly (diamond), radius
-   *  hitSize()/1.4 + 0.5 + absin(4, 1), Pal.remove when in
-   *  commandBuildings, Pal.accent otherwise (via Drawf.poly). */
-  drawCommandBuilding(build: Building): void {
-    const radius = build.hitSize() / 1.4 + 0.5 + Mathf.absin(4, 1);
-    const color = this.commandBuildings.includes(build) ? Pal.remove : Pal.accent;
-    Lines.stroke(3, Pal.gray);
-    Lines.poly(build.x, build.y, 4, radius + 1, 0);
-    Lines.stroke(1, color);
-    Lines.poly(build.x, build.y, 4, radius + 1, 0);
-    Draw.reset();
-  }
-
-  /** W17-A7: Java Drawf.limitLine (Drawf.java L205-213) — a line from
-   *  start+dir*len1 to dest-dir*len2 (nothing when already within
-   *  len1+len2), via Drawf.line (L236-243: 3px gray at color.a + 1px color). */
-  private drawLimitLine(x1: number, y1: number, x2: number, y2: number, len1: number, len2: number, color: Color): void {
-    if (Mathf.dst(x1, y1, x2, y2) < len1 + len2) return; // Position.within
-    const dx = x2 - x1, dy = y2 - y1;
-    const d = Mathf.len(dx, dy);
-    const v1x = (dx / d) * len1, v1y = (dy / d) * len1;
-    const v2x = -(dx / d) * len2, v2y = -(dy / d) * len2;
-    // Drawf.line
-    Lines.stroke(3);
-    Draw.color(Pal.gray, color.a);
-    Lines.line(x1 + v1x, y1 + v1y, x2 + v2x, y2 + v2y);
-    Lines.stroke(1, color);
-    Lines.line(x1 + v1x, y1 + v1y, x2 + v2x, y2 + v2y);
-    Draw.reset();
-  }
-
-  /** W17-A7: Java Drawf.square(x, y, radius, color) (Drawf.java L476-478 →
-   *  L426-440) — a 45°-rotated diamond outline, 3px gray underlay at
-   *  color.a + 1px color, radius + 1. */
-  private drawSquareMarker(x: number, y: number, radius: number, color: Color): void {
-    Lines.stroke(3);
-    Draw.color(Pal.gray, color.a);
-    Lines.squareRot(x, y, radius + 1, 45);
-    Lines.stroke(1, color);
-    Lines.squareRot(x, y, radius + 1, 45);
-    Draw.reset();
-  }
-
-  /** W17-A7: Java InputHandler.drawCommanded (L1208-1220) — queues the three
-   *  Draw.draw passes. The port queues the two ring passes on the renderer's
-   *  static-Z queue from update() (see the registration there); the
-   *  overlayUI pass (drawCommandedTargets) runs in draw(). */
-  drawCommanded(): void {
-    // Java: Draw.draw(Layer.plans, () -> drawCommanded(true))
-    queueZDraw(Layer.plans, () => this.drawCommandedPass(true));
-    // Java: Draw.draw(Layer.groundUnit - 1, () -> drawCommanded(false))
-    queueZDraw(Layer.groundUnit - 1, () => this.drawCommandedPass(false));
-    // Java: Draw.draw(Layer.overlayUI, this::drawCommandedTargets) — called
-    // from the overlay draw pass (drawUnitSelection block).
-  }
-
-  /** W17-A7 — draw pass scratch colors (Java Tmp.c1/c2/c3). */
-  private static readonly cmdC1 = new Color();
-  private static readonly cmdC2 = new Color();
-  private static readonly cmdC3 = new Color();
-
-  /** W17-A7: Java InputHandler.drawCommanded(boolean flying) (L1236-1348):
-   *  hexagon rings around every commanded unit (glow inner + 1px outline),
-   *  the command target line (Drawf.limitLine + square at the destination)
-   *  and the queued-command waypoint lines (limitLine + square/target per
-   *  queue entry). The flying pass additionally marks the commanded
-   *  buildings (L1330-1343). */
-  private drawCommandedPass(flying: boolean): void {
-    const lineLimit = 6.5;
-    const sides = 6;
-    const alpha = 0.5;
-
-    if (this.commandMode) {
-      // happens sometimes (Java L1242-1244): drop non-commandable selections
-      // — !allowCommand() = !isCommandable() (W18-A6, UnitComp.java L498-506).
-      for (let i = this.selectedUnits.length - 1; i >= 0; i--) {
-        const u = this.selectedUnits[i]!;
-        if (!isUnitCommandable(u) || !u.isValid() || u.team !== Vars.player.team) {
-          this.selectedUnits.splice(i, 1);
-        }
-      }
-
-      for (const unit of this.selectedUnits) {
-        // Java L1247: LogicAI units get the malis team color — the port has
-        // no logic-controlled player units, so every ring is Pal.accent.
-        const color = Pal.accent;
-        const ai = getUnitAI(unit);
-
-        let lastPos: { x: number; y: number } | null = null;
-
-        if (ai instanceof CommandAI) {
-          const cmd = ai.currentCommand();
-          lastPos = ai.attackTarget != null ? ai.attackTarget : ai.targetPos;
-
-          // Java L1255: ground rings under ground units, flying rings above.
-          if ((unit.isFlying() || unit.type.allowLegStep) !== flying) continue;
-
-          // draw target line (Java L1258-1274)
-          if (ai.targetPos != null && cmd.drawTarget) {
-            const lineDest = ai.attackTarget != null ? ai.attackTarget : ai.targetPos;
-            const c1 = InputHandlerImpl.cmdC1.set(color.r, color.g, color.b, color.a * alpha);
-            this.drawLimitLine(unit.x, unit.y, lineDest.x, lineDest.y, unit.hitSize + 1, lineLimit, c1);
-
-            if (ai.attackTarget == null) {
-              this.drawSquareMarker(lineDest.x, lineDest.y, 3.5, c1);
-
-              // Java L1265-1272: enterPayload — building under the
-              // destination gets Drawf.selected, else a remove cross. No
-              // port unit supports payload commands (typeCommands), dead code
-              // kept 1:1 via the name check.
-              if (cmd === UnitCommands.enterPayload) {
-                const build = world.buildWorld(lineDest.x, lineDest.y);
-                if (build != null && (build as unknown as { acceptsUnitPayloads?: boolean }).acceptsUnitPayloads
-                  && build.team === unit.team) {
-                  Draw.color(color);
-                  Lines.squareRot(build.x, build.y, 1, 0); // Drawf.selected ≈ size-1 marker
-                  Draw.reset();
-                } else {
-                  // Drawf.cross (Drawf.java L442-449)
-                  Lines.stroke(3);
-                  Draw.color(Pal.gray, 1);
-                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 45, 7 + 1);
-                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 135, 7 + 1);
-                  Lines.stroke(1, Pal.remove);
-                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 45, 7 + 1);
-                  Lines.lineAngleCenter(lineDest.x, lineDest.y, 135, 7 + 1);
-                  Draw.reset();
-                }
-              }
-            }
-          }
-        }
-
-        // Java L1277-1293: the hexagon ring — a lightInner glow (inner
-        // radius rad*0.8, center α0 → edge α0.7) + a 1px outline at rad+0.5.
-        const rad = unit.hitSize + 1;
-        Fill.lightInner(unit.x, unit.y, sides, Math.max(0, rad * 0.8), rad, 0,
-          InputHandlerImpl.cmdC2.set(color.r, color.g, color.b, 0),
-          InputHandlerImpl.cmdC3.set(color.r, color.g, color.b, 0.7));
-
-        Lines.stroke(1);
-        Draw.color(color);
-        Lines.poly(unit.x, unit.y, sides, rad + 0.5);
-        Draw.reset();
-
-        if (lastPos == null) {
-          lastPos = unit;
-        }
-
-        if (ai instanceof CommandAI) {
-          // draw command queue (Java L1301-1312)
-          if (ai.currentCommand().drawTarget && ai.commandQueue.length > 0) {
-            for (const next of ai.commandQueue) {
-              const nx = next.x, ny = next.y;
-              const c1 = InputHandlerImpl.cmdC1.set(color.r, color.g, color.b, color.a * alpha);
-              this.drawLimitLine(lastPos.x, lastPos.y, nx, ny, lineLimit, lineLimit, c1);
-              lastPos = next;
-
-              const isVec = (next as unknown as { team?: unknown }).team === undefined;
-              if (isVec) {
-                this.drawSquareMarker(nx, ny, 3.5, c1);
-              } else {
-                this.drawTargetMarker(nx, ny);
-              }
-            }
-          }
-
-          // Java L1314-1326: loopPayload transfer icons — no port unit is a
-          // Payloadc, unreachable; skipped (see typeCommands, command-ai.ts).
-        }
-      }
-
-      if (flying) {
-        // Java L1330-1343: commanded buildings — accent square + the
-        // command-position line (Building.getCommandPosition = the factory
-        // rally point, duck-typed from units.ts commandX/Y/Set fields).
-        const color = Pal.accent;
-        for (const commandBuild of this.commandBuildings) {
-          if (commandBuild == null) continue;
-          // Drawf.square(x, y, hitSize/1.4 + 1) — accent diamond
-          Lines.stroke(3, Pal.gray);
-          Lines.squareRot(commandBuild.x, commandBuild.y, commandBuild.hitSize() / 1.4 + 1 + 1, 45);
-          Lines.stroke(1, color);
-          Lines.squareRot(commandBuild.x, commandBuild.y, commandBuild.hitSize() / 1.4 + 1 + 1, 45);
-
-          const cb = commandBuild as unknown as {
-            commandSet?: boolean; commandX?: number; commandY?: number;
-            getCommandPosition?: () => { x: number; y: number } | null;
-          };
-          const cx = cb.commandSet === true ? cb.commandX : undefined;
-          const cy = cb.commandSet === true ? cb.commandY : undefined;
-          const cpos = typeof cb.getCommandPosition === 'function'
-            ? cb.getCommandPosition()
-            : typeof cx === 'number' && typeof cy === 'number'
-              ? { x: cx, y: cy }
-              : null;
-
-          if (cpos != null) {
-            const c1 = InputHandlerImpl.cmdC1.set(color.r, color.g, color.b, color.a * alpha);
-            this.drawLimitLine(commandBuild.x, commandBuild.y, cpos.x, cpos.y,
-              commandBuild.hitSize() / 2, lineLimit, c1);
-            this.drawSquareMarker(cpos.x, cpos.y, 3.5, c1);
-          }
-          Draw.reset();
-        }
-      }
-    }
-
-    Draw.reset();
-  }
-
-  /** W17-A7: Java Drawf.target(x, y, 6f, Pal.remove) (Drawf.java L275-289) —
-   *  shared by drawCommandedTargets and the queue-line target markers. */
-  private drawTargetMarker(x: number, y: number): void {
-    const rad = 6;
-    const rot = Time.time * 1.5;
-    Lines.stroke(3);
-    Draw.color(Pal.gray);
-    Lines.poly(x, y, 4, rad, rot);
-    Lines.spikes(x, y, (3 / 7) * rad, (6 / 7) * rad, 4, rot);
-    Lines.stroke(1);
-    Draw.color(Pal.remove);
-    Lines.poly(x, y, 4, rad, rot);
-    Lines.spikes(x, y, (3 / 7) * rad, (6 / 7) * rad, 4, rot);
-    Draw.reset();
-  }
-
-  /** W17-A7 (was W12-R4 D13): Java InputHandler.drawCommandedTargets
-   *  (L1222-1233) — the Layer.overlayUI pass of drawCommanded: every
-   *  selected unit's attack target gets a Drawf.target marker. */
-  private drawCommandedTargets(): void {
-    if (!this.commandMode) return;
-    for (const unit of this.selectedUnits) {
-      const ai = getUnitAI(unit);
-      if (!(ai instanceof CommandAI)) continue;
-      const cmd = ai.currentCommand();
-      if (ai.attackTarget != null && cmd.drawTarget) {
-        this.drawTargetMarker(ai.attackTarget.x, ai.attackTarget.y);
-      }
-    }
   }
 
   /** Java UnitType.drawMiningBeam (UnitType.java L1607-1628). */
@@ -5516,94 +2816,7 @@ class InputHandlerImpl {
 // control singleton (mindustry.core.Control input subset)
 // ---------------------------------------------------------------------------
 
-/**
- * Java Intersector.overlaps(Circle, Rect) (arc Intersector.java — circle vs
- * axis-aligned rect via the closest-point clamp). W15-F7: used by the
- * PowerNode changePlacementPath drag predicate (PowerNode.overlaps(Tile, Tile),
- * PowerNode.java L216-219). Local copy — powerblocks.ts has a private
- * circleOverlapsRect with the same body.
- */
-function circleRectOverlap(cx: number, cy: number, r: number, rx: number, ry: number, rw: number, rh: number): boolean {
-  const closestX = cx < rx ? rx : cx > rx + rw ? rx + rw : cx;
-  const closestY = cy < ry ? ry : cy > ry + rh ? ry + rh : cy;
-  const dx = cx - closestX;
-  const dy = cy - closestY;
-  // arc L659: STRICT < (not <=)
-  return dx * dx + dy * dy < r * r;
-}
-
 const impl = new InputHandlerImpl();
-
-// W18-A13: the plan-config fragment's update guard reads the input state
-// (Java PlanConfigFragment.java L65: control.input.selectPlans.contains(plan)
-// || player.dead() || player.unit().plans().contains(plan)). Bound here —
-// blockconfig.ts cannot import inputhandler at runtime (cycle).
-planConfig.inputSource = {
-  plans: impl.plans,
-  selectPlans: impl.selectPlans,
-  playerDead(): boolean {
-    const unit = impl.playerUnit();
-    return unit === null || unit.dead;
-  },
-};
-
-// Java ConstructBuild.tapped (ConstructBlock.java L203-211) — tapping an
-// unfinished site re-queues its plan at the FRONT of the builder's queue
-// (addBuild(plan, false)), resuming construction (e.g. after a reload, which
-// does not persist plans, or a Q queue clear). Registered here to avoid a
-// buildblock → inputhandler control-import cycle.
-setConstructTapHandler((site, block): void => {
-  const plan = new BuildPlan(site.tile!.x, site.tile!.y, site.rotation, block, site.plan?.config ?? null);
-  plan.progress = site.progressv;
-  // Java addBuild L280-289: a plan already on this tile is replaced
-  for (let i = 0; i < impl.plans.length; i++) {
-    if (impl.plans[i].x === plan.x && impl.plans[i].y === plan.y) {
-      impl.plans.splice(i, 1);
-      break;
-    }
-  }
-  impl.plans.unshift(plan); // tail = false → addFirst
-  impl.isBuilding = true;   // Java: buildWasAutoPaused → isBuilding = true
-});
-
-// ---------------------------------------------------------------------------
-// W17-A6 (R9-6a/R9-6b): player-builder probe — the unit-side BuilderComp
-// surface (entities/unit.ts activelyBuilding/buildPlan/updateBuildVisual)
-// bridged to this handler's plan state. Java keeps Queue<BuildPlan> on
-// player.unit() itself (BuilderComp); this port's queue lives here.
-// ---------------------------------------------------------------------------
-
-/** BuildPlan → BuildPlanView (Java BuildPlan.drawx/drawy, BuildPlan.java
- *  L142-147; drawBuildingBeam L362's breaking size = the tile's block). */
-const playerPlanView = (p: BuildPlan): BuildPlanView => {
-  const tile = world.tile(p.x, p.y);
-  const size = p.breaking
-    ? (tile !== null ? tile.block.size : (p.block !== null ? p.block.size : 1))
-    : (p.block !== null ? p.block.size : 1);
-  const off = p.block !== null ? p.block.offset : 0;
-  return { x: p.x, y: p.y, breaking: p.breaking, size, drawx: p.x * tilesize + off, drawy: p.y * tilesize + off };
-};
-
-setPlayerBuilderProbe({
-  // Java BuilderComp.activelyBuilding (L301-310) via playerActivelyBuilding.
-  activelyBuilding: (unit): boolean => impl.playerUnit() === unit && impl.playerActivelyBuilding(),
-  // Java updateBuildLogic L148-153: the plan WORKED this frame (the active
-  // site's plan) — lastActive/buildAlpha=1 snapshot material.
-  workedPlan: (unit): BuildPlanView | null => {
-    if (impl.playerUnit() !== unit) return null;
-    const site = impl.activeSite;
-    return site !== null && site.isValid() && site.plan !== null ? playerPlanView(site.plan) : null;
-  },
-  // Java buildPlan() (L312-314) — the queue head; the port prefers the active
-  // site's plan (the port does not rotate the queue like Java L134-145).
-  currentPlan: (unit): BuildPlanView | null => {
-    if (impl.playerUnit() !== unit) return null;
-    const site = impl.activeSite;
-    if (site !== null && site.isValid() && site.plan !== null) return playerPlanView(site.plan);
-    const head = impl.plans[0];
-    return head != null ? playerPlanView(head) : null;
-  },
-});
 
 /**
  * The control singleton. The UI calls pickBlock/isPlacing/cancelPlace/
@@ -5669,11 +2882,9 @@ export const control = {
 
   /**
    * Java InputHandler.panCamera (InputHandler.java L2122-2126) + the
-   * DesktopInput override (DesktopInput.java L963-969): force the camera to a
+   * DesktopInput override (DesktopInput.java L965-969): force the camera to a
    * position AND set `panning` so the player-follow lerp doesn't pull it
-   * straight back. Both gate on !locked() — impl.panCamera returns early
-   * while a cutscene holds the input locks (W12-R12 3c; stale-comment fix
-   * W12-R9b N2).
+   * straight back. (No inputLocks/locked() system in this port — always pan.)
    */
   panCamera(x: number, y: number): void {
     impl.panCamera(x, y);
@@ -5684,13 +2895,6 @@ export const control = {
 
   /** Command-mode selected units. */
   selectedUnits: impl.selectedUnits,
-
-  /** W14-M1: the active MobileInput controller (null = desktop mode) — the
-   *  M2 mobile-UI contract point (hud.ts reads mode flags + action methods
-   *  from here; Java ui builds read `control.input` the same way). */
-  get mobileInput(): MobileInput | null {
-    return impl.mobileInput;
-  },
 };
 
 // install the real ControlApi for the UI (core/game.ts contract)

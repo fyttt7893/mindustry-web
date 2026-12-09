@@ -20,7 +20,6 @@
  */
 import { Color } from '@/game/arc/graphics/color';
 import { Time } from '@/game/arc/util/time';
-import { Core } from '@/game/core';
 import { Events, ResetEvent, StateChangeEvent, WaveEvent } from './events';
 import { Team, Teams, bindGameState, colorHex, rgbaPacked, setTeamsInstance } from './teams';
 
@@ -29,18 +28,6 @@ import { Team, Teams, bindGameState, colorHex, rgbaPacked, setTeamsInstance } fr
 // ===========================================================================
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
-
-/**
- * Registered by logic/mapobjectives.ts (avoids a state→logic import cycle):
- * writes runtime objective state (completed flags, Timer countups) back into
- * the raw `rules.objectives` JSON before serialization — mirrors Java arc
- * Json.writeFields, which serializes private non-transient fields when they
- * differ from a fresh instance's defaults. Called from GameRules.write.
- */
-let objectivesWriteSync: ((rules: GameRules) => void) | null = null;
-export function setObjectivesWriteSync(fn: ((rules: GameRules) => void) | null): void {
-  objectivesWriteSync = fn;
-}
 
 /** Java Number output: integral values collapse to their long form (JsonWriter.value). */
 export function arcNumber(v: number): string {
@@ -1352,10 +1339,7 @@ export class GameRules {
     if (!deepEqual(this.researched, d.researched)) {
       w.push(`${quoteArcName('researched')}:${setToJson(this.researched)}`);
     }
-    // objectives: MapObjectives has a custom serializer -> always written.
-    // Runtime state (completed/countup) is merged back first (see
-    // setObjectivesWriteSync) so saves match Java field-for-field.
-    objectivesWriteSync?.(this);
+    // objectives: MapObjectives has a custom serializer -> always written
     w.push(`${quoteArcName('objectives')}:[${this.objectives.map((o) => arcWrite(o)).join(',')}]`);
     if (!deepEqual(this.objectiveFlags, d.objectiveFlags)) {
       w.push(`${quoteArcName('objectiveFlags')}:${setToJson(this.objectiveFlags)}`);
@@ -1673,21 +1657,6 @@ export interface GameMapInfo {
 /** Map with no data (Vars.emptyMap). */
 export const emptyMap: GameMapInfo = { name: '', tags: {} };
 
-/**
- * Java mindustry.game.Difficulty multipliers (Difficulty.java L6-10), the
- * subset refreshCampaignMultipliers needs. The canonical UI copy (with names
- * + percentStat formatters) is dialogs-campaign's DIFFICULTIES table; state
- * cannot import UI modules, so the 5 values are duplicated here — keep in
- * sync. Ordinal order: 0 casual … 4 eradication; default normal (2).
- */
-const DIFFICULTY_MULTIPLIERS: ReadonlyArray<{ enemySpawn: number; waveTime: number }> = [
-  { enemySpawn: 0.5, waveTime: 2 },    // casual
-  { enemySpawn: 0.75, waveTime: 1.5 }, // easy
-  { enemySpawn: 1, waveTime: 1 },      // normal
-  { enemySpawn: 1.5, waveTime: 0.8 },  // hard
-  { enemySpawn: 2, waveTime: 0.6 },    // eradication
-];
-
 export class GameState {
   /** Current wave number, can be anything in non-wave modes. */
   public wave = 1;
@@ -1728,17 +1697,9 @@ export class GameState {
 
   /**
    * Web-port hook for the campaign difficulty multiplier that Java reads from
-   * `state.getPlanet().campaignRules.difficulty.waveTimeMultiplier` (Logic.java
-   * L272/L322) — cached here because the planet CampaignRules model lives in
-   * the UI layer (dialogs-campaign). Refreshed on every transition into a
-   * game (see refreshCampaignMultipliers) and after the CampaignRulesDialog
-   * applies new rules (dialogs-campaign applyCampaignRules). W12-R9b C1.
+   * `state.getPlanet().campaignRules.difficulty.waveTimeMultiplier`.
    */
   public campaignWaveTimeMultiplier = 1;
-  /** Java state.rules.sector.planet.campaignRules.difficulty.enemySpawn —
-   * live enemy spawn multiplier for campaign waves (WaveSpawner.java L76-82,
-   * W12-A7c D7a); same caching/refresh as campaignWaveTimeMultiplier. */
-  public campaignEnemySpawnMultiplier = 1;
 
   private st: State = State.menu;
 
@@ -1755,39 +1716,6 @@ export class GameState {
     if (this.st === astate) return;
     Events.fire(new StateChangeEvent(this.st, astate));
     this.st = astate;
-    // W12-R9b C1: Java reads the planet's campaign difficulty multipliers
-    // LIVE (Logic.java L272/L322, WaveSpawner.java L80-81) so a save-resume
-    // picks them up implicitly; the port caches them (see the field docs), so
-    // re-read them on every transition INTO a game — this covers fresh
-    // launches (logic.beginRun → play → set(playing), before play() computes
-    // the grace-period wavetime) AND save-resume (game.ts loadSave:
-    // SaveIO.load → set(playing), which does NOT go through beginRun).
-    // Unpausing also passes through here — the re-read is idempotent.
-    if (astate === State.playing) this.refreshCampaignMultipliers();
-  }
-
-  /**
-   * Re-reads the current planet's stored CampaignRules difficulty (the
-   * Planet.saveRules settings key, Planet.java L252-256 — same source
-   * dialogs-campaign's loadCampaignRules reads) into the cached campaign
-   * multipliers. Defaults to Difficulty.normal when nothing is stored.
-   */
-  public refreshCampaignMultipliers(): void {
-    if (this.rules.sector === null) {
-      this.campaignWaveTimeMultiplier = 1;
-      this.campaignEnemySpawnMultiplier = 1;
-      return;
-    }
-    const stored = Core.settings?.getJson<{
-      /** Java Difficulty ordinal: 0 casual … 4 eradication. */
-      difficulty?: number;
-    }>(`${this.getPlanet()}-campaign-rules`, {});
-    const ordinal = stored?.difficulty;
-    // Java mindustry.game.Difficulty (Difficulty.java L6-10). Values kept in
-    // sync with dialogs-campaign's DIFFICULTIES table (the canonical UI copy).
-    const mult = DIFFICULTY_MULTIPLIERS[ordinal ?? 2] ?? DIFFICULTY_MULTIPLIERS[2]!;
-    this.campaignWaveTimeMultiplier = mult.waveTime;
-    this.campaignEnemySpawnMultiplier = mult.enemySpawn;
   }
 
   public hasSpawns(): boolean {
@@ -1917,8 +1845,6 @@ export class GameState {
     this.stats = new GameStats();
     this.envAttrs = new Attributes();
     this.teams = new Teams();
-    this.campaignWaveTimeMultiplier = 1;
-    this.campaignEnemySpawnMultiplier = 1;
     setTeamsInstance(this.teams);
     this.st = State.menu;
     Events.fire(new StateChangeEvent(prev, State.menu));

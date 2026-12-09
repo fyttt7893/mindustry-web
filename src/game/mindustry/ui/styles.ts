@@ -9,18 +9,15 @@
  * cursor.
  *
  * Region names use the generated Tex camelCase → atlas kebab-case mapping
- * (buttonDown → "button-down"); arc's `atlas.drawable()` wraps split regions
- * in a ScaledNinePatchDrawable (scale = Scl.scl(1), TextureAtlas.java L240)
- * with splits + optional pads read from sprites.aatls: e.g. button
- * [12,12,12,12], button-select [4,4,4,4], window-empty [4,4,2,2] — all with
- * pads=null, so the drawable padding falls back to the split sizes like
- * arc's NinePatchDrawable).
+ * (buttonDown → "button-down"); arc's `atlas.drawable()` returns a
+ * NinePatchDrawable when the region has split data (splits + optional pads
+ * are read from sprites.aatls: e.g. button [12,12,12,12], button-select
+ * [4,4,4,4], window-empty [4,4,2,2] — all with pads=null, so the drawable
+ * padding falls back to the split sizes like arc's NinePatchDrawable).
  */
 import { Core } from '@/game/core';
 import { Color } from '@/game/arc/graphics/color';
-import {
-  TextureRegionDrawable, ScaledNinePatchDrawable, NinePatch,
-} from '@/game/arc/scene/drawable';
+import { TextureRegionDrawable, NinePatchDrawable, NinePatch } from '@/game/arc/scene/drawable';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { AtlasRegion } from '@/game/arc/graphics/region';
 import {
@@ -43,15 +40,7 @@ export const Pal = {
   darkishGray: new Color().setHex('#4d4d4d'),
 };
 
-/**
- * arc Core.atlas.drawable(name) — arc TextureAtlas.drawable L225-244: a split
- * region becomes `new ScaledNinePatchDrawable(patch, drawableScale)` (L240,
- * drawableScale default 1 → scale = Scl.scl(1)) with pads applied via
- * patch.setPadding (L238-239), everything else a TextureRegionDrawable. The
- * Scaled wrapper is what makes vanilla button borders/insets Scl-scaled on
- * mobile (W18-B1: the plain NinePatchDrawable used before was the root cause
- * of the item-4 mid-word wraps — border 12 CSS at dpr 3 vs Java's 8).
- */
+/** arc Core.atlas.drawable(name) — NinePatch when splits exist (TextureAtlas.drawable → createPatch). */
 export function atlasDrawable(name: string): Drawable | null {
   const atlas = Core.atlas;
   if (atlas == null) return null;
@@ -61,7 +50,7 @@ export function atlasDrawable(name: string): Drawable | null {
     const s = region.splits;
     const patch = new NinePatch(region, s[0], s[1], s[2], s[3]);
     if (region.pads != null) patch.setPadding(region.pads[0], region.pads[1], region.pads[2], region.pads[3]);
-    return new ScaledNinePatchDrawable(patch, 1);
+    return new NinePatchDrawable(patch);
   }
   return new TextureRegionDrawable(region);
 }
@@ -73,8 +62,8 @@ function tex(name: string): Drawable {
   return d;
 }
 
-/** Flat-down nine patch with zeroed padding/min-size (Styles.createFlatDown L479-491). */
-class FlatDownDrawable extends ScaledNinePatchDrawable {
+/** Flat-down nine patch with zeroed padding/min-size (Styles.createFlatDown). */
+class FlatDownDrawable extends NinePatchDrawable {
   getLeftWidth(): number { return 0; }
   getRightWidth(): number { return 0; }
   getTopHeight(): number { return 0; }
@@ -255,12 +244,6 @@ export const Styles = {
 
     { // flatDown (Styles.createFlatDown)
       const region = Core.atlas!.find('flat-down-base') as AtlasRegion;
-      // Java Styles.createFlatDown L480-483: region.splits when present, else
-      // 12,12,12,12 — raw texture-px values passed straight into NinePatch,
-      // wrapped in ScaledNinePatchDrawable (scale = Scl.scl(1), see
-      // ScaledNinePatchDrawable) so the border scales with Scl like every
-      // other atlas ninepatch (W18-B1: replaced the ÷dpr fallback — splits are
-      // texture px, the CSS-space conversion lives in the Scaled wrapper).
       const splits = region.splits ?? [12, 12, 12, 12];
       const d = new FlatDownDrawable(new NinePatch(region, splits[0], splits[1], splits[2], splits[3]));
       d.setMinWidth(0);

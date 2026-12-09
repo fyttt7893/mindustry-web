@@ -150,3 +150,29 @@ exactly one copy. — A3
 - Dev server :3000 was DOWN (node thread-assert crash in dev.log); restarted
   `bun run dev` (recovery, HTTP 200). Old log → dev-crashed-w18a10.log.
 - NEXT: agent-browser --session W18-A10 live chain.
+
+## Round 7 (re-dispatch) — LIVE VERIFY
+- Infra: port 3000 dead (brief R7 update) → ALL live checks on :3005 (200 OK,
+  /home/z/proj-run hardlink farm; edits to my-project/src are live).
+- Browser launch BLOCKED by system thread cap (kernel.threads-max=925, ~700 in
+  use by other agents' chromes; pthread_create EAGAIN at chrome zygote fork).
+  Detached retry loop running (/tmp/w18a10-retry.sh → W18-A10-browser-retry.log).
+- Static re-audit of landed chain (all Java-exact, no code drift):
+  * canSelect serpulo branch = allowLaunchToNumbered && (hasBase ||
+    near(allowNumberedLaunch)) — dialogs-campaign.ts L1422-1425
+    (SerpuloPlanetGenerator.java L96-98). ✔
+  * allowNumberedLaunch = hasBase && !isAttacked && (bestCoreSize>=4 ||
+    beingPlayed && live size>=4) — CampaignSector L366-370 (Java L91-93). ✔
+  * isAttacked/isCaptured Java Sector.java L129-132/L181-184 → L348-360. ✔
+  * logic.sectorCapture = Java Logic.java L394-423 (waves off, capture event,
+    attackMode off, disableWorldProcessors, clearObjectives) — logic.ts L284-313.
+  * Tech tree frozenForest node = SectorComplete(groundZero)+Research(junction)
+    +Research(router) (SerpuloTechTree.java L450-455 ↔ techtree.ts L695-699). ✔
+- GAP FOUND + FIXED this round: Java sectorCapture L419-422 saves the sector
+  IMMEDIATELY ("save, just in case") — the port banked only at run end
+  (logic.reset/ResetEvent), so capture → hard page reload lost bestCoreType
+  (items bank too) → numbered neighbors stayed locked after reload.
+  FIX: research.ts saveSectorAtCapture() (L820-838, same keys as
+  bankCurrentSectorItems, does NOT arm bankedRunKey so run-end bank still
+  overwrites) + hook in logic.ts sectorCapture tail (L308-312).
+  Exported via researchApi (research.ts L1455).

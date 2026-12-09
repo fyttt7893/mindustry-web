@@ -64,3 +64,41 @@
   ~700 in use by 7 concurrent agent chromes; pthread_create EAGAIN). Background
   retry loop running (W18-A3-launch-retry.sh → W18-A3-launch.log) with lean
   flags --no-zygote,--renderer-process-limit=1.
+
+### R7 re-dispatch resume point (session 3, 7th dispatch)
+- Prior state confirmed: mainmenu.ts portrait logo offset + mobileui fixes landed in
+  commit c401a18 (git diff HEAD~3: mainmenu.ts +11/-3; mobileui.ts fixes in bce5da4/
+  b15f4d7). ORCH verified :3005 mobile menu + maplist (W18-ORCH-3005-*.png, vlm jsons).
+- ORCH leftover notes to investigate: (a) one map thumbnail blank/black (render scope?),
+  (b) version text partially covered by map list panel (MenuFragment z-order?).
+- :3000 socket held (pid 31051) but HTTP 000 — still effectively dead. Noted for report.
+- Plan: agent-browser session W18-A3 on :3005/?device=mobile → sweep items 4/32/33/5c.
+
+### R7 session 3 — fixes landed (09:26-09:30)
+- T19 (C2 row, item 4): UI.updateMargins ported —
+  core.ts GraphicsApi.getSafeInsets() added; platform/graphics.ts getSafeInsets()
+  (CSS env(safe-area-inset-*) probe, L-R-T-B order per arc/Graphics.java L103);
+  mobileui.ts updateSceneMargins() (Java UI.java L257-273 verbatim, uiEdgePadding
+  setting + portrait/landscape branch); ui.ts load()+resize() call sites (Java
+  loadSync L127 / UI.resize L277-283); cross-file note: core.ts/ui.ts/
+  platform/graphics.ts additions are minimal + documented (unowned files).
+- T20 (C2 row): mainmenu.ts logo/version height now subtracts scene.marginTop
+  (Java MenuFragment.java L115), live read per draw.
+- Both verified compiling via :3005 GET 200 (dev-3005.log, post-edit).
+- Launch loop W18-A3-r7-launch.log still FAILING (fork/CDP under load 30) —
+  continues in background (60 tries × 50s).
+
+### R7 session 3 — thumbnail + z-order ORCH notes resolved statically
+- Blank "Domain" map thumbnail (ORCH maplist note): headless probe
+  (agent-ctx/W18-A3-thumb-probe.ts, bun, full content chain launcher L271-277)
+  generates domain v7 preview 494x494 SUCCESSFULLY — 29 distinct colors,
+  0 black pixels; top colors 0x6a5a69/0x444c51/0x22262b = Domain is a
+  genuinely DARK map (dark-slate terrain bands). Classification: FALSE
+  POSITIVE — not a rendering failure; VLM read the dark terrain as "blank".
+  (debrisField is even darker: 0x050012 × 91%.) No fix needed; live
+  side-by-side check pending browser availability.
+- Version text partially covered by map list panel (ORCH maplist note):
+  1:1 Java behavior — arc Dialog.java has NO dim/backdrop (isModal only
+  blocks input; checked arc mirror L229 + dialog.ts L112-121 same) —
+  floating panel over the logo overlay covers the version text only where
+  they overlap, exactly like Java. No fix.

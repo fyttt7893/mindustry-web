@@ -239,15 +239,6 @@ export async function loadBundles(localeOverride?: string, io: BundleIo = defaul
     }
   }
 
-  // 4b) merge bundles/global.properties over the active bundle (global wins).
-  // Java: Vars.java L565-567 — PropertiesUtils.load(globalBundle,
-  // files.internal("bundles/global.properties").reader("UTF-8"));
-  // bundle.getProperties().putAll(globalBundle);  (sector credits + glyph names)
-  const globalText = await io.fetchText('bundles/global.properties');
-  if (globalText !== null) {
-    for (const [k, v] of parseProperties(globalText)) merged.set(k, v);
-  }
-
   // 5) install the bundle
   bundle.properties = merged;
   activeLocale = suffix ?? 'en';

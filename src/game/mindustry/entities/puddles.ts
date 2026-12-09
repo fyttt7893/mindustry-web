@@ -43,7 +43,6 @@ import { renderer } from '@/game/mindustry/graphics/renderer';
 import { CellLiquid } from '@/game/mindustry/type/types';
 import type { Liquid, StatusEffect } from '@/game/mindustry/type/types';
 import { Liquids } from '@/game/mindustry/content/liquids';
-import { BuildingFxHooks } from '@/game/mindustry/world/building-hooks';
 
 /** Java Puddles.maxLiquid (L16). */
 export const maxLiquid = 70;
@@ -312,16 +311,12 @@ function drawCellPuddle(puddle: Puddle, liquid: CellLiquid): void {
     Draw.color(tmpDrawColor);
 
     // radius: f * 3.8f * rand.random(0.35f, 1f) * absin(time + ((i+id)%60)*54, 75f * rand.random(1f, 2f), 1f)
-    // Java evaluates the radius product left-to-right: random(0.35,1) is
-    // consumed from the seeded sequence BEFORE random(1,2) (CellLiquid.java
-    // L122-125) — keep the call order so seeded draws are bit-exact.
-    const radiusScale = drawRand.random(0.35, 1);
     const wobble = 75 * drawRand.random(1, 2);
     const phase = Time.time + ((i + id) % 60) * 54;
     Fill.circle(
       vx + Math.sin((Time.time + i * 532) / sscl * Math.PI * 2) * smag,
       vy + Math.sin((Time.time + i * 53) / sscl * Math.PI * 2) * smag,
-      f * 3.8 * radiusScale * Math.abs(Math.sin(phase / wobble * Math.PI * 2)),
+      f * 3.8 * drawRand.random(0.35, 1) * Math.abs(Math.sin(phase / wobble * Math.PI * 2)),
     );
   }
 
@@ -591,11 +586,3 @@ Events.on(WorldLoadEvent, clearPuddles);
 Events.on(ClientLoadEvent, () => {
   renderer.drawOverlays.push(drawPuddles);
 });
-
-// Wire building.ts's liquid-leak hook (leaf world/building-hooks.ts — see its
-// header for the module-eval cycle rationale). Java BuildingComp.java L936-938:
-// moveLiquidForward leaks onto the ground as a puddle (initial=true, cap=true).
-// Safe at module eval: this module never imports world/building.ts.
-BuildingFxHooks.liquidLeak = (next, source, liquid, amount) => {
-  Puddles.depositFull(next as Tile, source as Tile, liquid as Liquid, amount, true, true);
-};

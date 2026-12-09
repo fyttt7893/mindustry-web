@@ -1078,10 +1078,6 @@ export interface IconFields {
 export const Iconc: IconcFields = {
   codes: new Map<string, number>(),
   codeToName: new Map<number, string>(),
-  /** Java Fonts.unicodeToName (Fonts.java L142: `unicodeToName.put(ch,
-   * regionName)`) — code → icon REGION name, NOT the icon name (the LogicBlock
-   * iconTag chain looks large icons up by region). */
-  codeToRegion: new Map<number, string>(),
   all: '',
   fileTextFill: '\uf15c',
   file: '\uf15b',
@@ -1227,7 +1223,6 @@ export const Iconc: IconcFields = {
 export interface IconcFields {
   codes: Map<string, number>;
   codeToName: Map<number, string>;
-  codeToRegion: Map<number, string>;
   all: string;
   [name: string]: string | Map<string, number> | Map<number, string>;
 }
@@ -1388,11 +1383,9 @@ export function hasUnicodeStr(content: string): boolean {
   return Iconc.codes.has(content);
 }
 
-/** Fonts.unicodeToName — code → icon REGION name (registerIcon L142 puts
- * regionName, NOT the icon name — W14-R1 L5; no consumers yet: the logic
- * iconTag chain is unported). */
+/** Iconc.codeToName lookup (Fonts.unicodeToName). */
 export function unicodeToName(unicode: number): string | null {
-  return Iconc.codeToRegion.get(unicode) ?? null;
+  return Iconc.codeToName.get(unicode) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,18 +1419,14 @@ export function registerContentIcons(def: Font, outline: Font): void {
 
     Iconc.codes.set(name, code);
     Iconc.codeToName.set(code, name);
-    Iconc.codeToRegion.set(code, texture); // Java registerIcon L142
 
     const region = atlas.opt(texture);
     if (region == null || region.texture !== uitex) continue;
 
-    // Java Fonts.registerIcon L138-163: size=(int)(lineHeight/scaleY);
-    // Vec2 out = Scaling.fit.apply(w, h, size, size) — constrains BOTH dims,
-    // can upscale (W12-R1 D2: 74/538 icons were too tall without it).
-    const size = Math.trunc(def.data.lineHeight / def.data.scaleY);
-    const fit = Math.min(size / region.width, size / region.height);
-    const outW = Math.trunc(region.width * fit);
-    const outH = Math.trunc(region.height * fit);
+    const size = def.data.lineHeight / def.data.scaleY;
+    const outW = Math.min(region.width, size);
+    const scale = outW / region.width;
+    const outH = region.height * scale;
 
     const glyph: Glyph = {
       id: code,
@@ -1448,29 +1437,17 @@ export function registerContentIcons(def: Font, outline: Font): void {
       srcX: Math.round(region.u * (region.texture?.width ?? 1)),
       srcY: Math.round(region.v * (region.texture?.height ?? 1)),
       srcW: outW, srcH: outH,
-      // Java xoffset=(size-w)/2 (int div). yoffset is arc's y-UP formula
-      // "(size-h)/2 - size" — this port is y-DOWN, so the equivalent is
-      // (size-h) - trunc((size-h)/2) - data.ascent (W12-R1 D1: using the
-      // y-up value verbatim drew icons a full lineHeight too high).
-      xoffset: Math.trunc((size - outW) / 2),
-      yoffset: (size - outH) - Math.trunc((size - outH) / 2) - def.data.ascent,
+      xoffset: (size - outW) / 2,
+      yoffset: (size - outH) / 2 - size,
       xadvance: size,
       width: outW, height: outH,
-      // region.ts convention: v = image BOTTOM, v2 = TOP (arc is the
-      // reverse); no swap here (W12-R1 D3: the Java swap upside-downs us).
-      u: region.u, v: region.v, u2: region.u2, v2: region.v2,
+      u: region.u, v: region.v2, u2: region.u2, v2: region.v,
       texture: region.texture,
       fixedWidth: true,
     };
     def.data.setGlyph(code, glyph);
     outline.data.setGlyph(code, glyph);
   }
-
-  // Java Fonts.java L188/230 — "alphachan" aliases the alphaaaa icon char
-  // (stringIcons.put("alphachan", stringIcons.get("alphaaaa")) — port's
-  // stringIcons ≙ Iconc.codes; W14-R1 L4).
-  const alphaaaa = Iconc.codes.get('alphaaaa');
-  if (alphaaaa !== undefined) Iconc.codes.set('alphachan', alphaaaa);
 
   for (const team of Team.baseTeams) {
     if (team != null) team.emoji = getUnicodeStr(team.name);

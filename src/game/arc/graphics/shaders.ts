@@ -279,17 +279,10 @@ export class SpriteShader extends Shader {
     '    gl_Position = u_projTrans * vec4(a_position, 0.0, 1.0);\n' +
     '}\n';
 
-  // W18-B1: `highp` for v_texCoords + u_texture = exact Java parity (arc
-  // SpriteBatch.createShader L472-476: `varying highp vec2 v_texCoords;
-  // uniform highp sampler2D u_texture;`). mediump UVs quantize to ~11 mantissa
-  // bits on mobile GPUs (fp16) — up to ±2 texels of sampling error on the
-  // 4096px atlas pages → sprite-edge bleed/tearing. u_color keeps lowp (Java's
-  // v_mix_color varying is lowp); its alpha is premultiplied by 255/254 by the
-  // batch at upload (Java does it in the vertex shader: v_mix_color.a *= 255/254).
   static readonly fragmentShaderSource =
     'varying lowp vec4 v_color;\n' +
-    'varying highp vec2 v_texCoords;\n' +
-    'uniform highp sampler2D u_texture;\n' +
+    'varying vec2 v_texCoords;\n' +
+    'uniform lowp sampler2D u_texture;\n' +
     'uniform lowp vec4 u_color;\n' +
     '\n' +
     'void main(){\n' +

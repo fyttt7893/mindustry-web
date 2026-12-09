@@ -131,3 +131,27 @@ NOTE: git commands hang in project root (FUSE ossfs) — use direct file reads o
   curl hangs 15s → effectively still dead. Will note in report per brief.
 - ACTION: restarting :3005 per the brief's own restart command (frees ~900MB, 10-20s
   blip) so browser verification is possible at all. Logged here for other agents.
+
+## R8 (final round, W18-A2+A14) — 2025-07-19
+- Status: A14 fix landed (R3/R7). Orchestrator verified symptoms 1+2 on :3005 mobile.
+- THIS ROUND: (1) verify symptom 3 mobile in-game status-bar text above item bar;
+  (2) console warnNullTexture spam check; (3) desktop 960×540 regression; (4) final
+  report W18-A14.md (root-cause chain from W18-C2.md + fix + all evidence).
+- Infra: :3005 HTTP 200 ✓ (pid 26748); :3000 curl 000 (dead); free 599MB — single
+  browser session at a time; close before A2 work.
+- 11:05 INFRA BLOCKER FIXED (cross-file, documented for orchestrator): :3005 boot
+  died with rotating TDZ ReferenceErrors killing EVERY load:
+  (a) "Cannot access 'onConstructTapped'" — fixed by W18-A5 (buildblock.ts var,
+  landed 11:0x, verified present);
+  (b) "Cannot access 'renderer' before initialization" at launchanim.ts's
+  queueMicrotask registration (W15-F1 deferral races Turbopack chunk-script
+  evaluation — microtasks run BETWEEN chunk scripts). FIXED by me:
+  behavior-bridge.ts L373-403 (var-hoisted hook registry setLandedThrusterDrawHook
+  /getLandedThrusterDrawHook), launchanim.ts bottom (push at module scope, no
+  renderer access), renderer.ts draw() L689-694 (pull at draw time + cache).
+  Zero new import edges (bridge already imported by all parties). Edits verified
+  live in /home/z/proj-run (same inodes).
+- 11:09 NEW rotating TDZ: "Cannot access 'GenerateFilter'" — gen/generators.ts +
+  filters-extra.ts are being edited by ANOTHER LIVE AGENT right now (mtimes
+  11:08/11:09, D1 porter items 27/28). NOT my file — waiting for their edit to
+  settle; meanwhile doing Task A code work.

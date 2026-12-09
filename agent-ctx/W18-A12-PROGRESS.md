@@ -74,3 +74,12 @@
   (S0..S9: baseline, block-pane hover, HUD button hover, pause, chat, minimap,
   conveyor rotatable, Source config popup, database dialog, drag-select);
   (5) analyze gate states at freeze; (6) fix; (7) re-run; (8) lint+report.
+
+## R7 session (final round, combined A12+A13)
+- INFRA: port :3000 has a listener again (next-server pid 31051, backlog 511) but brief
+  says stay on :3005 (200 OK confirmed). Browser task-budget exhausted by ~9 concurrent
+  R7 agent sessions (chrome "Zygote could not fork" EAGAIN); my session W18-A12 daemon
+  up but chrome can't fork renderers. Static Java verification while waiting; browser
+  retries in parallel.
+- Plan: finish Java ground-truth reading (InputHandler.java scroll, Scene.java), then
+  live stress battery on :3005.

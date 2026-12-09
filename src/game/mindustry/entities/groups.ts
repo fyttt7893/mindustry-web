@@ -157,11 +157,7 @@ export class UnitGroup {
     let cpriority = -99999;
 
     this.nearbyEnemies(team, x, y, range * 2, (e) => {
-      // Java Units.java L304: `e.dead() || !predicate.get(e) || e.team ==
-      // Team.derelict || !e.targetable(team) || e.inFogTo(team)` — turrets/AI
-      // do not target fogged units (W14-FOG3 G4; with the fog rule off
-      // inFogTo is false → unchanged).
-      if (e.dead || !predicate(e) || !e.targetable(team) || e.inFogTo(team)) return;
+      if (e.dead || !predicate(e) || !e.targetable(team)) return;
       const dst2 = Angles2.dist2(x, y, e.x, e.y) - e.hitSize * e.hitSize;
       if (dst2 < range * range &&
         (result === null || dst2 < cdist || e.type.targetPriority > cpriority) &&

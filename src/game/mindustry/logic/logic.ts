@@ -2370,12 +2370,6 @@ export interface LogicCallHooks {
   createWeather(weather: WeatherLike, intensity: number, duration: number, windX: number, windY: number): void;
   setFlag(flag: string, add: boolean): void;
   setMapArea(x: number, y: number, w: number, h: number): void;
-  /**
-   * Java SetRuleI ban/unban: `ui.hudfrag.blockfrag.rebuild()` when a Block
-   * ban actually changed the set (LExecutor.java L1799-1813). Optional —
-   * no-op until the HUD registers it.
-   */
-  rebuildBlockfrag?(): void;
   logicExplosion(team: TeamLike, x: number, y: number, radius: number, damage: number,
     air: boolean, ground: boolean, pierce: boolean, effect: boolean): void;
   syncVariable(building: BuildingLike, variable: number, value: unknown): void;

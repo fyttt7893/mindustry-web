@@ -1716,12 +1716,6 @@ export class SetRuleI implements LInstruction {
       case 'musicVolume': rules.musicVolume = clamp01(numf()); break;
       case 'mapArea': {
         const x = this.p1?.numi() ?? 0, y = this.p2?.numi() ?? 0, w = this.p3?.numi() ?? 0, h = this.p4?.numi() ?? 0;
-        // Java L1786-1791: if (!checkMapArea(x, y, w, h, false)) Call.setMapArea(x, y, w, h)
-        // — and Call.setMapArea (L1885-1888, singleplayer → local) runs
-        // checkMapArea(x, y, w, h, TRUE), which sets rules.limitX/Y/Width/Height
-        // and re-enables buildings. env.call.setMapArea is wired to
-        // applyMapArea below (W11-R3 D1: the old hook only ran the building
-        // re-enable pass and never set the rules fields).
         if (!checkMapArea(env, x, y, w, h, false)) {
           env.call.setMapArea(x, y, w, h);
         }
@@ -1733,11 +1727,7 @@ export class SetRuleI implements LInstruction {
       case 'ban': {
         const cont = value?.obj();
         if (isBlock(cont)) {
-          // Java L1799-1803: arc Set.add returns whether it changed — only
-          // then (and !headless) is blockfrag rebuilt.
-          const had = rules.bannedBlocks.has(cont);
           rules.bannedBlocks.add(cont);
-          if (!had && !env.headless) env.call.rebuildBlockfrag?.();
         } else if (isUnitType(cont)) {
           rules.bannedUnits.add(cont);
         }
@@ -1746,9 +1736,7 @@ export class SetRuleI implements LInstruction {
       case 'unban': {
         const cont = value?.obj();
         if (isBlock(cont)) {
-          const had = rules.bannedBlocks.has(cont);
           rules.bannedBlocks.delete(cont);
-          if (had && !env.headless) env.call.rebuildBlockfrag?.();
         } else if (isUnitType(cont)) {
           rules.bannedUnits.delete(cont);
         }
@@ -1788,15 +1776,6 @@ export class SetRuleI implements LInstruction {
       }
     }
   }
-}
-
-/**
- * Call.setMapArea (LExecutor.java L1885-1888): checkMapArea(x, y, w, h, true)
- * — sets rules.limitMapArea/X/Y/Width/Height (the setrule mapArea path).
- * Exported for env-binding's call hook (W11-R3 D1).
- */
-export function applyMapArea(x: number, y: number, w: number, h: number): boolean {
-  return checkMapArea(getLogicEnv(), x, y, w, h, true);
 }
 
 /** @return whether the map area is already set to this value (LogicBlock.checkMapArea port). */

@@ -456,11 +456,6 @@ export class SpriteBatch {
   /**
    * Raw 4-vertex emit: applies the current transform to positions and writes
    * per-vertex uv + packed color. The port of arc's raw float-vertex path.
-   * Per-vertex colors get arc's float-bits alpha mask (0xfe) — Java packs
-   * colors via Color.toFloatBits (arc Color.java L345-347 intToFloatColor
-   * `& 0xfeffffff`) so the a_color attribute's alpha byte is ALWAYS even, and
-   * SpriteBatch's vertex shader expands it back with *255/254 (createShader
-   * L481). Net effective alpha = (byte & 0xfe)/254 — masked here to match.
    */
   private emit(
     x1: number, y1: number, x2: number, y2: number, x3: number, y3: number, x4: number, y4: number,
@@ -469,11 +464,6 @@ export class SpriteBatch {
   ): void {
     if (this.quadCount >= this.maxSprites) this.flush();
     const f = this.vertsF, u = this.vertsU;
-    // Java: a_color attribute bytes come from masked float bits (see above).
-    c1 = (c1 & 0xfeffffff) >>> 0;
-    c2 = (c2 & 0xfeffffff) >>> 0;
-    c3 = (c3 & 0xfeffffff) >>> 0;
-    c4 = (c4 & 0xfeffffff) >>> 0;
     let o = this.quadCount * 4 * FLOATS_PER_VERTEX;
     if (this.transformIsIdentity) {
       f[o] = x1; f[o + 1] = y1; f[o + 2] = u1; f[o + 3] = v1; u[o + 4] = c1;
@@ -614,11 +604,7 @@ export class SpriteBatch {
     const shaderMix = this.shader.mixColor;
     if (shaderMix) {
       const bm = this.bufferMix;
-      // Java: Color.toFloatBits masks the alpha byte with 0xfe (arc Color.java
-      // L718 & 0xfeffffff) and the vertex shader multiplies by 255/254
-      // (SpriteBatch.createShader L481) → effective mix alpha = (byte & 0xfe)/254,
-      // never exceeding 1.0. We keep the raw byte in uint32, so mask here.
-      shaderMix.set((bm & 0xff) / 255, ((bm >>> 8) & 0xff) / 255, ((bm >>> 16) & 0xff) / 255, ((bm >>> 24) & 0xfe) / 254);
+      shaderMix.set((bm & 0xff) / 255, ((bm >>> 8) & 0xff) / 255, ((bm >>> 16) & 0xff) / 255, ((bm >>> 24) & 0xff) / 255);
     }
     this.shader.apply();
 
@@ -627,7 +613,7 @@ export class SpriteBatch {
     if (this.uMix) {
       const m = this.bufferMix;
       raw.uniform4f(this.uMix,
-        (m & 0xff) / 255, ((m >>> 8) & 0xff) / 255, ((m >>> 16) & 0xff) / 255, ((m >>> 24) & 0xfe) / 254);
+        (m & 0xff) / 255, ((m >>> 8) & 0xff) / 255, ((m >>> 16) & 0xff) / 255, ((m >>> 24) & 0xff) / 255);
     }
 
     raw.depthMask(false);
@@ -715,8 +701,6 @@ export const Draw = {
   yscl: 1,
 
   privateActualZ: 0,
-  /** arc Draw.zTransformer (Draw.java L18) — null = passthrough. */
-  privateZTransformer: null as ((z: number) => number) | null,
 
   /** Applies a runnable as one unit at a specific z (arc Draw.draw; no sort → runs inline). */
   draw(z: number, run: () => void): void {
@@ -738,27 +722,17 @@ export const Draw = {
     }
   },
 
-  /**
-   * Layer hint (arc Draw.z): z(v) sets it, z() reads it. No-op on this batch;
-   * callers sort by it themselves.
-   * Arc Draw.z(float) L155-157: `batch.z(zTransformer == null ? actualZ = z :
-   * zTransformer.get(actualZ = z))` — actualZ keeps the RAW value (Draw.z()
-   * getter returns it), while the batch-visible z is the transformed one.
-   */
+  /** Layer hint (arc Draw.z): z(v) sets it, z() reads it. No-op on this batch;
+   *  callers sort by it themselves. */
   z: ((z?: number) => {
     if (z !== undefined) {
       Draw.privateActualZ = z;
-      activeBatch().z(Draw.privateZTransformer ? Draw.privateZTransformer(z) : z);
+      activeBatch().z(z);
     }
     return Draw.privateActualZ;
   }) as {
     (z: number): void;
     (): number;
-  },
-
-  /** arc Draw.zTransform — sets/clears the Draw.z transformer (Draw.java L141-148). */
-  zTransform(f: ((z: number) => number) | null): void {
-    Draw.privateZTransformer = f;
   },
 
   getColorAlpha(): number { return activeBatch().getAlpha(); },
@@ -1188,16 +1162,16 @@ let lineStroke = 1;
 let circlePrecision = 0.4;
 let building = false;
 let floatBuilder: number[] = [];
-/** W18-B1 GC parity: Java Lines.arc reuses a static FloatSeq — one shared buffer. */
-let arcFloats: number[] = [];
 
-// polyline scratch vectors (arc Lines.java statics)
+// polyline scratch vectors (arc statics)
 const AB = new Vec2(), BC = new Vec2();
 const A = new Vec2(), B = new Vec2(), C = new Vec2();
 const D = new Vec2(), E = new Vec2(), vec1 = new Vec2();
 const D0 = new Vec2(), E0 = new Vec2();
 const q1 = new Vec2(), q2 = new Vec2(), q3 = new Vec2(), q4 = new Vec2();
+const D2 = new Vec2(), E2 = new Vec2(), D02 = new Vec2(), E02 = new Vec2();
 const ellV = new Vec2();
+const MITER_LIMIT = 4;
 
 export const Lines = {
   /** arc Lines.useLegacyLine — kept for API parity, default false. */
@@ -1326,23 +1300,16 @@ export const Lines = {
 
   endLine(): void { Lines.endLineWrap(false); },
 
-  /** arc Lines.endLine(wrap) — Java Lines.java L153-157: throws when not
-   *  building, then RESETS the building flag after drawing. (W18-B1 dropped
-   *  the check+reset, leaving `building` true forever → the NEXT beginLine()
-   *  anywhere — Fx sparkles, shield domes, drawer polylines — threw
-   *  "already building" for the rest of the session. Restored.)
-   *  Java has no flatEnd mode (W18-B1: removed the non-Java bevel/flatEnd
-   *  machinery; v159.7 Lines.java always miters). */
-  endLineWrap(wrap: boolean): void {
+  endLineWrap(wrap: boolean): void { Lines.endLineFlat(wrap, false); },
+
+  endLineFlat(wrap: boolean, flatEnd: boolean): void {
     if (!building) throw new Error('Lines.endLine: not building');
-    Lines.polyline(floatBuilder, floatBuilder.length, wrap);
+    Lines.polyline(floatBuilder, floatBuilder.length, wrap, flatEnd);
     building = false;
   },
 
-  /** Polyline with miter joins (arc Lines.polyline — Java Lines.java L169-227;
-   *  W18-B1: exact simple-miter version — no MITER_LIMIT/bevel, always miter
-   *  except the exact 0/2π straight case, like v159.7). */
-  polyline(points: number[], length = points.length, wrap = false): void {
+  /** Polyline with miter joins (arc Lines.polyline — shapedrawer port). */
+  polyline(points: number[], length = points.length, wrap = false, flatEnd = false): void {
     if (length < 4) return;
     const halfWidth = 0.5 * lineStroke;
 
@@ -1351,10 +1318,11 @@ export const Lines = {
       B.set(points[i], points[i + 1]);
       C.set(points[i + 2], points[i + 3]);
 
-      preparePointyJoin(A, B, C, D, E, halfWidth);
+      preparePointyJoin(A, B, C, D, E, D2, E2, halfWidth, flatEnd);
 
-      const x3 = D.x, y3 = D.y;
-      const x4 = E.x, y4 = E.y;
+      // D2/E2 are reused as the start of the NEXT quad (may differ if beveled)
+      const x3 = D2.x, y3 = D2.y;
+      const x4 = E2.x, y4 = E2.y;
 
       q3.setv(D);
       q4.setv(E);
@@ -1366,9 +1334,9 @@ export const Lines = {
           q2.setv(D);
         } else {
           vec1.set(points[length - 2], points[length - 1]);
-          preparePointyJoin(vec1, A, B, D0, E0, halfWidth);
-          q1.setv(E0);
-          q2.setv(D0);
+          preparePointyJoin(vec1, A, B, D0, E0, D02, E02, halfWidth, flatEnd);
+          q1.setv(E02);
+          q2.setv(D02);
         }
       }
 
@@ -1387,15 +1355,14 @@ export const Lines = {
     } else {
       // draw last link on path
       A.set(points[0], points[1]);
-      preparePointyJoin(B, C, A, D, E, halfWidth);
+      preparePointyJoin(B, C, A, D, E, D2, E2, halfWidth, flatEnd);
       q3.setv(D);
       q4.setv(E);
       pushLineQuad();
 
-      // draw connection back to first vertex (Java L218-221: q1/q2 = the
-      // wrap-end join's D/E, q3/q4 = the wrap-start joint's E0/D0)
-      q1.setv(D);
-      q2.setv(E);
+      // draw connection back to first vertex
+      q1.setv(D2);
+      q2.setv(E2);
       q3.setv(E0);
       q4.setv(D0);
       pushLineQuad();
@@ -1494,16 +1461,14 @@ export const Lines = {
     }
   },
 
-  /** Stroked arc (arc Lines.arc — Java L447-461 reuses a static FloatSeq). */
+  /** Stroked arc (arc Lines.arc). */
   arc(x: number, y: number, radius: number, fraction: number, rotation = 0, sides = 50): void {
     const max = Mathf.ceil(sides * fraction);
-    const floats = arcFloats;
-    floats.length = 0;
+    const floats: number[] = [];
     for (let i = 0; i <= max; i++) {
-      const a = (i / max) * fraction * 360 + rotation;
       floats.push(
-        x + trnsx(a, radius),
-        y + trnsy(a, radius),
+        x + trnsx((i / max) * fraction * 360 + rotation, radius),
+        y + trnsy((i / max) * fraction * 360 + rotation, radius),
       );
     }
     Lines.polyline(floats, floats.length, false);
@@ -1604,6 +1569,10 @@ function pushLineQuad(): void {
   Fill.quad(q1.x, q1.y, q2.x, q2.y, q3.x, q3.y, q4.x, q4.y);
 }
 
+function pushBevelFill(p1: Vec2, p2: Vec2, apex: Vec2): void {
+  Fill.quad(p1.x, p1.y, apex.x, apex.y, apex.x, apex.y, p2.x, p2.y);
+}
+
 function prepareFlatEndpointXY(
   pathPointX: number, pathPointY: number,
   endPointX: number, endPointY: number,
@@ -1631,16 +1600,10 @@ function prepareStraightJoin(B: Vec2, D: Vec2, E: Vec2, halfLineWidth: number): 
   E.set(AB.y, -AB.x).add(B.x, B.y);
 }
 
-/**
- * arc Lines.preparePointyJoin (Lines.java L240-256) — v159.7's SIMPLE version:
- * always the miter join; only the exact 0/2π case falls back to the straight
- * join. (W18-B1: the shapedrawer MITER_LIMIT/bevel variant was a non-Java
- * addition and changed hairpin joins from spikes to blunt cuts.)
- */
 function preparePointyJoin(
   A: Vec2, B: Vec2, C: Vec2,
-  D: Vec2, E: Vec2,
-  halfLineWidth: number,
+  D: Vec2, E: Vec2, D2: Vec2, E2: Vec2,
+  halfLineWidth: number, flatEnd: boolean,
 ): void {
   AB.setv(B).subv(A);
   BC.setv(C).subv(B);
@@ -1648,19 +1611,39 @@ function preparePointyJoin(
 
   if (Mathf.equal(angle, 0) || Mathf.equal(angle, PI2)) {
     prepareStraightJoin(B, D, E, halfLineWidth);
+    D2.setv(D);
+    E2.setv(E);
     return;
   }
 
-  const len = halfLineWidth / Math.sin(angle);
   const bendsLeft = angle < 0;
+  const sin = Math.sin(angle);
 
-  setLength(AB, len);
-  setLength(BC, len);
+  if (!flatEnd && 1 / Math.abs(sin) <= MITER_LIMIT) {
+    const len = halfLineWidth / sin;
+    setLength(AB, len);
+    setLength(BC, len);
 
-  const insidePoint = bendsLeft ? D : E;
-  const outsidePoint = bendsLeft ? E : D;
-  insidePoint.setv(B).subv(AB).addv(BC);
-  outsidePoint.setv(B).addv(AB).subv(BC);
+    const insidePoint = bendsLeft ? D : E;
+    const outsidePoint = bendsLeft ? E : D;
+    insidePoint.setv(B).subv(AB).addv(BC);
+    outsidePoint.setv(B).addv(AB).subv(BC);
+
+    D2.setv(D);
+    E2.setv(E);
+  } else {
+    setLength(AB, halfLineWidth);
+    D.set(-AB.y, AB.x).add(B.x, B.y);
+    E.set(AB.y, -AB.x).add(B.x, B.y);
+
+    setLength(BC, halfLineWidth);
+    D2.set(-BC.y, BC.x).add(B.x, B.y);
+    E2.set(BC.y, -BC.x).add(B.x, B.y);
+
+    const outsideAB = bendsLeft ? E : D;
+    const outsideBC = bendsLeft ? E2 : D2;
+    pushBevelFill(outsideAB, outsideBC, B);
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1690,15 +1673,6 @@ function preparePointyJoin(
 export class ScissorStack {
   private static scissors: Rect[] = [];
   private static windowSpace: boolean[] = [];
-  /** W18-B1 GC: recycled Rects for push (Java passes caller-owned rects; we
-   *  pool instead of allocating one per clip — UI pushes/pops every frame). */
-  private static rectPool: Rect[] = [];
-
-  private static acquireRect(x: number, y: number, w: number, h: number): Rect {
-    const r = ScissorStack.rectPool.pop() ?? new Rect();
-    r.set(x, y, w, h);
-    return r;
-  }
 
   /** Current clip bounds (in the space of the top rect; all 0 when none). */
   static clipX = 0;
@@ -1754,7 +1728,7 @@ export class ScissorStack {
       h = Math.max(1, maxY - minY);
     }
 
-    const rect = ScissorStack.acquireRect(x, y, w, h);
+    const rect = new Rect(x, y, w, h);
     stack.push(rect);
     ScissorStack.windowSpace.push(window);
     ScissorStack.clipX = x; ScissorStack.clipY = y;
@@ -1781,10 +1755,6 @@ export class ScissorStack {
       ScissorStack.clipX = scissor.x; ScissorStack.clipY = scissor.y;
       ScissorStack.clipWidth = scissor.width; ScissorStack.clipHeight = scissor.height;
     }
-    // W18-B1 GC: recycle for the next push. (Java has the same aliasing hazard
-    // — pop() returns a rect the stack may later reuse; no caller in this tree
-    // keeps pop() results.)
-    if (ScissorStack.rectPool.length < 16) ScissorStack.rectPool.push(old);
     return old;
   }
 

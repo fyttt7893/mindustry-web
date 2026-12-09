@@ -46,10 +46,6 @@ import { Vars } from '@/game/mindustry/core/vars';
 import { world } from '@/game/mindustry/world/world';
 import { Geometry } from '@/game/mindustry/world/tile';
 import type { FloorBlock, Tile } from '@/game/mindustry/world/tile';
-// W15-P1 (F8b patches): floor placement branch — runtime instanceof, hence a
-// VALUE import (aliased: FloorBlock the TYPE above is the structural tile.ts
-// type; FloorBlockDef is the blocks-def class actual floors instantiate).
-import { FloorBlock as FloorBlockDef, OverlayFloorBlock } from '@/game/mindustry/content/blocks-def';
 import { Liquids } from '@/game/mindustry/content/liquids';
 import { BuildVisibility } from '@/game/mindustry/world/block';
 import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
@@ -220,12 +216,10 @@ export function removeFirstPlan(unit: Unit): void {
 export function validPlace(type: Block | null, team: Team, x: number, y: number, rotation: number): boolean {
   if (type == null) return false;
 
-  // visibility + banned blocks (Java Build.java L194-196: the checkVisible
-  // branch also refuses !type.environmentBuildable() — erekir-only blocks on
-  // serpulo maps. W15-P1, F8b patch #3.)
+  // visibility + banned blocks
   if (!state.rules.editor) {
     const visible = type.buildVisibility !== BuildVisibility.hidden || state.rules.revealedBlocks.has(type.name);
-    if (!visible || !type.environmentBuildable() || state.rules.isBannedBlock(type.name)) return false;
+    if (!visible || state.rules.isBannedBlock(type.name)) return false;
   }
 
   // enemy core build radius
@@ -245,15 +239,6 @@ export function validPlace(type: Block | null, team: Team, x: number, y: number,
   if (tile === null) return false;
 
   if (!type.canPlaceOn(tile, team, rotation)) return false;
-
-  // Java Build.java L224-227: floors have different checks — an overlay
-  // replaces the overlay layer, other floors the floor layer; the same floor
-  // already there → invalid (early return skips the building checks below).
-  // W15-P1 (F8b patch #2; instanceof the blocks-def classes, not the block.ts
-  // isFloor()/isOverlay() stubs — no block.ts↔blocks-def cycle).
-  if (type instanceof FloorBlockDef) {
-    return type instanceof OverlayFloorBlock ? tile.overlay !== type : tile.floor !== type;
-  }
 
   // darkness check
   if (!type.ignoreBuildDarkness && world.getDarkness(x, y) >= 3) return false;
@@ -576,11 +561,7 @@ function finishPlace(unit: Unit, plan: AIBuildPlan): void {
     tile.build.placed();
   }
   Events.fire(new BlockBuildEndEvent(tile, null, team, false, plan.config));
-  // Java Logic.java L53-61: default-team gate (W11-R7 D3 — enemy AI builds
-  // must not complete BuildCount objectives).
-  if (team === state.rules.defaultTeam) {
-    state.stats.placedBlockCount[block.name] = (state.stats.placedBlockCount[block.name] ?? 0) + 1;
-  }
+  state.stats.placedBlockCount[block.name] = (state.stats.placedBlockCount[block.name] ?? 0) + 1;
   state.stats.buildingsBuilt++;
 
   Fx.placeBlock.at(tile.drawx(), tile.drawy(), block.size);

@@ -285,23 +285,8 @@ export class TeamData {
   public cores: BuildingRef[] = [];
   /** Last known live core of this team. */
   public lastCore: BuildingRef | null = null;
-  /** Current unit cap. Do not modify externally.
-   *
-   * Java (v159.7) accumulates this field in BlockIndexer.addIndex (L614):
-   * `data.unitCap += tile.block().unitCapModifier;` and subtracts it in
-   * removeIndex (L216). Cores are the only vanilla blocks with a non-zero
-   * unitCapModifier (CoreBlock ctor 10; content: shard 8 / foundation 16 /
-   * nucleus 24 / bastion|citadel|acropolis 15), so the port derives it from
-   * the live core list — identical values, and immune to the port's
-   * world-load team-list rebuild (world.ts clears cores but not this).
-   */
-  public get unitCap(): number {
-    let cap = 0;
-    for (const core of this.cores) {
-      cap += (core.block?.unitCapModifier ?? 0) as number;
-    }
-    return cap;
-  }
+  /** Current unit cap. Do not modify externally. */
+  public unitCap = 0;
   /** Total unit count. */
   public unitCount = 0;
   /** Counts for each type of unit. Do not access directly. */

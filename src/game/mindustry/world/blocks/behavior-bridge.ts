@@ -110,13 +110,6 @@ export function st<T extends object>(block: Block | null | undefined): T {
  * annotation processor; the port exposes `Building.timer(index, time)` already,
  * so no workaround is needed — only `Building.block`/`tile` nullability had to
  * be narrowed locally.
- *
- * CYCLE NOTE (W11 orchestrator): this class intentionally stays HERE (the
- * migration to building.ts was reverted — it surfaced deeper chunk-order
- * cycles). The building.ts → effects.ts → behavior-bridge.ts cycle that
- * TDZ-crashed boot ("Cannot access 'Building' before initialization") is
- * instead broken at the building.ts end via the leaf world/building-hooks.ts
- * placeholder pattern (see building-hooks.ts + entities/effects.ts wiring).
  */
 export abstract class BehaviorBuild extends Building {
   /** Set by Building.create() before any behavior hook runs. */

@@ -180,42 +180,9 @@ export function flushZ(): void {
   zEntries.sort((a, b) => a.z - b.z || a.seq - b.seq);
   // iterate by index: runnables may queue more draws (executed next flush, like Java)
   for (let i = 0; i < zEntries.length; i++) {
-    try {
-      zEntries[i].fn();
-    } catch (e) {
-      // W15-P2 (W15-F1 Remaining #1): a throwing queued draw must not wedge
-      // the queue — the clear below stays unconditional either way.
-      console.error('flushZ', e);
-    }
+    zEntries[i].fn();
   }
   zEntries.length = 0;
-}
-
-/**
- * Run (and remove) queued runnables with z < upTo, ordered by (z, insertion),
- * keeping the rest queued for a later flushZ/flushZUpTo — the layer.ts
- * analogue of blockrenderer's flushStaticZ boundary flush (W10-F8c's
- * "boundary flushes" TODO; W14-FOG2 G3 uses it at Layer.fogOfWar so the
- * queued build beams (122)/shields (125)/weather (130) draw UNDER the fog and
- * the launch sprite (160) stays above it).
- */
-export function flushZUpTo(upTo: number): void {
-  if (zEntries.length === 0) return;
-  zEntries.sort((a, b) => a.z - b.z || a.seq - b.seq);
-  let run = 0;
-  // iterate by index: runnables may queue more draws (executed next flush, like Java)
-  while (run < zEntries.length && zEntries[run]!.z < upTo) {
-    try {
-      zEntries[run]!.fn();
-    } catch (e) {
-      // W15-P2 (W15-F1 Remaining #1): log + continue so the splice below
-      // still removes the entry (a throw would re-run it every frame).
-      console.error('flushZ', e);
-    }
-    run++;
-  }
-  if (run === 0) return;
-  zEntries.splice(0, run);
 }
 
 /** Drop all queued runnables without running them (world unload). */

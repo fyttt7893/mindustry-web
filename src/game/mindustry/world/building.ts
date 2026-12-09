@@ -16,9 +16,7 @@
  *   flow-rate stats are a later wave — W2-H owns the canonical ItemModule)
  *
  * Not ported yet (documented no-ops / TODO): net (Call.*), Fx/Sounds,
- * payloads, sense/logic sensors, UI tables. (Fog visibility IS ported —
- * isDiscovered/inFogTo/updateFogVisibility + the game/fogcontrol.ts data
- * layer, W14-FOG1.)
+ * fog visibility, payloads, sense/logic sensors, UI tables.
  */
 import { Mathf, Rect } from '@/game/arc/util/math';
 import { Color } from '@/game/arc/graphics/color';
@@ -34,16 +32,8 @@ import { Events, BuildTeamChangeEvent, BlockDestroyEvent, BuildDamageEvent, Play
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from './world';
 import { Tile, Edges, Geometry, emptyTile, Point2 } from './tile';
-import { Block, BlockStatus, BlockStatusColors, BlockFlag } from './block';
+import { Block, BlockStatus, BlockStatusColors } from './block';
 import { Pal } from '@/game/mindustry/ui/styles';
-// W11 orchestrator: A1b's destroy rubble decal + liquid-leak puddles run
-// through the LEAF world/building-hooks.ts placeholder module instead of
-// static imports of effects.ts/puddles.ts — those edges created the module-eval
-// cycle building.ts → effects.ts → behavior-bridge.ts → building.ts (TDZ boot
-// crash, see behavior-bridge.ts CYCLE NOTE). Wired at entities/effects.ts +
-// entities/puddles.ts module eval (they never import world/building.ts).
-import { BuildingFxHooks } from './building-hooks';
-import { fogControl, FogRenderHooks } from '../game/fogcontrol';
 import { PowerModule } from './power';
 import { ItemModule } from '../type/types';
 import type { Item, Liquid } from '../type/types';
@@ -665,71 +655,9 @@ export class Building {
     return this.tile === emptyTile;
   }
 
-  isDiscovered(viewer: Team | null): boolean {
-    // Java: BuildingComp.isDiscovered (BuildingComp.java L315-333) — outside
-    // the limited map area (darkness >= 3) nothing is discoverable; without
-    // static fog everything is; blocks > 2 tiles check 5 sample points
-    // because a big block counts as discovered when any corner region is.
-    if (state.rules.limitMapArea && world.getDarkness(this.tile!.x, this.tile!.y) >= 3) {
-      return false;
-    }
-
-    if (viewer === null || !state.rules.staticFog || !state.rules.fog) {
-      return true;
-    }
-
-    if (this.block!.size <= 2) {
-      return fogControl.isDiscovered(viewer, this.tile!.x, this.tile!.y);
-    }
-
-    const s = Math.trunc(this.block!.size / 2);
-    const tx = this.tile!.x, ty = this.tile!.y;
-    return (
-      fogControl.isDiscovered(viewer, tx, ty) ||
-      fogControl.isDiscovered(viewer, tx - s, ty - s) ||
-      fogControl.isDiscovered(viewer, tx - s, ty + s) ||
-      fogControl.isDiscovered(viewer, tx + s, ty + s) ||
-      fogControl.isDiscovered(viewer, tx + s, ty - s)
-    );
-  }
-
-  /** Java: BuildingComp.inFogTo (BuildingComp.java L2227-2245, @Replace over
-   * TeamComp L22-24) — hidden when undiscovered (static) or no covered tile
-   * is currently visible (dynamic). */
-  inFogTo(viewer: Team | null): boolean {
-    if (this.team === viewer || !state.rules.fog) return false;
-
-    const size = this.block!.size, of = this.block!.sizeOffset;
-    const tx = this.tile!.x, ty = this.tile!.y;
-
-    if (!this.isDiscovered(viewer)) return true;
-
-    for (let x = 0; x < size; x++) {
-      for (let y = 0; y < size; y++) {
-        if (fogControl.isVisibleTile(viewer, tx + x + of, ty + y + of)) {
-          return false;
-        }
-      }
-    }
-
+  isDiscovered(_viewer: Team): boolean {
+    // fog wave
     return true;
-  }
-
-  /**
-   * When a block is newly revealed outside of camera view range, it is
-   * updated on the minimap. (Java: BuildingComp.updateFogVisibility,
-   * BuildingComp.java L2283-2287; called by FogControl.update's 1/5 building
-   * sweep.) The renderer calls (updateShadow/minimap.update) route through
-   * FogRenderHooks (wired by the render side, W14-FOG2/G4); Java's
-   * `if(block.drawCached) recache()` is a no-op here — the port draws every
-   * building dynamically (blockrenderer.ts SIMPLIFICATIONS).
-   */
-  updateFogVisibility(): void {
-    if (!this.wasVisible && !this.inFogTo(Vars.player.team)) {
-      this.visibleFlags |= 1 << Vars.player.team.id;
-      this.wasVisible = true;
-      FogRenderHooks.buildingRevealed(this);
-    }
   }
 
   interactable(team: Team): boolean {
@@ -903,11 +831,7 @@ export class Building {
 
   /** Called when this block is derelict repaired. */
   onRepaired(): void {
-    // Java: BuildingComp.onRepaired (BuildingComp.java L1374-1381)
     this.placed();
-    if (this.block!.flags.has(BlockFlag.hasFogRadius)) {
-      fogControl.forceUpdate(this.team, this);
-    }
   }
 
   /** Called when a block is placed over some other blocks. */
@@ -1157,32 +1081,15 @@ export class Building {
       power += this.power!.status * this.block!.consPower.capacity;
     }
 
-    // Java: BuildingComp.java L1519 — Damage.dynamicExplosion(x, y, flam·scale,
-    // expl·3.5·scale, power, tilesize·size/2, rules.damageExplosions,
-    // block.destroyEffect, block.baseShake) + L1525-1543 destroy sounds, via
-    // the building-hooks leaf (fires.ts wires the explosion half — it already
-    // imports damage.ts; effects.ts the sounds — never import effects here).
-    BuildingFxHooks.exploded(this.block!, this.x, this.y, flammability, explosiveness, power);
-    BuildingFxHooks.destroySounds(this.block!, this.x, this.y, flammability, explosiveness, power);
-
-    // Java: BuildingComp.java L1521-1523 (after dynamicExplosion): rubble decal
-    // on destructible blocks on non-solid, non-liquid floors.
-    if (this.block!.createRubble && this.tile !== null) {
-      const floor = this.tile.floor as { solid?: boolean; isLiquid?: boolean };
-      if (floor.solid !== true && !floor.isLiquid) {
-        BuildingFxHooks.rubble(this.x, this.y, this.block!.size);
-      }
-    }
-
-    // TODO(entities wave): splash liquids
+    // TODO(entities wave): splash liquids + Damage.dynamicExplosion + rubble + sounds
+    this.applyExplosion(flammability * this.block!.flammabilityScale, explosiveness * 3.5 * this.block!.explosivenessScale, power);
   }
 
+  /** Overridable destruction-effects hook (entities wave overrides this). */
+  protected applyExplosion(_flammability: number, _explosiveness: number, _power: number): void {}
+
   playDestroySound(): void {
-    // Java: BuildingComp.playDestroySound (L1543) — block.destroySound at
-    // random(destroyPitchMin, destroyPitchMax) · destroySoundVolume. Leaf hook
-    // (effects.ts wires the sound player; Block.init L1394-1395 carries the
-    // size-based defaults, WallBlock.init the blockExplodeWall override).
-    BuildingFxHooks.playDestroySound(this.block!, this.x, this.y);
+    // audio wave
   }
 
   /** @return the cap for item amount calculations, used when this block explodes. */
@@ -1439,11 +1346,8 @@ export class Building {
     if (next.build !== null) {
       return this.moveLiquid(next.build, liquid);
     } else if (leaks && !next.block.solid && !next.block.hasLiquids) {
-      // Java BuildingComp.java L936-938: leak onto the ground as a puddle
-      // (deposit 6-arg: initial=true, cap=true) before removing.
-      const leakAmount = this.liquids!.get(liquid) / 1.5;
-      BuildingFxHooks.liquidLeak(next, this.tile!, liquid, leakAmount);
-      this.liquids!.remove(liquid, leakAmount);
+      // Puddles.deposit — entities wave
+      this.liquids!.remove(liquid, this.liquids!.get(liquid) / 1.5);
     }
     return 0;
   }

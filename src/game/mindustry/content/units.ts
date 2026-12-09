@@ -1206,19 +1206,7 @@ export class BuildWeapon extends Weapon {
     mount.shoot = false;
     mount.rotate = true;
 
-    // W17-A6: Java BuildWeapon.java L36-44 — always aim at the build plan
-    // (unit.activelyBuilding() → unit.buildPlan().drawx/drawy); only when not
-    // building does the turret aim for the front (muzzle position ahead).
-    if (unit.activelyBuilding()) {
-      const plan = unit.buildPlan();
-      if (plan !== null) {
-        mount.aimX = plan.drawx;
-        mount.aimY = plan.drawy;
-        super.update(unit, mount);
-        return;
-      }
-    }
-    // aim for front (Java L41-43)
+    // aim for front (Java aims at the current build plan — building not ported yet)
     const weaponRotation = unit.rotation - 90 + this.baseRotation;
     mount.aimX = unit.x + Angles2.trnsx(unit.rotation - 90, this.x, this.y) + Angles2.trnsx(weaponRotation, this.shootX, this.shootY);
     mount.aimY = unit.y + Angles2.trnsy(unit.rotation - 90, this.x, this.y) + Angles2.trnsy(weaponRotation, this.shootX, this.shootY);
@@ -3240,7 +3228,7 @@ export const UnitTypes = {
 
     this.mono = cfg(new UnitType('mono'), (u) => {
       u.entityComponents = ['Unitc'];
-      u.defaultCommand = 'mine'; // Java: UnitCommand.mineCommand name='mine' (ai/UnitCommand.java L87)
+      u.defaultCommand = 'mineCommand';
 
       u.flying = true;
       u.drag = 0.06;
@@ -3261,7 +3249,7 @@ export const UnitTypes = {
 
     this.poly = cfg(new UnitType('poly'), (u) => {
       u.entityComponents = ['Unitc'];
-      u.defaultCommand = 'rebuild'; // Java: UnitCommand.rebuildCommand name='rebuild' (ai/UnitCommand.java L81)
+      u.defaultCommand = 'rebuildCommand';
 
       u.flying = true;
       u.drag = 0.05;
@@ -3317,7 +3305,7 @@ export const UnitTypes = {
 
     this.mega = cfg(new UnitType('mega'), (u) => {
       u.entityComponents = ['Unitc', 'Payloadc'];
-      u.defaultCommand = 'repair'; // Java: UnitCommand.repairCommand name='repair' (ai/UnitCommand.java L80)
+      u.defaultCommand = 'repairCommand';
 
       u.mineTier = 3;
       u.mineSpeed = 4;

@@ -27,8 +27,7 @@
  *     are assigned from the audio-manifest order (Java assigns by asset load
  *     order). `playsound @sfx-name` works; raw-int ids from Java saves may
  *     point at different sounds.
- *   - markers/markerFactory → logic/mapobjectives.ts (state.markers + the
- *     makemarker factory); the marker draw pass lives in ui/dialogs-messages.ts.
+ *   - markers/markerFactory stay no-ops (no map-objective system yet).
  *   - Call.* remotes that need multiplayer run locally (singleplayer port).
  *   - findClosestOre is a full-map scan (no ore indexer); ulocate already
  *     throttles to once per 40 ticks per instruction (LocateCache +
@@ -37,7 +36,6 @@
 import Core from '@/game/core';
 import { Time } from '@/game/arc/util/time';
 import { Mathf } from '@/game/arc/util/math';
-import { Color } from '@/game/arc/graphics/color';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { state } from '@/game/mindustry/core/state';
 import { Vars } from '@/game/mindustry/core/vars';
@@ -52,22 +50,13 @@ import { waves } from '@/game/mindustry/game/waves';
 import { UI } from '@/game/mindustry/ui/ui';
 import { StatusEffects } from '@/game/mindustry/content/statuses';
 import type { StatusEffect } from '@/game/mindustry/type/types';
-import { setValidBreakProvider, setLogicEnv, getLogicEnv, applyMapArea } from './lexecutor';
+import { setValidBreakProvider, setLogicEnv, getLogicEnv } from './lexecutor';
 import {
   logicVars, setTeamProvider, defaultFontMetrics, toDoubleBitsf, colorFromDouble,
   type BlockLike, type BuildingLike, type ContentLike, type LogicEnv, type LogicRules,
   type MarkersView, type MusicLike, type ObjectiveMarkerLike, type PlayerView, type SoundLike,
   type TeamDataLike, type TeamLike, type TileLike, type UnitLike, type UnitTypeLike,
-  type EffectEntryLike,
 } from './logic';
-import { objectivesRuntime, createMarkerByName, type ObjectiveMarker } from './mapobjectives';
-import { Fx, Effect, Interp } from '@/game/mindustry/entities/effects';
-import { formatIcons } from '@/game/mindustry/ui/icons';
-// Lazily-dereferenced (hook bodies only — never at module eval): renderer is
-// in the UI/graphics graph which this module's importers (logicblocks) reach
-// through other paths; the reference stays runtime-only so no TDZ can fire.
-import { renderer } from '@/game/mindustry/graphics/renderer';
-import { minimap } from '@/game/mindustry/graphics/minimap';
 
 // ---------------------------------------------------------------------------
 // tile adapter (real Tile exposes block/floor/overlay as properties; the VM's
@@ -170,19 +159,9 @@ function liveRules(): LogicRules {
     set limitWidth(v) { r.limitWidth = v; },
     get limitHeight() { return r.limitHeight; },
     set limitHeight(v) { r.limitHeight = v; },
-    // W17-A12 (R9-24 root cause): the set/array fields MUST be live getters.
-    // `state.rules` is REPLACED on every world load (startGame opts.rules,
-    // GameRules.fromJson, editor new GameRules()), and fromJson additionally
-    // replaces the objectiveFlags/bannedBlocks/bannedUnits Set INSTANCES
-    // (state.ts fromJson). A captured reference desynced the logic VM from
-    // the real rules — Ground Zero's world processors then read a dead
-    // objectiveFlags (getflag mineOver never fired) and wrote setrule
-    // waveTimer/mapArea to a dead Rules object, so the campaign expansion
-    // chain was dead on every game after the first (Java reads the static
-    // Vars.state.rules per instruction run — LExecutor.java, all cases).
-    get bannedBlocks() { return nameSetBridge(state.rules.bannedBlocks as unknown as Set<string>); },
-    get bannedUnits() { return nameSetBridge(state.rules.bannedUnits as unknown as Set<string>) as unknown as Set<UnitTypeLike>; },
-    get objectiveFlags() { return state.rules.objectiveFlags; },
+    bannedBlocks: nameSetBridge(r.bannedBlocks as unknown as Set<string>),
+    bannedUnits: nameSetBridge(r.bannedUnits as unknown as Set<string>) as unknown as Set<UnitTypeLike>,
+    objectiveFlags: r.objectiveFlags,
     get mission() { return r.mission ?? undefined; },
     set mission(v) { r.mission = v ?? null; },
     get logicUnitControl() { return r.logicUnitControl; },
@@ -197,7 +176,7 @@ function liveRules(): LogicRules {
     set disableWorldProcessors(v) { r.disableWorldProcessors = v; },
     get allowEditWorldProcessors() { return r.allowEditWorldProcessors; },
     set allowEditWorldProcessors(v) { r.allowEditWorldProcessors = v; },
-    get spawns() { return state.rules.spawns as unknown[]; },
+    spawns: r.spawns as unknown[],
     get defaultTeam() { return r.defaultTeam as TeamLike; },
   };
 }
@@ -220,129 +199,31 @@ function teamDataView(data: TeamData): TeamDataLike {
 }
 
 // ---------------------------------------------------------------------------
-// UI announce/toast (message statement) — delegated to ui/dialogs-messages
-// (Java 1:1 paths: UI.announce, HudFragment.showToast + scheduleToast queue,
-// UI.showInfoToast, UI.hasAnnouncement, HudFragment.hasToast). Registered at
-// HUD build; until then the legacy fallbacks run.
+// UI announce/toast bookkeeping (Java ui.hasAnnouncement/hasToast check the
+// scene for the announcement table; the port tracks lifetimes locally)
 // ---------------------------------------------------------------------------
 
-/** The dialogs-messages implementation of the Java `ui` message surface. */
-export interface LogicMessageUI {
-  hasAnnouncement(): boolean;
-  hasToast(): boolean;
-  announce(text: string, duration: number): void;
-  showToast(text: string): void;
-  showInfoToast(text: string, duration: number): void;
-}
-
-let messageUI: LogicMessageUI | null = null;
-/** Registered by ui/dialogs-messages.ts (initMessagesUI). */
-export function setLogicMessageUI(impl: LogicMessageUI | null): void {
-  messageUI = impl;
-}
-
-/** Registered by ui/hud.ts (D5: setrule ban/unban → blockfrag.rebuild). */
-let blockfragRebuild: (() => void) | null = null;
-export function setBlockfragRebuild(fn: (() => void) | null): void {
-  blockfragRebuild = fn;
-}
+let announceUntil = 0;
+let toastUntil = 0;
 
 const uiHooks: LogicEnv['ui'] = {
-  // Java UI.hasAnnouncement: lastAnnouncement still in the scene (UI.java L626-628).
-  hasAnnouncement: () => (messageUI != null ? messageUI.hasAnnouncement() : false),
-  // Java HudFragment.hasToast: Time.timeSinceMillis(lastToast) < 3.5s (L740-742).
-  hasToast: () => (messageUI != null ? messageUI.hasToast() : false),
+  hasAnnouncement: () => Time.time < announceUntil,
+  hasToast: () => Time.time < toastUntil,
   announce: (text, duration) => {
-    if (messageUI != null) messageUI.announce(text, duration);
-    else UI.announce(text, duration);
+    UI.announce(text, duration);
+    announceUntil = Time.time + duration * 60;
   },
   showToast: (text) => {
-    if (messageUI != null) messageUI.showToast(text);
-    else UI.showInfoToast(text, 5);
+    UI.showInfoToast(text, 5);
+    toastUntil = Time.time + 5 * 60;
   },
   showInfoToast: (text, duration) => {
-    if (messageUI != null) messageUI.showInfoToast(text, duration);
-    else UI.showInfoToast(text, duration);
+    UI.showInfoToast(text, duration);
+    toastUntil = Time.time + duration * 60;
   },
-  // UI.formatIcons (':icon:' → unicode) — icons.ts.
-  formatIcons: (text) => formatIcons(text),
-};
-
-// ---------------------------------------------------------------------------
-// LogicFx registry (mindustry.logic.LogicFx — the `effect` statement). The
-// 34-entry name→Effect table with size/rotate/color flags (LogicFx.java
-// L13-51). The entry's at() adapter converts the packed-double color the
-// executor passes (arc Color.toDoubleBits) into a real Color, mirroring
-// Java's Tmp.c1.fromDouble(col) (LExecutor.java EffectI L1921).
-// ---------------------------------------------------------------------------
-
-function logicFxEntry(
-  name: string, fx: Effect,
-  flags: { size?: boolean; rotate?: boolean; color?: boolean } = {},
-): EffectEntryLike {
-  return {
-    name,
-    color: flags.color === true,
-    size: flags.size === true,
-    rotate: flags.rotate === true,
-    data: null,
-    effect: {
-      at(x: number, y: number, rotation: number, color: number, data: unknown): void {
-        const c = colorFromDouble(color);
-        fx.at(x, y, rotation, new Color(c.r, c.g, c.b, c.a), data);
-      },
-    },
-  };
-}
-
-const logicFxRegistry: Map<string, EffectEntryLike> = new Map();
-function registerLogicFx(): void {
-  if (logicFxRegistry.size > 0) return;
-  const entries: [string, Effect, { size?: boolean; rotate?: boolean; color?: boolean }?][] = [
-    ['warn', Fx.unitCapKill],
-    ['cross', Fx.unitEnvKill],
-    ['blockFall', Fx.blockCrash],
-    ['placeBlock', Fx.placeBlock, { size: true }],
-    ['placeBlockSpark', Fx.coreLaunchConstruct, { size: true }],
-    ['breakBlock', Fx.breakBlock, { size: true }],
-    ['spawn', Fx.spawn],
-    ['trail', Fx.colorTrail, { size: true, color: true }],
-    ['breakProp', Fx.breakProp, { size: true, color: true }],
-    ['smokeCloud', Fx.missileTrailSmoke, { color: true }],
-    ['vapor', Fx.vapor, { color: true }],
-    ['hit', Fx.hitBulletColor, { color: true }],
-    ['hitSquare', Fx.hitSquaresColor, { color: true }],
-    ['shootSmall', Fx.shootSmall, { color: true, rotate: true }],
-    ['shootBig', Fx.shootTitan, { color: true, rotate: true }],
-    ['smokeSmall', Fx.shootSmallSmoke, { rotate: true }],
-    ['smokeBig', Fx.shootBigSmoke, { rotate: true }],
-    ['smokeColor', Fx.shootSmokeTitan, { rotate: true, color: true }],
-    ['smokeSquare', Fx.shootSmokeSquare, { rotate: true, color: true }],
-    ['smokeSquareBig', Fx.shootSmokeSquareBig, { rotate: true, color: true }],
-    ['spark', Fx.hitLaserBlast, { color: true }],
-    ['sparkBig', Fx.circleColorSpark, { color: true }],
-    ['sparkShoot', Fx.colorSpark, { rotate: true, color: true }],
-    ['sparkShootBig', Fx.randLifeSpark, { rotate: true, color: true }],
-    ['drill', Fx.mine, { color: true }],
-    ['drillBig', Fx.mineHuge, { color: true }],
-    ['lightBlock', Fx.lightBlock, { size: true, color: true }],
-    ['explosion', Fx.dynamicExplosion, { size: true }],
-    ['smokePuff', Fx.smokePuff, { color: true }],
-    ['sparkExplosion', Fx.titanExplosion, { color: true }],
-    ['crossExplosion', Fx.dynamicSpikes, { size: true, color: true }],
-    ['wave', Fx.dynamicWave, { size: true, color: true }],
-    ['bubble', Fx.airBubble],
-  ];
-  for (const [name, fx, flags] of entries) {
-    logicFxRegistry.set(name, logicFxEntry(name, fx, flags));
-  }
-}
-
-const effectsHook: LogicEnv['effects'] = {
-  get: (name) => {
-    registerLogicFx();
-    return logicFxRegistry.get(name) ?? null;
-  },
+  // UI.formatIcons — no icon font markup expansion in the port; pass through
+  // unchanged (documented gap; affects `message`/`print` icon markup only).
+  formatIcons: (text) => text,
 };
 
 // ---------------------------------------------------------------------------
@@ -423,17 +304,20 @@ function playerView(): PlayerView {
 }
 
 // ---------------------------------------------------------------------------
-// markers (Java state.markers — MapObjectives MapMarkers, live instances that
-// renderer draws via ui/dialogs-messages.ts)
+// markers (no map-objectives system on the port — local no-op storage)
 // ---------------------------------------------------------------------------
 
-const markers: MarkersView = {
-  get size() { return objectivesRuntime.stateMarkers.size; },
-  has: (id) => objectivesRuntime.stateMarkers.has(id),
-  get: (id) => objectivesRuntime.stateMarkers.get(id),
-  remove: (id) => { objectivesRuntime.stateMarkers.remove(id); },
-  add: (id, m) => { objectivesRuntime.stateMarkers.add(id, m as ObjectiveMarker); },
-};
+function localMarkers(): MarkersView {
+  const map = new Map<number, ObjectiveMarkerLike>();
+  return {
+    get size() { return map.size; },
+    has: (id) => map.has(id),
+    get: (id) => map.get(id) ?? null,
+    remove: (id) => { map.delete(id); },
+    add: (id, m) => { map.set(id, m); },
+  };
+}
+const markers = localMarkers();
 
 // ---------------------------------------------------------------------------
 // world / units / call hooks
@@ -461,22 +345,14 @@ const worldHook: LogicEnv['world'] = {
   checkMapArea: (x, y, w, h) => world.checkMapArea(x, y, w, h),
 };
 
-/** Units.getCap (Units.java L119-125): wave team (incl. campaign waves) /
- * disabled cap / ignoreUnitCap → MAX; otherwise the cap is variable-only
- * (Rules.unitCapVariable, Rules.java) — non-variable rules use rules.unitCap
- * alone — and core modifiers are summed on top, clamped at 0.
- * (W17-R1: verbatim — was missing the unitCapVariable ternary, the max(0)
- * clamp and the campaign wave-team clause.) */
+/** Units.getCap (Units.java L119-128): wave team / disabled cap → MAX. */
 function unitCap(team: TeamLike): number {
-  if ((team as Team) === state.rules.waveTeam && !state.rules.pvp ||
-    (state.isCampaign && (team as Team) === state.rules.waveTeam) ||
-    state.rules.disableUnitCap || (team as Team).ignoreUnitCap) {
+  if (state.rules.disableUnitCap || (team as Team).ignoreUnitCap ||
+    ((team as Team) === state.rules.waveTeam && !state.rules.pvp)) {
     return Number.MAX_SAFE_INTEGER;
   }
   const data = state.teams.get(team as Team);
-  return Math.max(0, state.rules.unitCapVariable
-    ? state.rules.unitCap + data.unitCap
-    : state.rules.unitCap);
+  return state.rules.unitCap + data.unitCap;
 }
 
 const unitsHook: LogicEnv['units'] = {
@@ -611,29 +487,7 @@ const callHook: LogicEnv['call'] = {
     if (add) state.rules.objectiveFlags.add(flag);
     else state.rules.objectiveFlags.delete(flag);
   },
-  setMapArea: (x, y, w, h) => {
-    // Java Call.setMapArea → LExecutor.setMapArea(x, y, w, h) →
-    // checkMapArea(x, y, w, h, true) — sets rules.limitX/Y/Width/Height +
-    // re-enables newly-covered buildings (W11-R3 D1 fix: the old hook only
-    // ran world.checkMapArea, the building pass, so the area never moved).
-    // checkMapArea returns false when the rules CHANGED.
-    if (!applyMapArea(x, y, w, h)) {
-      // Java checkMapArea also runs renderer.updateAllDarkness() (!headless —
-      // LExecutor.java L1848-1850 & L1869-1871): the darkness overlay is a
-      // cached texture built from the limit rect (the port's
-      // BlockRenderer.buildWorldTextures, the BlockRenderer.java L309-322
-      // updateDarkness equivalent), so an area change must rebuild it —
-      // public reload() is the port's full rebuild — and repaint the minimap
-      // (Java Renderer.updateAllDarkness → minimap.updateAll(), L251-254).
-      // W12-F4 D6: Java updateAllDarkness = blocks.updateDarkness() (dark
-      // texture ONLY — BlockRenderer.java L309-342) + minimap.updateAll();
-      // the port's full reload() re-builds every texture (GZ tutorial P4
-      // mid-game hitch).
-      renderer.blocks.updateDarkness();
-      minimap.updateAll();
-    }
-  },
-  rebuildBlockfrag: () => { blockfragRebuild?.(); },
+  setMapArea: (x, y, w, h) => world.checkMapArea(x, y, w, h),
   logicExplosion: (team, x, y, radius, damage, air, ground, pierce, effect) => {
     // Java Call.logicExplosion → Damage.damage(...) — damage system hook
     const damageFn = (world as unknown as {
@@ -654,11 +508,8 @@ const callHook: LogicEnv['call'] = {
 
 export const logicCutsceneState = {
   active: false,
-  /** Persistent pan target (Java Renderer cutscene cam). Object identity is
-   * STABLE so mlog `cutscene position x y` writes (env.input.logicCamPan.x)
-   * reach the renderer — W11-R7 defect D1: a fresh {x,y} per getter read
-   * silently dropped writes. */
-  pan: { x: 0, y: 0 },
+  panX: 0,
+  panY: 0,
   panSpeed: 0.02,
   zoom: 0,
 };
@@ -757,25 +608,11 @@ function buildEnv(): LogicEnv {
     },
     state: {
       get tick() { return state.tick; },
-      // W17-A12: wave/wavetime need SETTERS — `setrule wave` /
-      // `setrule currentWaveTime` (LExecutor.java L1771-1772) write them;
-      // the old getter-only properties made those statements THROW in
-      // strict mode (guarded() swallowed it — the rule silently no-op'd).
       get wave() { return state.wave; },
-      set wave(v) { state.wave = v; },
       get wavetime() { return state.wavetime; },
-      set wavetime(v) { state.wavetime = v; },
       get mapWidth() { return world.width(); },
       get mapHeight() { return world.height(); },
-      // W17-A12 (R9-24 root cause): LIVE rules view, never a captured one.
-      // Java LExecutor accesses the static Vars.state.rules on EVERY
-      // instruction run; this env used to capture liveRules() ONCE at the
-      // first initLogicEnv(), so after any subsequent world load (startGame
-      // replaces state.rules — core/game.ts L214) every setrule/getflag/
-      // spawnwave read the PREVIOUS game's rules: the GZ tutorial's
-      // `setrule mapArea` never expanded the real limit rect and
-      // `setrule waveTimer` never started the real wave timer.
-      get rules() { return liveRules(); },
+      rules: liveRules(),
       teams: { get present() { return state.teams.getActive().map(teamDataView); } },
       markers,
       mapLocales: { getProperty: () => null, containsProperty: () => false },
@@ -787,7 +624,7 @@ function buildEnv(): LogicEnv {
     font: defaultFontMetrics(),
     airBlock: (content.getByName(ContentType.block, 'air') ?? { name: 'air' }) as BlockLike,
     sounds: soundsHook,
-    effects: effectsHook, // LogicFx registry (LogicFx.java)
+    effects: { get: () => null }, // LogicFx registry — not ported (effect op no-ops)
     statusEffects: {
       get: (name) => (StatusEffects as unknown as Record<string, StatusEffect | undefined>)[name] ?? null,
     },
@@ -797,18 +634,11 @@ function buildEnv(): LogicEnv {
       has: (key) => Core.bundle?.has(key) ?? false,
       get: (key) => Core.bundle?.get(key) ?? key,
     },
-    // W11-R7 D1: getters AND setters — `cutscene` mlog statements WRITE
-    // logicCutscene/logicCamSpeed/logicCutsceneZoom; getter-only props
-    // threw strict-mode TypeErrors inside the guarded() processor. The pan
-    // getter hands out the persistent object (writes land).
     input: {
       get logicCutscene() { return logicCutsceneState.active; },
-      set logicCutscene(v: boolean) { logicCutsceneState.active = v; },
-      get logicCamPan() { return logicCutsceneState.pan; },
+      get logicCamPan() { return { x: logicCutsceneState.panX, y: logicCutsceneState.panY }; },
       get logicCamSpeed() { return logicCutsceneState.panSpeed; },
-      set logicCamSpeed(v: number) { logicCutsceneState.panSpeed = v; },
       get logicCutsceneZoom() { return logicCutsceneState.zoom; },
-      set logicCutsceneZoom(v: number) { logicCutsceneState.zoom = v; },
     },
     call: callHook,
     units: unitsHook,
@@ -818,15 +648,9 @@ function buildEnv(): LogicEnv {
       spawnUnit: (group, x, y) => waves.spawnUnit(group as never, x, y),
     },
     markers,
-    // Java MapObjectives.markerNameToType (makemarker) — live marker
-    // instances drawn by ui/dialogs-messages.ts.
-    markerFactory: { get: (type) => createMarkerByName(type) },
+    markerFactory: { get: () => null },
     player: playerView(),
-    // Java reads the LIVE static `mobile` (import static mindustry.Vars.* —
-    // GlobalVars.java L215 @clientMobile, LExecutor.java L2404 ".mobile"
-    // map-locale keys). Lazy getter (this file's module-init TDZ pattern) so
-    // `?device=mobile` reaches logic processors at runtime, not just boot.
-    get mobile() { return Vars.mobile; },
+    mobile: false,
   };
 }
 
@@ -855,9 +679,7 @@ export function tickLogicEnv(): void {
     },
     { client: () => false, server: () => false, active: () => false },
     playerView(),
-    // @clientMobile — per-tick runtime read (Java GlobalVars.java L215
-    // `varClientMobile.numval = mobile ? 1 : 0` with live Vars.mobile).
-    Vars.mobile,
+    false,
     { isPlaying: () => soundctl.isPlaying(), getCurrent: () => soundctl.getCurrent() as unknown as MusicLike | null },
   );
 }

@@ -18,9 +18,6 @@
  *   - "sector-base-<planet>-<id>"  bool   (port equivalent of Java sector saves:
  *                                         playNewSector → saveSector → hasBase())
  *   - "sector-captured-<planet>-<id>" bool (Java Sector.info.wasCaptured)
- *   - "sector-items-<planet>-<id>"  json   (Java Sector.info.items — the banked
- *                                         core-item storage of a sector, written
- *                                         on run end; W12-F7b C7 / W13-A1)
  * Like Java, research state is GLOBAL across campaigns (settings-keyed), not
  * per-universe.
  *
@@ -37,10 +34,9 @@ import { Block, ConsumeItems } from '@/game/mindustry/world/block';
 import { SerpuloTechTree, ErekirTechTree } from '@/game/mindustry/content/techtree';
 import type { TechNode as TechNodeData, TechObjective } from '@/game/mindustry/content/techtree';
 import { state } from '@/game/mindustry/core/state';
-import { appSettings, Vars } from '@/game/mindustry/core/vars';
+import { appSettings } from '@/game/mindustry/core/vars';
 import {
-  Events, UnlockEvent, ResearchEvent, SectorCaptureEvent, WinEvent, PlayEvent, ResetEvent,
-  WorldLoadEvent, Trigger, GameOverEvent,
+  Events, UnlockEvent, ResearchEvent, SectorCaptureEvent, WinEvent, PlayEvent, Trigger,
 } from '@/game/mindustry/core/events';
 import { bundle } from '@/game/mindustry/core/bundles';
 
@@ -718,155 +714,6 @@ export function markSectorBase(planetName: string, sectorId: number): void {
   if (!appSettings().getBool(key, false)) appSettings().putBool(key, true);
 }
 
-// ---------------------------------------------------------------------------
-// Sector save fields — best core type / wave (W18-A10 item 24)
-// Java SectorInfo.prepare (SectorInfo.java L211-219): at every save write,
-// `bestCoreType = cores().max(e -> e.block.size).block` (air when no core)
-// and `wave = state.wave`; `waves = state.rules.waves`. The port has no
-// sector saves, so the run-end bank (below) persists them instead — read
-// back by the planet dialog (SerpuloPlanetGenerator.allowNumberedLaunch
-// L93-95 needs bestCoreType.size >= 4 to unlock adjacent NUMBERED sectors;
-// the sector list shows "Wave: N" while un-captured).
-// ---------------------------------------------------------------------------
-
-function bestCoreKey(planet: string, id: number): string {
-  return `sector-bestcore-${planet}-${id}`;
-}
-
-/** Java Sector.info.bestCoreType.size (0 = none/air — no core in the save). */
-export function bestCoreSize(planetName: string, sectorId: number): number {
-  return appSettings().getInt(bestCoreKey(planetName, sectorId), 0);
-}
-
-/** The default team's largest core size right now (Java prepare: cores max by block.size). */
-function liveBestCoreSize(): number {
-  let best = 0;
-  for (const b of state.rules.defaultTeam.cores()) {
-    if (b.block != null && b.block.size > best) best = b.block.size;
-  }
-  return best;
-}
-
-function sectorWaveKey(planet: string, id: number): string {
-  return `sector-wave-${planet}-${id}`;
-}
-
-/** Java Sector.info.wave (persisted at the last run-end bank). */
-export function sectorWave(planetName: string, sectorId: number): number {
-  return appSettings().getInt(sectorWaveKey(planetName, sectorId), 0);
-}
-
-// ---------------------------------------------------------------------------
-// Sector item banks — port analog of the Java sector save's item storage
-// (Sector.info.items, SectorInfo.java L36/L198-219; W12-F7b C7 / W13-A1)
-// ---------------------------------------------------------------------------
-
-function sectorItemsKey(planet: string, id: number): string {
-  return `sector-items-${planet}-${id}`;
-}
-
-/**
- * The default team's live core storage (Java Team.items(), Team.java L83-85:
- * `core() == null ? ItemModule.empty : core().items` — ONE module; all cores
- * of a team share it via CoreBuild.onProximityUpdate, SectorInfo.prepare
- * L202-210 copies from it). Reading it once (NOT summing over playerCores) is
- * Java-exact and never double-counts the shared module on multi-core maps.
- */
-function defaultTeamCoreItems(): ItemModule | null {
-  const core = state.rules.defaultTeam.core() as unknown as { items: ItemModule | null } | null;
-  return core !== null ? core.items : null;
-}
-
-/** Snapshot of the default team's shared core module as a name→amount record. */
-function snapshotCoreItems(): Record<string, number> {
-  const bank: Record<string, number> = {};
-  const items = defaultTeamCoreItems();
-  if (items !== null) {
-    for (const item of content.byType(ContentType.item) as Item[]) {
-      const n = items.get(item);
-      if (n > 0) bank[item.name] = n;
-    }
-  }
-  return bank;
-}
-
-/**
- * Run-end bank guard: the sector key already banked for the current run.
- * logic.reset() banks BEFORE it clears the world (world.clear() unregisters
- * the cores, so the ResetEvent that state.reset() fires later would snapshot
- * an EMPTY team) — this flag makes that later call a no-op. Java captures the
- * sector save at every run end BEFORE Logic.reset runs (Control.playSector
- * L437-440 saves the current sector first; Control.dispose saves on exit).
- * Cleared on PlayEvent (a new run re-arms banking).
- */
-let bankedRunKey: string | null = null;
-
-/**
- * Banks the current sector's core items on run end — the port analog of Java
- * saving the sector (SectorInfo.prepare, SectorInfo.java L198-219: items =
- * defaultTeam.core().items copy; hasCore = core != null). The port has no
- * campaign-save system, so the bank lives under a Core.settings key instead.
- */
-export function bankCurrentSectorItems(): void {
-  const key = parseSectorKey(state.rules.sector);
-  if (key === null) return;
-  appSettings().putJson(sectorItemsKey(key.planet, key.id), snapshotCoreItems());
-  // SectorInfo.prepare L211-219 (W18-A10): bestCoreType + wave at the bank.
-  appSettings().putInt(bestCoreKey(key.planet, key.id), liveBestCoreSize());
-  appSettings().putInt(sectorWaveKey(key.planet, key.id), state.wave);
-  bankedRunKey = `${key.planet}-${key.id}`;
-}
-
-/**
- * The single run-end banking entry point — called from logic.reset() (before
- * the world is cleared) and from the ResetEvent listener (paths that only run
- * state.reset(): campaign launch, save load, quitToMenu). Idempotent per run.
- */
-export function bankOnRunEnd(): void {
-  if (!state.isGame || !state.isCampaign) return;
-  const current = parseSectorKey(state.rules.sector);
-  if (current === null) return;
-  const runKey = `${current.planet}-${current.id}`;
-  if (bankedRunKey === runKey) return; // already banked for this run
-  if (state.gameOver) {
-    // Lost run: Java's base is destroyed — SectorInfo.prepare writes an
-    // empty items seq with hasCore = false (Sector.java hasBase() L135-137
-    // excludes the sector from the pool, and Control.playSector's hadNoCore
-    // path lands a FRESH sector + loadout on re-entry). Remove the bank so
-    // the port's re-entry gate (logic.play) takes the same fresh + loadout
-    // path.
-    appSettings().remove(sectorItemsKey(current.planet, current.id));
-    // W13-R2b D3: the base flag must go too — Java SectorInfo.prepare
-    // (L222) writes hasCore=false on loss → Sector.hasBase (L135-137)
-    // false → Objectives.OnSector (L100-102) no longer complete; a stale
-    // flag kept OnSector objectives completed after losing the sector.
-    appSettings().remove(`sector-base-${current.planet}-${current.id}`);
-    // W18-A10: prepare also writes bestCoreType=air (size 0) on loss (the
-    // cores are all dead when gameOver fires) — allowNumberedLaunch would
-    // otherwise keep a stale foundation-size entry for a lost sector.
-    appSettings().remove(bestCoreKey(current.planet, current.id));
-    appSettings().remove(sectorWaveKey(current.planet, current.id));
-  } else {
-    bankCurrentSectorItems();
-  }
-  bankedRunKey = runKey;
-}
-
-/** Whether a banked item storage exists for this sector (re-entry gate). */
-export function hasSectorItems(planet: string, id: number): boolean {
-  return appSettings().has(sectorItemsKey(planet, id));
-}
-
-/** Reads a sector's banked core items (Java Sector.info.items). */
-export function loadSectorItems(planet: string, id: number): Record<string, number> {
-  return appSettings().getJson(sectorItemsKey(planet, id), {} as Record<string, number>);
-}
-
-/** Persists a sector's banked core items (Java SectorInfo.saveInfo). */
-export function saveSectorItems(planet: string, id: number, bank: Record<string, number>): void {
-  appSettings().putJson(sectorItemsKey(planet, id), bank);
-}
-
 /**
  * Java Logic.sectorCapture (L393-410): marks wasCaptured and fires
  * SectorCaptureEvent on EVERY capture (initialCapture flag = whether this was
@@ -877,11 +724,7 @@ export function captureSector(planetName: string, sectorId: number): boolean {
   const initial = !isSectorCaptured(planetName, sectorId);
   markSectorBase(planetName, sectorId);
   appSettings().putBool(`sector-captured-${planetName}-${sectorId}`, true);
-  // W17-A12: the fake sector ref carries `planet` so Logic's capture listener
-  // (game/logic.ts, Java Logic.java L133-166) can resolve the planet's
-  // sectorCaptureReplacements without parsing state.rules.sector (correct
-  // when a NON-current sector is captured, e.g. future off-screen invasions).
-  Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId, planet: planetName } as never, initial));
+  Events.fire(new SectorCaptureEvent({ x: 0, y: 0, id: sectorId } as never, initial));
   return initial;
 }
 
@@ -889,13 +732,10 @@ export function captureSector(planetName: string, sectorId: number): boolean {
 export function presetHasBase(presetName: string): boolean {
   const preset = presetByName(presetName);
   if (preset === null || preset.planet === null) return false;
-  // the sector currently being played counts as having a base — Java
-  // Sector.hasBase (L135-137) excludes it while state.gameOver (the instant
-  // the core dies, before any save write: Objectives.OnSector.complete()
-  // L100-102 flips false in that window).
+  // the sector currently being played counts as having a base
   const current = parseSectorKey(state.rules.sector);
   if (current !== null && current.planet === preset.planet.name && current.id === preset.sector) {
-    return state.isGame && !state.gameOver;
+    return state.isGame;
   }
   return hasSectorBase(preset.planet.name, preset.sector);
 }
@@ -913,10 +753,9 @@ export function planetHasBase(planetName: string): boolean {
       return true;
     }
   }
-  // numbered sectors: the current campaign sector, if on this planet (same
-  // gameOver exclusion as Java Sector.hasBase, L135-137)
+  // numbered sectors: the current campaign sector, if on this planet
   const current = parseSectorKey(state.rules.sector);
-  return current !== null && current.planet === planetName && state.isGame && !state.gameOver;
+  return current !== null && current.planet === planetName && state.isGame;
 }
 
 /** Number of captured sectors on a planet (planet dialog stats). */
@@ -952,115 +791,31 @@ export interface ItemPool {
 }
 
 /**
- * The campaign research item pool — Java ResearchDialog.rebuildItems
- * (L212-299) 1:1: an ItemSeq summing the storage of EVERY sector with a base
- * on the tree's root planets (plus the sector being played, which reads the
- * live core module — Java Sector.items() L235-247 isBeingPlayed branch).
- *
- * The port has no sector saves; a sector's banked storage lives under the
- * `sector-items-<planet>-<id>` settings key (written on run end, see
- * bankCurrentSectorItems). `remove` implements Java's proportional
- * cross-sector deduction (ItemSeq.add(item, -amount) override, L248-295):
- * other sectors are drained first at `ceil(percentage * available)` each,
- * capped at their stock and the remaining counter; the active sector's live
- * core storage is consumed LAST (L285-295).
- *
- * Null when no sector with a base exists on the root planets (Java: an empty
- * ItemSeq — the panel shows no rows and nothing can be spent).
- *
- * `rootPlanets` = the planets of the displayed tree (Java L216-227, computed
- * by the dialog); when omitted it falls back to the active sector's planet,
- * then serpulo (Java L228-231 fallback).
+ * The campaign research item pool. Java ResearchDialog.rebuildItems (L213-260)
+ * sums the storage of every sector with a base on the tree's planets; the port
+ * has a single active sector, so this aggregates the player's core items.
+ * Null when not in a campaign game.
  */
-export function campaignItemPool(rootPlanets?: string[]): ItemPool | null {
-  // Java curSector = state.isCampaign() ? state.rules.sector : null — and
-  // Sector.hasBase()/isBeingPlayed() both exclude the current sector once
-  // state.gameOver (Sector.java L135-137/L148-151): a lost run's items are
-  // not in the pool.
-  const inGame = state.isGame && state.isCampaign && !state.gameOver;
-  const active = inGame ? parseSectorKey(state.rules.sector) : null;
-
-  let planets: string[];
-  if (rootPlanets !== undefined && rootPlanets.length > 0) {
-    planets = rootPlanets;
-  } else if (active !== null) {
-    planets = [active.planet];
-  } else {
-    planets = ['serpulo']; // Java L228-231 fallback (Planets.serpulo)
-  }
-
-  // Java cache: ObjectMap<Sector, ItemSeq> — one snapshot per pooled sector.
-  const banks: { planet: string; id: number; items: Record<string, number>; active: boolean }[] = [];
-  const seen = new Set<string>();
-  const addSector = (planet: string, id: number): void => {
-    const k = `${planet}-${id}`;
-    if (seen.has(k)) return;
-    const isActive = active !== null && active.planet === planet && active.id === id;
-    // Java L249: sector.hasBase() && !sector.isFrozen() — isFrozen (under
-    // attack, not playing; Sector.java L139-141) has no port analog (no
-    // sector invasions), so only hasBase gates here. The sector being played
-    // always has a base (playNewSector saves it on landing).
-    if (!isActive && !hasSectorBase(planet, id)) return;
-    seen.add(k);
-    const items: Record<string, number> = {};
-    if (isActive) {
-      // Java Sector.items() L235-246 isBeingPlayed: live default-team core
-      // storage (Team.items() = the one shared core module).
-      Object.assign(items, snapshotCoreItems());
-    } else {
-      // else: info.items — the banked sector save storage
-      Object.assign(items, loadSectorItems(planet, id));
-    }
-    banks.push({ planet, id, items, active: isActive });
-  };
-  for (const planet of planets) {
-    for (const p of content.byType(ContentType.sector) as SectorPreset[]) {
-      if (p.planet !== null && p.planet.name === planet) addSector(planet, p.sector);
-    }
-    // the sector being played may not be a preset (numbered sector); Java
-    // iterates planet.sectors, which contains it
-    if (active !== null && active.planet === planet) addSector(planet, active.id);
-  }
-  if (banks.length === 0) return null;
-
-  const curBank = banks.find((b) => b.active) ?? null;
-  const totalOf = (item: Item): number => {
-    let n = 0;
-    for (const b of banks) n += Math.max(b.items[item.name] ?? 0, 0); // Java Math.max(amount, 0)
-    return n;
-  };
+export function campaignItemPool(): ItemPool | null {
+  if (!state.isGame || !state.isCampaign) return null;
+  const cores = state.teams.playerCores() as unknown as { items: ItemModule | null }[];
+  if (cores.length === 0) return null;
   return {
-    get: totalOf,
+    get(item: Item): number {
+      let n = 0;
+      for (const c of cores) n += c.items !== null ? c.items.get(item) : 0;
+      return n;
+    },
     remove(item: Item, amount: number): void {
-      // Java ItemSeq.add(item, -amount) override (L248-295).
-      const curAmount = curBank !== null ? (curBank.items[item.name] ?? 0) : 0;
-      // % removed from each sector except the current one; denominator is the
-      // OTHER sectors' total (0 when the active sector is not in this tree's
-      // pool → max(…, 1) guard, Java L254-256)
-      const percentage = amount / Math.max(totalOf(item) - curAmount, 1);
-      let counter = amount;
-      for (const b of banks) {
-        // Java L258-260: skip when done or when this IS the current sector
-        if (counter === 0 || b === curBank) continue;
-        const available = b.items[item.name] ?? 0;
-        if (available <= 0) continue;
-        // Java L266-267: toRemove = min(counter, min(ceil(%·available), available))
-        const toRemove = Math.min(counter, Math.min(Math.ceil(percentage * available), available));
-        b.items[item.name] = available - toRemove;
-        saveSectorItems(b.planet, b.id, b.items); // Java sector.removeItem → saveInfo
-        counter -= toRemove;
-      }
-      // only consume from the active sector last (Java L283-295)
-      if (counter > 0 && curBank !== null) {
-        const available = curBank.items[item.name] ?? 0;
-        const toRemove = Math.min(available, counter);
-        if (toRemove > 0) {
-          // Java curSector.removeItem → Sector.addItems isBeingPlayed branch
-          // (L221-226): writes the LIVE shared core module (storage.add with
-          // the negated amount).
-          const items = defaultTeamCoreItems();
-          if (items !== null) items.remove(item, toRemove);
-          curBank.items[item.name] = available - toRemove;
+      let left = amount;
+      for (const c of cores) {
+        if (left <= 0) break;
+        const m = c.items;
+        if (m === null) continue;
+        const take = Math.min(left, m.get(item));
+        if (take > 0) {
+          m.remove(item, take);
+          left -= take;
         }
       }
     },
@@ -1260,8 +1015,6 @@ function registerCampaignListeners(): void {
   // core-bastion, is alwaysUnlocked, so both paths no-op).
   Events.on(PlayEvent, () => {
     if (!state.isCampaign) return;
-    // a new run re-arms run-end banking (see bankOnRunEnd)
-    bankedRunKey = null;
     const current = parseSectorKey(state.rules.sector);
     if (current !== null) markSectorBase(current.planet, current.id);
 
@@ -1296,61 +1049,6 @@ function registerCampaignListeners(): void {
     const current = parseSectorKey(state.rules.sector);
     if (current === null) return;
     captureSector(current.planet, current.id);
-  });
-
-  // W12-F7b C7 / W13-A1: bank the current sector's core items on run end.
-  // Every run-end path runs state.reset() (menu return, sector launch, save
-  // load, restart), and state.reset() fires ResetEvent BEFORE clearing
-  // teams/rules (state.ts reset()), so the live core module and sector key
-  // are still readable here — EXCEPT on paths that first ran logic.reset()
-  // (quit / load-save / restart), which clears the WORLD (unregistering the
-  // cores) before state.reset(): those call bankOnRunEnd() up front, and the
-  // run-key guard inside makes this second invocation a no-op. Port analog of
-  // Java saving the sector on exit / launch (SectorInfo.prepare + saveInfo).
-  Events.on(ResetEvent, () => bankOnRunEnd());
-
-  // Java Control's GameOverEvent handler (Control.java L132-137): the
-  // handler itself sets stats.wavesLasted = state.wave BEFORE the dialog —
-  // the campaign loss path fires GameOverEvent directly from checkGameState
-  // (logic.ts) without logic.gameOver(), so without this every campaign loss
-  // shows "Wave: 0". Logic.gameOver L433-439 sets state.won in the same chain
-  // (player.team() == winner). Idempotent on the non-campaign path (the
-  // port's gameOver() already set both before firing).
-  Events.on(GameOverEvent, (event) => {
-    state.stats.wavesLasted = state.wave;
-    state.won = Vars.player.team === (event.winner as typeof Vars.player.team);
-  });
-
-  // Java Control's GameOverEvent handler (Control.java L188-196): a campaign
-  // game over persists the lost sector state IMMEDIATELY ("save gameover
-  // state immediately" — the sector save is rewritten with hasCore=false /
-  // empty items before the 3s GameOverDialog even shows). The port's analog
-  // of that save is the gameOver branch of bankOnRunEnd(): remove the lost
-  // sector's item bank + base flag NOW, so the planet dialog shown by the
-  // dialog's Continue button (which never runs logic.reset) already sees the
-  // sector base-less — not only at the next launch. bankedRunKey is set so
-  // the later run-end bankOnRunEnd() for the same run is a no-op (the guard
-  // inside). state.gameOver is already true when this fires (logic.ts fires
-  // the event right after setting it). Affects ALL campaign losses incl.
-  // PausedDialog abandon (W14-A5), which funnels through the same event.
-  Events.on(GameOverEvent, () => {
-    if (!state.isCampaign) return;
-    const current = parseSectorKey(state.rules.sector);
-    if (current === null) return;
-    appSettings().remove(sectorItemsKey(current.planet, current.id));
-    appSettings().remove(`sector-base-${current.planet}-${current.id}`);
-    // W18-A10 (SectorInfo.prepare L211-219 on loss): bestCoreType=air, wave 0.
-    appSettings().remove(bestCoreKey(current.planet, current.id));
-    appSettings().remove(sectorWaveKey(current.planet, current.id));
-    bankedRunKey = `${current.planet}-${current.id}`;
-  });
-
-  // A run can also start by LOADING a save (game.ts loadSave — no PlayEvent,
-  // no logic.play): Java's slot.load replaces the sector save, so the next
-  // run-end must re-bank it. WorldLoadEvent fires exactly once per load (map
-  // AND save paths — world.ts endMapLoad), always before the new run plays.
-  Events.on(WorldLoadEvent, () => {
-    bankedRunKey = null;
   });
 }
 
@@ -1431,16 +1129,10 @@ export const researchApi = {
   nodesNewlyAvailable,
   campaignItemPool,
   unlimitedItemPool,
-  bankCurrentSectorItems,
-  hasSectorItems,
-  loadSectorItems,
-  saveSectorItems,
   hasSectorBase,
   isSectorCaptured,
   markSectorBase,
   captureSector,
-  bestCoreSize,
-  sectorWave,
   presetHasBase,
   presetCaptured,
   planetHasBase,

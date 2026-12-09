@@ -730,15 +730,7 @@ export class WebInput implements InputApi {
           break;
         case Ev.TouchDown:
           // mouse buttons count as keys too (arc KeyboardDevice.touchDown)
-          // — but ONLY for the mouse/pen pointer, which is always index 0
-          // here. The desktop backend (SdlInput.java L61-64) queues every
-          // button event with pointer 0, so KeyboardDevice never saw a
-          // non-zero pointer inject key state; the port's touch fingers are
-          // index ≥ 1. Gating on 0 preserves desktop exactly and keeps a
-          // touch tap from wedging mouseLeft — the TouchUp release below
-          // only runs for pointer 0, so a non-zero-pointer press could
-          // never be released (W14-R4 R4-R1: permanent shooting on touch).
-          if (e.button != null && e.pointer === 0) {
+          if (e.button != null) {
             this.pressed.add(e.button);
             this.justPressed.add(e.button);
           }

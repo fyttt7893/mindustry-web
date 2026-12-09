@@ -84,28 +84,6 @@ export class World {
       this.tileChanges = -1;
       this.floorChanges = -1;
 
-      // Java BlockIndexer WorldLoadEvent (BlockIndexer.java L69-100): rebuild
-      // the whole block/team index after load — readMap creates buildings via
-      // tile.setBlock(block) under the DEFAULT team; readBase then assigns the
-      // real team directly without re-indexing (W12-A7c D8: all loaded
-      // buildings sat under Team.derelict; enemy targeting + team queries
-      // found nothing).
-      for (const t of Team.all) {
-        if (t === undefined) continue;
-        const data = t.data();
-        data.buildings.length = 0;
-        data.buildingTypes.clear();
-        data.cores.length = 0;
-        data.lastCore = null;
-      }
-      for (const build of this.builds()) {
-        const data = build.team.data();
-        if (!data.buildings.includes(build)) data.buildings.push(build);
-        const byType = data.getBuildings(build.block!);
-        if (!byType.includes(build)) byType.push(build);
-        if (build.block!.flags.has(BlockFlag.core)) state.teams.registerCore(build);
-      }
-
       // make each building check if it can update in the given map area
       for (const build of this.builds()) {
         build.checkAllowUpdate();

@@ -46,10 +46,8 @@ import { Layer, drawZ } from '../../graphics/layer';
 import { LAccess } from '../../logic/logic';
 import type { LAccessE } from '../../logic/logic';
 import type { Liquid } from '../../type/types';
-import { world } from '../world';
-import { Puddles } from '../../entities/puddles';
-import { Liquids } from '../../content/liquids';
 import {
+  BehaviorBuild,
   approachDelta,
   canDraw,
   chanceDelta,
@@ -58,7 +56,6 @@ import {
   playSound,
   runEffect,
   st,
-  BehaviorBuild,
 } from './behavior-bridge';
 import { GenericCrafterBuild } from './production';
 import { ConsumeGeneratorBuild, GeneratorBuild } from './powerblocks';
@@ -592,8 +589,8 @@ export class HeatCrafterBuild extends GenericCrafterBuild implements HeatConsume
 export class HeaterGeneratorBuild extends ConsumeGeneratorBuild implements HeatBlockLike {
   heatv = 0;
 
-  private get hstats(): HeatProducerStats & { explodeEffect?: string; explodeSound?: string; explosionRadius?: number; explosionDamage?: number; explosionMinWarmup?: number; explosionPuddles?: number; explosionPuddleRange?: number; explosionPuddleLiquid?: Liquid | null; explosionPuddleAmount?: number } {
-    return st<HeatProducerStats & { explodeEffect?: string; explodeSound?: string; explosionRadius?: number; explosionDamage?: number; explosionMinWarmup?: number; explosionPuddles?: number; explosionPuddleRange?: number; explosionPuddleLiquid?: Liquid | null; explosionPuddleAmount?: number }>(this.block);
+  private get hstats(): HeatProducerStats & { explodeEffect?: string; explodeSound?: string; explosionRadius?: number; explosionDamage?: number; explosionMinWarmup?: number } {
+    return st<HeatProducerStats & { explodeEffect?: string; explodeSound?: string; explosionRadius?: number; explosionDamage?: number; explosionMinWarmup?: number }>(this.block);
   }
 
   updateTile(): void {
@@ -642,19 +639,8 @@ export class HeaterGeneratorBuild extends ConsumeGeneratorBuild implements HeatB
     runEffect(this.hstats.explodeEffect ?? 'bigShockwave', this.x, this.y);
     playSound(this.hstats.explodeSound ?? 'none', this.x, this.y);
 
-    // Java L130-136: scatter explosionPuddleLiquid puddles (neoplasia ×80)
-    // — Puddles exists since W10 (W11-F1 wired the call site).
-    const liquid = this.hstats.explosionPuddleLiquid ?? null;
-    if (liquid !== null) {
-      const puddles = this.hstats.explosionPuddles ?? 10;
-      const range = this.hstats.explosionPuddleRange ?? 16;
-      for (let i = 0; i < puddles; i++) {
-        const angle = Math.random() * 360;
-        const len = Math.random() * range;
-        const tile = world.tileWorld(this.x + Math.cos(angle * Math.PI / 180) * len, this.y + Math.sin(angle * Math.PI / 180) * len);
-        Puddles.deposit(tile, liquid, this.hstats.explosionPuddleAmount ?? 100);
-      }
-    }
+    // Java L130-136: explosionPuddles (neoplasm ×80) — Puddles system not
+    // ported (gap G12); explosionShake is 0 for all vanilla generators.
   }
 
   override onDestroyed(): void {
@@ -758,20 +744,8 @@ export class VariableReactorBuild extends GeneratorBuild implements HeatConsumer
     // Java ctor L45: Sounds.explosionReactor2
     playSound(this.rstats.explodeSound ?? 'explosionReactor2', this.x, this.y);
 
-    // Java L130-136 + VariableReactor ctor L47-50: 70 slag puddles in a 6-tile
-    // radius — the slag default is the JAVA CLASS default (blocks-def's
-    // VariableReactorBlock leaves it null; one-liner cross-file patch reported).
-    const liquid = this.rstats.explosionPuddleLiquid ?? Liquids.slag;
-    if (liquid !== null) {
-      const puddles = this.rstats.explosionPuddles ?? 10;
-      const range = this.rstats.explosionPuddleRange ?? 16;
-      for (let i = 0; i < puddles; i++) {
-        const angle = Math.random() * 360;
-        const len = Math.random() * range;
-        const tile = world.tileWorld(this.x + Math.cos(angle * Math.PI / 180) * len, this.y + Math.sin(angle * Math.PI / 180) * len);
-        Puddles.deposit(tile, liquid, this.rstats.explosionPuddleAmount ?? 100);
-      }
-    }
+    // Java ctor L47-50: 70 slag puddles (explosionPuddleLiquid) — Puddles not
+    // ported (gap G12).
   }
 
   override onDestroyed(): void {

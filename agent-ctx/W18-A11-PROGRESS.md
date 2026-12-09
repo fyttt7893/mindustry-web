@@ -47,3 +47,28 @@
   incl. overlap check size hitSize*0.7*1.05 ✓, approachVec ✓, dest at front edge ✓.
   Suspects for live bugs: construct draw region size (Draw.scl), unit AI/physics after dump,
   canDump front() logic. NEXT: reproduce live.
+
+## Findings (re-dispatch, session 3 — R7)
+- Port 3005 alive (curl 200). Port 3000 still held by next-server pid 31051 (D-state per brief).
+- File map (brief paths are wrong): owned files are
+  src/game/mindustry/world/blocks/{payloads.ts,units.ts} + construct region of
+  src/game/mindustry/graphics/drawf.ts (L493-696). world/draw.ts does not exist.
+- ATLAS PROBE (tmp-a11/aatls-probe*.ts, parseAatls of public sprites.aatls):
+  scale_marker 4×4 → Draw.scl=0.25 ✓ (renderer.ts L224-228 sets it live).
+  unit-stell-full 60×60 (=15 world units in 24-unit 3×3 block — Java native size ✓),
+  plain 'stell' 60×60, 'nova' 46×40, unit-*-full names are what UnitType.icon()
+  returns (units.ts content L1581 `unit-${name}-full` ✓).
+  tank-fabricator sprite 96×96 ✓ (4× atlas = 24 world units).
+- blocks.ts L4729-4738: tank-fabricator = UnitFactoryBlock, size 3, configurable=false,
+  plan stell 60*35 ticks, regionSuffix '-dark' — matches Java Blocks.java L6415+.
+- Java UnitFactory.draw L372-389 → Drawf.construct(this, plan.unit, rotdeg()-90,
+  progress/plan.time, speedScl, time) → Draw.rect(region, x, y, rotation) → quad =
+  region.width*region.scl() (arc Draw.java L417-418) — NATIVE size, NO block-fit scaling.
+- Exit mechanism (item 30) — ALL pieces present in port:
+  moveOutPayload payloads.ts L1003-1039 ✓ (incl. pushOutput while sliding out),
+  pushOutput L845-871 ✓ (vel push of overlapping units), UnitPayload.dump L457-495 ✓
+  (canCreate + solid-ahead + Units.count overlap guard + vel.add(range .5) + unit.add()),
+  PhysicsProcess port entities/physics.ts (unit-unit push-apart, mass-ratio, /1.25)
+  wired in boot/launcher.ts L489 updatePhysics() after logic.update ✓.
+- NEXT: live repro on :3005 (Erekir custom game — tank-fabricator is Erekir content;
+  brief's "Serpulo sandbox" can't build it in vanilla filter).

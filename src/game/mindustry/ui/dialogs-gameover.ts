@@ -233,9 +233,8 @@ class GameOverDialogImpl extends BaseDialog {
       }).size(170, 60);
     } else {
       // Java L133-140: everything else → "@menu" 140x60: hide + logic.reset()
-      // (gated on !ui.paused.checkPlaytest() — a lost PLAYTEST returns to
-      // the editor instead; quitFromGameOver below implements checkPlaytest,
-      // W17-A12).
+      // (gated on !ui.paused.checkPlaytest(); checkPlaytest is always false
+      // here — state.playtestingMap is never set in the port).
       this.buttons.button(bundleGet('menu'), Styles.defaultt as TextButtonStyle, () => {
         this.hide();
         void quitFromGameOver();
@@ -249,19 +248,9 @@ class GameOverDialogImpl extends BaseDialog {
  * (dialogs.ts showQuitConfirm): logic.reset() clears entities/world/state
  * (Time.clear() also cancels any pending game-over Time.run task), then
  * quitToMenu() hides the HUD + switches music, then UI.showMenu().
- * W17-A12 (R9-21): Java GameOverDialog L133-140 gates the reset on
- * !ui.paused.checkPlaytest() — a LOST PLAYTEST resumes the editor
- * (PausedDialog.checkPlaytest L167-175 → ui.editor.resumeAfterPlaytest),
- * so the half-finished map is never lost.
  */
 async function quitFromGameOver(): Promise<void> {
   const { logic } = await import('@/game/mindustry/game/logic');
-  if (state.playtestingMap != null) {
-    const testing = state.playtestingMap;
-    logic.reset();
-    const { resumeAfterPlaytest } = await import('@/game/mindustry/ui/dialogs-editor');
-    if (await resumeAfterPlaytest(testing)) return;
-  }
   logic.reset();
   await quitToMenu();
   UI.showMenu();

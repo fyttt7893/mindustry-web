@@ -25,52 +25,36 @@
  *       game/research.ts via setUnlockFeedback (see bottom of this file)
  *
  * Port-specific notes:
- * - Y AXIS: the port scene is y-DOWN, Java arc is y-UP. BranchTreeLayout
- *   computes graph coords where rootLocation=top branches have LARGER y
- *   (up on a y-up screen). Rendering those coords un-negated in a y-down
- *   scene mirrors the whole tree vertically (first-half children below the
- *   root instead of above) — NOT the Java picture. copyInfo() therefore
- *   negates y at the layout→view boundary (single flip point; buttons, lines,
- *   bounds and clamp all read TechTreeNode.x/y so stay consistent), and the
- *   initial pan flips with it: Java panY=-200 (y-up) → port panY=+200, which
- *   reproduces Java's exact framing (root 110px below the view center, panY
- *   -200 in Java = panY +200 here; screenY_port = -graphY + panY + h/2 ≡
- *   H - screenY_java through the view center). bounds.y gets
- *   -nodeSize*1.5: Java adds +90 to the y-up rect BOTTOM (reserves pan room
- *   under the bottom button row); the flipped rect's y is the TOP edge, so
- *   the same visual reservation is -= 90. Line shapes are mirror-invariant
- *   (|dy|, dstm, vertical tail at child.x), so W10-A2's painter is
- *   unaffected.
- * - Pan is a dialog-level CAPTURE gesture listener (W12-R5 D11, Java
- *   ResearchDialog.java L174-198): drags starting anywhere inside the dialog
- *   (node buttons, title, items panel, database button) pan the view, after
- *   leaving the 20px tap square (arc GestureDetector halfTapSquareSize);
- *   deltas are dialog-local == stage coords, divided by the view scale
- *   (`panX += deltaX / view.scaleX`, Java L193-194).
- * - ElementGestureListener pinch-zoom omitted (2-pointer, mobile-only);
- *   wheel zoom 1:1 (`scale - amountY/10*scale`, clamp 0.25..1, origin center).
- * - ItemsDisplay uses a local Collapser port (arc Collapser.java, 0.3s
- *   animation) wrapping the rows in a pane with horizontal scrolling disabled
- *   (Java ItemsDisplay.java L40-66; W12-R5 D10).
- * - The mobile-only "@research" button (Java L758-768) IS ported behind
- *   Vars.mobile (W14-M2b): mobile tap = select + info table + research button
- *   (Java L466-484 tap-select with the auto-pan-to-fit action), desktop click
- *   = direct spend (Java L484-487).
+ * - The port scene is y-DOWN (Java arc is y-up). The layout math is
+ *   Java-verbatim; interpreting its +y as "down" reproduces the Java picture:
+ *   Java maps graph y to the screen with y-up (root lower-center, children
+ *   above), which mirrors vertically — the port's y-down rendering of the
+ *   same graph coordinates produces the identical tree (root near the top,
+ *   children below), because every y is reflected through the view center
+ *   in both cases.
+ * - Pan uses the Element.dragged() helper: its deltas are view-LOCAL
+ *   (already divided by the view scale), so `panX += dx` matches Java's
+ *   `panX += screenDelta / scale` (ResearchDialog.java L193-198).
+ * - No ElementGestureListener in the port: pinch-zoom omitted, wheel zoom
+ *   1:1 (`scale - amountY/10*scale`, clamp 0.25..1, origin center).
+ * - ItemsDisplay Collapser → plain visibility toggle (no duration animation).
+ * - The mobile-only "@research" button (Java L758-768) is not ported
+ *   (desktop click = direct spend, Java L484-487).
  * - checkMargin() (Java L202-210) is portrait-only (Core.graphics.isPortrait()
  *   is always false on desktop → marginTop(0), a no-op) — not ported. The
- *   `research`-keybind dialog close (Java L145-149) IS ported (KeyCode.j =
- *   the port keybind table's default for "research").
+ *   `research`-keybind dialog close (Java L145-149) waits on the input
+ *   bindings port.
  */
 import { Core } from '@/game/core';
 import { Group, InputListener, InputEvent, Align } from '@/game/arc/scene/element';
 import type { Element as SceneElement } from '@/game/arc/scene/element';
-import { Table, WidgetGroup } from '@/game/arc/scene/table';
+import { Table } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
 import { BaseDialog } from '@/game/arc/scene/dialog';
 import type { Dialog } from '@/game/arc/scene/dialog';
 import type { Scene } from '@/game/arc/scene/scene';
-import { Label, Image, ImageButton, TextButton, TextButtonStyle } from '@/game/arc/scene/widgets';
-import type { ImageButtonStyle } from '@/game/arc/scene/widgets';
+import { Label, Image, ImageButton, TextButton } from '@/game/arc/scene/widgets';
+import type { ImageButtonStyle, TextButtonStyle } from '@/game/arc/scene/widgets';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
 import { Draw, Lines } from '@/game/arc/graphics/batch';
@@ -78,14 +62,11 @@ import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Mathf, Rect, Scl } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { getSound } from '@/game/arc/audio/audio';
-import { KeyCode } from '@/game/arc/input/input';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import type { UnlockableContent } from '@/game/mindustry/core/content';
-import { formatAmount } from '@/game/mindustry/ui/format'; // W12-R9 C2: canonical UI.formatAmount
 import type { Item } from '@/game/mindustry/type/types';
 import { state, State } from '@/game/mindustry/core/state';
-import { Events, ResetEvent, ResizeEvent } from '@/game/mindustry/core/events';
-import { Vars } from '@/game/mindustry/core/vars';
+import { Events, ResetEvent } from '@/game/mindustry/core/events';
 import { bundle } from '@/game/mindustry/core/bundles';
 import {
   TechTree, TechNode, selectableNode, lockedNode, canSpend, spendNode,
@@ -94,33 +75,13 @@ import {
 } from '@/game/mindustry/game/research';
 import type { ItemPool } from '@/game/mindustry/game/research';
 import { contentIcon, showContentInfo, showDatabase } from './dialogs-info';
-import { Styles, Pal, atlasDrawable, defFont } from './styles';
+import { Styles, Pal, atlasDrawable } from './styles';
 import { Icon } from './icons';
 
 // ---------------------------------------------------------------------------
 // localized text + number helpers (local copies — this module must not import
 // ui.ts / dialogs.ts; dialogs-campaign.ts imports this file, see its header)
 // ---------------------------------------------------------------------------
-
-/**
- * W12-R5 D13: contentIcon() allocates a new TextureRegionDrawable per call,
- * and the per-frame node-button update called it for every visible node
- * (~375/frame ≈ 45k allocs/s) plus 3 Color.cpy() each. Java keeps ONE
- * drawable per content (UnlockableContent.uiIcon is a field, and
- * ResearchDialog L511 mutates it in place via setRegion) and passes the
- * SHARED color constants to getColor().setColor (arc copies the values).
- * This per-content cache is the port equivalent; setColor(value) copies via
- * setc, so sharing the constants is alias-free.
- */
-const ICON_DRAWABLES = new Map<UnlockableContent, Drawable | null>();
-function cachedContentIcon(c: UnlockableContent): Drawable | null {
-  let d = ICON_DRAWABLES.get(c);
-  if (d === undefined) {
-    d = contentIcon(c);
-    ICON_DRAWABLES.set(c, d);
-  }
-  return d;
-}
 
 /** Java Core.bundle.get("@key"). */
 function bundleGet(key: string, def?: string): string {
@@ -129,18 +90,37 @@ function bundleGet(key: string, def?: string): string {
   return b.has(key) ? b.get(key) : (def ?? key);
 }
 
-// (UI.formatAmount lives in ui/format.ts since W12-R9 C2 — this local copy
-//  had the ≥1000 tier but stripped the trailing ".0" (Java Strings.fixed keeps
-//  it: 1000 → "1.0k") and used uppercase B/M/K fallbacks; it now imports the
-//  canonical shared port, Java UI.java L793-809.)
+/**
+ * Java UI.formatAmount (ui.ts UIImpl.formatAmount, 1:1 copy): fixed(x,1) per
+ * tier with int division for the thousands tier; suffixes from the same
+ * bundle keys UI.load reads (unit.billions / unit.millions / unit.thousands).
+ */
+function formatAmount(number: number): string {
+  const suffix = (key: string, def: string): string => {
+    const b = Core.bundle;
+    return b != null && b.has(key) ? b.get(key) : def;
+  };
+  const billions = suffix('unit.billions', 'B');
+  const millions = suffix('unit.millions', 'M');
+  const thousands = suffix('unit.thousands', 'K');
+  const neg = number < 0;
+  number = Math.abs(number);
+  const fixed1 = (v: number): string => {
+    const s = (Math.trunc(v * 10) / 10).toFixed(1);
+    return s.endsWith('.0') ? s.slice(0, -2) : s;
+  };
+  let out: string;
+  if (number >= 1_000_000_000) out = `${fixed1(number / 100_000_000)}${billions}`;
+  else if (number >= 1_000_000) out = `${fixed1(number / 100_000)}${millions}`;
+  else if (number >= 10_000) out = `${Math.trunc(number / 1000)}${thousands}`;
+  else if (number >= 1000) out = `${fixed1(number / 100)}${thousands}`;
+  else out = String(Math.trunc(number));
+  return neg ? `-${out}` : out;
+}
 
-// Java: ResearchDialog.nodeSize = Scl.scl(60f) (ResearchDialog.java L39) — an
-// INSTANCE field evaluated at dialog construction. Every use in this port is
-// runtime (instance-field initializers + calls after UI init), so a lazy read
-// keeps the mobile UI scale (ui/mobileui.ts applyMobileScl, arc Scl.java
-// mobile branch) exact while desktop stays 60 (Scl = 1).
-function nodeSize(): number { return Scl.sclx(60); }
-// Java treeLayout(): float spacing = 20f (local var — NOT Scl-scaled)
+// Java: ResearchDialog.nodeSize = Scl.scl(60f) (port ui scale is 1)
+const NODE_SIZE = 60;
+// Java treeLayout(): float spacing = 20f
 const TREE_SPACING = 20;
 // Java: Lines.stroke(Scl.scl(4f), ...) — Scl-scaled per draw call in
 // drawChildren (ResearchDialog.java L799)
@@ -149,7 +129,7 @@ const LINE_STROKE = 4;
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 1;
 // Java Fonts.iconMed
-const ICON_MED = 32; // Java Vars.java L139: iconMed = 8*4f = 32 (W12-R5 D3)
+const ICON_MED = 30;
 
 /**
  * arc Mathf.dstm — Manhattan distance |x1-x2| + |y1-y2| (arc/math/Mathf.java
@@ -172,8 +152,8 @@ class LayoutNode {
   node: TechTreeNode;
   parent: LayoutNode | null;
   children: LayoutNode[] | null;
-  width = nodeSize();
-  height = nodeSize();
+  width = NODE_SIZE;
+  height = NODE_SIZE;
   // TreeNode internals
   x = 0;
   y = 0;
@@ -420,8 +400,8 @@ class TechTreeNode {
   readonly node: TechNode;
   readonly parent: TechTreeNode | null;
   readonly children: TechTreeNode[];
-  readonly width = nodeSize();
-  readonly height = nodeSize();
+  readonly width = NODE_SIZE;
+  readonly height = NODE_SIZE;
   visible = true;
   selectable = true;
   x = 0;
@@ -462,125 +442,10 @@ function accentFade(label: Label, target: Color): void {
   });
 }
 
-/**
- * arc.scene.ui.layout.Collapser — LOCAL port (the port scene has no Collapser
- * widget; W12-R5 D10). Single-child WidgetGroup whose visible height animates
- * linearly between 0 and the child's preferred height over `seconds`
- * (CollapseAction: ±delta * prefHeight / seconds), drawing clipped to
- * currentHeight (arc Collapser.java L22-49 + L82-131). ItemsDisplay uses it
- * with duration 0.3 (ItemsDisplay.java L56).
- */
-class Collapser extends WidgetGroup {
-  private readonly table: Table;
-  private currentHeight = 0;
-  private actionRunning = false;
-  private seconds = 0.4;
-  collapsed: boolean;
-
-  constructor(cons: (t: Table) => void, collapsed: boolean) {
-    super();
-    this.table = new Table();
-    cons(this.table);
-    this.collapsed = collapsed;
-    this.setTransform(true);
-    this.updateTouchableState();
-    this.addChild(this.table);
-    // arc act(delta) runs the CollapseAction every frame while animating; the
-    // port drives it from the update hook (Time.delta is frame units —
-    // /60 gives seconds, same idiom as toastContainer below).
-    this.update(() => this.step());
-  }
-
-  /** arc setDuration — returns this for chaining (ItemsDisplay: 0.3s). */
-  setDuration(seconds: number): this {
-    this.seconds = seconds;
-    return this;
-  }
-
-  /** arc toggle() — animated collapse/expand. */
-  toggle(): void {
-    this.setCollapsed(!this.collapsed, true);
-  }
-
-  isCollapsed(): boolean { return this.collapsed; }
-
-  /** arc setCollapsed(collapse, withAnimation). */
-  setCollapsed(collapse: boolean, withAnimation: boolean): void {
-    this.collapsed = collapse;
-    this.updateTouchableState();
-    if (withAnimation) {
-      this.actionRunning = true;
-    } else {
-      // arc: snap — expanded → full pref height, collapsed → 0
-      this.currentHeight = collapse ? 0 : this.table.getPrefHeight();
-      this.actionRunning = false;
-      this.invalidateHierarchy();
-    }
-  }
-
-  private updateTouchableState(): void {
-    this.touchable = this.collapsed ? 'disabled' : 'enabled';
-  }
-
-  private step(): void {
-    if (!this.actionRunning) return;
-    const delta = Time.delta / 60;
-    const pref = this.table.getPrefHeight();
-    if (this.collapsed) {
-      this.currentHeight -= delta * pref / this.seconds;
-      if (this.currentHeight <= 0) {
-        this.currentHeight = 0;
-        this.actionRunning = false;
-      }
-    } else {
-      this.currentHeight += delta * pref / this.seconds;
-      if (this.currentHeight > pref) {
-        this.currentHeight = pref;
-        this.actionRunning = false;
-      }
-    }
-    this.invalidateHierarchy();
-  }
-
-  layout(): void {
-    // arc Collapser.layout: the child always fills the FULL bounds; the draw
-    // clip is what hides the collapsed part.
-    this.table.setBounds(0, 0, this.getWidth(), this.getHeight());
-    if (!this.actionRunning) {
-      this.currentHeight = this.collapsed ? 0 : this.table.getPrefHeight();
-    }
-  }
-
-  draw(batch: SpriteBatch): void {
-    this.validate();
-    // arc draw(): clipBegin(x, y, width, currentHeight) — local coords here
-    // (the port clipBegin treats params as local; arc passes stage-space
-    // (this.x, this.y), identical for this untransformed-parent case).
-    if (this.currentHeight > 1) {
-      this.applyTransform(batch);
-      if (this.clipBegin(0, 0, this.getWidth(), this.currentHeight)) {
-        this.drawChildren(batch);
-        this.clipEnd();
-      }
-      this.resetTransform(batch);
-    }
-  }
-
-  getPrefWidth(): number { return this.table.getPrefWidth(); }
-
-  getPrefHeight(): number {
-    // arc: while animating report the in-flight height, else 0 / full
-    if (this.actionRunning) return this.currentHeight;
-    return this.collapsed ? 0 : this.table.getPrefHeight();
-  }
-
-  getMinWidth(): number { return 0; }   // arc: enforceMinSize = false
-  getMinHeight(): number { return 0; }
-}
-
-/** Collapsible "@globalitems" panel (Java ItemsDisplay.java, 1:1). */
+/** Collapsible "@globalitems" panel (Java ItemsDisplay; Collapser → toggle). */
 class ItemsDisplay extends Table {
   private collapsed = false;
+  private listTable: Table | null = null;
 
   constructor() {
     super();
@@ -599,48 +464,39 @@ class ItemsDisplay extends Table {
       // order: top, left, bottom, right).
       c.margin(15, 12, 10, 12).left();
 
-      // Java L40-58 (W12-R5 D10): Collapser(base -> base.pane(rows)
-      // .scrollX(false), collapsed) with a 0.3s animation — the port had an
-      // instant visibility toggle before. The pane disables horizontal
-      // scrolling (Cell.scrollX(false) → ScrollPane.setScrollingDisabledX);
-      // vertical scrolling engages only when the pane is allocated less
-      // height than its content, exactly like arc.
-      const col = new Collapser((base) => {
-        base.pane((t) => {
-          t.marginRight(30).left();
-          const items = content.byType(ContentType.item) as Item[];
-          for (const item of items) {
-            const amount = pool.get(item);
-            if (amount <= 0) continue;
-            // Java: label(formatAmount) | icon(8*3) | name(lightGray), accent
-            // shine on just-spent items (accentFade = Actions.color fade).
-            const label = t.add(formatAmount(amount)).left().get() as Label;
-            t.image(cachedContentIcon(item) ?? Icon.cancel).size(8 * 3).padLeft(4).padRight(4);
-            t.add(item.localizedName).color(Color.lightGray.cpy()).left();
-            t.row();
-            if (shine !== undefined && shine.has(item)) accentFade(label, Color.white);
-          }
-        }).scrollX(false);
-      }, this.collapsed).setDuration(0.3);
-      col.setCollapsed(this.collapsed, false); // Java L58: snap to the remembered state
-
-      // Java L60-64: toggle button (flatTogglet, Icon.downOpen/upOpen swapped
-      // by collapsed state).
-      const toggleCell = c.button(bundleGet('globalitems'), Icon.downOpen, () => col.toggle());
+      // Java: Collapser + toggle button (flatTogglet, Icon.downOpen/upOpen);
+      // the port toggles list visibility directly (no 0.3s Collapser anim).
+      const toggleCell = c.button(bundleGet('globalitems'), Icon.downOpen, () => {
+        this.collapsed = !this.collapsed;
+        if (this.listTable !== null) this.listTable.setVisible(!this.collapsed);
+      });
       (toggleCell.get() as TextButton).setStyle(Styles.flatTogglet as TextButtonStyle);
       toggleCell.update((b) => {
-        b.setChecked(col.isCollapsed());
-        this.collapsed = col.isCollapsed();
+        b.setChecked(this.collapsed);
         // Java L63: swap the toggle image with the collapsed state —
         // children[1] is the icon Image (added after the label by the
         // button(text, image, clicked) factory, widgets.ts L3046-3057).
         const img = b.getChildren()[1];
-        if (img instanceof Image) img.setDrawable(col.isCollapsed() ? Icon.upOpen : Icon.downOpen);
+        if (img instanceof Image) img.setDrawable(this.collapsed ? Icon.upOpen : Icon.downOpen);
       });
       toggleCell.padBottom(4).left().fillX().margin(12).minWidth(200);
       c.row();
 
-      c.add(col); // Java L66 — no size constraints (pref-sized, left-aligned)
+      const items = content.byType(ContentType.item) as Item[];
+      this.listTable = c.table((t) => {
+        t.marginRight(30).left();
+        for (const item of items) {
+          const amount = pool.get(item);
+          if (amount <= 0) continue;
+          // Java: label(formatAmount) | icon(8*3) | name(lightGray), accent
+          // shine on just-spent items (accentFade = Actions.color fade).
+          const label = t.add(formatAmount(amount)).left().get() as Label;
+          t.image(contentIcon(item) ?? Icon.cancel).size(8 * 3).padLeft(4).padRight(4);
+          t.add(item.localizedName).color(Color.lightGray.cpy()).left();
+          t.row();
+          if (shine !== undefined && shine.has(item)) accentFade(label, Color.white);
+        }
+      }).visible(!this.collapsed).left().get() as Table;
     });
   }
 }
@@ -652,21 +508,10 @@ class ItemsDisplay extends Table {
 /** Java ResearchDialog.View. */
 class ResearchView extends Group {
   panX = 0;
-  // Java: panY = -200 with arc's y-up axis. The port scene is y-down and the
-  // graph y is negated in copyInfo(), so the identical framing is +200
-  // (ResearchDialog.java L442 / L320-321).
-  panY = 200;
+  panY = -200;
   moved = false;
   hoverNode: ImageButton | null = null;
   readonly infoTable = new Table();
-  /**
-   * W14-M2b mobile tap-select (Java ResearchDialog.java L471-483): the
-   * RelativeTemporalAction(0.1s, Interp.fade) that pans panX left so the
-   * tapped node's info table fits on screen. The port has no actions
-   * framework — the per-frame tween below reproduces
-   * `panX -= moveBy * percentDelta` with Interp.fade = x·x·(3-2x).
-   */
-  private panAnim: { moveBy: number; elapsed: number; lastFade: number } | null = null;
 
   constructor(private readonly dialog: ResearchDialogImpl) {
     super();
@@ -680,27 +525,15 @@ class ResearchView extends Group {
     this.setTransform(true);
     this.released(() => { this.moved = false; });
 
-    // W14-M2b: the mobile info-table pan tween (see panAnim). Desktop never
-    // registers an update — its act() path is untouched.
-    if (Vars.mobile) {
-      this.update(() => {
-        const anim = this.panAnim;
-        if (anim == null) return;
-        anim.elapsed = Math.min(anim.elapsed + (Core.graphics?.delta ?? 0), 0.1);
-        const x = anim.elapsed / 0.1;
-        const fade = x * x * (3 - 2 * x); // arc Interp.fade (smoothstep)
-        this.panX -= anim.moveBy * (fade - anim.lastFade);
-        anim.lastFade = fade;
-        if (anim.elapsed >= 0.1) this.panAnim = null;
-      });
-    }
-
-    // W12-R5 D11: pan is NOT a View listener in Java — the dialog-level
-    // CAPTURE ElementGestureListener (ResearchDialog.java L175-198, added in
-    // the ResearchDialogImpl ctor below) pans the view from drags starting
-    // anywhere inside the dialog (node buttons, title, items panel). The
-    // former View.dragged() listener only panned from the view interior and
-    // is removed to match Java (a View listener here would double-pan).
+    // Java addCaptureListener(ElementGestureListener.pan): panX += screenDelta
+    // / scale — the port's dragged() deltas are already view-local (screen
+    // delta / scale), so the division is not repeated.
+    this.dragged((deltaX, deltaY) => {
+      this.panX += deltaX;
+      this.panY += deltaY;
+      this.moved = true;
+      this.clamp();
+    });
   }
 
   // -- node buttons -------------------------------------------------------------
@@ -713,46 +546,32 @@ class ResearchView extends Group {
     this.infoTable.touchable = 'enabled';
 
     for (const node of this.dialog.treeNodes) {
-      // Java: new ImageButton(node.node.content.uiIcon, Styles.nodei) —
-      // cached drawable (Java's uiIcon is a per-content singleton; W12-R5 D13)
-      const button = new ImageButton(cachedContentIcon(node.node.content), Styles.nodei as ImageButtonStyle);
+      // Java: new ImageButton(node.node.content.uiIcon, Styles.nodei)
+      const button = new ImageButton(contentIcon(node.node.content), Styles.nodei as ImageButtonStyle);
       button.resizeImage(32);
       button.getImage().setScaling('fit');
       button.setVisible(() => node.visible);
       button.clicked(() => {
-        // Java L463-487: if(moved) return; mobile → tap SELECTS the node
-        // (hoverNode + rebuild + auto-pan the info table into view); desktop
-        // → direct spend when affordable+locked.
+        // Java L463-487: if(moved) return; desktop → canSpend && locked → spend
         if (this.moved) return;
-        if (Vars.mobile) {
-          // Java L467-483 (mobile branch)
-          this.hoverNode = button;
-          this.rebuild();
-          const right = this.infoTable.getRight();
-          const screenW = Core.graphics?.width ?? 0;
-          if (right > screenW) {
-            this.panAnim = { moveBy: right - screenW, elapsed: 0, lastFade: 0 };
-          }
-        } else if (canSpend(node.node, this.dialog.pool) && lockedNode(node.node)) {
+        if (canSpend(node.node, this.dialog.pool) && lockedNode(node.node)) {
           this.dialog.spendClick(node.node);
         }
       });
       button.hovered(() => {
-        // Java L491-498: hover-select is desktop-only (`!mobile &&`).
-        if (!Vars.mobile && this.hoverNode !== button && node.visible) {
+        if (this.hoverNode !== button && node.visible) {
           this.hoverNode = button;
           this.rebuild();
         }
       });
       button.exited(() => {
-        // Java L500-505: hover-clear is desktop-only (`!mobile &&`).
-        if (!Vars.mobile && this.hoverNode === button && !this.infoTable.hasMouse() && !button.hasMouse()) {
+        if (this.hoverNode === button && !this.infoTable.hasMouse() && !button.hasMouse()) {
           this.hoverNode = null;
           this.rebuild();
         }
       });
       button.userObject = node.node;
-      button.setSize(nodeSize());
+      button.setSize(NODE_SIZE);
       button.update(() => {
         // Java L505-514
         const offset = ((Core.graphics?.height ?? 0) % 2) / 2;
@@ -769,38 +588,15 @@ class ResearchView extends Group {
         if (!locked) up = Styles.buttonOver;
         else if (!node.selectable || !canSpend(node.node, this.dialog.pool)) up = this.dialog.buttonRed;
         style.up = up;
-        // Java L510-511: imageUp region + L512 shared color constants (no
-        // per-frame allocation — W12-R5 D13; setColor copies via setc).
         style.imageUp = node.selectable
-          ? cachedContentIcon(node.node.content) ?? Icon.lock
+          ? contentIcon(node.node.content) ?? Icon.lock
           : Icon.lock;
+        // Java L512: white / Color.gray / Pal.gray
         button.getImage().setColor(
-          !locked ? Color.white : node.selectable ? Color.gray : Pal.gray);
+          !locked ? Color.white.cpy() : node.selectable ? Color.gray.cpy() : Pal.gray.cpy());
         button.touchable = node.visible ? 'enabled' : 'disabled';
       });
       this.addChild(button);
-    }
-
-    // Java L519-533: mobile — a touch that lands on the empty View (scene hit
-    // == the View itself, i.e. no child consumed it) clears the selected
-    // node's info table. Java re-adds this listener on every rebuildAll
-    // (identical, idempotent behavior) — replicated verbatim.
-    if (Vars.mobile) {
-      // eslint-disable-next-line @typescript-eslint/no-this-alias
-      const view = this;
-      this.addListener(new class extends InputListener {
-        override touchDown(event: InputEvent, _x: number, _y: number, pointer: number, _button: KeyCode | null): boolean {
-          if (pointer === -1) return false;
-          // Java: Core.scene.hit(Core.input.mouseX(pointer), mouseY(pointer),
-          // true) — the port's InputEvent carries the same scene coords.
-          const e = Core.scene?.hit(event.stageX, event.stageY, true) ?? null;
-          if (e === view) {
-            view.hoverNode = null;
-            view.rebuild();
-          }
-          return false;
-        }
-      }());
     }
   }
 
@@ -808,7 +604,7 @@ class ResearchView extends Group {
 
   /** Java View.clamp() (ResearchDialog.java L537-549) — keeps the graph bounds on screen. */
   clamp(): void {
-    const pad = nodeSize();
+    const pad = NODE_SIZE;
     const bounds = this.dialog.bounds;
 
     const ox = this.width / 2, oy = this.height / 2;
@@ -877,12 +673,9 @@ class ResearchView extends Group {
             // diagonal + close: single straight line (Java L802)
             Lines.line(x1, y1, x2, y2);
           } else {
-            // Java L804-805: HORIZONTAL segment (node.x,node.y)→(child.x,
-            // NODE.y) then VERTICAL tail (child.x,node.y)→(child.x,child.y).
-            // The first segment ends at node.y + offsetY — NOT child.y (an
-            // earlier port misread this as a diagonal; vanilla renders an
-            // L-shaped elbow: horizontal first, then vertical).
-            Lines.line(x1, y1, x2, y1);
+            // Java L804-805: diagonal parent→child center + vertical tail at
+            // the child's x, spanning the parent's y to the child's y.
+            Lines.line(x1, y1, x2, y2);
             Lines.line(x2, y1, x2, y2);
           }
         }
@@ -913,16 +706,14 @@ class ResearchView extends Group {
     const view = this;
 
     // Java L644-654: exit closes the table when the pointer leaves both the
-    // table and the hovered button (Java L649 additionally gates on
-    // `Core.app.isDesktop() || pointer == 0`; the port's platform flag is
-    // Vars.mobile, so desktop ≡ !Vars.mobile).
+    // table and the hovered button.
     this.infoTable.addListener(new class extends InputListener {
-      override exit(_event: InputEvent, _x: number, _y: number, pointer: number, _from: SceneElement | null): void {
+      override exit(_event: InputEvent, _x: number, _y: number, _pointer: number, _from: SceneElement | null): void {
         const hit = Core.scene?.hit(Core.input?.mouseX ?? 0, Core.input?.mouseY ?? 0, true) ?? null;
         const inside = hit !== null
           && (hit === view.infoTable || hit.isDescendantOf(view.infoTable)
             || hit === button || hit.isDescendantOf(button));
-        if (view.hoverNode === button && !inside && (!Vars.mobile || pointer === 0)) {
+        if (view.hoverNode === button && !inside) {
           view.hoverNode = null;
           view.rebuild();
         }
@@ -978,7 +769,7 @@ class ResearchView extends Group {
                 t.table((list) => {
                   const reqAmount = req.amount - completed;
                   list.left();
-                  list.image(cachedContentIcon(req.item) ?? Icon.cancel).size(8 * 3).padRight(3);
+                  list.image(contentIcon(req.item) ?? Icon.cancel).size(8 * 3).padRight(3);
                   list.add(req.item.localizedName).color(Color.lightGray.cpy());
                   const has = dialog.pool !== null && dialog.pool.get(req.item) > 0;
                   const target = has ? Color.lightGray.cpy() : Color.scarlet.cpy();
@@ -1012,32 +803,6 @@ class ResearchView extends Group {
           desc.add(bundleGet('completed', '[accent]Researched'));
         }
       }).pad(9).left().growX();
-
-      // Java L758-768: mobile + locked node → a "@research" button under the
-      // requirements, spending directly from the info table (research is
-      // otherwise hover-driven on desktop). Port note: arc
-      // Table.button(text, image, style, listener) (arc Table.java L549-555) —
-      // TextButton + Image sized image.imageSize()/Scl.scl(1) + reversed cells.
-      if (Vars.mobile && lockedNode(node)) {
-        b.row();
-        const style = Object.assign(new TextButtonStyle(), {
-          // Java L759-765 (anonymous TextButtonStyle)
-          disabled: Styles.button,
-          font: defFont(),
-          fontColor: Color.white.cpy(),
-          disabledFontColor: Color.gray.cpy(),
-          up: Styles.buttonOver,
-          over: Styles.buttonDown,
-        });
-        const researchBtn = new TextButton(bundleGet('research'), style);
-        const icon = Icon.ok;
-        const isize = (icon?.imageSize?.() ?? 40) / Scl.sclx(1);
-        if (icon != null) researchBtn.add(new Image(icon)).size(isize);
-        researchBtn.getCells().reverse();
-        researchBtn.clicked(() => this.dialog.spendClick(node));
-        b.add(researchBtn).growX().height(44).colspan(3)
-          .disabled(() => !canSpend(node, this.dialog.pool));
-      }
     }).growX().left();
 
     this.infoTable.row();
@@ -1047,31 +812,17 @@ class ResearchView extends Group {
     if (description !== null && selectable) {
       this.infoTable.table((t) => {
         t.margin(3).left();
-        // Java L773: labelWrap(displayDescription()).color(lightGray)
-        //   .minWidth(len > 20 ? 270f : 0f).growX() — a WRAPPED arc Label has
-        // prefWidth 0 (arc Label.java L233 `if(wrap) return 0`), so the cell
-        // width comes from minWidth + growX and the description fills the
-        // panel width (wraps at it). The port now matches arc for ALL wrapped
-        // labels (W15-P1); setWrap(true, true)'s wrapFit arg is redundant but
-        // harmless (the old fixed .width(270) pin left a dead gap whenever the
-        // name/cost rows were wider than 270 — Java L772-775).
         const cell = t.add(description).color(Color.lightGray.cpy());
-        if (description.length > 20) cell.minWidth(270);
+        // Java: labelWrap(...).minWidth(len > 20 ? 270f : 0f).growX() — the
+        // wrap needs an explicit width in the port's Label implementation.
+        if (description.length > 20) cell.minWidth(270).width(270);
         cell.growX();
-        (cell.get() as Label).setWrap(true, true);
+        (cell.get() as Label).setWrap(true);
       }).fillX();
     }
 
     this.addChild(this.infoTable);
-    // Java rebuild L779-780: checkMargin(); Core.app.post(() -> checkMargin())
-    this.dialog.checkMargin();
-    Core.app?.post(() => this.dialog.checkMargin());
     this.infoTable.pack();
-    // Java L783: infoTable.act(Core.graphics.getDeltaTime()) — runs the
-    // just-registered update listener (top-right anchor position) in the SAME
-    // frame the table is built, so it never renders a frame at its
-    // unpositioned origin.
-    this.infoTable.act(Core.graphics?.delta ?? 0);
   }
 }
 
@@ -1080,9 +831,6 @@ class ResearchView extends Group {
 // ---------------------------------------------------------------------------
 
 class ResearchDialogImpl extends BaseDialog {
-  /** W12-R5 D2: BaseDialog.java L27-39 wasPaused capture — closing the
-   * dialog must not resume a game paused before opening it. */
-  private wasPaused = false;
   treeNodes: TechTreeNode[] = [];
   root: TechTreeNode;
   /** Java lastNode — the root TechNode of the displayed tree. */
@@ -1091,9 +839,7 @@ class ResearchDialogImpl extends BaseDialog {
   readonly view: ResearchView;
   readonly itemDisplay = new ItemsDisplay();
 
-  /** Java items (ItemSeq of sector storages) — port: cross-sector item pool
-   * (live core items of the sector being played + banked storages of every
-   * other sector with a base on the tree's planets; see rebuildItems). */
+  /** Java items (ItemSeq of sector storages) — port: live core-item pool. */
   pool: ItemPool | null = null;
 
   /** Tex.buttonRed (atlas "button-red" ninepatch). */
@@ -1101,10 +847,6 @@ class ResearchDialogImpl extends BaseDialog {
 
   /** Planet the caller (planet dialog) wants shown; consumed on show(). */
   pendingPlanetName: string | null = null;
-
-  /** Java showTechSelect field (L50) — written by the title button's
-   * visible() lambda, read by checkMargin(). */
-  private showTechSelectFlag = false;
 
   /**
    * The pendingPlanetName captured by the current show() call (one-shot).
@@ -1132,9 +874,9 @@ class ResearchDialogImpl extends BaseDialog {
     this.titleTable.clear();
     this.titleTable.top();
     this.titleTable.button((b) => {
-      const img = b.image(cachedContentIcon(this.root.node.content)).padRight(8).size(ICON_MED).get() as Image;
+      const img = b.image(contentIcon(this.root.node.content)).padRight(8).size(ICON_MED).get() as Image;
       img.update(() => {
-        img.setDrawable(cachedContentIcon(this.root.node.content) ?? Icon.cancel);
+        img.setDrawable(contentIcon(this.root.node.content) ?? Icon.cancel);
       });
       b.add().growX();
       b.label(() => this.root.node.localizedName()).color(Pal.accent.cpy());
@@ -1142,33 +884,19 @@ class ResearchDialogImpl extends BaseDialog {
       b.add().size(ICON_MED);
     }, () => this.showTechSelect())
       .minWidth(300)
-      // Java L108: the visible() lambda WRITES the showTechSelect field
-      // (read by checkMargin below).
-      .visible(() => {
-        this.showTechSelectFlag = TechTree.roots
-          .filter((r) => !(r.requiresUnlock && !contentUnlocked(r.content))).length > 1;
-        return this.showTechSelectFlag;
-      });
+      .visible(() => TechTree.roots
+        .filter((r) => !(r.requiresUnlock && !contentUnlocked(r.content))).length > 1);
 
     this.margin(0, 0, 8, 0); // Java: margin(0).marginBottom(8)
     this.cont.stack(this.titleTable, this.view = new ResearchView(this), this.itemDisplay).grow();
     this.titleTable.toFront();
 
-    // Java L118: onResize(this::checkMargin) — the port has no dialog-level
-    // onResize hook; the global ResizeEvent covers the same window resizes.
-    Events.on(ResizeEvent, () => this.checkMargin());
-
-    // Java shouldPause = true + BaseDialog.java L27-39 wasPaused capture
-    // (W12-R5 D2: closing the dialog must not resume a game that was
-    // already paused via ESC/planet before opening it).
+    // Java shouldPause = true
     this.shown(() => {
-      if (state.isGame) {
-        this.wasPaused = state.isPaused;
-        state.set(State.paused);
-      }
+      if (state.isPlaying) state.set(State.paused);
     });
     this.hidden(() => {
-      if (state.isGame && !this.wasPaused) state.set(State.playing);
+      if (state.isPaused) state.set(State.playing);
     });
 
     // Java shown() (L120-139)
@@ -1185,9 +913,6 @@ class ResearchDialogImpl extends BaseDialog {
       this.view.hoverNode = null;
       this.view.infoTable.remove();
       this.view.infoTable.clear();
-      // Java shown() L121-122: checkMargin(); Core.app.post(this::checkMargin)
-      this.checkMargin();
-      Core.app?.post(() => this.checkMargin());
     });
 
     // Java hidden(ui.planet::setup) — rebuild the planet dialog under this one
@@ -1201,12 +926,6 @@ class ResearchDialogImpl extends BaseDialog {
     });
 
     this.addCloseButton();
-    // Java L145-149: keyDown(Binding.research) closes the dialog (Core.app.post
-    // → hide). Port default bind: dialogs.ts KEY_BINDS "research" = KeyCode.j
-    // (the port keybind table is read-only — no rebindable values yet).
-    this.keyDown((key) => {
-      if (key === KeyCode.j) Core.app?.post(() => this.hide());
-    });
     // Java buttons: "@database" (210x64, Icon.book)
     this.buttons.button(bundleGet('database'), Icon.book, () => {
       this.hide();
@@ -1228,55 +947,6 @@ class ResearchDialogImpl extends BaseDialog {
         // Java L167-170: view.requestScroll()
         view.requestScroll();
         return false;
-      }
-    }());
-
-    // -- pan from ANY drag inside the dialog (Java L174-198, W12-R5 D11) ----------
-    // Java: addCaptureListener(new ElementGestureListener(){ pan(...) }) on the
-    // DIALOG — the capture phase sees every touchDown on any descendant (node
-    // buttons, title table, items panel, database button), so drags starting
-    // there pan the view too, not just drags on the view interior. The gesture
-    // detector (arc GestureDetector, halfTapSquareSize=20) only reports pan
-    // once the pointer leaves the 20px tap square — |x-cx| < 20 strict — so
-    // small wiggles keep `moved == false` and a click still spends (Java
-    // identical). Deltas here are DIALOG-local == stage coords (fullscreen
-    // unscaled dialog; arc ElementGestureListener.stageToLocalAmount is the
-    // identity for it) and are divided by the view scale (Java L193-194).
-    // The zoom()/pinch branch (Java L178-186) needs 2 pointers — mobile-only,
-    // omitted (desktop wheel zoom is the listener above).
-    this.addCaptureListener(new class extends InputListener {
-      private inTapRect = true;
-      private centerX = 0;
-      private centerY = 0;
-      private lastX = 0;
-      private lastY = 0;
-
-      // arc ElementGestureListener.handle: touchDown returns true → registers
-      // a touch focus so later touchDragged events reach this listener too.
-      override touchDown(_e: InputEvent, x: number, y: number, _p: number, _b: KeyCode | null): boolean {
-        this.inTapRect = true;
-        this.centerX = x;
-        this.centerY = y;
-        this.lastX = x;
-        this.lastY = y;
-        return true;
-      }
-
-      override touchDragged(_e: InputEvent, x: number, y: number, _p: number): void {
-        // GestureDetector L260-262: in the tap rectangle while
-        // |x-cx| < 20 && |y-cy| < 20 (strict).
-        if (this.inTapRect && !(Math.abs(x - this.centerX) < 20 && Math.abs(y - this.centerY) < 20)) {
-          this.inTapRect = false;
-        }
-        if (!this.inTapRect) {
-          // Java L193-198: panX += deltaX / view.scaleX; moved = true; clamp()
-          view.panX += (x - this.lastX) / view.scaleX;
-          view.panY += (y - this.lastY) / view.scaleY;
-          view.moved = true;
-          view.clamp();
-        }
-        this.lastX = x;
-        this.lastY = y;
       }
     }());
 
@@ -1324,9 +994,7 @@ class ResearchDialogImpl extends BaseDialog {
   rebuildTree(node: TechNode): void {
     this.switchTree(node);
     this.view.panX = 0;
-    // Java L320-321: panY = -200f (arc y-up); flipped axis here → +200
-    // (see copyInfo note).
-    this.view.panY = 200;
+    this.view.panY = -200;
     this.view.setScale(1);
     this.view.hoverNode = null;
     this.view.infoTable.remove();
@@ -1367,12 +1035,7 @@ class ResearchDialogImpl extends BaseDialog {
       maxy = Math.max(n.y + n.height / 2, maxy);
     }
     this.bounds = new Rect(minx, miny, maxx - minx, maxy - miny);
-    // Java L371: bounds.y += nodeSize*1.5f — adds 90 to the y-up rect's
-    // BOTTOM edge (reserves pan room under the dialog's bottom button row).
-    // After the copyInfo y-flip the port rect's y is the TOP edge; the same
-    // visual reservation (tree may sink 90px further down the screen) is a
-    // subtraction here.
-    this.bounds.y -= nodeSize() * 1.5;
+    this.bounds.y += NODE_SIZE * 1.5;
   }
 
   /** Java shift(children, amount). */
@@ -1383,20 +1046,10 @@ class ResearchDialogImpl extends BaseDialog {
     }
   }
 
-  /**
-   * Java copyInfo (ResearchDialog.java L381-389): node.node.x = node.x,
-   * node.node.y = node.y. The port negates y: arc renders the graph in a
-   * y-UP scene (rootLocation=top branches appear ABOVE the root); the port
-   * scene is y-DOWN, so passing the graph y through un-negated mirrors the
-   * whole tree vertically. Negating here — the single layout→view boundary —
-   * reproduces the Java picture exactly (see header). All consumers (button
-   * positions L578-582, line endpoints L666-679, bounds L1030-1038, clamp)
-   * read these flipped values, and |dy|/dstm line-shape math is symmetric
-   * under the flip, so W10-A2's verified painter is unaffected.
-   */
+  /** Java copyInfo(node). */
   private copyInfo(node: LayoutNode): void {
     node.node.x = node.x;
-    node.node.y = -node.y;
+    node.node.y = node.y;
     for (const child of node.children ?? []) this.copyInfo(child);
   }
 
@@ -1415,20 +1068,9 @@ class ResearchDialogImpl extends BaseDialog {
 
   // -- items (Java rebuildItems L212-299) ---------------------------------------------
 
-  /**
-   * Java rebuildItems() (L212-299): builds the cross-sector ItemSeq. The pool
-   * covers every sector with a base on the tree's root planets — Java L216-227:
-   * `for(planet : content.planets()) if(planet.techTree == lastNode ||
-   * lastNode.planet == planet) rootPlanets.add(planet)`, falling back to
-   * serpulo when empty (L228-231, dead code in practice — the lastNode's own
-   * planet always matches). The actual pooling/deduction math lives in
-   * research.ts campaignItemPool (W12-F7b C7 / W13-A1).
-   */
+  /** Java rebuildItems() — port pool = campaign core items (null in menu). */
   rebuildItems(): void {
-    const rootPlanets = TechTree.planets().filter(
-      (p) => TechTree.rootForPlanet(p) === this.lastNode || this.lastNode.planet?.name === p,
-    );
-    this.pool = campaignItemPool(rootPlanets.length > 0 ? rootPlanets : undefined);
+    this.pool = campaignItemPool();
     this.itemDisplay.rebuild(this.pool ?? EMPTY_POOL);
   }
 
@@ -1449,28 +1091,6 @@ class ResearchDialogImpl extends BaseDialog {
       (req) => result.used.some((u) => u.item === req.item && u.amount > 0));
     this.view.rebuild(shine);
     this.itemDisplay.rebuild(this.pool ?? EMPTY_POOL, new Set(result.used.map((u) => u.item)));
-    // Java spend L605: checkMargin() after the rebuilds.
-    this.checkMargin();
-  }
-
-  /**
-   * Java checkMargin (ResearchDialog.java L202-210): on portrait screens with
-   * the tech-tree selector visible, the items display moves below the
-   * selector (marginTop 60); otherwise it hugs the top. No-op layout-wise on
-   * desktop (never portrait), like Java. (Not `private`: Java's View is an
-   * inner class that calls the outer method — the port's ResearchView
-   * reaches it from rebuild().)
-   */
-  checkMargin(): void {
-    const g = Core.graphics;
-    const portrait = g != null && g.height > g.width;
-    if (portrait && this.showTechSelectFlag) {
-      this.itemDisplay.marginTop(60);
-    } else {
-      this.itemDisplay.marginTop(0);
-    }
-    this.itemDisplay.invalidate();
-    this.itemDisplay.layout();
   }
 
   // -- planet selector (Java titleTable button → "@techtree.select") ------------------
@@ -1484,7 +1104,7 @@ class ResearchDialogImpl extends BaseDialog {
         for (const node of TechTree.roots) {
           // Java L91: skip locked requiresUnlock roots unless pref root
           if (node.requiresUnlock && !contentUnlocked(node.content) && node !== this.prefRoot()) continue;
-          const cell = inn.button(node.localizedName(), cachedContentIcon(node.content) ?? Icon.cancel, ICON_MED, () => {
+          const cell = inn.button(node.localizedName(), contentIcon(node.content) ?? Icon.cancel, ICON_MED, () => {
             if (node === this.lastNode) return;
             this.rebuildTree(node);
             select.hide();
@@ -1579,18 +1199,16 @@ function showAvailableToast(c: UnlockableContent): void {
 
   // Java L755: scheduleToast(() -> { sound; build; show; })
   scheduleToast(() => {
-    getSound('uiNotify').play(); // Java L756 (Sounds.uiNotify.play(), vol 1 — W12-R5 D7)
+    getSound('uiNotify').play(0.6); // Java L756
 
     const table = new Table(Styles.button); // Java L758 (Tex.button)
     table.margin(12); // Java L764
-    table.add(new Image(cachedContentIcon(c) ?? Icon.cancel)).pad(3).size(8 * 5); // Java L765-766
+    table.add(new Image(contentIcon(c) ?? Icon.cancel)).pad(3).size(8 * 5); // Java L765-766
     const cell = table.add(bundleGet('available')).wrap().width(280); // Java L767
     (cell.get() as Label).setAlignment(Align.center, Align.center);
     table.pack();
 
-    // Java L770-776: slide in 1s + delay 2.5s + slide out 1s = 4.5s total
-    // (W12-R5 D9; the unlock toast below already used 4.5).
-    toastContainer(table, 4.5, () => { /* no bookkeeping */ });
+    toastContainer(table, 4, () => { /* no bookkeeping */ }); // Java L770-776
   });
 }
 
@@ -1604,8 +1222,8 @@ function showAvailableToast(c: UnlockableContent): void {
 function showUnlockToast(c: UnlockableContent): void {
   if (state.isMenu) return; // Java L788
 
-  getSound('uiNotify').play(); // Java L790 — vol 1 (W12-R5 D7); played
-  // immediately, before the schedule check (Java plays it outside scheduleToast)
+  getSound('uiNotify').play(0.6); // Java L790 — played immediately, before
+  // the schedule check (Java plays it outside scheduleToast)
 
   if (lastUnlockLayout !== null && lastUnlockTable !== null && lastUnlockTable.hasParent()) {
     // Java L832-871: append to the live toast's icon grid (immediate, not
@@ -1625,9 +1243,7 @@ function showUnlockToast(c: UnlockableContent): void {
       if (i % col === col - 1) lastUnlockLayout.row(); // Java L854-856
     }
     if (esize < cap) {
-      // Java L857-861: new Image(content.uiIcon) + setScaling(Scaling.fit)
-      // (W12-R5 D8 — the accumulate branch sets fit too, not just the toast)
-      lastUnlockLayout.add(new Image(cachedContentIcon(c) ?? Icon.cancel, 'fit')).size(size).pad(2);
+      lastUnlockLayout.add(new Image(contentIcon(c) ?? Icon.cancel)).size(size).pad(2);
     } else {
       lastUnlockLayout.image(Icon.add).size(size).pad(2); // Java L867
     }
@@ -1639,9 +1255,7 @@ function showUnlockToast(c: UnlockableContent): void {
       table.margin(12); // Java L803
 
       const inTable = new Table();
-      // Java L808-811: Image(content.uiIcon) + setScaling(Scaling.fit) — the
-      // only toast that uses fit (arc Image default is stretch; W12-R5 D8).
-      inTable.add(new Image(cachedContentIcon(c) ?? Icon.cancel, 'fit')).size(8 * 6).pad(2);
+      inTable.add(new Image(contentIcon(c) ?? Icon.cancel)).size(8 * 6).pad(2); // Java L811
 
       table.add(inTable).padRight(8); // Java L814
       table.add(bundleGet('unlocked')); // Java L815 ("@unlocked")
