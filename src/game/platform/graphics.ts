@@ -91,6 +91,46 @@ export class WebGraphics implements GraphicsApi {
     return document.fullscreenElement != null;
   }
 
+  /**
+   * W19-B3 R4 — arc Graphics.getSafeInsets (Graphics.java L103-106) for the
+   * web: the CSS `env(safe-area-inset-*)` values of the four screen edges,
+   * measured live via a throwaway probe element (the only way JS can read
+   * env()). Order LEFT, RIGHT, TOP, BOTTOM — the Java/arc order (consumed by
+   * UI.updateMargins, Java UI.java L258-262).
+   *
+   * Notes:
+   *  - env() is 0 on every edge unless the page runs with
+   *    `viewport-fit=cover` (app/layout.tsx) — without it the browser
+   *    letterboxes the page instead and the insets are correctly zero.
+   *  - Called only on scene-margin refresh (UI load + resize), so the probe
+   *    cost (one element + one computed style) is per-rotation, not per-frame.
+   */
+  getSafeInsets(): number[] {
+    const zero = [0, 0, 0, 0];
+    if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return zero;
+    try {
+      const probe = document.createElement('div');
+      probe.style.cssText =
+        'position:fixed;left:-1px;top:-1px;width:1px;height:1px;visibility:hidden;' +
+        'padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right);' +
+        'padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom);';
+      document.body.appendChild(probe);
+      const style = getComputedStyle(probe);
+      const px = (v: string): number => {
+        const n = parseFloat(v);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      };
+      const insets = [
+        px(style.paddingLeft), px(style.paddingRight),
+        px(style.paddingTop), px(style.paddingBottom),
+      ];
+      document.body.removeChild(probe);
+      return insets;
+    } catch {
+      return zero;
+    }
+  }
+
   setFullscreen(v: boolean): void {
     if (v) {
       const el = document.documentElement;

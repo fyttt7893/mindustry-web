@@ -581,8 +581,14 @@ class BlockConfigFragment {
     // is the port's exact equivalent (top-left origin screen pixels).
     const pos = renderer.worldToScreen(build.x, build.y - build.block!.size * Vars.tilesize / 2 - 1);
     // Java: pos.x - Core.scene.marginLeft, pos.y - Core.scene.marginBottom
-    // — scene side margins are 0 on desktop in this port.
-    table.setPosition(pos.x, pos.y, Align.top);
+    // (BuildingComp.java L1685) — worldToScreen is FULL-screen coords, the
+    // table lives in the inset root. Y-flip: Java y-up subtracts marginBottom;
+    // the port's y-down root offset is marginTop (W19-B3 R4 — margins were
+    // previously hard 0, see safemargins.ts).
+    const scene = Core.scene;
+    const ml = scene !== null ? scene.marginLeft : 0;
+    const mt = scene !== null ? scene.marginTop : 0;
+    table.setPosition(pos.x - ml, pos.y - mt, Align.top);
   }
 
   /** Drives the Java scaleTo actions from the table's act/update. */

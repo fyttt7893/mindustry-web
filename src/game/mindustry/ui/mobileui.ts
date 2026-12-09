@@ -21,9 +21,9 @@
  * styles.ts, also mobile-gated).
  *
  * Port notes (documented deviations):
- *   - Core.scene.margin* (notch insets) do not exist in the port — the two
- *     "for better inset visuals" rects (HudFragment L361-368,
- *     MobileInput L318-322) draw nothing and are skipped.
+ *   - W19-B3 R4 UPDATE: Core.scene.margin* now EXIST (ui/safemargins.ts —
+ *     Java UI.updateMargins L257-271), and the two "for better inset visuals"
+ *     rects below are ported (HudFragment L361-368, MobileInput L318-322).
  *   - No console fragment / net play: the flip button always toggles the HUD
  *     (Java: console setting → terminal icon + consolefrag.toggleMobile),
  *     the pause button is always the pause-state toggle (Java: net.active()
@@ -45,6 +45,7 @@ import type { Cell } from '@/game/arc/scene/table';
 import { ImageButton, Label, TextField, Image, openOsTextInput } from '@/game/arc/scene/widgets';
 import { Dialog } from '@/game/arc/scene/dialog';
 import { Color } from '@/game/arc/graphics/color';
+import { Draw } from '@/game/arc/graphics/batch';
 import { Align } from '@/game/arc/graphics/font';
 import { Mathf, Scl } from '@/game/arc/util/math';
 import { settings as sharedSettings } from '@/game/arc/settings';
@@ -190,7 +191,19 @@ function hasSchematic(): boolean {
  * Java: HudFragment.java L360-449.
  */
 export function buildMobileHudButtons(cont: Table, hud: { shown: boolean }): void {
-  // Java L361-368: marginTop inset rect — skipped (no scene margins in the port).
+  // Java L361-367 — "for better inset visuals": paint the TOP safe-area strip
+  // with Tex.paneRight above the buttons. Y-axis flip: Java (y-up) draws
+  // [y, y+marginTop] where y = root-area top = screenH-marginTop → the gutter
+  // ABOVE the root area; the port (y-down) draws [y-marginTop, y] where y =
+  // root-area top = marginTop → the gutter [0, marginTop]. Zero height when
+  // there is no notch (marginTop == 0 → draws nothing, like Java).
+  cont.rect((batch, x, y, w) => {
+    const scene = Core.scene;
+    if (scene !== null && scene.marginTop > 0) {
+      Draw.color(); // Java L364: reset to white before the pane texture
+      Styles.paneRight.draw(batch, x, y - scene.marginTop, w, scene.marginTop);
+    }
+  }).fillX().row();
 
   // paused in portrait mode (Java L370-372) — the landscape "paused" banner
   // (HudFragment.java L290) hides on mobile portrait, this label replaces it.
@@ -479,7 +492,18 @@ export function buildMobileInputOverlays(parent: Group): void {
     t.add(new ProviderSpacer(() => 0, () => (showCancel() ? 50 : 0)));
     t.row();
 
-    // Java L319-322: marginBottom inset rect — skipped (no scene margins).
+    // Java L318-322 — "for better looking insets": paint the BOTTOM safe-area
+    // strip with Styles.black6. Java (y-up) draws `.draw(x, 0, w, y)` where
+    // y = the row's y = root-area bottom = marginBottom → the gutter [0, y]
+    // from the screen bottom; the port (y-down) row sits at root-area bottom
+    // = screenH - marginBottom, so drawing [y, y+marginBottom] covers the
+    // same strip. Zero height when marginBottom == 0 (draws nothing).
+    t.rect((batch, x, y, w) => {
+      const scene = Core.scene;
+      if (scene !== null && scene.marginBottom > 0) {
+        Styles.black6.draw(batch, x, y, w, scene.marginBottom);
+      }
+    }).fillX().row();
   });
 
   // [3] schematic flip/rotate/save table (Java L324-343)

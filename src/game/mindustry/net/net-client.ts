@@ -698,6 +698,9 @@ let activeJoin: ActiveJoin | null = null;
 function closeActiveJoin(): void {
   const join = activeJoin;
   activeJoin = null;
+  // Back to local singleplayer semantics — Java net.active() goes false here,
+  // re-enabling the client-side wave logic (state.update's isNetClient gate).
+  state.isNetClient = false;
   if (join === null) return;
   for (const t of join.timers) clearTimeout(t);
   join.timers.length = 0;
@@ -880,6 +883,10 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
   // connectConfirm post (the UI half — join.hide/loadfrag.hide — is the
   // onWorldLoaded callback).
   state.set(State.playing);
+  // Java gates the whole Logic wave section on !net.active() — from here on
+  // the SERVER owns waves (they arrive as in-world packets, not ported yet);
+  // the client must not tick the timer or spawn enemies locally.
+  state.isNetClient = true;
   const confirm = new Uint8Array(6);
   confirm[0] = 0; // u16 frame length = 4
   confirm[1] = 4;

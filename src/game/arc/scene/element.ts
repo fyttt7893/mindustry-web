@@ -336,8 +336,9 @@ export const elementHooks: {
 } = { createTable: null };
 
 /** Java Core.app.isMobile() for the arc layer — set from Vars.mobile at boot
- * (mindustry/core/vars.ts) so the engine stays decoupled from game code. */
-function isMobileApp(): boolean {
+ * (mindustry/core/vars.ts) so the engine stays decoupled from game code.
+ * Exported for sibling arc modules (widgets.ts TextField.addInputDialog). */
+export function isMobileApp(): boolean {
   return (globalThis as unknown as { __mindustryMobile__?: boolean }).__mindustryMobile__ === true;
 }
 

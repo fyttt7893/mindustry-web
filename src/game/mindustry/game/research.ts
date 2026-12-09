@@ -852,6 +852,32 @@ export function bankOnRunEnd(): void {
   bankedRunKey = runKey;
 }
 
+/**
+ * Java Logic.sectorCapture tail (Logic.java L416-418): "save, just in case" —
+ * `if(!headless && !net.client()){ control.saves.saveSector(state.rules.sector); }`
+ * (Saves.java L253-262 → SaveIO write → SectorInfo.prepare L197-220). The
+ * sector is saved IMMEDIATELY at capture, so a hard page reload between the
+ * capture and the run end cannot lose the capture state. The port analog
+ * re-runs the exact bank writes of bankCurrentSectorItems (items +
+ * bestCoreType + wave; the wasCaptured flag was already persisted by
+ * captureSector above) but deliberately does NOT arm bankedRunKey — the
+ * run-end bank (logic.reset / ResetEvent → bankOnRunEnd) still runs later
+ * and overwrites with newer data, matching Java where the next saveSector
+ * write is simply newer.
+ * W18-A10 item 24 GAP, rebuilt W19-A9 (the original fix landed 11:0x on the
+ * lost proj-run farm, after the c401a18 mirror snapshot): without this,
+ * capture → hard reload lost bestCoreType, so numbered neighbours stayed
+ * locked (SerpuloPlanetGenerator.allowNumberedLaunch L91-93 requires
+ * info.bestCoreType.size >= 4 to select/land on a numbered sector).
+ */
+export function saveSectorAtCapture(): void {
+  const key = parseSectorKey(state.rules.sector);
+  if (key === null) return;
+  appSettings().putJson(sectorItemsKey(key.planet, key.id), snapshotCoreItems());
+  appSettings().putInt(bestCoreKey(key.planet, key.id), liveBestCoreSize());
+  appSettings().putInt(sectorWaveKey(key.planet, key.id), state.wave);
+}
+
 /** Whether a banked item storage exists for this sector (re-entry gate). */
 export function hasSectorItems(planet: string, id: number): boolean {
   return appSettings().has(sectorItemsKey(planet, id));
@@ -1432,6 +1458,7 @@ export const researchApi = {
   campaignItemPool,
   unlimitedItemPool,
   bankCurrentSectorItems,
+  saveSectorAtCapture,
   hasSectorItems,
   loadSectorItems,
   saveSectorItems,

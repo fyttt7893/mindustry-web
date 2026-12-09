@@ -53,6 +53,9 @@ import { aboutDialog } from './dialogs-about';
 import { modsDialog } from './dialogs-mods';
 import { editorDialog, editorMapsDialog } from './dialogs-editor';
 import { fullTextDialog } from './dialogs-fulltext';
+// W19-B3 R4: safe-inset scene margins (leaf module — see safemargins.ts for
+// why this is not in mobileui.ts).
+import { updateSceneMargins } from './safemargins';
 
 // ---------------------------------------------------------------------------
 // Fonts (mindustry.ui.Fonts)
@@ -330,6 +333,11 @@ class UIImpl {
 
   /** UI.init() — build the scene groups, fragments and dialogs. */
   init(scene: Scene): void {
+    // W19-B3 R4 — Java UI.loadSync (UI.java L122-127) runs updateMargins()
+    // right after Core.scene is created and made the input processor
+    // (launcher.ts does both before UI.init); refresh the safe-inset margins
+    // at the same point so every fill-parent layout lands inside the notch.
+    updateSceneMargins();
     // W8-R4: Styles.load() first ran during UI.load() when Core.scene was
     // still null — its scene-registry install block was skipped, leaving
     // implicit-style widgets (TextField etc.) frameless. Re-run it now that
@@ -392,6 +400,9 @@ class UIImpl {
   }
 
   resize(scene: Scene, width: number, height: number): void {
+    // W19-B3 R4 — Java UI.resize (UI.java L275-281): updateMargins() runs
+    // BEFORE scene.resize so rotation re-reads env(safe-area-inset-*) first.
+    updateSceneMargins();
     scene.resize(width, height);
     Events.fire(new ResizeEvent());
   }

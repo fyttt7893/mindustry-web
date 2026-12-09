@@ -100,6 +100,30 @@ export const WorldLabelFlags = {
 } as const;
 
 /**
+ * Port CSS-space → Java physical-space factor (mobile dpr; 1 on desktop —
+ * arc Scl.java L29 ignores density there — and headless/SSR). Same source
+ * as font.ts rasterScaleDpr; core/vars.ts L466-468 sets port Scl.scl =
+ * JavaScl/dpr on mobile, so Java-space values = CSS-space × dprFactor().
+ */
+function dprFactor(): number {
+  if ((globalThis as { __mindustryMobile__?: boolean }).__mindustryMobile__ !== true) return 1;
+  if (typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0) {
+    return window.devicePixelRatio;
+  }
+  return 1;
+}
+
+/**
+ * Java physical-space Scl.scl(1f) = port CSS-space Scl.scl × dpr — the same
+ * factor the Font ctor uses to size its raster (font.ts ctor `sclJava`).
+ * WorldLabelComp.java L77 `Scl.scl(1f)`. Local copy (font.ts is A8-owned;
+ * keep in sync with production.ts / buildblock.ts — W19-B2 F2).
+ */
+function javaScl(): number {
+  return Scl.scl * dprFactor();
+}
+
+/**
  * WorldLabel.drawAt (WorldLabelComp.java L88-135): outlined/floating label
  * in world space. Font scale `0.25f * fontSize / Scl.scl(1f)` divided by
  * the camera autoscale factor; optional translucent black background;

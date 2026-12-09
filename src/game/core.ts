@@ -39,6 +39,12 @@ export interface GraphicsApi {
   requestCursor(style: string): void;
   isFullscreen(): boolean;
   setFullscreen(v: boolean): void;
+  /**
+   * The safe-area insets in CSS px, in the order LEFT, RIGHT, TOP, BOTTOM
+   * (arc Graphics.java L103-106 — base implementation returns all zeros).
+   * W19-B3 R4: consumed by UI.updateMargins (mindustry/ui/safemargins.ts).
+   */
+  getSafeInsets(): number[];
 }
 
 export interface AudioApi {

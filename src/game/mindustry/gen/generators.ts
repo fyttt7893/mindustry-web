@@ -60,6 +60,21 @@ import { mapFallback, modContentNameMap } from '@/game/mindustry/io/saveio';
 import type { Block } from '@/game/mindustry/world/block';
 import { generateSpawns, setGeneratedSpawns } from '@/game/mindustry/game/waves';
 import { Liquids } from '@/game/mindustry/content/liquids';
+import { GenRand, GenerateFilter, GenerateInput, hasSurface } from '@/game/mindustry/gen/generate-filter';
+// W19-C1/R11: the 8 remaining map filters (filters-extra.ts) wired into
+// FILTER_REGISTRY below. Base classes now live in generate-filter.ts (its own
+// Java file, GenerateFilter.java) so this import direction creates NO cycle —
+// filters-extra extends the leaf module, never this file.
+import {
+  BlendFilter, DistortFilter, MedianFilter, OreMedianFilter,
+  RandomItemFilter, SpawnPathFilter, TerrainFilter, LogicFilter,
+} from '@/game/mindustry/gen/filters-extra';
+import { ItemStack } from '@/game/mindustry/type/types';
+import type { Item } from '@/game/mindustry/type/types';
+
+// API compat: GenerateFilter/GenerateInput moved to generate-filter.ts (W19-C1)
+// — every existing importer of this module keeps working unchanged.
+export { GenerateFilter, GenerateInput } from '@/game/mindustry/gen/generate-filter';
 
 export interface GenOptions {
   width?: number;
@@ -110,11 +125,7 @@ function blockByName(name: string): Block | null {
   return content.getByName<Block>(ContentType.block, name);
 }
 
-/** Floor.hasSurface() — !isLiquid && !solid (Floor.java L324-326). */
-function hasSurface(floor: Block): boolean {
-  const f = floor as Block & { isLiquid?: boolean };
-  return f.isLiquid !== true && !floor.solid;
-}
+// hasSurface moved to generate-filter.ts (W19-C1; used by GenerateFilter.apply)
 
 /** Floor.isDeep() — drownTime > 0 (Floor.java L327-329). */
 function isDeep(floor: Block): boolean {
@@ -163,83 +174,7 @@ interface Vec3 {
   z: number;
 }
 
-/**
- * arc.math.Rand — bit-exact xorshift128+ port for the generator streams
- * (Rand.java). WHY LOCAL (W10-F5): the two shared "arc-exact" Rand copies
- * (entities/effects.ts ArcRand, graphics/layer.ts ArcRand) are missing the
- * `s1 ^= s1 << 23` shift-XOR step of xorshift128+ (they do `s1 = s1 << 23`),
- * so their streams are NOT arc's — disproven with a Java cross-check against
- * arc/math/Rand.java (see the W10-F5 report; one-line fixes for the shared
- * copies go to the orchestrator). Verified bit-exact for every generator
- * draw kind: setSeed, nextLong, nextLong(n) rejection, nextFloat, nextDouble.
- */
-class GenRand {
-  private seed0 = 0n;
-  private seed1 = 0n;
-
-  /** Rand.murmurHash3 (Rand.java L53-61) — unsigned >>> shifts, 64-bit wrap. */
-  private static murmurHash3(x: bigint): bigint {
-    let h = BigInt.asIntN(64, x);
-    h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
-    h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xff51afd7ed558ccdn));
-    h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
-    h = BigInt.asIntN(64, BigInt.asUintN(64, h * 0xc4ceb9fe1a85ec53n));
-    h = BigInt.asIntN(64, (BigInt.asUintN(64, h) >> 33n) ^ h);
-    return h;
-  }
-
-  /** Rand.setSeed (Rand.java L180-184): murmur(seed or Long.MIN), then again. */
-  setSeed(seed: bigint): void {
-    const s0 = GenRand.murmurHash3(seed === 0n ? 0x8000000000000000n : seed);
-    this.seed0 = s0;
-    this.seed1 = GenRand.murmurHash3(s0);
-  }
-
-  /** Rand.nextLong (Rand.java L69-75) — the xorshift128+ step. */
-  nextLong(): bigint {
-    let s1 = this.seed0;
-    const s0 = this.seed1;
-    this.seed0 = s0;
-    s1 = BigInt.asIntN(64, s1 ^ BigInt.asIntN(64, s1 << 23n)); // s1 ^= s1 << 23
-    const next = BigInt.asIntN(64,
-      s1 ^ s0 ^ (BigInt.asUintN(64, s1) >> 17n) ^ (BigInt.asUintN(64, s0) >> 26n));
-    this.seed1 = next;
-    return BigInt.asIntN(64, next + s0);
-  }
-
-  /** Rand.nextLong(n) (Rand.java L115-122) — the rejection rule; nextInt(n) delegates here. */
-  nextIntBound(n: number): number {
-    const bn = BigInt(n);
-    for (;;) {
-      const bits = BigInt.asUintN(64, this.nextLong()) >> 1n; // >>> 1
-      const value = bits % bn;
-      if (BigInt.asIntN(64, bits - value + (bn - 1n)) >= 0n) return Number(value);
-    }
-  }
-
-  /** Rand.nextFloat (Rand.java L142-144): (nextLong() >>> 40) * NORM_FLOAT. */
-  nextFloat(): number {
-    // 2^-24 as `2 ** -24`: `1 / (1 << 24)` would work too (24 < 32), but see
-    // the nextDouble note below for why exponent form is used consistently.
-    return Number(BigInt.asUintN(64, this.nextLong()) >> 40n) * 2 ** -24;
-  }
-
-  /** Rand.nextDouble (Rand.java L131-133): (nextLong() >>> 11) * NORM_DOUBLE. */
-  nextDouble(): number {
-    // NORM_DOUBLE = 2^-53. NOT `1 / (1 << 53)`: JS `<<` truncates to 32 bits,
-    // so `1 << 53` is 2^21 (the trap logic/logic.ts ArcRand fell into).
-    return Number(BigInt.asUintN(64, this.nextLong()) >> 11n) * 2 ** -53;
-  }
-
-  /** Rand.random(float max) (Rand.java L194-196): nextFloat() * max. */
-  random(max: number): number;
-  /** Rand.random(float min, float max) (Rand.java L203-205). */
-  random(min: number, max: number): number;
-  random(minOrMax: number, max?: number): number {
-    if (max === undefined) return this.nextFloat() * minOrMax;
-    return minOrMax + (max - minOrMax) * this.nextFloat();
-  }
-}
+// GenRand moved to generate-filter.ts (W19-C1; re-imported above)
 
 function dst3(a: Vec3, x: number, y: number, z: number): number {
   const dx = a.x - x, dy = a.y - y, dz = a.z - z;
@@ -1820,153 +1755,10 @@ export function tileHash(tiles: Tiles = world.tiles): number {
 //  MapIO.loadMap. Java sources: GenerateFilter.java + the filter classes.)
 // ===========================================================================
 
-/**
- * Lazily-created seeded rand for chanceAt (self-contained — no shared state).
- */
-let filterSeedRand: GenRand | null = null;
-
-/**
- * Mathf.randomSeed(long) (arc Mathf.java L311-314): `seedr.setSeed(seed *
- * 99999); return seedr.nextFloat();` — the 64-bit-seed variant used by
- * GenerateFilter.chance (its input is a Pack.longInt). Java's `seedr` is a
- * single static Rand re-seeded per call, so a module-local instance is
- * equivalent.
- */
-function randomSeedFloatBig(seed: bigint): number {
-  (filterSeedRand ??= new GenRand()).setSeed(BigInt.asIntN(64, seed * 99999n));
-  return filterSeedRand.nextFloat();
-}
-
-/** Tile provider for filter queries (GenerateFilter.GenerateInput.TileProvider). */
-type TileProvider = (x: number, y: number) => Tile;
-
-/** GenerateFilter.GenerateInput (one instance per application). */
-export class GenerateInput {
-  x = 0;
-  y = 0;
-  width = 0;
-  height = 0;
-  floor: Block = airBlock();
-  block: Block = airBlock();
-  overlay: Block = airBlock();
-  packedData = 0n;
-  private buffer: TileProvider | null = null;
-
-  begin(width: number, height: number, buffer: TileProvider): void {
-    this.buffer = buffer;
-    this.width = width;
-    this.height = height;
-  }
-
-  set(tile: Tile): void {
-    this.setRaw(tile.x, tile.y, tile.block, tile.floor, tile.overlay, tile.getPackedData());
-  }
-
-  setRaw(x: number, y: number, block: Block, floor: Block, overlay: Block, packedData: bigint): void {
-    this.floor = floor;
-    this.block = block;
-    this.overlay = overlay;
-    this.x = x;
-    this.y = y;
-    this.packedData = packedData;
-  }
-
-  tile(x: number, y: number): Tile {
-    return this.buffer!(Mathf.clamp(Math.trunc(x), 0, this.width - 1), Mathf.clamp(Math.trunc(y), 0, this.height - 1));
-  }
-}
-
-/**
- * GenerateFilter — base class (GenerateFilter.java).
- * The apply(Tiles, GenerateInput) wrapper writes each tile's mutated
- * floor/block/overlay + packed data back; subclasses override applyTile (the
- * Java `apply(GenerateInput)` per-tile hook) or the whole apply (CoreSpawn /
- * EnemySpawn operate on the full tile set).
- */
-export abstract class GenerateFilter {
-  seed = 0;
-
-  /** GenerateFilter.apply(Tiles, GenerateInput) — unbuffered branch (Java L49-63). */
-  apply(tiles: Tiles, input: GenerateInput): void {
-    for (const tile of tiles) {
-      input.set(tile);
-      this.applyTile(input);
-
-      // Java: if(input.floor instanceof Floor floor) — filters only ever assign
-      // floor blocks here, so the instanceof is always true in practice.
-      tile.setFloor(input.floor);
-      tile.setOverlay(
-        !hasSurface(input.floor) && input.overlay instanceof OreBlock && (input.overlay as FloorBlock).needsSurface
-          ? airBlock()
-          : input.overlay,
-      );
-
-      if (!tile.synthetic() && !input.block.synthetic()) {
-        tile.setBlock(input.block);
-      }
-      tile.setPackedData(input.packedData);
-    }
-  }
-
-  /** Java apply(GenerateInput) — the per-tile hook. */
-  applyTile(_input: GenerateInput): void {}
-
-  /** set the seed to a random number (Java randomize). */
-  randomize(): void {
-    this.seed = Math.floor(Math.random() * 999999999);
-  }
-
-  // -- utility generation functions (Java L106-134; +10 offsets because noise
-  //    has similar values at 0,0) ------------------------------------------
-
-  protected noiseTile(input: GenerateInput, scl: number, mag: number): number {
-    return Simplex.noise2d(this.seed, 1, 0, 1 / scl, input.x + 10, input.y + 10) * mag;
-  }
-
-  protected noiseTileOct(input: GenerateInput, scl: number, mag: number, octaves: number, persistence: number): number {
-    return Simplex.noise2d(this.seed, octaves, persistence, 1 / scl, input.x + 10, input.y + 10) * mag;
-  }
-
-  protected noise(x: number, y: number, scl: number, mag: number, octaves: number, persistence: number): number {
-    return Simplex.noise2d(this.seed, octaves, persistence, 1 / scl, x + 10, y + 10) * mag;
-  }
-
-  protected rnoise(x: number, y: number, scl: number, mag: number): number {
-    return Ridged.noise2d(this.seed + 1, Math.trunc(x), Math.trunc(y), 1 / scl) * mag;
-  }
-
-  protected rnoiseOct(x: number, y: number, octaves: number, scl: number, falloff: number, mag: number): number {
-    return Ridged.noise2d(this.seed + 1, Math.trunc(x), Math.trunc(y), octaves, falloff, 1 / scl) * mag;
-  }
-
-  /**
-   * Java chance(x, y) = Mathf.randomSeed(Pack.longInt(x, y + seed))
-   * (GenerateFilter.java L132-134). Pack.longInt packs two 32-bit halves into
-   * a long (Pack.java L35-37): `(((long)x) << 32) | (y & 0xffffffffL)` — NOT
-   * Point2.pack's 16-bit halves. Renamed from `chance` to `chanceAt`:
-   * ScatterFilter has a `chance` FIELD (the JSON option "chance",
-   * ScatterFilter.java L10) and a TS class field would shadow this method
-   * ("this.chance is not a function"); Java allows the field/method name
-   * collision, JavaScript does not.
-   */
-  protected chanceAt(x: number, y: number): number {
-    const packed = BigInt.asIntN(64,
-      (BigInt(x | 0) << 32n) | BigInt.asUintN(32, BigInt((y + this.seed) | 0)));
-    return randomSeedFloatBig(packed);
-  }
-
-  // -- JSON field IO (arc Json readFields against this class) ---------------
-
-  /** field name → value type for genfilters JSON reading. */
-  fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
-    return { seed: 'int' };
-  }
-
-  /** JSON key aliases (arc Json field names vs option names). */
-  fieldAlias(key: string): string {
-    return key;
-  }
-}
+// GenerateFilter/GenerateInput (+ GenRand, randomSeedFloatBig, hasSurface)
+// moved to generate-filter.ts (W19-C1) and re-imported/re-exported above —
+// filters-extra.ts extends the leaf module so the FILTER_REGISTRY wiring
+// below creates no import cycle. Java: GenerateFilter.java.
 
 /** OreFilter.java. */
 export class OreFilter extends GenerateFilter {
@@ -2265,6 +2057,20 @@ const FILTER_REGISTRY: Map<string, new () => GenerateFilter> = (() => {
     ['mirror', MirrorFilter],
     ['coreSpawn', CoreSpawnFilter],
     ['enemySpawn', EnemySpawnFilter],
+    // W19-C1/R11 — the 8 remaining filters (filters-extra.ts). Short tags:
+    // JsonIO.java L350-354 registers Strings.camelize(simpleName
+    // .replace("Filter","")) for every class in Maps.allFilterTypes
+    // (Maps.java L32-37) — these 7 are in that list. RandomItemFilter is NOT
+    // in allFilterTypes (no short tag in Java; only the FQCN below resolves
+    // there) — 'randomItem' is accepted here as a lenient extra.
+    ['blend', BlendFilter],
+    ['distort', DistortFilter],
+    ['logic', LogicFilter],
+    ['median', MedianFilter],
+    ['oreMedian', OreMedianFilter],
+    ['randomItem', RandomItemFilter],
+    ['spawnPath', SpawnPathFilter],
+    ['terrain', TerrainFilter],
     ['mindustry.maps.filters.ScatterFilter', ScatterFilter],
     ['mindustry.maps.filters.OreFilter', OreFilter],
     ['mindustry.maps.filters.NoiseFilter', NoiseFilter],
@@ -2273,6 +2079,16 @@ const FILTER_REGISTRY: Map<string, new () => GenerateFilter> = (() => {
     ['mindustry.maps.filters.MirrorFilter', MirrorFilter],
     ['mindustry.maps.filters.CoreSpawnFilter', CoreSpawnFilter],
     ['mindustry.maps.filters.EnemySpawnFilter', EnemySpawnFilter],
+    // FQCN aliases (arc Json falls back to Class.forName for unknown tags;
+    // readFilterObject strips the pre-v7 "io.anuke." prefix above).
+    ['mindustry.maps.filters.BlendFilter', BlendFilter],
+    ['mindustry.maps.filters.DistortFilter', DistortFilter],
+    ['mindustry.maps.filters.LogicFilter', LogicFilter],
+    ['mindustry.maps.filters.MedianFilter', MedianFilter],
+    ['mindustry.maps.filters.OreMedianFilter', OreMedianFilter],
+    ['mindustry.maps.filters.RandomItemFilter', RandomItemFilter],
+    ['mindustry.maps.filters.SpawnPathFilter', SpawnPathFilter],
+    ['mindustry.maps.filters.TerrainFilter', TerrainFilter],
   ];
   return new Map(entries);
 })();
@@ -2391,6 +2207,15 @@ export function parseLenientJson(text: string): LenientJson {
   return result;
 }
 
+/** Java JsonIO Item serializer (JsonIO.java L177-190): by name, null → copper fallback. */
+function filterItem(name: LenientJson): Item {
+  if (typeof name !== 'string' && typeof name !== 'number') {
+    return content.getByName<Item>(ContentType.item, 'copper')!;
+  }
+  const item = content.getByName<Item>(ContentType.item, String(name));
+  return item ?? content.getByName<Item>(ContentType.item, 'copper')!;
+}
+
 /** Reads one filter object from parsed genfilters JSON (arc Json readFields). */
 function readFilterObject(data: { [key: string]: LenientJson }): GenerateFilter {
   const cls = data['class'];
@@ -2426,6 +2251,29 @@ function readFilterObject(data: { [key: string]: LenientJson }): GenerateFilter 
           throw new Error(`filter "${name}": bad block value for "${field}"`);
         }
         (filter as unknown as Record<string, Block>)[field] = filterBlock(String(value));
+        break;
+      case 'string':
+        // W19-C1/R11: LogicFilter.code — a plain String field (arc Json
+        // readFields; quoted or bare token per parseLenientJson).
+        (filter as unknown as Record<string, string | null>)[field] =
+          value == null ? null : String(value);
+        break;
+      case 'itemstacks':
+        // W19-C1/R11: RandomItemFilter.drops — ItemStack[] via the JsonIO
+        // serializer (JsonIO.java L259-272): [{item:"copper", amount:N}, ...].
+        if (!Array.isArray(value)) {
+          throw new Error(`filter "${name}": bad item stack list for "${field}"`);
+        }
+        (filter as unknown as Record<string, ItemStack[]>)[field] = value.map((entry) => {
+          if (typeof entry !== 'object' || entry == null || Array.isArray(entry)) {
+            throw new Error(`filter "${name}": bad item stack entry for "${field}"`);
+          }
+          const amount = entry['amount'];
+          return new ItemStack(
+            filterItem(entry['item'] ?? 'copper'),
+            typeof amount === 'number' ? amount : parseInt(String(amount ?? '0'), 10) || 0,
+          );
+        });
         break;
     }
   }

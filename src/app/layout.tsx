@@ -22,6 +22,11 @@ const geistMono = Geist_Mono({
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
+  // W19-B3 (R4 safe insets): `env(safe-area-inset-*)` reports 0 unless the
+  // page extends under the notch — Java Mindustry is a native edge-to-edge
+  // app, so cover mode + scene margins (ui/safemargins.ts, Java UI.java
+  // L257-273) is the 1:1 behavior. Non-notched/desktop displays: no change.
+  viewportFit: "cover",
 };
 
 export const metadata: Metadata = {

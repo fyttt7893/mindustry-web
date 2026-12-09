@@ -1871,6 +1871,13 @@ export class GameState {
    * The `tick`/`updateId` counters are advanced by the Logic port.
    */
   public update(): void {
+    // Java Logic.update gates the whole wave section on !net.active()
+    // (Logic.java: `if(state.rules.waves && state.rules.waveTimer &&
+    // !state.isEditor() && !net.active())` — an MP client must not tick the
+    // wave timer locally either; the server owns waves and broadcasts them).
+    // `isNetClient` is a plain flag set by net-client (no import — avoids a
+    // state.ts ↔ net-client.ts cycle; the brief's registry pattern).
+    if (this.isNetClient) return;
     if (this.rules.waves && this.rules.waveTimer && !this.gameOver) {
       if (!this.isWaitingWave()) {
         this.wavetime = Math.max(this.wavetime - Time.delta, 0);
@@ -1881,6 +1888,14 @@ export class GameState {
       this.runWave();
     }
   }
+
+  /**
+   * True while a multiplayer client connection is live (net-client sets it on
+   * world load and clears it on close — the Java analog is `net.active()` for
+   * the wave logic above). Plain field: net-client already imports state.ts,
+   * so wiring goes state ← net-client with no reverse import.
+   */
+  isNetClient = false;
 
   /** Logic.runWave: spawn enemies, advance the wave, reset the timer, fire WaveEvent. */
   public runWave(): void {

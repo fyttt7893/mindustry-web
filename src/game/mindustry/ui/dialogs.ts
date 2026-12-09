@@ -3835,14 +3835,25 @@ class JoinDialogImpl extends BaseDialog {
           if (scene != null) UI.hideAll(scene);
           UI.showHUD();
           control.begin();
+          // W19-A7: the stream's PlayerComp x/y is (0,0) on a fresh join (the
+          // server positions the player via in-world setPosition packets, not
+          // ported). Java's own fallback for a zero player position is the
+          // team core (Control.java L97-107) — which control.begin() just
+          // applied. Only override the unit/camera when the stream actually
+          // carried a non-zero position; otherwise the camera was stomped to
+          // the world corner (0,0) → the joined world rendered as a black
+          // viewport (out-of-map space) even though the world data is fine.
+          const hasView = viewPos.x !== 0 || viewPos.y !== 0;
           const unit = Vars.player.unit as { x?: number; y?: number } | null;
-          if (unit != null && typeof unit.x === 'number' && typeof unit.y === 'number') {
+          if (unit != null && hasView && typeof unit.x === 'number' && typeof unit.y === 'number') {
             unit.x = viewPos.x;
             unit.y = viewPos.y;
           }
-          renderer.camera.position.set(viewPos.x, viewPos.y);
-          renderer.clamp();
-          renderer.camera.update();
+          if (hasView) {
+            renderer.camera.position.set(viewPos.x, viewPos.y);
+            renderer.clamp();
+            renderer.camera.update();
+          }
           console.log('[join] world loaded; entered server world at', viewPos.x.toFixed(1), viewPos.y.toFixed(1));
         },
         // Call.kick(KickReason) — NetClient.java L401-413. The client already

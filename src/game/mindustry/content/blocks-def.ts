@@ -998,6 +998,12 @@ export class WallCrafterBlock extends Block {
     this.envEnabled |= Env.space;
     this.flags.add(BlockFlag.drill);
   }
+
+  /** Java WallCrafter.rotatedOutput (WallCrafter.java L114-117) — false
+   *  despite rotate=true; conveyor blend bits key off this. */
+  rotatedOutput(_x: number, _y: number): boolean {
+    return false;
+  }
 }
 
 /** Drill — standard rotating drill. */
@@ -1056,6 +1062,12 @@ export class BeamDrillBlock extends Block {
     this.ambientSoundVolume = 0.05;
     this.ambientSound = 'loopMineBeam';
     this.flags.add(BlockFlag.drill);
+  }
+
+  /** Java BeamDrill.rotatedOutput (BeamDrill.java L102-105) — false despite
+   *  rotate=true; conveyor blend bits key off this. */
+  rotatedOutput(_x: number, _y: number): boolean {
+    return false;
   }
 }
 
@@ -1502,6 +1514,15 @@ export class DuctRouterBlock extends Block {
     this.clearOnDoubleTap = true;
     this.priority = TargetPriority.transport;
   }
+
+  /** Java DuctRouter.rotatedOutput (DuctRouter.java L71-74) — the duct router
+   *  does NOT rotate its output despite rotate=true (it feeds all sides).
+   *  Autotiler.lookingAtEither's `!otherblock.rotatedOutput(x, y)` clause
+   *  (distribution.ts blockRotatedOutputAt) keys off this for duct/conduit
+   *  blend bits. StackRouter (surge-router) inherits. */
+  rotatedOutput(_x: number, _y: number): boolean {
+    return false;
+  }
 }
 
 /** StackRouter (extends DuctRouter). */
@@ -1534,6 +1555,13 @@ export class OverflowDuctBlock extends Block {
     this.rotate = true;
     this.underBullets = true;
     this.priority = TargetPriority.transport;
+  }
+
+  /** Java OverflowDuct.rotatedOutput (OverflowDuct.java L58-61) — returns
+   *  false despite rotate=true; underflow-duct (same class, invert=true)
+   *  inherits. Drives duct blend bits (Autotiler.lookingAtEither). */
+  rotatedOutput(_x: number, _y: number): boolean {
+    return false;
   }
 }
 
@@ -1782,6 +1810,12 @@ export class HeaterGeneratorBlock extends ConsumeGeneratorBlock {
     this.rotate = true;
     this.canOverdrive = false;
     this.drawArrow = true;
+  }
+
+  /** Java HeaterGenerator.rotatedOutput (HeaterGenerator.java L33-36) —
+   *  false despite rotate=true; conveyor blend bits key off this. */
+  rotatedOutput(_x: number, _y: number): boolean {
+    return false;
   }
 }
 
@@ -2925,6 +2959,12 @@ export class PayloadUnloaderBlock extends PayloadBlockDef {
     this.outputsLiquid = true;
     this.loadPowerDynamic = false;
     this.canOverdrive = false;
+  }
+
+  /** Java PayloadUnloader.rotatedOutput (PayloadUnloader.java L27-30) —
+   *  false despite rotate=true; conveyor blend bits key off this. */
+  rotatedOutput(_x: number, _y: number): boolean {
+    return false;
   }
 }
 

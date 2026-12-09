@@ -12,7 +12,7 @@
  * run with the GenericCrafterBuild behavior — heat input is treated as
  * satisfied (documented deviation; heat wave can refine).
  */
-import { Mathf, Rect } from '@/game/arc/util/math';
+import { Mathf, Rect, Scl } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { Reads, Writes } from '@/game/arc/util/io';
 import { content, ContentType } from '@/game/mindustry/core/content';
@@ -647,6 +647,27 @@ function drawPlaceText(text: string, block: Block, x: number, y: number, valid: 
 const placeTextLayout = new GlyphLayout();
 
 /**
+ * Java physical-space Scl.scl(1f) = port CSS-space Scl.scl × dpr — the same
+ * factor the Font ctor uses to size its raster (font.ts ctor `sclJava`; arc
+ * Scl.java L20-34 mobile branch, core/vars.ts L466-468 sets port
+ * Scl.scl = JavaScl/dpr). The port's font layout metrics are Java-physical/dpr
+ * AND the world camera is CSS-space (Java physical px / dpr), so in-world text
+ * needs the NUMERIC Java scale: Block.java L542 `1f/4f/Scl.scl(1f)`,
+ * WorldLabelComp.java L77. Dividing by CSS-space Scl.scl alone (0.667 at dpr3)
+ * — or by 1 — leaves mobile world text 1.5-3× too large (#13). Desktop:
+ * Scl.scl is 1 and density is ignored (arc Scl.java L29) → 1 (unchanged).
+ * Local copy (font.ts is A8-owned; W19-B2 F2 suggested exporting javaScl from
+ * there — keep in sync if that lands).
+ */
+function javaScl(): number {
+  if ((globalThis as { __mindustryMobile__?: boolean }).__mindustryMobile__ !== true) return Scl.scl;
+  const dpr = typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0
+    ? window.devicePixelRatio
+    : 1;
+  return Scl.scl * dpr;
+}
+
+/**
  * Java Block.drawPlaceText (world/Block.java L535-565): draws a quarter-scale
  * outline-font string with a two-pass underline above the placement position.
  */
@@ -658,32 +679,43 @@ function drawPlaceTextColored(text: string, block: Block, x: number, y: number, 
   const layout = placeTextLayout;
   const ints = font.usesIntegerPositions();
   font.setUseIntegerPositions(false);
-  // Java: 1f / 4f / Scl.scl(1f); Scl.scl(1) == 1 on desktop/web (arc Scl.java)
-  font.data.setScale(1 / 4 / 1);
-  layout.setText(font, text);
+  // Java: 1f / 4f / Scl.scl(1f) (Block.java L542) — Scl.scl(1) is the
+  // PHYSICAL-space factor (mobile dpr3 → 2), so the divisor is javaScl()
+  // (= Scl.scl × dpr = the Font ctor's sclJava), NOT 1 and NOT the CSS-space
+  // Scl.scl (W19-B2 F2; #13 mobile world text 2× too large). Desktop: 1.
+  font.data.setScale(1 / 4 / javaScl());
+  try {
+    layout.setText(font, text);
 
-  const width = layout.width;
+    const width = layout.width;
 
-  font.color.setc(color); // Java font.setColor(color)
-  const dx = x * tilesize + block.offset, dy = y * tilesize + block.offset + (block.size * tilesize) / 2 + 3;
-  // W14-A4: drawWorld — the world pass is y-up; plain font.draw (y-down UI
-  // variant) rendered this text vertically mirrored (Block.drawPlaceText's
-  // Java body is a plain y-up Font.draw).
-  font.drawWorld(text, dx, dy + layout.height + 1, undefined, Align.center);
-  const lineY = dy - 1;
-  if (drawLine) {
-    Lines.stroke(2, Color.darkGray);
-    Lines.line(dx - layout.width / 2 - 2, lineY, dx + layout.width / 2 + 1.5, lineY);
-    Lines.stroke(1, color);
-    Lines.line(dx - layout.width / 2 - 2, lineY, dx + layout.width / 2 + 1.5, lineY);
+    font.color.setc(color); // Java font.setColor(color)
+    const dx = x * tilesize + block.offset, dy = y * tilesize + block.offset + (block.size * tilesize) / 2 + 3;
+    // W14-A4: drawWorld — the world pass is y-up; plain font.draw (y-down UI
+    // variant) rendered this text vertically mirrored (Block.drawPlaceText's
+    // Java body is a plain y-up Font.draw).
+    font.drawWorld(text, dx, dy + layout.height + 1, undefined, Align.center);
+    const lineY = dy - 1;
+    if (drawLine) {
+      Lines.stroke(2, Color.darkGray);
+      Lines.line(dx - layout.width / 2 - 2, lineY, dx + layout.width / 2 + 1.5, lineY);
+      Lines.stroke(1, color);
+      Lines.line(dx - layout.width / 2 - 2, lineY, dx + layout.width / 2 + 1.5, lineY);
+    }
+
+    return width;
+  } finally {
+    // Java restore tail (Block.java L558-561) — MUST run even when the lazy
+    // rasterizer throws mid-layout: FontData.setScale is RELATIVE (multiplies
+    // the current scale), so a leaked 1/8 scale would render every later text
+    // of this font at ~1% size ("text disappears, icons stay" — W19-B2 F3;
+    // the port's render loop swallows per-callback exceptions, unlike Java
+    // where an exception kills the visible frame).
+    font.setUseIntegerPositions(ints);
+    font.color.setc(Color.white); // Java font.setColor(Color.white)
+    font.data.setScale(1);
+    Draw.reset();
   }
-
-  font.setUseIntegerPositions(ints);
-  font.color.setc(Color.white); // Java font.setColor(Color.white)
-  font.data.setScale(1);
-  Draw.reset();
-
-  return width;
 }
 
 /** Java Drill countOre return fields (Drill.java L47-48, protected). */

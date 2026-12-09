@@ -36,8 +36,7 @@ import { GL } from '@/game/arc/graphics/gl';
 import { Draw, Fill, Lines, packColor } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
 import { Color } from '@/game/arc/graphics/color';
-import { GlyphLayout, Align } from '@/game/arc/graphics/font';
-import type { Font } from '@/game/arc/graphics/font';
+import { Font, GlyphLayout, Align, registerFontFace } from '@/game/arc/graphics/font';
 import { Time } from '@/game/arc/util/time';
 import { Log } from '@/game/arc/util/struct';
 import { Mathf, Scl } from '@/game/arc/util/math';
@@ -47,8 +46,47 @@ import { Table } from '@/game/arc/scene/table';
 import { Label } from '@/game/arc/scene/widgets';
 import { Version } from './vars';
 import { bundle } from './bundles';
-import { Fonts } from '@/game/mindustry/ui/ui';
 import { Styles } from '@/game/mindustry/ui/styles';
+
+// W19-A10 (#9): the loader used to import { Fonts } from ui/ui statically.
+// ui/ui.ts pulls the whole dialog/HUD/mainmenu stack (menubg imports the
+// content blocks), so the browser had to download the ENTIRE game bundle
+// (~25 MB dev chunks) before the loading screen could paint its first frame —
+// the whole JS-download period showed only the static pre-JS splash, which
+// the user reported as "the loading animation is nothing like the original".
+// The tech font (the ONLY thing the loader ever needed from ui/ui — grep:
+// Fonts.tech has no other consumer) is now built here, from the same spec as
+// ui/ui.ts FONT_ASSETS.tech (mindustry/ui/Fonts.java), so this module's static
+// graph is just the arc framework + core, and the heavy game chunks download
+// lazily WHILE the loader animates — the same model as the desktop original,
+// where ClientLauncher.setup() queues the assets and AssetManager.update()
+// loads them underneath LoadRenderer.draw().
+const TECH_FONT_SPEC = { path: '/assets/fonts/tech.ttf', family: 'mindustry-tech' } as const;
+
+/**
+ * Builds the "tech" font for the loading screen — the exact subset of
+ * ui/ui.ts loadFonts() for the tech face (Fonts.java):
+ *   fetch tech.ttf → FontFace('mindustry-tech').load() → registerFontFace →
+ *   new Font('mindustry-tech', 18, {}) → data.down *= 1.5 (Fonts.java L277).
+ * Returns null on failure (Java: assets.isLoaded("tech") stays false and the
+ * loader simply never draws its text panels).
+ */
+async function buildTechFont(): Promise<Font | null> {
+  try {
+    const data = await (await fetch(TECH_FONT_SPEC.path)).arrayBuffer();
+    const face = new FontFace(TECH_FONT_SPEC.family, data);
+    await face.load();
+    registerFontFace(TECH_FONT_SPEC.family, face);
+    const tech = new Font(TECH_FONT_SPEC.family, 18, {});
+    // Java: Fonts.java L277 — tech.getData().down *= 1.5f (splash line
+    // spacing); applied once here at build (same as ui/ui loadFonts).
+    tech.data.down *= 1.5;
+    return tech;
+  } catch (e) {
+    Log.err('loadrenderer', `tech font unavailable (loading screen runs without text): ${e instanceof Error ? e.message : e}`);
+    return null;
+  }
+}
 
 const SIGNS = [-1, 1];
 
@@ -1081,10 +1119,40 @@ export class LoadRenderer {
 
   private readonly bars: LoadBar[];
 
-  /** assets.isLoaded("tech") equivalent — set once fonts are built + on GL. */
+  /** assets.isLoaded("tech") equivalent — set once the tech font is on GL. */
   fontsReady = false;
+  /** The loader's "tech" font (Java: assets.get("tech")). Built by
+   *  preloadTechFont(); ui/ui.ts loadFonts() later builds a second, identical
+   *  instance for the rest of the game (nothing else draws with Fonts.tech —
+   *  grep), so the two never share glyph state. */
+  private techFont: Font | null = null;
   /** desktop always gets a stencil buffer; our geometric clipper always works. */
   private readonly renderStencil = true;
+
+  /**
+   * Fetch + build + GL-init the tech font (W19-A10 #9). Called by the boot
+   * launcher as soon as the loading loop is running — ClientLauncher.setup()
+   * queues "outline"/"tech" as the first font assets, and the Java loader's
+   * text panels are gated on assets.isLoaded("tech"), which flips in the first
+   * moments of loading. 44 KB tech.ttf, so on any connection this lands well
+   * inside the first second, exactly like the desktop original.
+   */
+  async preloadTechFont(): Promise<void> {
+    if (this.techFont != null) {
+      this.fontsReady = true;
+      return;
+    }
+    const tech = await buildTechFont();
+    if (tech == null) return;
+    try {
+      tech.initGL(this.gl);
+    } catch (e) {
+      Log.err('loadrenderer', `tech font initGL failed: ${e instanceof Error ? e.message : e}`);
+      return;
+    }
+    this.techFont = tech;
+    this.fontsReady = true;
+  }
 
   /** FxProcessor + BloomFilter (Java LoadRenderer's `fx`/`bloom` fields). */
   private fx: BloomFx | null;
@@ -1273,7 +1341,7 @@ export class LoadRenderer {
     Lines.poly(w / 2, h / 2, 4, rad);
     Lines.poly(w / 2, h / 2, 4, rad2);
 
-    const font = this.fontsReady ? Fonts.tech : null;
+    const font = this.fontsReady ? this.techFont : null;
     if (font != null && this.renderStencil && rad > 0) {
       font.data.markupEnabled = true;
 

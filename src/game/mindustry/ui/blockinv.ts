@@ -384,14 +384,22 @@ class BlockInventoryFragment {
     const build = this.sel;
     if (build === null || build.block === null) return;
     // Java L234: Core.input.mouseScreen(x + size*ts/2, y + size*ts/2) — the
-    // port's worldToScreen is the exact top-left-origin equivalent; scene
-    // marginLeft/Bottom are 0 on desktop (see blockconfig.updateTableAlign).
+    // port's worldToScreen is the exact top-left-origin equivalent.
     const v = renderer.worldToScreen(
       build.x + build.block.size * Vars.tilesize / 2,
       build.y + build.block.size * Vars.tilesize / 2,
     );
     this.table.pack();
-    this.table.setPosition(v.x, v.y, Align.topLeft);
+    // Java L236: `setPosition(v.x - marginLeft, v.y - marginBottom)` — the
+    // worldToScreen result is FULL-screen coords while the table's parent
+    // chain lives in the inset root, so the margins are subtracted. Y-axis
+    // flip: Java's y-up subtracts marginBottom (root offset is bottom);
+    // the port's y-down root offset is marginTop (scene.ts act L143-146).
+    // W19-B3 R4: margins were previously hard 0 — now real (safemargins.ts).
+    const scene = Core.scene;
+    const ml = scene !== null ? scene.marginLeft : 0;
+    const mt = scene !== null ? scene.marginTop : 0;
+    this.table.setPosition(v.x - ml, v.y - mt, Align.topLeft);
   }
 
   /** Java itemImage (L239-248). */

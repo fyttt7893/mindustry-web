@@ -115,6 +115,9 @@ export const Styles = {
   buttonRightDisabled: null as unknown as Drawable,
   pane: null as unknown as Drawable,
   pane2: null as unknown as Drawable,
+  /** W19-B3 R4 — Java Tex.paneRight (atlas "pane-right"): the edge texture
+   * painted over the safe-area strips (HudFragment.java L320/L365). */
+  paneRight: null as unknown as Drawable,
   wavepane: null as unknown as Drawable,
   whiteui: null as unknown as Drawable,
   underline: null as unknown as Drawable,
@@ -227,6 +230,7 @@ export const Styles = {
     this.buttonRightDisabled = tex('button-right-disabled');
     this.pane = tex('pane');
     this.pane2 = tex('pane-2');
+    this.paneRight = tex('pane-right'); // W19-B3 R4: Java Tex.paneRight
     this.wavepane = tex('wavepane');
     this.underline = tex('underline');
     this.underlineWhite = tex('underline-white');

@@ -7,6 +7,13 @@
 
 **宝贵财富**：`agent-ctx/W18-*-PROGRESS.md`（A1-A14）详细记录了每个问题的**根因分析 + Java 参考行号 + 修复方案**。你的首要工作：读你领域的 W18 progress，用 grep 验证哪些修复还在基线、哪些丢失，**按图索骥重建丢失的修复**（progress 里有 Java 行号，重建比首次分析快得多）。
 
+## 0.5 基线重大更新（14:50 起生效，晚于本文档初版）
+- **主控已从 GitHub 镜像 merge 回 W16-W18 丢失修复**（src +39k 行/+29 文件，含 mobileui/mobileinput/gesturedetector/font atlas page-overflow 修复/UV filtering 修复/distribution ItemSource+duct 工作等）。你读到的文件已是新基线——W18 progress 里描述为"丢失"的修复很多**已经在了**，先 grep 验证再决定是否重建，别做重复工作。
+- **W19-A0 已重建 2 个 boot TDZ 修复**（buildblock.ts L801 bare var / launchanim.ts 惰性 hook 安装）并验证 boot 零错误。这两个文件不要再动。
+- **自动备份已建立**：每分钟 git commit+push（fyttt7893/mindustry-web + mindustry-web-backup 双远端）。每完成一小步立即写 progress 文件——1 分钟内自动上云。
+- **浏览器纪律（严惩）**：曾因 13 个 chrome 并发导致 OOM、dev server 被杀 2 次。全局同时仅 1 个浏览器会话：先 `mkdir /home/z/my-project/agent-ctx/W19-browser.lock` 抢锁（owner 超时 1200s 可接管），用完 `agent-browser close; rm -rf` 锁。抢不到就先做静态工作。
+- **filters-extra.ts 是孤儿文件**（无 import）→ 归 C1 接线（注意 import 方向，勿成环）。
+
 ## 1. 地面规则（违反=任务失败）
 1. **只编辑 `/home/z/my-project/src/**` 和 `/home/z/my-project/mini-services/**`**。绝不使用任何 hardlink farm/副本目录。
 2. **绝不 kill/restart dev server**（:3000 由主控管理，Turbopack 热更新自动生效）。改完代码等 5-10 秒让 HMR 生效，然后浏览器验证。

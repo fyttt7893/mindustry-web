@@ -55,7 +55,7 @@ import { content, ContentType } from '@/game/mindustry/core/content';
 import type { Item, Planet, SectorPreset } from '@/game/mindustry/type/types';
 import type { Block } from '@/game/mindustry/world/block';
 import { objectivesRuntime } from '@/game/mindustry/logic/mapobjectives';
-import { captureSector, parseSectorKey, hasSectorItems, loadSectorItems, bankOnRunEnd } from '@/game/mindustry/game/research';
+import { captureSector, parseSectorKey, hasSectorItems, loadSectorItems, bankOnRunEnd, saveSectorAtCapture } from '@/game/mindustry/game/research';
 // W14-A3: core launch/landing cutscene system (Control.java Trigger.newGame
 // landing listener + PlanetDialog launch sequence live in launchanim.ts —
 // importing it registers the Trigger.newGame listener).
@@ -304,6 +304,15 @@ class LogicImpl {
 
     // Call.clearObjectives (NetClient.java L452-455)
     objectivesRuntime.clearObjectives();
+
+    // save, just in case (Java Logic.java L416-418: !headless && !net.client()
+    // → control.saves.saveSector(state.rules.sector)). W19-A9 rebuild of the
+    // lost W18-A10 fix: persist the capture state IMMEDIATELY (items bank +
+    // bestCoreType + wave — research.ts saveSectorAtCapture, same keys as
+    // bankCurrentSectorItems) so a hard page reload between capture and run
+    // end cannot lose it; the later run-end bank still overwrites (the hook
+    // does not arm bankedRunKey).
+    saveSectorAtCapture();
   }
 
   // -------------------------------------------------------------------------

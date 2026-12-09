@@ -48,7 +48,20 @@ export class WebApplication implements Application {
       } catch (e) {
         Log.err('app', `listener init failed: ${e instanceof Error ? e.stack ?? e.message : e}`);
       }
-      this.applyResize();
+      // W19-B3: guard the FIRST resize — an exception here (e.g. a listener
+      // whose resize path derefs a not-yet-wired ref) must not kill the loop
+      // before `running` is set: an unhandled rejection in this async fn left
+      // the app permanently frozen with a black/garbled canvas and NO console
+      // surfacing beyond one page error (observed live: the game froze at
+      // boot with every scene element stuck at 0,0). Java runs resize() from
+      // inside the main loop, where a throw is at least VISIBLE; the port's
+      // render loop instead swallows per-callback errors (blockrenderer.ts
+      // L210 convention), so the first-resize path gets the same treatment.
+      try {
+        this.applyResize();
+      } catch (e) {
+        Log.err('app', `first resize failed: ${e instanceof Error ? e.stack ?? e.message : e}`);
+      }
       this.running = true;
       this.lastFrameTime = performance.now();
       this.rafId = requestAnimationFrame(this.frame);
@@ -67,6 +80,7 @@ export class WebApplication implements Application {
     this.resizeObserver = null;
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     window.removeEventListener('beforeunload', this.onBeforeUnload);
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
   }
 
   /** The per-frame loop. */
@@ -163,6 +177,34 @@ export class WebApplication implements Application {
     this.listener?.pause?.();
   };
 
+  /**
+   * W19-B3 (W19-B2 report §5.6 handoff): `webglcontextlost` under memory
+   * pressure on real phones left a dead black canvas with no recovery (the
+   * GL wrapper caches program/texture IDs, so in-place context restoration
+   * is impossible). No Java equivalent — arc's native backends crash loudly
+   * instead; the web-appropriate behavior is a notice + reload.
+   */
+  private contextLostHandled = false;
+  private onContextLost = (e: Event): void => {
+    e.preventDefault(); // suppress default propagation; we recover by reload
+    if (this.contextLostHandled) return;
+    this.contextLostHandled = true;
+    try {
+      this.stop();
+      this.listener?.pause?.();
+    } catch {
+      // listener may already be gone; the reload below is the recovery
+    }
+    const overlay = document.createElement('div');
+    overlay.setAttribute('role', 'alert');
+    overlay.style.cssText =
+      'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;' +
+      'background:#1c1c1e;color:#dddddd;font:16px/1.6 monospace;z-index:2147483647;';
+    overlay.textContent = 'Renderer context lost. Reloading…';
+    document.body.appendChild(overlay);
+    window.setTimeout(() => window.location.reload(), 1500);
+  };
+
   /** Installs the resize observer and lifecycle listeners. Called from start() via applyResize path. */
   private installObservers(): void {
     if (this.resizeObserver) return;
@@ -173,6 +215,7 @@ export class WebApplication implements Application {
     }
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     window.addEventListener('beforeunload', this.onBeforeUnload);
+    this.canvas.addEventListener('webglcontextlost', this.onContextLost);
   }
 
   /**

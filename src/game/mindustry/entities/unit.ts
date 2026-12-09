@@ -147,7 +147,18 @@ export interface PlayerBuilderProbe {
   currentPlan(unit: Unit): BuildPlanView | null;
 }
 
-let playerBuilderProbe: PlayerBuilderProbe | null = null;
+// W19-A7 emergency boot-unblock (same class as W19-A0 buildblock.ts L813):
+// the module graph has a cycle unit.ts → world → generators → blocks →
+// defense → inputhandler.ts, whose module-scope setPlayerBuilderProbe call can
+// run while this module is still mid-evaluation. An initialized let/const
+// binding makes the early registration throw "Cannot access
+// 'playerBuilderProbe' before initialization" (kills boot), and an INITIALIZED
+// var/let would clobber the early registration when this body finally runs.
+// A bare var emits no assignment (hoisted to undefined); the consumer sites
+// use nullish checks (!= null) and handle null/undefined identically.
+// Java: BuilderComp on player.unit() — behavior unchanged.
+// eslint-disable-next-line no-var -- deliberate: var hoisting IS the fix (comment above)
+var playerBuilderProbe: PlayerBuilderProbe | null;
 
 /** Installs the player-builder probe (inputhandler.ts boot). */
 export function setPlayerBuilderProbe(probe: PlayerBuilderProbe | null): void {
@@ -904,7 +915,8 @@ export class Unit implements BulletOwner {
    */
   activelyBuilding(): boolean {
     if (this.isPlayer()) {
-      return playerBuilderProbe !== null && playerBuilderProbe.activelyBuilding(this);
+      // (!= null: bare-var hoist above leaves the slot undefined pre-boot)
+      return playerBuilderProbe != null && playerBuilderProbe.activelyBuilding(this);
     }
     if (aiActivelyBuilding(this)) return true;
     // logic-executor stub plans (ucontrol build/deconstruct)
@@ -924,7 +936,8 @@ export class Unit implements BulletOwner {
    */
   buildPlan(): BuildPlanView | null {
     if (this.isPlayer()) {
-      return playerBuilderProbe !== null ? playerBuilderProbe.currentPlan(this) : null;
+      // (!= null: bare-var hoist above leaves the slot undefined pre-boot)
+      return playerBuilderProbe != null ? playerBuilderProbe.currentPlan(this) : null;
     }
     const ai = aiBuildPlan(this);
     if (ai != null) {
@@ -958,7 +971,8 @@ export class Unit implements BulletOwner {
     // Java L85
     this.buildAlpha = Mathf.lerpDelta(this.buildAlpha, active ? 1 : 0, 0.15);
     if (active) {
-      const plan = this.isPlayer() && playerBuilderProbe !== null
+      // (!= null: bare-var hoist above leaves the slot undefined pre-boot)
+      const plan = this.isPlayer() && playerBuilderProbe != null
         ? playerBuilderProbe.workedPlan(this)
         : this.buildPlan();
       if (plan != null) {

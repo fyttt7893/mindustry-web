@@ -21,16 +21,13 @@
  * whole filter list silently fall back to the DEFAULT filters (wrong
  * terrain).
  *
- * WIRING (cross-task, gen/generators.ts — existing file, not D1's scope):
- *   FILTER_REGISTRY (generators.ts L2236) needs these entries:
- *     ['blend', BlendFilter], ['distort', DistortFilter], ['logic', LogicFilter],
- *     ['median', MedianFilter], ['oreMedian', OreMedianFilter],
- *     ['randomItem', RandomItemFilter], ['spawnPath', SpawnPathFilter],
- *     ['terrain', TerrainFilter],
- *   plus the fully-qualified aliases ('mindustry.maps.filters.BlendFilter',
- *   ... — the existing pattern L2246-2251; pre-v7 maps write io.anuke.
- *   prefixed names too). readFilterObject (L2373) also needs 'string' support
- *   for LogicFilter.code, and ItemStack[] support for RandomItemFilter.drops.
+ * WIRING (DONE W19-C1/R11): the 8 classes are imported by gen/generators.ts
+ * into FILTER_REGISTRY (short tags + mindustry.maps.filters.* FQCN aliases);
+ * readFilterObject supports the 'string' (LogicFilter.code) and 'itemstacks'
+ * (RandomItemFilter.drops) field types. The base classes (GenerateFilter /
+ * GenerateInput) are imported from gen/generate-filter.ts — NOT generators.ts
+ * — so this module never imports generators and the wiring creates no
+ * import cycle.
  *
  * WEB-PORT NOTES:
  *  - The Java `isBuffered()` branch of GenerateFilter.apply (deferred writes
@@ -50,19 +47,13 @@ import { world } from '@/game/mindustry/world/world';
 import { airBlock } from '@/game/mindustry/world/tile';
 import { Blocks } from '@/game/mindustry/content/blocks';
 import { StorageBlock, CoreBlockDef, OreBlock, FloorBlock } from '@/game/mindustry/content/blocks-def';
-import { GenerateFilter, GenerateInput } from '@/game/mindustry/gen/generators';
+import { GenerateFilter, GenerateInput, hasSurface, type FilterFieldType } from '@/game/mindustry/gen/generate-filter';
 import { pathfind, manhattan } from '@/game/mindustry/ai/astar';
 import { LExecutor } from '@/game/mindustry/logic/lexecutor';
 import { tickLogicEnv } from '@/game/mindustry/logic/env-binding';
 import type { Block } from '@/game/mindustry/world/block';
 import type { Tiles, Tile } from '@/game/mindustry/world/tile';
 import type { ItemStack } from '@/game/mindustry/type/types';
-
-/** Floor.hasSurface() — !isLiquid && !solid (Floor.java L324-326; generators.ts L103). */
-function hasSurface(floor: Block): boolean {
-  const f = floor as Block & { isLiquid?: boolean };
-  return f.isLiquid !== true && !floor.solid;
-}
 
 /**
  * GenerateFilter.apply's isBuffered() branch (GenerateFilter.java L22-48):
@@ -117,7 +108,7 @@ export class BlendFilter extends GenerateFilter {
   floor: Block = Blocks.sandWater;
   ignore: Block = airBlock();
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  override fieldSpec(): Record<string, FilterFieldType> {
     return { seed: 'int', radius: 'number', block: 'block', floor: 'block', ignore: 'block' };
   }
 
@@ -172,7 +163,7 @@ export class DistortFilter extends GenerateFilter {
   scl = 40;
   mag = 5;
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  override fieldSpec(): Record<string, FilterFieldType> {
     return { seed: 'int', scl: 'number', mag: 'number' };
   }
 
@@ -213,7 +204,7 @@ export class MedianFilter extends GenerateFilter {
   private static blocks: number[] = [];
   private static floors: number[] = [];
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  override fieldSpec(): Record<string, FilterFieldType> {
     return { seed: 'int', radius: 'number', percentile: 'number' };
   }
 
@@ -262,7 +253,7 @@ export class OreMedianFilter extends GenerateFilter {
 
   private static blocks: number[] = [];
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  override fieldSpec(): Record<string, FilterFieldType> {
     return { seed: 'int', radius: 'number', percentile: 'number' };
   }
 
@@ -321,9 +312,8 @@ export class RandomItemFilter extends GenerateFilter {
   drops: ItemStack[] = [];
   chance = 0.3;
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
-    // 'itemstacks' needs reader support (cross-task note in the header)
-    return { seed: 'int', chance: 'number', drops: 'number' as 'int' } as Record<string, 'number' | 'int' | 'bool' | 'block'>;
+  override fieldSpec(): Record<string, FilterFieldType> {
+    return { seed: 'int', chance: 'number', drops: 'itemstacks' };
   }
 
   /** Java isPost() (L32-34) — true. */
@@ -357,7 +347,7 @@ export class SpawnPathFilter extends GenerateFilter {
   radius = 3;
   block: Block = airBlock();
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  override fieldSpec(): Record<string, FilterFieldType> {
     return { seed: 'int', radius: 'int', block: 'block' };
   }
 
@@ -427,7 +417,7 @@ export class TerrainFilter extends GenerateFilter {
   floor: Block = airBlock();
   block: Block = Blocks.stoneWall;
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
+  override fieldSpec(): Record<string, FilterFieldType> {
     return {
       seed: 'int', scl: 'number', threshold: 'number', octaves: 'number', falloff: 'number',
       magnitude: 'number', circleScl: 'number', tilt: 'number', floor: 'block', block: 'block',
@@ -470,9 +460,8 @@ export class LogicFilter extends GenerateFilter {
   code: string | null = null;
   loop = false;
 
-  override fieldSpec(): Record<string, 'number' | 'int' | 'bool' | 'block'> {
-    // 'string' needs reader support for `code` (cross-task note in header)
-    return { seed: 'int', loop: 'bool', code: 'number' as 'int' } as Record<string, 'number' | 'int' | 'bool' | 'block'>;
+  override fieldSpec(): Record<string, FilterFieldType> {
+    return { seed: 'int', loop: 'bool', code: 'string' };
   }
 
   /** Java LogicFilter.apply(Tiles, GenerateInput) (L37-45) — isPost. */

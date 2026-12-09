@@ -9,7 +9,11 @@
  * `init(() -> ...)` blocks, which run after ALL statuses exist.
  */
 import { Color } from '../../arc/graphics/color';
+import { Mathf } from '../../arc/util/math';
 import { content } from '../core/content';
+import { state } from '../core/state';
+import { Events, Trigger } from '../core/events';
+import { runEffect } from '../world/blocks/behavior-bridge';
 import { StatusEffect } from '../type/types';
 
 function hex(h: string): Color { return new Color().setHex(h); }
@@ -177,14 +181,18 @@ export const StatusEffects = {
     burning.opposite(wet, freezing);
     burning.affinity(tarred, (unit, result, time) => {
       unit.damagePierce(burning.transitionDamage);
-      // TODO(entities/Fx): Fx.burning.at(unit.x + Mathf.range(unit.bounds()/2), unit.y + ...)
+      // Java StatusEffects.java L57-58: Fx.burning.at(unit.x + Mathf.range(unit.bounds() / 2f), ...)
+      runEffect('burning', unit.x + Mathf.range(unit.bounds() / 2), unit.y + Mathf.range(unit.bounds() / 2));
       result.set(burning, Math.min(time + result.time, 300));
     });
 
     freezing.opposite(melting, burning);
     freezing.affinity(this.blasted, (unit) => {
       unit.damagePierce(freezing.transitionDamage);
-      // TODO(events): if (unit.team == state.rules.waveTeam) Events.fire(Trigger.blastFreeze)
+      // Java StatusEffects.java L70-72: wave-team blast-freeze trigger
+      if (unit.team === state.rules.waveTeam.id) {
+        Events.fireTrigger(Trigger.blastFreeze);
+      }
     });
 
     slow.opposite(fast);
@@ -193,14 +201,18 @@ export const StatusEffects = {
 
     wet.affinity(this.shocked, (unit) => {
       unit.damage(wet.transitionDamage);
-      // TODO(events): if (unit.team == state.rules.waveTeam) Events.fire(Trigger.shock)
+      // Java StatusEffects.java L105-107: wave-team shock trigger
+      if (unit.team === state.rules.waveTeam.id) {
+        Events.fireTrigger(Trigger.shock);
+      }
     });
     wet.opposite(burning, melting);
 
     melting.opposite(wet, freezing);
     melting.affinity(tarred, (unit, result, time) => {
       unit.damagePierce(8);
-      // TODO(entities/Fx): Fx.burning.at(...)
+      // Java StatusEffects.java L131-132: Fx.burning.at(unit.x + Mathf.range(unit.bounds() / 2f), ...)
+      runEffect('burning', unit.x + Mathf.range(unit.bounds() / 2), unit.y + Mathf.range(unit.bounds() / 2));
       result.set(melting, Math.min(time + result.time, 200));
     });
 

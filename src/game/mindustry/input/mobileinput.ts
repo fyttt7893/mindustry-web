@@ -26,21 +26,21 @@
  *       DesktopInput();` — the mode branch lives in inputhandler.ts.
  *
  * ARCHITECTURE (web deviations, documented):
- * - The port's arc input layer (arc/input/input.ts WebInput) already unifies
- *   mouse + touch via DOM pointer events, but has a SINGLE processor — the
- *   Scene. Java instead multiplexes every event over [Scene, GestureDetector,
- *   InputHandler]. This controller therefore attaches its OWN DOM pointer
- *   listeners to the canvas (the "boot event wiring" of the task contract) and
- *   runs the ported GestureDetector on that stream; pointers that START over a
- *   scene element (scene.hasMouseAt) are dropped up-front, replicating the
- *   Java multiplexer order (Scene first). Like Java, every handler ALSO
- *   re-checks scene.hasMouse per event (MobileInput.java L531/L612/L685).
- * - Pointer indices: Java mobile touches are 0,1,2… (SDL). Browsers hand out
- *   pointerIds; this detector assigns its own sequential indices (first
- *   non-UI pointer = 0, second = 1 — GestureDetector ignores pointer > 1),
- *   mirroring the WebInput "mouse = primary/0" convention so a forced
- *   ?device=mobile session driven with a mouse behaves like Java's SDL
- *   mouse→touch-0 mapping.
+ * - W19-B3 R10: the port's arc input layer (arc/input/input.ts WebInput)
+ *   unifies mouse + touch via DOM pointer events and multiplexes EVERY
+ *   queued touch over [Scene, this detector, this raw InputHandler] — the
+ *   Java InputHandler.add order (InputHandler.java L2240-2249), implemented
+ *   as WebInput's processor (the Scene) + fallthrough processor (the
+ *   detector, which dispatches its unhandled touchUps to the raw leg). A
+ *   touch the Scene does not handle reaches the detector exactly like Java;
+ *   MobileInput's own per-event scene.hasMouseAt checks (below) stay 1:1
+ *   (MobileInput.java L531/L612/L685).
+ * - Pointer indices: Java mobile touches are 0,1,2… (SDL). WebInput pins the
+ *   mouse to 0 and hands touch fingers the lowest free index ≥ 1 (SDL
+ *   semantics, W19-B3/W18-B2 F1); the detector re-numbers accepted game
+ *   pointers 0-based (first game pointer = 0, second = 1 — GestureDetector
+ *   ignores pointer > 1), so a forced ?device=mobile session driven with a
+ *   mouse behaves like Java's SDL mouse→touch-0 mapping.
  * - No arc Timer: the long-press task uses setTimeout(300ms) with explicit
  *   cancel — same semantics as arc.util.Timer.schedule/cancel.
  * - payloadTarget / Payloadc branches (longPress L627-643, updateMovement
@@ -235,10 +235,13 @@ export class MobileInput implements GestureListener {
   /** Java InputHandler.add() (L2240-2266): register the gesture detector +
    *  build the placement UI. Called from impl.begin() on every world load. */
   begin(): void {
-    const app = Core.app as unknown as { canvas?: HTMLCanvasElement | null } | null;
-    const canvas = app?.canvas ?? null;
-    if (canvas !== null && !this.detector.isAttached()) {
-      this.detector.attach(canvas);
+    // W19-B3 R10 — the detector is now driven from WebInput's per-frame
+    // drain as the InputMultiplexer fallthrough [Scene → detector → raw
+    // InputHandler] (gesturedetector.ts attach), replacing the old
+    // self-attached DOM listeners + scene.hasMouseAt gate.
+    const input = Core.input;
+    if (input !== null && !this.detector.isAttached()) {
+      this.detector.attach(input);
     }
     // The raw InputProcessor leg of the multiplexer (InputHandler.add,
     // InputHandler.java L2243 `Core.input.addProcessor(this)`) — this class
