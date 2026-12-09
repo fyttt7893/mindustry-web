@@ -455,6 +455,13 @@ export class ConveyorBuild extends BehaviorBuild {
     // the 'item-<name>' region (Item.icon()) — the bare '<name>' regions are
     // not shipped in sprites.aatls.
     Draw.z(Layer.block - 0.1);
+    // Java Conveyor.java L172-173: per-item deterministic Draw.z — the sorted
+    // batch (arc SpriteBatch sort mode, Renderer.java Draw.sort(true)) orders
+    // overlapping items from ADJACENT conveyors stably by world position
+    // instead of submission order, killing z-fighting flicker between belts.
+    // (Port batch is pass-ordered, so this is a parity no-op here — kept 1:1.)
+    const layer = Layer.block - 0.1;
+    const wwidth = world.unitWidth(), wheight = world.unitHeight(), scaling = 0.01;
     for (let i = 0; i < this.len; i++) {
       const item = this.ids[i];
       if (item === null) continue;
@@ -467,6 +474,8 @@ export class ConveyorBuild extends BehaviorBuild {
       const v2y = (-tilesize / 2) * sa + (this.xs[i] * (tilesize / 2)) * ca;
       const ix = this.x + v1x * this.ys[i] + v2x;
       const iy = this.y + v1y * this.ys[i] + v2y;
+      // keep draw position deterministic (Conveyor.java L174-175)
+      Draw.z(layer + (ix / wwidth + iy / wheight) * scaling);
       const itemRegion = cachedRegion(item.icon());
       if (itemRegion !== null) Draw.rect(itemRegion, ix, iy, itemSize, itemSize);
     }
@@ -3113,18 +3122,20 @@ export class ItemSourceBuild extends BehaviorBuild {
     Draw.rect(region, dx, dy, s, h);
   }
 
-  // W17-V1 finding: Java ItemSourceBuild.updateTile (ItemSource.java L92-101)
-  // is a RATE-LIMITED counter loop (itemsPerSecond = 20 → limit = 60/20 = 3
-  // ticks per dump), NOT a dump-every-frame — the port ran ~3x too fast.
+  // Java ItemSourceBuild.updateTile (ItemSource.java L89-103): the
+  // RATE-LIMITED counter loop — limit = 60f / itemsPerSecond (L93-94) with
+  // itemsPerSecond = 100 by default (ItemSource.java L18; no Blocks.java
+  // override) → one dump every 0.6 ticks (100 items/s). W17-V1's 60/20
+  // hardcode ran 5x too slow (20 items/s) — fixed W18-A2 R6 (item 29).
   private sourceCounter = 0;
   updateTile(): void {
     if (this.sourceItem !== null) {
-      // Java: counter += edelta(); while(counter >= 60f/itemsPerSecond) dump
       this.sourceCounter += this.edelta();
-      const limit = 60 / 20; // 60f / itemsPerSecond (L93)
+      const limit = 60 / (st<{ itemsPerSecond?: number }>(this.block).itemsPerSecond ?? 100);
       while (this.sourceCounter >= limit) {
         this.items!.set(this.sourceItem, 1);
         this.dump(this.sourceItem);
+        this.produced(this.sourceItem); // Java L99 — sector production stats
         this.items!.set(this.sourceItem, 0);
         this.sourceCounter -= limit;
       }
@@ -3197,8 +3208,13 @@ export class LiquidSourceBuild extends BehaviorBuild {
   }
 
   updateTile(): void {
-    if (this.sourceLiquid !== null) {
-      this.liquids!.add(this.sourceLiquid, this.block.liquidCapacity);
+    // Java LiquidSourceBuild.updateTile (LiquidSource.java L61-69): clear
+    // when unconfigured; SET (not add) to capacity when configured — `add`
+    // never mattered here only because dumpLiquid drains it every tick.
+    if (this.sourceLiquid === null) {
+      this.liquids!.clear();
+    } else {
+      this.liquids!.set(this.sourceLiquid, this.block.liquidCapacity);
       this.dumpLiquid(this.sourceLiquid);
     }
   }
@@ -3250,6 +3266,45 @@ export function sorterConfig(build: Building, value: unknown): void {
 /** Config handler: item source. */
 export function itemSourceConfig(build: Building, value: unknown): void {
   (build as ItemSourceBuild).sourceItem = (value as Item) ?? null;
+}
+
+/** The BuildPlan subset the ghost-config draws need (Java BuildPlan.drawx()). */
+interface PlanConfigPlan {
+  x: number;
+  y: number;
+  rotation: number;
+  block: Block;
+  config: unknown;
+}
+
+/**
+ * Block.drawPlanConfigCenter (Block.java L889-902): the placement ghost's
+ * config overlay — the "cross" placeholder when unconfigured, else the
+ * "center" region tinted with the content color at the current ghost alpha
+ * (Draw.color(color, alpha), arc Draw L252-258).
+ */
+function drawPlanConfigCenter(plan: PlanConfigPlan, config: unknown): void {
+  const drawx = plan.x * tilesize + plan.block.offset;
+  const drawy = plan.y * tilesize + plan.block.offset;
+  if (config === null || config === undefined) {
+    Draw.rect('cross', drawx, drawy);
+    return;
+  }
+  const color = (config as { color?: Color }).color;
+  if (color === undefined) return;
+  Draw.color(color, Draw.getColorAlpha());
+  Draw.rect('center', drawx, drawy);
+  Draw.color();
+}
+
+/** Java ItemSource.drawPlanConfig (ItemSource.java L57-59). */
+export function itemSourceDrawPlanConfig(plan: PlanConfigPlan): void {
+  drawPlanConfigCenter(plan, plan.config);
+}
+
+/** Java LiquidSource.drawPlanConfig (LiquidSource.java L49-51). */
+export function liquidSourceDrawPlanConfig(plan: PlanConfigPlan): void {
+  drawPlanConfigCenter(plan, plan.config);
 }
 
 /** Config handler: liquid source. */

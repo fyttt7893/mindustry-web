@@ -50,3 +50,35 @@
   ItemSourceBuild.updateTile limit hardcoded 60/20 (L3124) + produced() + drawPlanConfig.
 - Booting live session now (Erekir: 11/12/14/31 + 29; Serpulo: 22/23).
 - hmr-block-test 00:02:25
+
+## R6 (6th re-dispatch) — verify + final report
+- Read brief + own progress + C1 progress (C1 final W18-C1.md NOT written — only
+  PROGRESS with session-3 deviation table; all its findings folded into my report).
+- git log: b15f4d7 (R3-R4) + bce5da4 carry the plan-tiling ghost work
+  (getPlanTiling/drawDuctPlanRegion/drawConveyorPlanRegion/drawConduitPlanRegion/
+  drawDuctRouterPlanRegion + blendsPlanDir/buildBlendingCore — distribution.ts) and
+  ItemSource draw/drawSelect (W17). Working tree was clean except dialogs-editor.ts (A9's).
+- LANDED FIXES (this round):
+  1. distribution.ts ConveyorBuild.draw: per-item deterministic Draw.z
+     (Java Conveyor.java L172-175; layer=block-0.1, scaling=0.01, wwidth/wheight)
+     — item 22 parity note (port batch pass-ordered → no-op, kept 1:1).
+  2. distribution.ts ItemSourceBuild.updateTile: limit 60/20 → 60/itemsPerSecond
+     (100, blocks-def.ts ItemSourceBlock L1909; Java ItemSource.java L18/L93-94) —
+     5x rate fix, item 29. + produced() (Java L99).
+  3. distribution.ts: drawPlanConfigCenter + itemSourceDrawPlanConfig +
+     liquidSourceDrawPlanConfig (Java Block.java L889-902, ItemSource.java L57-59,
+     LiquidSource.java L49-51) — ghost last-config tint (item 29 ghost half).
+  4. apply.ts (unowned shared file, 1-line wiring each): attach drawPlanConfig to
+     item-source + liquid-source blocks (inputhandler.ts L4705 duck-typed hook).
+  5. distribution.ts LiquidSourceBuild.updateTile: liquids.clear() when unset +
+     set() instead of add() (Java LiquidSource.java L61-69).
+- INFRA: :3000 dev server wedged (D-state pid 31051 holds port ~2h, unkillable;
+  load avg 24-28). Started dedicated instance on :3004 (agent-ctx/dev-3004.log).
+  Live verification will run against :3004.
+- Next: boot agent-browser --session W18-A2 → verify all 7 items → report.
+
+## R7 (7th re-dispatch) — FINISH + REPORT
+- Read brief (R7 infra update: :3000 dead, use :3005 = /home/z/proj-run hardlink farm;
+  edits to my-project/src live there; cp -aln for NEW files). :3005 = HTTP 200 ✓.
+- git log head = b15f4d7; R6 fixes confirmed in working tree via grep
+  (itemsPerSecond ?? 100 at distribution.ts L3134).

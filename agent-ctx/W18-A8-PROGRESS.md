@@ -94,3 +94,24 @@ Task: Item 9 (pre-JS loading splash must match Java LoadRenderer 1:1) + Item 19
   Remaining: (a) rapid 0-2s open screenshots desktop+mobile (item 9 fresh-page check),
   (b) --s ladder verification at dpr2 device, (c) item 19 LIVE selection test
   (focus via eval → select → screenshot → pixel-check #989AA4 highlight + caret).
+
+## Round 5 (re-dispatch #3) — INFRA RECOVERY + LIVE TESTS
+- Re-read all context (brief, progress, git state). Working tree CLEAN — rounds 1-4
+  changes are already committed (bce5da4 + b15f4d7); `git diff` on owned files empty.
+- Re-read owned sources fully: page.tsx SPLASH_STYLE (L40-91), launcher.ts
+  (dismissPreJsSplash L122-125, startLoadingLoop L133-166), widgets.ts TextField
+  (L1401-2444: style/draw/calculateOffsets/hidden-input/click-listener), Java
+  LoadRenderer.java (all 524 lines), Java TextField.java L270-419 (drawSelection
+  L393-395 = x+textOffset+selectionX+fontOffset, y-textHeight-descent, w=selectionWidth
+  h=textHeight — port matches at widgets.ts L1889-1892 via y-down textTop).
+- styles.ts verified: selection= tex('selection') L235, cursor= tex('cursor') L236;
+  defaultField/nodeField/areaField/nodeArea all pass selection+cursor (L447-468).
+  Item 19 static path COMPLETE → live test decides.
+- INFRA BLOCKER (04:25-05:00+): dev server :3000 was DOWN (died ~04:11 with the
+  round-4 session). Restart attempts crash: `next dev` outer spawn of
+  start-server.js gets EAGAIN (errno -11) — sandbox cgroup pids ~738/≈750 cap;
+  5 concurrent agents' chrome trees (~49 procs) + 10+ agent-browser daemons
+  saturate task slots. pids.max reports "max" at container root; the real cap is
+  above us (k8s pids controller). Documented per ground rule 8 as persistent infra
+  failure; retrying launch in windows. 3 attempts so far: 1 crash (EAGAIN logged),
+  2 silent 2-thread wedges.

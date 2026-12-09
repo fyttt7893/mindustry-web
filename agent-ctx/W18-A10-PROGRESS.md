@@ -128,3 +128,25 @@ Your research.ts round-2 edit pasted the bestCoreSize/sectorWave block TWICE
 (broke the whole wave's live verification). I removed the second verbatim
 copy ONLY (no functional change — the block was character-identical). Keep
 exactly one copy. — A3
+
+## Round 5 (re-dispatch) — start
+- Read brief + progress + diffs. Prior rounds (committed in b15f4d7/bce5da4):
+  dialogs-campaign.ts +549 (isCaptured/isAttacked/allowNumberedLaunch,
+  updateBaseCoverage, expandTable/rebuildList, canSelect serpulo override,
+  findLaunchCandidate override, numbered launchSector via generator + real
+  SectorRect, show() last-planet, objectives table); research.ts +51
+  (bestCoreSize/sectorWave banking); game.ts +40 (sectorGen); generators.ts +54
+  (GenOptions.sector real rect); logic.ts unchanged since W17 (capture listener).
+- NOW: live chain verify (boot → GZ → capture → campaign map → enter unlocked
+  sector → reload persistence).
+- Ground truth re-confirmed: gz.moveup is a MAP objective marker (groundZero.msav
+  objectives[]: Item/BuildCount/CoreItem/Timer chain w/ flags spawnOver/spawnWave/
+  allowWaves; BuildCount duo marker text:@gz.moveup). Java SectorPreset L22:
+  rules consumer sets winWave=captureWave (GZ=10). Logic.checkGameState campaign
+  branch → sectorCapture. allowNumberedLaunch needs bestCoreType.size>=4 (core
+  foundation IN GZ) — that is why user saw the "扩张" prompt but nothing unlocked:
+  shard-core-only GZ can never unlock numbered sectors; frozenForest needs tech
+  objectives (SectorComplete GZ + Research junction + Research router).
+- Dev server :3000 was DOWN (node thread-assert crash in dev.log); restarted
+  `bun run dev` (recovery, HTTP 200). Old log → dev-crashed-w18a10.log.
+- NEXT: agent-browser --session W18-A10 live chain.

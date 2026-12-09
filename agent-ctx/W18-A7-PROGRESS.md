@@ -74,3 +74,29 @@ NEXT: live verification (boot Erekir sector, mine + build concurrently, screensh
     (if unit.mining()). Exclusivity = BUILDING WINS, mining pauses (incl. beam + progress).
 - W18-A7 png artifacts: only menu/campaign navigation shots exist (01-menu … 07-planet2) —
   NO in-sector screenshots yet. Live verification still TODO → running it now.
+
+## R5 (5th dispatch) — infra-blocked live run + deeper Java re-read
+- R4's live run failed for INFRA reasons (dev server was DOWN at Dec 9 00:10-00:32 —
+  r4-0*.png are ERR_CONNECTION_REFUSED Chrome error pages, NOT game shots). Dev server
+  is UP now (200 OK). BUT the sandbox is at its thread limit (threads-max=925, ~714-726
+  tasks in use; python thread test failed at #14) — 9 parallel agent sessions hold 4
+  Chrome instances; every agent-browser auto-launch dies with pthread_create EAGAIN.
+  Background retry loop running (w18a7-retry2.log, 45s interval, 80 attempts).
+- MAJOR Java ground-truth correction (R4's note was WRONG about the player unit):
+  - Erekir player unit = **evoke** (core-bastion.unitType = UnitTypes.evoke, Blocks.java
+    L3172; playerSpawn CoreBlock.java L94-113 creates unitType of the core). citadel→
+    incite, acropolis→emanate. evoke: mineWalls=true, mineFloor=false, mineTier=3,
+    mineSpeed=6, buildSpeed=1.2, flying=true, hitSize=9 (UnitTypes.java L4340-4360).
+  - **elude has NO mineTier/mineWalls/buildSpeed overrides** (UnitTypes.java L3775-3837)
+    → defaults mineTier=-1, buildSpeed=-1 (UnitType.java L121, L384) → elude CANNOT
+    mine or build; it's only a unit-factory product (Blocks.java L6431) + assembler
+    payload (L6542). The "ship" the user means = evoke.
+  - TS parity confirmed: blocks.ts L3547 core-bastion unitType='evoke'; units.ts evoke
+    block matches Java field-for-field; inputhandler.ts respawnAt uses block.unitType.
+- Re-verified 1:1 (own eyes, R5): BuilderComp.java L76-223/L317-380, MinerComp.java
+  L35-37/L72-125, Drawf.java buildBeam L131-158, UnitType.java draw L1465-1479 /
+  drawMining L1596-1605 / drawMiningBeam L1607-1628, InputHandler.java tryBeginMine
+  L2044-2051 (sets mineTile WITHOUT clearing plans — neither side clears the other).
+  TS: drawf.ts L418-469, unitrenderer.ts L576-664, unit.ts L887-988 + L1419-1428 +
+  L1437-1499 (updateMining `else if(this.mining()...)` = progress pause), units.ts
+  UnitType defaults L1319-1401/L1715. All 1:1 pending LIVE verification.

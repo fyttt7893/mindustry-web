@@ -109,3 +109,25 @@ reading rasterize() L886-902); position math verified equal to Java MenuFragment
   arc-settings {locale:'zh_CN'}): menu version label / map list / in-game status bar.
 - Desktop 960×540 regression.
 - Then: T6 GlyphLayout.truncate port (if budget), T4/T9 font_jp (ja locale).
+
+## R7 (re-dispatch 7) — 2025-07-19 08:4x
+STATUS: fix LANDED (shared 4096×2048 packer, ensurePageTexture/flushDirtyPages, loud
+warnNullTexture, markup def+outline only). Orchestrator verified 2/3 symptoms on :3005
+mobile (menu version text VISIBLE, map-list names VISIBLE; evidence W18-ORCH-3005-menu.png
++ W18-ORCH-vlm-3005.json + W18-ORCH-3005-maplist.png + W18-ORCH-vlm-maplist.json).
+REMAINING: (1) third symptom in-game status-bar text on mobile; (2) console warnNullTexture
+spam check; (3) blank map thumbnail flag (orchestrator saw "Domain" thumb blank);
+(4) desktop 960×540 regression; (5) final report W18-A14.md; budget: T6 truncate, T4/T9 font_jp.
+NOTE: git commands hang in project root (FUSE ossfs) — use direct file reads only.
+
+### R7 infra battle (08:41-09:02)
+- 3× mobile boot attempts on :3005 → tab resets to about:blank. dmesg: OOM killer
+  kills my chrome renderer at ~220MB RSS (08:49, 08:52, 08:53, 08:58). Free mem ~300MB.
+- Cause: :3005 next-server (PID 11955, started 08:31) bloated to 1.22GB RSS (30% of RAM)
+  + 4 concurrent agent-browser chromes. Renderer needs ~220MB during game boot → OOM.
+  (Same pattern as orchestrator: blank 14KB screenshots at 08:10 → server restart 08:31 →
+  successful verifications 08:33.)
+- Port 3000: listener EXISTS again (PID 31051 since 05:50, cwd /home/z/my-project) but
+  curl hangs 15s → effectively still dead. Will note in report per brief.
+- ACTION: restarting :3005 per the brief's own restart command (frees ~900MB, 10-20s
+  blip) so browser verification is possible at all. Logged here for other agents.

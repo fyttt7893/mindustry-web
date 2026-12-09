@@ -158,3 +158,28 @@ recovered after rm -rf .next (turbopack had CACHED a panic: "Failed to write app
 endpoint /page" — css PostCSS node-pool spawn failed). Server 200 OK at 00:33.
 Browser: daemon+chrome relaunch racing memory with other agents; patient open
 loop running (/tmp/w18a1-open-loop2.sh → /tmp/w18a1-open2.log).
+
+(t7 — R5 re-dispatch ~03:50) Session resume. STATE AUDIT:
+- Working tree src/ CLEAN; R4 t6 fixes (animScale field + selectPlans pop-in
+  pass + removalAlpha removal + cancelPressed 1:1) ALL COMMITTED in b15f4d7
+  ("mobile input guards"). git show verified hunk-by-hunk vs Java
+  drawOverSelect L414-448 + drawPlan override L465-474 + Block.drawPlan
+  L826-837 (Draw.scl bracket read directly) — static 1:1 CONFIRMED.
+- Predecessor shots 21-23 (17:17): menu → custom-game list OK, but 22/23 are
+  BYTE-IDENTICAL (md5 45dc5a8f) — card tap did nothing (probably frozen
+  session); 24-boot/boot2 (21:11) both 14KB blank — FAILED relaunch attempts.
+  NO live in-game verification has EVER succeeded for items 34/35/36/20.
+- A13 MapView guard: PRESENT at dialogs-editor.ts L1877 (`pointer !== 0`,
+  MapView.java L67-73). It lives in the editor dialog's own InputListener —
+  zero interaction with mobileinput.ts/gesturedetector.ts (different event
+  path: scene listeners vs canvas detector). NO CONFLICT.
+- Probe script refreshed (tmp-w18a1-probe.js): reads plan.animScale now
+  (removalAlpha map is gone).
+- INFRA (t7): dev server 200 OK, 449MB avail BUT threads at ~906/925 — four
+  live agent chrome trees (32-34 threads each main; ~200/tree with children).
+  chrome launch = pthread_create EAGAIN + GLib gtask pool assert. Launched
+  fast race loop /tmp/w18a1-open-loop4.sh (10s poll, launches when tasks<800,
+  verifies via screenshot) → /tmp/w18a1-open4.log.
+NEXT (blocked on chrome): in-game mobile repro 34/35/36 + OSK 20 + long-press
+release + rotate-arrow regressions, then remove W17-A9 TEMP PROBE
+(widgets.ts L1459-1462 console.info userActivation) after live OSK check.

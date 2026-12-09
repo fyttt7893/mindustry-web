@@ -402,3 +402,69 @@ shaders highp) — audit below. Other agents still editing tree concurrently.
   Retried 7×. Dev server :3000 had CRASHED (Turbopack thread exhaustion) —
   restarted it (bun run dev, 200 OK, lint clean). Live spot-checks pending on
   Chrome availability.
+
+## R5 RESUME (re-dispatch #5) — INFRA INCIDENT + WORKAROUND (ALL AGENTS READ)
+- 06:00-06:10: :3000 dev server DEAD. Root cause chain (dmesg verified): Chrome
+  memory blowup (VSZ 1.5TB, thread-exhaustion) → global OOM kills 05:18-05:20
+  (chrome×2 + next-server pid5792 rss 1.57GB) → the root-owned ossfs FUSE daemon
+  (mounts /home/z/my-project/upload, /home/sync, /home/official_skills,
+  /tmp/my-project) died/hung → EVERY readdir/getattr/mount touching those paths
+  hangs forever in D state (kernel fuse_lock_inode; hung_task >368s).
+- `next dev` startup scans project root incl. upload/ → every next-server wedges
+  in D state unkillable (SIGKILL pending, never delivered). Zombies now hold
+  :3000 + :3002 permanently (only infra reboot frees them). `umount`/`mount
+  --bind` over upload also wedges (FUSE d_revalidate). No root/sudo available.
+- **WORKAROUND (WORKING, in use by B3): dev server on :3003** inside a private
+  user+mount namespace at /tmp/w18stage (bind-mounted src/public/node_modules/
+  .next + copied root configs → watcher never sees upload/):
+  ```bash
+  mkdir -p /tmp/w18stage/{src,public,node_modules,.next} && cd /tmp/w18stage
+  cp -p /home/z/my-project/{package.json,next.config.ts,tsconfig.json,next-env.d.ts,postcss.config.mjs,tailwind.config.ts,components.json} .
+  printf 'node_modules\n.next\n' > .gitignore
+  nohup unshare --map-root-user --mount bash -c '
+    mount --bind /home/z/my-project/src /tmp/w18stage/src
+    mount --bind /home/z/my-project/public /tmp/w18stage/public
+    mount --bind /home/z/my-project/node_modules /tmp/w18stage/node_modules
+    mount --bind /home/z/my-project/.next /tmp/w18stage/.next
+    cd /tmp/w18stage && exec /usr/local/bin/bun run next dev -p 3003' \
+    > /home/z/my-project/agent-ctx/dev3003.log 2>&1 &
+  ```
+  (200 OK, Ready 617ms; verified 06:12). agent-browser → http://localhost:3003/
+  NOTE: /home/z/my-project/.next was renamed .next.bak-w18b3 by me (stale lock);
+  fresh .next in use. Proxy :3001 unaffected (bun, no FUSE access).
+- ORCHESTRATOR: other agents' :3000 sessions are bricked until sandbox reboot.
+
+### R5 static audit — distribution.ts W17 diff (292 ln) — DONE (A2 owns)
+- buildBlendingCore/blendsPlanDir/getPlanTiling/AutotilerPlan/planDirectionals +
+  Duct/Conveyor/Conduit/DuctRouter drawPlanRegion ports — verified in R3 vs
+  Autotiler.java L21-38/L77-86/L101-138/L179-188 (see units.ts section). ✓
+- ItemSource.draw (ItemSource.java L77-87): cross-full placeholder / item-color
+  Fill.square tilesize/2-0.00001 + frame region on top ✓; drawSelect =
+  BuildingComp.drawItemSelection L1255-1263 (24/4=6 h, darkGray mixcol offset
+  1) ✓; updateTile rate-limit 60/20=3 ticks ✓ (B3-D1 missing produced() —
+  logged R3).
+- LiquidSource.draw (LiquidSource.java L71-85): base → source-bottom →
+  cross|drawTiledFrames(size,x,y,0,liquid,1) → base again — EXACT match ✓
+  (port's 4-zero padding ≡ Java single 0f padding; 'cross' + 'source-bottom'
+  sprites CONFIRMED present in sprites.aatls via strings). drawSelect ✓.
+  promptText mobile OSK + desktop .disabled(allowEmpty) verified vs
+  core/UI.java L313-352 ✓.
+
+### R5 static audit — mobileui.ts W17 diff (122 ln) — DONE (A1/A3 own)
+- Live-read mobileInput() refactor (R9-35 root cause: boot-time null capture)
+  — CORRECT fix; Java rebuilds these tables per world-load (InputHandler.add
+  L2243-2256), port builds once → live closures required. ✓
+- Rotate-arrow negation `-(rot*90)` for y-down scene — correct (arc y-up CCW;
+  precedent mobileinput.ts L1300-1313, dialogs-schematics L1012). ✓
+- promptText: mobile branch via openOsTextInput (Java Core.input.getTextInput
+  UI.java L314-326) with allowEmpty=false drop-empty ✓; desktop branch adds
+  L342 `.disabled(b -> !allowEmpty && isEmpty())` ✓. B3-M1 (INFO): port
+  desktop branch lacks Java L344-350 enter-key submit (minor, non-W17).
+- @command.queue button = M1 stub (flag only, queued orders not consumed) —
+  pre-existing W14-M1 gap, cross-task A6 (MobileInput.java L303-306 body
+  needs queueCommandMode consumption in commandmode.ts).
+
+### R5 — W18 dialogs-editor.ts new diff (A9 owns) — audited OK
+- GridImage vertical bars: y-down conversion of Java's bottom-anchored +1
+  last-bar height (bar pokes 1px below map bottom edge) — reasoning matches
+  GridImage.java L26 + R3 verification. ✓

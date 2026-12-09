@@ -91,7 +91,9 @@ import {
   bridgeConfigInt,
   bridgeConfigPoint,
   itemSourceConfig,
+  itemSourceDrawPlanConfig,
   liquidSourceConfig,
+  liquidSourceDrawPlanConfig,
   sorterConfig,
 } from './distribution';
 import {
@@ -718,11 +720,20 @@ export function applyBlockBehaviors(): void {
   // ---------------------------------------------------------------------
   {
     const b = attach('item-source', 'item-source', () => new ItemSourceBuild(), { update: true, hasItems: true });
-    if (b !== null) b.config('Item', itemSourceConfig);
+    if (b !== null) {
+      b.config('Item', itemSourceConfig);
+      // Java ItemSource.drawPlanConfig (ItemSource.java L57-59) — the ghost's
+      // last-config tint (inputhandler's saveConfig dispatch, DesktopInput.java L213-220).
+      (b as Block & { drawPlanConfig?: unknown }).drawPlanConfig = itemSourceDrawPlanConfig;
+    }
   }
   {
     const b = attach('liquid-source', 'liquid-source', () => new LiquidSourceBuild(), { update: true, hasLiquids: true });
-    if (b !== null) b.config('Liquid', liquidSourceConfig);
+    if (b !== null) {
+      b.config('Liquid', liquidSourceConfig);
+      // Java LiquidSource.drawPlanConfig (LiquidSource.java L49-51).
+      (b as Block & { drawPlanConfig?: unknown }).drawPlanConfig = liquidSourceDrawPlanConfig;
+    }
   }
   attach('item-void', 'item-void', () => new ItemVoidBuild(), { hasItems: true });
   // liquid-void: accepts and deletes any liquid (distribution.ts LiquidBlockBuild variant)

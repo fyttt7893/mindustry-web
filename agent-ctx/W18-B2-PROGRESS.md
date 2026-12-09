@@ -319,3 +319,26 @@ Unowned (I may fix): mindustry/core/events.ts, arc/scene/element.ts / group.ts
   round-trip proof F25 asked for (a field-order error would misparse the
   subsequent readContentHeader → mismatch). Remaining F25 item: only the
   player.reset() skip (LOW, A5).
+
+### RESUME POINT 3 (session 5 — final report session) — INFRA INCIDENT + RECOVERY
+- 06:00 INFRA: dev server :3000 (PID 31051) wedged D-state since ~05:50, unkillable
+  (SIGKILL pending). ROOT CAUSE: /home/z/my-project/upload is an ossfs FUSE mount
+  (Alibaba OSS); the ossfs daemon DIED (~05:47, OOM storm from 47 abandoned Chrome
+  instances; dmesg oom-kill chrome pids). Every getdents64 on the dead mount blocks
+  forever (syscall 217, fd→upload). Next dev (turbopack AND webpack watchers) scan
+  project root incl. upload/ → 3 successive dev servers wedged (:3000 PID 31051,
+  :3117 mine PID 454, :3118 another agent PID 1146 — all D-state, same fd).
+  .next was deleted ~05:47 (.next.bak-w18b3 exists — B3 recovery attempt).
+  NO ROOT in sandbox: umount -l denied, fusermount absent. :3000/:3117/:3118 are
+  LOST until sandbox restart / root `umount -l /home/z/my-project/upload`.
+- 06:20 RECOVERY: killed 47 abandoned agent-browser Chrome procs (freed 1.2G RAM;
+  all other agents idle since 04:55, no progress writes since). Built staging copy
+  /tmp/w18b2-stage (src+public+db+configs, 1.2G node_modules real copy — turbopack
+  rejects symlinked node_modules "points out of the filesystem root"; webpack mode
+  OOM-died during first compile). Turbopack dev on :3121 = HEALTHY (HTTP 200,
+  compile 14.4s, PID 2740 S-state 1.0G RSS). Live verification runs on
+  http://localhost:3121 (same working tree; WS proxy fallback uses
+  location.hostname:3001 → port-independent, MP test unaffected).
+- Proxy :3001 healthz ok. mserver (PID 14544) alive.
+- Remaining: LIVE probes (wheel/hasScroll sweep, ScrollPane F33 drag-click, MP join,
+  mobile F8 hit-surface probe) → final report.

@@ -151,3 +151,21 @@ const out=[];const walk=(el)=>{if(/^(TextButton|ImageButton|Label|CheckBox|Slide
 3. Evidence (screenshots + VLM verdicts)
 4. Remaining gaps + CROSS-TASK REQUESTS
 5. Verified-by commands (so orchestrator can re-run)
+
+## ⚠️ W18 R7 INFRA UPDATE (orchestrator, 08:35)
+- **PORT 3000 IS DEAD** (unkillable D-state next-server holds it; node_modules was
+  accidentally wiped and RESTORED via `bun install`; cause: stale FUSE ossfs mount at
+  `/home/z/my-project/upload` hangs any process that walks the project root —
+  NEVER `ls`/`stat`/walk upload/ and never run `next dev` from /home/z/my-project).
+- **USE PORT 3005 INSTEAD**: a hardlink-farm shadow project runs at `/home/z/proj-run`
+  (real files hardlinked to my-project — edits to /home/z/my-project/src are LIVE there).
+  Start/check: `curl localhost:3005/` (if dead: `cd /home/z/proj-run && (setsid nohup node
+  node_modules/next/dist/bin/next dev -p 3005 > /home/z/my-project/agent-ctx/dev-3005.log
+  2>&1 < /dev/null &)`).
+- **ALL agent-browser opens use http://localhost:3005/** (add ?device=mobile for mobile).
+- New files created in my-project/src after 08:35 need syncing into proj-run: run
+  `cd /home/z/proj-run && cp -aln /home/z/my-project/src/. src/ 2>/dev/null` (no-clobber
+  hardlink sync; cheap) if you add NEW files — edits to existing files are already live.
+- Dev-log for :3005 = agent-ctx/dev-3005.log. Proxy :3001 + MP server :6567 alive.
+- When port 3000 frees (check `ss -tlnp | grep ':3000 '`), notify via your report;
+  the orchestrator will restore the canonical server there.

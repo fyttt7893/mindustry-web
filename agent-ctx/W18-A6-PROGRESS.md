@@ -128,3 +128,18 @@ input/inputhandler.ts, entities control AI. Cross-task: hud.ts hooks → A4.
   PlacementFragment.java → commandmode.ts). No hud.ts cross-task items.
 - Browser auto-launch STILL failing (system thread exhaustion, ~833/925);
   background retry loop running (W18-A6-browser-retry.log).
+
+### Session-4 (R5 re-dispatch) — LIVE verification
+- 01:xx start: git diff src/game/mindustry/input/ EMPTY (changes already committed in
+  b15f4d7 "W18 R3-R4 progress ... ai ports wired"). All markers verified present:
+  commandmodehold (inputhandler L886-898), controlGroups (L461-465), H factories
+  (L944), blockSelect loop + createControlGroup + distinctcontrolgroups (L973-1004),
+  isUnitCommandable gates (inputhandler/mobileinput/commandmode), dialogs.ts L1446/1449.
+- Java Binding.java verified: commandMode=shiftLeft, commandQueue=mouseMiddle,
+  createControlGroup=controlLeft, selectAllUnits=g, selectAllUnitFactories=h,
+  blockSelect01-10 = num1..num0.
+- Plan: fresh agent-browser --session W18-A6, desktop 960x540, sandbox custom game,
+  eval-spawn units (dagger x5 + enemy flare), drive: hold-shift enter, box select,
+  move cmd (LMB), attack-move?, enemy attack, queue (MMB), stance buttons (commandmode.ts
+  fragment UI), control groups 1-0 + ctrl-create + double-tap camera, exit keeps
+  selection. Then mobile pass. Screenshot each.

@@ -1,15 +1,25 @@
-// W18-A1 live probe helpers (run via agent-browser eval)
-// 1) game + mode + mobileInput state:
-const S = () => JSON.stringify({
-  mobile: __game.Vars ? __game.Vars.mobile : (typeof Vars!=='undefined'?Vars.mobile:null),
-  isGame: __game.state.isGame, mode: String(__game.control.input.mode),
-  block: __game.control.input.block ? __game.control.input.block.name : null,
-  selectPlans: __game.control.input.selectPlans.length,
-  plans: __game.control.input.plans.length,
-  mi: !!__game.control.input.mobileInput,
-  removals: __game.control.input.mobileInput ? __game.control.input.mobileInput.removals.length : null,
-  removalAlpha: __game.control.input.mobileInput ? __game.control.input.mobileInput.removals.map(p=>__game.control.input.mobileInput.removalAlpha.get(p)) : null,
-  lineMode: __game.control.input.mobileInput ? __game.control.input.mobileInput.lineMode : null,
-  selecting: __game.control.input.mobileInput ? __game.control.input.mobileInput.selecting : null,
-});
-S();
+// W18-A1 live probe helpers (run via agent-browser eval) — R5 refresh:
+// removalAlpha map is GONE (t6: plans carry animScale directly).
+// Usage: agent-browser --session W18-A1 eval "$(cat tmp-w18a1-probe.js)"
+(() => {
+  const mi = __game.control.input.mobileInput;
+  const impl = __game.control.input;
+  return JSON.stringify({
+    mobile: __game.Vars.mobile,
+    isGame: __game.state.isGame,
+    mode: String(impl.mode),
+    block: impl.block ? impl.block.name : null,
+    rotation: impl.rotation,
+    selectPlans: impl.selectPlans.map(p => ({
+      x: p.x, y: p.y, br: p.breaking, blk: p.block ? p.block.name : null,
+      animScale: +p.animScale.toFixed(3), rot: p.rotation,
+    })),
+    plans: impl.plans.length,
+    removals: mi ? mi.removals.map(p => ({
+      x: p.x, y: p.y, animScale: +p.animScale.toFixed(3),
+    })) : null,
+    selecting: mi ? mi.selecting : null,
+    lineMode: mi ? mi.lineMode : null,
+    isBuilding: impl.isBuilding,
+  });
+})()

@@ -1609,8 +1609,13 @@ class MapView extends Element {
       const jumpx = Math.trunc(Math.max(10, xspace) / xspace);
       const jumpy = Math.trunc(Math.max(10, yspace) / yspace);
       for (let gx = 0; gx <= tiles.width; gx += jumpx) {
-        // GridImage.java L26: vertical 2px bar, +1 height on the last line
-        Fill.crect(Math.trunc(left + xspace * gx - 1), top - 1, 2, mh + (gx === tiles.width ? 1 : 0));
+        // GridImage.java L26: vertical 2px bar, bottom-anchored in Java's
+        // y-up space — from 1px BELOW the map's bottom edge to 1px inside
+        // the top edge (the last bar gains +1 height so it ends flush with
+        // the top). Converted to this y-down scene: y = top+1 (last: top),
+        // height mh (last: mh+1) → the bar pokes 1px out the BOTTOM edge.
+        const lastV = gx === tiles.width;
+        Fill.crect(Math.trunc(left + xspace * gx - 1), top + (lastV ? 0 : 1), 2, mh + (lastV ? 1 : 0));
       }
       for (let gy = 0; gy <= tiles.height; gy += jumpy) {
         // GridImage.java L30: horizontal 2px bar on the tile row boundary
