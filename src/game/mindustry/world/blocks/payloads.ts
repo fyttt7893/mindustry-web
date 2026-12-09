@@ -34,8 +34,8 @@
  *  - UnitPayload.draw: unitrenderer's single-unit draw is private (renderer
  *    wave), so the elevation=0 body subset (outline+body+cell) is drawn here
  *    (Java: unit.type.draw(unit) — UnitPayload.java L156-159).
- *  - Puddles.deposit (PayloadDeconstructor L149-152 liquid dump) — puddles are
- *    another wave's system; skipped.
+ *  - Puddles.deposit for the PayloadDeconstructor liquid dump (L149-152) — ported
+ *    (W11-F1); the stale "puddles not ported" skip was removed.
  *  - UnitUnloadEvent / Units.notifyUnitSpawn / NetServer.syncBuilding — no
  *    event/net hooks yet; skipped.
  *  - UnitType.getTotalRequirements()/getBuildTime() (content/units.ts is
@@ -59,23 +59,24 @@ import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from '../world';
 import { Geometry, emptyTile } from '../tile';
-import type { Tile } from '../tile';
+import type { Tile, FloorBlock } from '../tile';
 import { Building } from '../building';
 import type { Block } from '../block';
 import { ConsumeItems } from '../block';
 import { ItemStack } from '../../type/types';
 import type { Item } from '../../type/types';
-import { Layer } from '@/game/mindustry/graphics/layer';
+import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
+import { Drawf as GfxDrawf } from '@/game/mindustry/graphics/drawf'; // W17-A10: canonical Drawf.construct (alias: legacy Drawf stub imported below)
 import { Groups } from '../../entities/groups';
 import { Unit } from '../../entities/unit';
 import type { UnitType } from '../../content/units';
 import { UnitTypes } from '../../content/units';
 import { CoreBlockDef } from '../../content/blocks-def';
 import { Fx, Drawf, Pal } from '../../entities/effects';
+import { Puddles } from '../../entities/puddles';
 import { unitClassId } from '../../io/entityio';
 import { LAccess, LAccessE, ContentLike } from '../../logic/logic';
 import {
-  BehaviorBuild,
   angleTo,
   canDraw,
   findRegion,
@@ -84,6 +85,7 @@ import {
   st,
   trnsx,
   trnsy,
+  BehaviorBuild,
 } from './behavior-bridge';
 
 const tilesize = Vars.tilesize;
@@ -153,8 +155,8 @@ function exp5Out(a: number): number {
   return 1 - (Math.pow(2, -5 * a) - min) * scale;
 }
 
-/** mindustry iconSmall (Vars.java: 4f * Scl.scl(1f)) — desktop Scl=1. */
-const ICON_SMALL = 4;
+/** mindustry iconSmall — Vars.java L139: `iconSmall = 8*3f` = 24 (no Scl on desktop). */
+const ICON_SMALL = 24;
 
 // ===========================================================================
 // stat interfaces (populated by content/blocks-def.ts payload carriers)
@@ -462,11 +464,18 @@ export class UnitPayload implements Payload {
       return false;
     }
 
-    // check if unit can be dumped here — solid tiles block ground units
+    // check if unit can be dumped here — Java L115-123 uses the unit's
+    // solidity() predicate: naval hulls get waterSolid (blocked by LAND too),
+    // other grounded units get solid. WaterMoveComp.java L63-67 +
+    // EntityCollisions.java L138-146.
     if (this.unit.isGrounded() && !this.unit.type.hovering) {
       const tx = Math.floor((this.unit.x + trnsx(this.unit.rotation, 1)) / tilesize);
       const ty = Math.floor((this.unit.y + trnsy(this.unit.rotation, 1)) / tilesize);
-      if (world.solid(tx, ty)) return false;
+      const tile = world.tile(tx, ty);
+      const solidHere = this.unit.type.naval
+        ? tile === null || tile.solid() || !((tile.floor as FloorBlock).isLiquid ?? false)
+        : world.solid(tx, ty);
+      if (solidHere) return false;
     }
 
     // cannot dump when there's a lot of overlap going on (L126-128)
@@ -717,8 +726,11 @@ export class BuildPayload implements Payload {
 // region resolution — PayloadBlock.load / findFactoryRegion (L34-49)
 // ===========================================================================
 
-/** PayloadBlock.findFactoryRegion — name+suf → factory{suf}-{size}{regionSuffix}. */
-function findFactoryRegion(block: Block, suf: string): TextureRegion | null {
+/** PayloadBlock.findFactoryRegion — name+suf → factory{suf}-{size}{regionSuffix}.
+ * Exported for world/blocks/units.ts (UnitFactory/Reconstructor draw — they
+ * share this exact fallback chain, Java UnitFactory/Reconstructor inherit
+ * PayloadBlock.load). */
+export function findFactoryRegion(block: Block, suf: string): TextureRegion | null {
   const atlas = Core.atlas;
   if (atlas === null) return null;
   const suffix = st<PayloadBlockStats>(block).regionSuffix ?? '';
@@ -848,7 +860,9 @@ export function pushOutput(payload: Payload, progress: number): void {
       if (u.isGrounded() && u.type.allowLegStep === legStep && dst < rs) {
         const len = Math.min(rs - dst, 1);
         const vl = Math.sqrt(dx * dx + dy * dy);
-        const nx = vl > 0.0001 ? (dx / vl) * len : len, ny = vl > 0.0001 ? (dy / vl) * len : 0;
+        // arc Vec2.setLength on a zero vector is a no-op (Vec2.java L304-306:
+        // oldLen2 == 0 → return this) — so a perfectly-centered unit gets NO push.
+        const nx = vl > 0.0001 ? (dx / vl) * len : 0, ny = vl > 0.0001 ? (dy / vl) * len : 0;
         u.vel.x += nx * scl;
         u.vel.y += ny * scl;
       }
@@ -1551,7 +1565,9 @@ export class PayloadRouterBuild extends PayloadConveyorBuild {
   handlePayload(source: Building | null, payload: Payload): void {
     super.handlePayload(source, payload);
     if (this.controlTime < 0) { // don't overwrite logic recDir
-      this.recDir = source === null ? this.rotation : this.relativeTo(source);
+      // Java: PayloadRouter.java L131 — source.relativeTo(this) = direction the payload
+      // TRAVELED (source → this), i.e. forward; this.relativeTo(source) points BACK at the source.
+      this.recDir = source === null ? this.rotation : source.relativeTo(this);
     }
     this.checkMatch();
     this.pickNext();
@@ -1846,23 +1862,35 @@ export class PayloadDeconstructorBuild extends PayloadBlockBuild {
       Draw.z(Layer.blockOver);
       this.deconstructing.drawShadow(1 - this.progressv);
 
-      // Java Drawf.construct with the build-block shader — approximated with a
-      // remove-tinted icon + scan line (Drawf.java L564-576 shader core).
-      Draw.z(Layer.blockOver);
-      const icon = findRegion(this.deconstructing.icon());
-      if (icon !== null) {
-        Draw.color(Color.white, 0.4 + 0.3 * (1 - this.progressv));
-        const rotation = this.deconstructing instanceof BuildPayload ? 0 : this.payRotation - 90;
-        Draw.rect(icon, this.x, this.y, rotation);
+      // Java L77-85: Draw.draw(Layer.blockOver, () -> {
+      //   Drawf.construct(x, y, deconstructing.icon(), Pal.remove,
+      //     deconstructing instanceof BuildPayload ? 0f : payRotation - 90f,
+      //     1f - progress, 1f - progress, time);
+      //   Draw.color(Pal.remove); Draw.alpha(1f);
+      //   Lines.lineAngleCenter(x + sin(time, 20, tilesize/2*block.size - 3f),
+      //     y, 90f, block.size*tilesize - 6f);
+      //   Draw.reset(); })
+      // — the (x, y, region, color, ...) constructXY form (Drawf.java
+      // L564-576: NO scan line of its own; the Pal.remove line is drawn here,
+      // PayloadDeconstructor.java L79-82).
+      const time = this.time;
+      const progress = this.progressv;
+      drawZ(Layer.blockOver, () => {
+        const icon = findRegion(this.deconstructing!.icon());
+        if (icon !== null) {
+          GfxDrawf.constructXY(this.x, this.y, icon, Pal.remove,
+            this.deconstructing instanceof BuildPayload ? 0 : this.payRotation - 90,
+            1 - progress, 1 - progress, time);
+        }
 
         Draw.color(Pal.remove);
         Draw.alpha(1);
         Lines.stroke(1);
         Lines.lineAngleCenter(
-          this.x + Mathf.sin(this.time, 20, tilesize / 2 * this.block.size - 3),
+          this.x + Mathf.sin(time, 20, tilesize / 2 * this.block.size - 3),
           this.y, 90, this.block.size * tilesize - 6);
         Draw.reset();
-      }
+      });
     }
 
     const top = findFactoryRegion(this.block, '-top');
@@ -1929,7 +1957,16 @@ export class PayloadDeconstructorBuild extends PayloadBlockBuild {
         const shift = this.edelta() * this.deconstructSpeed / this.deconstructing.buildTime();
         const realShift = Math.min(shift, 1 - this.progressv);
 
-        // if began deconstruction... (BuildPayload liquid dump — Puddles not ported)
+        // if began deconstruction... dump the payload's stored liquid on the
+        // floor (does not respect block configuration for dumping liquids)
+        // — Java PayloadDeconstructor.java L146-153.
+        if (this.progressv === 0 && shift > 0 && this.deconstructing instanceof BuildPayload) {
+          const build = this.deconstructing.build;
+          if (build.liquids !== null && build.liquids.currentAmount() > 0) {
+            const perCell = build.liquids.currentAmount() / (this.block.size * this.block.size) * 2;
+            this.tile!.getLinkedTiles((other) => Puddles.deposit(other, build.liquids!.current(), perCell));
+          }
+        }
 
         this.progressv += shift;
         this.time += this.edelta();

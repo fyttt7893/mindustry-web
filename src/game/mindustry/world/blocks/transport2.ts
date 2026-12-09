@@ -39,19 +39,19 @@ import { Angles2 } from '../../entities/groups';
 import { Layer, drawZ } from '../../graphics/layer';
 import { LAccess } from '../../logic/logic';
 import type { LAccessE } from '../../logic/logic';
-import { DuctRouterBuild, ConveyorBuild } from './distribution';
+import { DuctRouterBuild, ConveyorBuild, blockSquareSprite } from './distribution';
 import {
-  BehaviorBuild,
   canDraw,
   findRegion,
   playSound,
   runEffect,
   st,
+  BehaviorBuild,
 } from './behavior-bridge';
 
 const tilesize = Vars.tilesize;
-/** Java Build.itemSize = tilesize / 2. */
-const itemSize = tilesize / 2;
+/** Java Vars.itemSize = 5f (Vars.java L115) — used by StackConveyor.java L189. */
+const itemSize = 5;
 /** Java StackConveyor.glowColor = Pal.redLight (StackConveyor.java L35). */
 const RED_LIGHT = new Color().setHex('feb380');
 
@@ -555,7 +555,7 @@ export class StackConveyorBuild extends BehaviorBuild {
       for (let i = 0; i < 4; i++) {
         const dir = Mathf.mod(this.rotation - i, 4);
         const near = this.nearbyRot(dir);
-        if ((this.blendprox & (1 << i)) !== 0 && i !== 0 && near !== null && near.block !== null && !near.block.squareSprite) {
+        if ((this.blendprox & (1 << i)) !== 0 && i !== 0 && near !== null && near.block !== null && !blockSquareSprite(near.block)) {
           const slice = slicedRegion(`${this.block.name}-0`, 'bottom');
           if (slice !== null) {
             Draw.rect(slice, this.x + Geometry.d4x[dir] * tilesize * 0.75, this.y + Geometry.d4y[dir] * tilesize * 0.75, dir * 90);
@@ -565,7 +565,7 @@ export class StackConveyorBuild extends BehaviorBuild {
     } else if (this.state === stateUnload) {
       // L142-146: front unload ("TOOD hacky front check" — Java comment)
       const front = this.front();
-      if ((this.blendprox & 1) !== 0 && front !== null && front.block !== null && !front.block.squareSprite) {
+      if ((this.blendprox & 1) !== 0 && front !== null && front.block !== null && !blockSquareSprite(front.block)) {
         const slice = slicedRegion(`${this.block.name}-0`, 'top');
         if (slice !== null) {
           Draw.rect(slice, this.x + Geometry.d4x[this.rotation] * tilesize * 0.75, this.y + Geometry.d4y[this.rotation] * tilesize * 0.75, this.rotation * 90);
@@ -585,7 +585,9 @@ export class StackConveyorBuild extends BehaviorBuild {
       drawZ(Layer.blockAdditive, () => {
         const edgeGlow = findRegion(`${this.block.name}-edge-glow`) ?? glowRegion;
         Draw.color(RED_LIGHT, alpha);
-        Draw.batch?.setBlendFunc(0x0302, 0x0001);
+        // arc Blending.additive (Blending.java L8) — all 4 factors
+        // (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA).
+        Draw.batch?.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
         Draw.rect(isLoad ? edgeGlow : glowRegion, x, y, rot);
         Draw.batch?.blend();
         Draw.color();
@@ -611,7 +613,9 @@ export class StackConveyorBuild extends BehaviorBuild {
     // L181-183: when the glow region exists, the stack renders just above it
     const stackZ = glowRegion !== null ? Layer.blockAdditive + 0.01 : Layer.block;
     const stackRot = Mathf.lerp(a, b, interpSmooth(Mathf.clamp(this.cooldown * 2, 0, 1)));
-    const itemRegion = this.lastItem !== null ? findRegion(this.lastItem.name) : null;
+    // Java draws lastItem.fullIcon; this port's atlas ships the item world
+    // sprite as 'item-<name>' (Item.icon()) — bare '<name>' regions don't exist.
+    const itemRegion = this.lastItem !== null ? findRegion(this.lastItem.icon()) : null;
     const stackSize = itemSize * Mathf.lerp(Math.min(this.items!.total / this.block.itemCapacity, 1), 1, 0.4);
     drawZ(stackZ, () => {
       // L186: stack
@@ -653,13 +657,10 @@ export class StackConveyorBuild extends BehaviorBuild {
  * timer when full, then dumps everything forward.
  */
 export class StackRouterBuild extends DuctRouterBuild {
-  /** Java field `unloading` (L25). */
+  /** Java field `unloading` (L25). progress/current/target/handleItem/etc.
+   * come from DuctRouterBuild (now the full Java body) — Java StackRouterBuild
+   * only adds the stack-buffer offload logic below. */
   unloading = false;
-  /** DuctRouter fields (L79-80) — the port's DuctRouterBuild is the simplified
-   * router variant, so the real duct progress/current state lives here.
-   * (`progress` renamed progressv: Building.progress() is a method in the port.) */
-  progressv = 0;
-  current: Item | null = null;
 
   private get srstats(): { speed?: number; baseEfficiency?: number; glowAlpha?: number } {
     return st<{ speed?: number; baseEfficiency?: number; glowAlpha?: number }>(this.block);
@@ -667,49 +668,6 @@ export class StackRouterBuild extends DuctRouterBuild {
 
   private get ductSpeed(): number {
     return this.srstats.speed ?? 5;
-  }
-
-  /** Java DuctRouterBuild.target (L138-157). */
-  target(): Building | null {
-    if (this.current === null) return null;
-
-    const dump = this.cdump;
-
-    for (let i = 0; i < this.proximity.length; i++) {
-      const other = this.proximity[(i + dump) % this.proximity.length];
-      const rel = this.relativeTo(other);
-
-      if (!(this.sortItem !== null && (this.current === this.sortItem) !== (rel === this.rotation)) && !(rel === (this.rotation + 2) % 4) && other.team === this.team && other.acceptItem(this, this.current)) {
-        this.incrementDump(this.proximity.length);
-        return other;
-      }
-
-      this.incrementDump(this.proximity.length);
-    }
-
-    return null;
-  }
-
-  override handleItem(source: Building, item: Item): void {
-    // Java DuctRouterBuild.handleItem (DuctRouter.java L179-184)
-    this.current = item;
-    this.progressv = -1;
-    this.items!.add(item, 1);
-    this.noSleep();
-    void source;
-  }
-
-  override handleStack(item: Item, amount: number, source: unknown): void {
-    // Java DuctRouterBuild.handleStack (DuctRouter.java L173-176)
-    super.handleStack(item, amount, source);
-    this.current = item;
-  }
-
-  override removeStack(item: Item, amount: number): number {
-    // Java DuctRouterBuild.removeStack (DuctRouter.java L166-170)
-    const removed = super.removeStack(item, amount);
-    if (item === this.current) this.current = null;
-    return removed;
   }
 
   override updateTile(): void {
@@ -779,7 +737,9 @@ export class StackRouterBuild extends DuctRouterBuild {
       const alpha = (this.srstats.glowAlpha ?? 1) * this.power.status;
       drawZ(Layer.blockAdditive, () => {
         Draw.color(RED_LIGHT, alpha);
-        Draw.batch?.setBlendFunc(0x0302, 0x0001);
+        // arc Blending.additive (Blending.java L8) — all 4 factors
+        // (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA).
+        Draw.batch?.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
         Draw.rect(glow, x, y, rot);
         Draw.batch?.blend();
         Draw.color();
@@ -788,10 +748,11 @@ export class StackRouterBuild extends DuctRouterBuild {
   }
 
   override acceptItem(source: Building, item: Item): boolean {
-    // Java StackRouter.acceptItem (L90-93)
+    // Java StackRouter.acceptItem (L90-93): facingEdge.relativeTo(tile) — the
+    // direction FROM the facing edge TOWARD this tile (W11-A2 arg-order fix).
     const facing = Edges.getFacingEdge(source.block!, source.tile!.x, source.tile!.y, this.tile);
     return this.unloading === false && (this.current === null || item === this.current) && this.items!.total < this.block.itemCapacity &&
-      Tile.relativeToCoords(this.tile.x, this.tile.y, facing.x, facing.y) === this.rotation;
+      Tile.relativeToCoords(facing.x, facing.y, this.tile.x, this.tile.y) === this.rotation;
   }
 }
 

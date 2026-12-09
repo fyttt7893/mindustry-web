@@ -1,0 +1,702 @@
+    31→import arc.graphics.g2d.GlyphLayout.GlyphRun;
+    32→import arc.graphics.g2d.TextureAtlas.AtlasRegion;
+    33→import arc.util.ArcRuntimeException;
+    34→import arc.util.Disposable;
+    35→import arc.util.io.Streams;
+    36→
+    37→import java.io.BufferedReader;
+    38→import java.io.InputStreamReader;
+    39→import java.util.StringTokenizer;
+    40→import java.util.regex.Matcher;
+    41→import java.util.regex.Pattern;
+    42→
+    43→/**
+    44→ * Renders bitmap fonts. The font consists of 2 files: an image file or {@link TextureRegion} containing the glyphs and a file in
+    45→ * the AngleCode BMFont text format that describes where each glyph is on the image.
+    46→ * <p>
+    47→ * Text is drawn using a {@link Batch}. Text can be cached in a {@link FontCache} for faster rendering of static text, which
+    48→ * saves needing to compute the location of each glyph each frame.
+    49→ * <p>
+    50→ * * The texture for a BitmapFont loaded from a file is managed. {@link #dispose()} must be called to free the texture when no
+    51→ * longer needed. A BitmapFont loaded using a {@link TextureRegion} is managed if the region's texture is managed. Disposing the
+    52→ * BitmapFont disposes the region's texture, which may not be desirable if the texture is still being used elsewhere.
+    53→ * <p>
+    54→ * The code was originally based on Matthias Mann's TWL BitmapFont class. Thanks for sharing, Matthias! :)
+    55→ * @author Nathan Sweet
+    56→ * @author Matthias Mann
+    57→ */
+    58→public class Font implements Disposable{
+    59→    private static final int LOG2_PAGE_SIZE = 9;
+    60→    private static final int PAGE_SIZE = 1 << LOG2_PAGE_SIZE;
+    61→    private static final int PAGES = 0x10000 / PAGE_SIZE;
+    62→
+    63→    public final FontData data;
+    64→    private final FontCache cache;
+    65→    Seq<TextureRegion> regions;
+    66→    boolean integer;
+    67→    private boolean flipped;
+    68→    private boolean ownsTexture;
+    69→
+    70→    /**
+    71→     * Creates a BitmapFont with the glyphs relative to the specified region. If the region is null, the glyph textures are loaded
+    72→     * from the image file given in the font file. The {@link #dispose()} method will not dispose the region's texture in this
+    73→     * case!
+    74→     * <p>
+    75→     * The font data is not flipped.
+    76→     * @param fontFile the font definition file
+    77→     * @param region The texture region containing the glyphs. The glyphs must be relative to the lower left corner (ie, the region
+    78→     * should not be flipped). If the region is null the glyph images are loaded from the image path in the font file.
+    79→     */
+    80→    public Font(Fi fontFile, TextureRegion region){
+    81→        this(fontFile, region, false);
+    82→    }
+    83→
+    84→    /**
+    85→     * Creates a BitmapFont with the glyphs relative to the specified region. If the region is null, the glyph textures are loaded
+    86→     * from the image file given in the font file. The {@link #dispose()} method will not dispose the region's texture in this
+    87→     * case!
+    88→     * @param region The texture region containing the glyphs. The glyphs must be relative to the lower left corner (ie, the region
+    89→     * should not be flipped). If the region is null the glyph images are loaded from the image path in the font file.
+    90→     * @param flip If true, the glyphs will be flipped for use with a perspective where 0,0 is the upper left corner.
+    91→     */
+    92→    public Font(Fi fontFile, TextureRegion region, boolean flip){
+    93→        this(new FontData(fontFile, flip), region, true);
+    94→    }
+    95→
+    96→    /**
+    97→     * Creates a BitmapFont from a BMFont file. The image file name is read from the BMFont file and the image is loaded from the
+    98→     * same directory. The font data is not flipped.
+    99→     */
+   100→    public Font(Fi fontFile){
+   101→        this(fontFile, false);
+   102→    }
+   103→
+   104→    /**
+   105→     * Creates a BitmapFont from a BMFont file. The image file name is read from the BMFont file and the image is loaded from the
+   106→     * same directory.
+   107→     * @param flip If true, the glyphs will be flipped for use with a perspective where 0,0 is the upper left corner.
+   108→     */
+   109→    public Font(Fi fontFile, boolean flip){
+   110→        this(new FontData(fontFile, flip), (TextureRegion)null, true);
+   111→    }
+   112→
+   113→    /**
+   114→     * Creates a BitmapFont from a BMFont file, using the specified image for glyphs. Any image specified in the BMFont file is
+   115→     * ignored.
+   116→     * @param flip If true, the glyphs will be flipped for use with a perspective where 0,0 is the upper left corner.
+   117→     */
+   118→    public Font(Fi fontFile, Fi imageFile, boolean flip){
+   119→        this(fontFile, imageFile, flip, true);
+   120→    }
+   121→
+   122→    /**
+   123→     * Creates a BitmapFont from a BMFont file, using the specified image for glyphs. Any image specified in the BMFont file is
+   124→     * ignored.
+   125→     * @param flip If true, the glyphs will be flipped for use with a perspective where 0,0 is the upper left corner.
+   126→     * @param integer If true, rendering positions will be at integer values to avoid filtering artifacts.
+   127→     */
+   128→    public Font(Fi fontFile, Fi imageFile, boolean flip, boolean integer){
+   129→        this(new FontData(fontFile, flip), new TextureRegion(new Texture(imageFile, false)), integer);
+   130→        ownsTexture = true;
+   131→    }
+   132→
+   133→    /**
+   134→     * Constructs a new BitmapFont from the given {@link FontData} and {@link TextureRegion}. If the TextureRegion is null,
+   135→     * the image path(s) will be read from the BitmapFontData. The dispose() method will not dispose the texture of the region(s)
+   136→     * if the region is != null.
+   137→     * <p>
+   138→     * Passing a single TextureRegion assumes that your font only needs a single texture page. If you need to support multiple
+   139→     * pages, either let the Font read the images themselves (by specifying null as the TextureRegion), or by specifying each page
+   140→     * manually with the TextureRegion[] constructor.
+   141→     * @param integer If true, rendering positions will be at integer values to avoid filtering artifacts.
+   142→     */
+   143→    public Font(FontData data, TextureRegion region, boolean integer){
+   144→        this(data, region != null ? Seq.with(region) : null, integer);
+   145→    }
+   146→
+   147→    /**
+   148→     * Constructs a new BitmapFont from the given {@link FontData} and array of {@link TextureRegion}. If the TextureRegion
+   149→     * is null or empty, the image path(s) will be read from the BitmapFontData. The dispose() method will not dispose the texture
+   150→     * of the region(s) if the regions array is != null and not empty.
+   151→     * @param integer If true, rendering positions will be at integer values to avoid filtering artifacts.
+   152→     */
+   153→    public Font(FontData data, Seq<TextureRegion> pageRegions, boolean integer){
+   154→        this.flipped = data.flipped;
+   155→        this.data = data;
+   156→        this.integer = integer;
+   157→
+   158→        if(pageRegions == null || pageRegions.size == 0){
+   159→            if(data.imagePaths == null)
+   160→                throw new IllegalArgumentException("If no regions are specified, the font data must have an images path.");
+   161→
+   162→            // Load each path.
+   163→            int n = data.imagePaths.length;
+   164→            regions = new Seq<>(n);
+   165→            for(int i = 0; i < n; i++){
+   166→                Fi file;
+   167→                if(data.fontFile == null)
+   168→                    file = Core.files.internal(data.imagePaths[i]);
+   169→                else
+   170→                    file = Core.files.get(data.imagePaths[i], data.fontFile.type());
+   171→                regions.add(new TextureRegion(new Texture(file, false)));
+   172→            }
+   173→            ownsTexture = true;
+   174→        }else{
+   175→            regions = pageRegions;
+   176→            ownsTexture = false;
+   177→        }
+   178→
+   179→        cache = newFontCache();
+   180→
+   181→        load(data);
+   182→    }
+   183→
+   184→    static int indexOf(CharSequence text, char ch, int start){
+   185→        final int n = text.length();
+   186→        for(; start < n; start++)
+   187→            if(text.charAt(start) == ch) return start;
+   188→        return n;
+   189→    }
+   190→
+   191→    protected void load(FontData data){
+   192→        for(Glyph[] page : data.glyphs){
+   193→            if(page == null) continue;
+   194→            for(Glyph glyph : page)
+   195→                if(glyph != null) data.setGlyphRegion(glyph, regions.get(glyph.page));
+   196→        }
+   197→        if(data.missingGlyph != null) data.setGlyphRegion(data.missingGlyph, regions.get(data.missingGlyph.page));
+   198→    }
+   199→
+   200→    /**
+   201→     * Draws text at the specified position.
+   202→     * @see FontCache#addText(CharSequence, float, float)
+   203→     */
+   204→    public GlyphLayout draw(CharSequence str, float x, float y){
+   205→        cache.clear();
+   206→        GlyphLayout layout = cache.addText(str, x, y);
+   207→        cache.draw();
+   208→        return layout;
+   209→    }
+   210→
+   211→    public GlyphLayout draw(CharSequence str, float x, float y, Color color, float scale, boolean integer, int halign){
+   212→        float pscale = getData().scaleX;
+   213→        boolean pint = usesIntegerPositions();
+   214→        setColor(color);
+   215→        getData().setScale(scale);
+   216→        setUseIntegerPositions(integer);
+   217→        GlyphLayout result =  draw(str, x, y, 0, halign, false);
+   218→        getData().setScale(pscale);
+   219→        setUseIntegerPositions(pint);
+   220→        setColor(Color.white);
+   221→        return result;
+   222→    }
+   223→
+   224→    public GlyphLayout draw(CharSequence str, float x, float y, int halign){
+   225→        return draw(str, x, y, 0, halign, false);
+   226→    }
+   227→
+   228→    /**
+   229→     * Draws text at the specified position.
+   230→     * @see FontCache#addText(CharSequence, float, float, int, int, float, int, boolean, String)
+   231→     */
+   232→    public GlyphLayout draw(CharSequence str, float x, float y, float targetWidth, int halign, boolean wrap){
+   233→        cache.clear();
+   234→        GlyphLayout layout = cache.addText(str, x, y, targetWidth, halign, wrap);
+   235→        cache.draw();
+   236→        return layout;
+   237→    }
+   238→
+   239→    /**
+   240→     * Draws text at the specified position.
+   241→     * @see FontCache#addText(CharSequence, float, float, int, int, float, int, boolean, String)
+   242→     */
+   243→    public GlyphLayout draw(CharSequence str, float x, float y, int start, int end, float targetWidth, int halign, boolean wrap){
+   244→        cache.clear();
+   245→        GlyphLayout layout = cache.addText(str, x, y, start, end, targetWidth, halign, wrap);
+   246→        cache.draw();
+   247→        return layout;
+   248→    }
+   249→
+   250→    /**
+   251→     * Draws text at the specified position.
+   252→     * @see FontCache#addText(CharSequence, float, float, int, int, float, int, boolean, String)
+   253→     */
+   254→    public GlyphLayout draw(CharSequence str, float x, float y, int start, int end, float targetWidth, int halign,
+   255→                            boolean wrap, String truncate){
+   256→        cache.clear();
+   257→        GlyphLayout layout = cache.addText(str, x, y, start, end, targetWidth, halign, wrap, truncate);
+   258→        cache.draw();
+   259→        return layout;
+   260→    }
+   261→
+   262→    /**
+   263→     * Draws text at the specified position.
+   264→     * @see FontCache#addText(CharSequence, float, float, int, int, float, int, boolean, String)
+   265→     */
+   266→    public void draw(GlyphLayout layout, float x, float y){
+   267→        cache.clear();
+   268→        cache.addText(layout, x, y);
+   269→        cache.draw();
+   270→    }
+   271→
+   272→    /** Returns the color of text drawn with this font. */
+   273→    public Color getColor(){
+   274→        return cache.getColor();
+   275→    }
+   276→
+   277→    /** A convenience method for setting the font color. The color can also be set by modifying {@link #getColor()}. */
+   278→    public void setColor(Color color){
+   279→        cache.getColor().set(color);
+   280→    }
+   281→
+   282→    /** A convenience method for setting the font color. The color can also be set by modifying {@link #getColor()}. */
+   283→    public void setColor(float r, float g, float b, float a){
+   284→        cache.getColor().set(r, g, b, a);
+   285→    }
+   286→
+   287→    public float getScaleX(){
+   288→        return data.scaleX;
+   289→    }
+   290→
+   291→    public float getScaleY(){
+   292→        return data.scaleY;
+   293→    }
+   294→
+   295→    /**
+   296→     * Returns the first texture region. This is included for backwards compatibility, and for convenience since most fonts only
+   297→     * use one texture page. For multi-page fonts, use {@link #getRegions()}.
+   298→     * @return the first texture region
+   299→     */
+   300→    public TextureRegion getRegion(){
+   301→        return regions.first();
+   302→    }
+   303→
+   304→    /**
+   305→     * Returns the array of TextureRegions that represents each texture page of glyphs.
+   306→     * @return the array of texture regions; modifying it may produce undesirable results
+   307→     */
+   308→    public Seq<TextureRegion> getRegions(){
+   309→        return regions;
+   310→    }
+   311→
+   312→    /**
+   313→     * Returns the texture page at the given index.
+   314→     * @return the texture page at the given index
+   315→     */
+   316→    public TextureRegion getRegion(int index){
+   317→        return regions.get(index);
+   318→    }
+   319→
+   320→    /** Returns the line height, which is the distance from one line of text to the next. */
+   321→    public float getLineHeight(){
+   322→        return data.lineHeight;
+   323→    }
+   324→
+   325→    /** Returns the x-advance of the space character. */
+   326→    public float getSpaceXadvance(){
+   327→        return data.spaceXadvance;
+   328→    }
+   329→
+   330→    /** Returns the x-height, which is the distance from the top of most lowercase characters to the baseline. */
+   331→    public float getXHeight(){
+   332→        return data.xHeight;
+   333→    }
+   334→
+   335→    /**
+   336→     * Returns the cap height, which is the distance from the top of most uppercase characters to the baseline. Since the drawing
+   337→     * position is the cap height of the first line, the cap height can be used to get the location of the baseline.
+   338→     */
+   339→    public float getCapHeight(){
+   340→        return data.capHeight;
+   341→    }
+   342→
+   343→    /** Returns the ascent, which is the distance from the cap height to the top of the tallest glyph. */
+   344→    public float getAscent(){
+   345→        return data.ascent;
+   346→    }
+   347→
+   348→    /**
+   349→     * Returns the descent, which is the distance from the bottom of the glyph that extends the lowest to the baseline. This
+   350→     * number is negative.
+   351→     */
+   352→    public float getDescent(){
+   353→        return data.descent;
+   354→    }
+   355→
+   356→    /** Returns true if this BitmapFont has been flipped for use with a y-down coordinate system. */
+   357→    public boolean isFlipped(){
+   358→        return flipped;
+   359→    }
+   360→
+   361→    /** Disposes the texture used by this BitmapFont's region IF this BitmapFont created the texture. */
+   362→    @Override
+   363→    public void dispose(){
+   364→        if(ownsTexture){
+   365→            for(int i = 0; i < regions.size; i++)
+   366→                regions.get(i).texture.dispose();
+   367→        }
+   368→    }
+   369→
+   370→    @Override
+   371→    public boolean isDisposed(){
+   372→        if(ownsTexture){
+   373→            //it's a fair assumption to say that if one region is disposed, the whole font is disposed
+   374→            return regions.contains(t -> t.texture.isDisposed());
+   375→        }
+   376→        return false;
+   377→    }
+   378→
+   379→    /**
+   380→     * Makes the specified glyphs fixed width. This can be useful to make the numbers in a font fixed width. Eg, when horizontally
+   381→     * centering a score or loading percentage text, it will not jump around as different numbers are shown.
+   382→     */
+   383→    public void setFixedWidthGlyphs(CharSequence glyphs){
+   384→        FontData data = this.data;
+   385→        int maxAdvance = 0;
+   386→        for(int index = 0, end = glyphs.length(); index < end; index++){
+   387→            Glyph g = data.getGlyph(glyphs.charAt(index));
+   388→            if(g != null && g.xadvance > maxAdvance) maxAdvance = g.xadvance;
+   389→        }
+   390→        for(int index = 0, end = glyphs.length(); index < end; index++){
+   391→            Glyph g = data.getGlyph(glyphs.charAt(index));
+   392→            if(g == null) continue;
+   393→            g.xoffset += Math.round((maxAdvance - g.xadvance) / 2);
+   394→            g.xadvance = maxAdvance;
+   395→            g.kerning = null;
+   396→            g.fixedWidth = true;
+   397→        }
+   398→    }
+   399→
+   400→    /** Specifies whether to use integer positions. Default is to use them so filtering doesn't kick in as badly. */
+   401→    public void setUseIntegerPositions(boolean integer){
+   402→        this.integer = integer;
+   403→        cache.setUseIntegerPositions(integer);
+   404→    }
+   405→
+   406→    /** Checks whether this font uses integer positions for drawing. */
+   407→    public boolean usesIntegerPositions(){
+   408→        return integer;
+   409→    }
+   410→
+   411→    /**
+   412→     * For expert usage -- returns the BitmapFontCache used by this font, for rendering to a sprite batch. This can be used, for
+   413→     * example, to manipulate glyph colors within a specific index.
+   414→     * @return the bitmap font cache used by this font
+   415→     */
+   416→    public FontCache getCache(){
+   417→        return cache;
+   418→    }
+   419→
+   420→    /** Gets the underlying {@link FontData} for this BitmapFont. */
+   421→    public FontData getData(){
+   422→        return data;
+   423→    }
+   424→
+   425→    /** @return whether the texture is owned by the font, font disposes the texture itself if true */
+   426→    public boolean ownsTexture(){
+   427→        return ownsTexture;
+   428→    }
+   429→
+   430→    /**
+   431→     * Sets whether the font owns the texture. In case it does, the font will also dispose of the texture when {@link #dispose()}
+   432→     * is called. Use with care!
+   433→     * @param ownsTexture whether the font owns the texture
+   434→     */
+   435→    public void setOwnsTexture(boolean ownsTexture){
+   436→        this.ownsTexture = ownsTexture;
+   437→    }
+   438→
+   439→    /**
+   440→     * Creates a new BitmapFontCache for this font. Using this method allows the font to provide the BitmapFontCache
+   441→     * implementation to customize rendering.
+   442→     * <p>
+   443→     * Note this method is called by the BitmapFont constructors. If a subclass overrides this method, it will be called before the
+   444→     * subclass constructors.
+   445→     */
+   446→    public FontCache newFontCache(){
+   447→        return new FontCache(this, integer);
+   448→    }
+   449→
+   450→    public String toString(){
+   451→        if(data.fontFile != null) return data.fontFile.nameWithoutExtension();
+   452→        return super.toString();
+   453→    }
+   454→
+   455→    /**
+   456→     * Adds a fallback font. If this font is missing characters, the fallback will be used instead.
+   457→     * This is experimental, and only tested and functional for freetype fonts using a single shared page. Expect immediate crashes in other scenarios!
+   458→     * */
+   459→    public void addFallback(Font other){
+   460→        data.addFallback(other.data);
+   461→    }
+   462→
+   463→    /** Represents a single character in a font page. */
+   464→    public static class Glyph{
+   465→        public int id;
+   466→        public int srcX;
+   467→        public int srcY;
+   468→        public int width, height;
+   469→        public float u, v, u2, v2;
+   470→        public int xoffset, yoffset;
+   471→        public int xadvance;
+   472→        public byte[][] kerning;
+   473→        public boolean fixedWidth;
+   474→
+   475→        /** The index to the texture page that holds this glyph. */
+   476→        public int page = 0;
+   477→
+   478→        public int getKerning(char ch){
+   479→            if(kerning != null){
+   480→                byte[] page = kerning[ch >>> LOG2_PAGE_SIZE];
+   481→                if(page != null) return page[ch & PAGE_SIZE - 1];
+   482→            }
+   483→            return 0;
+   484→        }
+   485→
+   486→        public void setKerning(int ch, int value){
+   487→            if(kerning == null) kerning = new byte[PAGES][];
+   488→            byte[] page = kerning[ch >>> LOG2_PAGE_SIZE];
+   489→            if(page == null) kerning[ch >>> LOG2_PAGE_SIZE] = page = new byte[PAGE_SIZE];
+   490→            page[ch & PAGE_SIZE - 1] = (byte)value;
+   491→        }
+   492→
+   493→        public String toString(){
+   494→            return Character.toString((char)id);
+   495→        }
+   496→    }
+   497→
+   498→    /** Backing data for a {@link Font}. */
+   499→    public static class FontData{
+   500→        public final Glyph[][] glyphs = new Glyph[PAGES][];
+   501→        /** An array of the image paths, for multiple texture pages. */
+   502→        public String[] imagePaths;
+   503→        public Fi fontFile;
+   504→        public boolean flipped;
+   505→        public float padTop, padRight, padBottom, padLeft;
+   506→        /** The distance from one line of text to the next. To set this value, use {@link #setLineHeight(float)}. */
+   507→        public float lineHeight;
+   508→        /**
+   509→         * The distance from the top of most uppercase characters to the baseline. Since the drawing position is the cap height of
+   510→         * the first line, the cap height can be used to get the location of the baseline.
+   511→         */
+   512→        public float capHeight = 1;
+   513→        /** The distance from the cap height to the top of the tallest glyph. */
+   514→        public float ascent;
+   515→        /** The distance from the bottom of the glyph that extends the lowest to the baseline. This number is negative. */
+   516→        public float descent;
+   517→        /** The distance to move down when \n is encountered. */
+   518→        public float down;
+   519→        /**
+   520→         * Multiplier for the line height of blank lines. down * blankLineHeight is used as the distance to move down for a blank
+   521→         * line.
+   522→         */
+   523→        public float blankLineScale = 1;
+   524→        public float scaleX = 1, scaleY = 1;
+   525→        public boolean markupEnabled;
+   526→        /**
+   527→         * The amount to add to the glyph X position when drawing a cursor between glyphs. This field is not set by the BMFont
+   528→         * file, it needs to be set manually depending on how the glyphs are rendered on the backing textures.
+   529→         */
+   530→        public float cursorX;
+   531→        /** The glyph to display for characters not in the font. May be null. */
+   532→        public Glyph missingGlyph;
+   533→
+   534→        /** The width of the space character. */
+   535→        public float spaceXadvance;
+   536→        /** The x-height, which is the distance from the top of most lowercase characters to the baseline. */
+   537→        public float xHeight = 1;
+   538→
+   539→        /** Additional characters besides whitespace where text is wrapped. Eg, a hypen (-). */
+   540→        public char[] breakChars;
+   541→        public char[] xChars = {'x', 'e', 'a', 'o', 'n', 's', 'r', 'c', 'u', 'm', 'v', 'w', 'z', '\uF15C'};
+   542→        public char[] capChars = {'M', 'N', 'B', 'D', 'C', 'E', 'F', 'K', 'A', 'G', 'H', 'I', 'J', 'L', 'O', 'P', 'Q', 'R', 'S',
+   543→        'T', 'U', 'V', 'W', 'X', 'Y', 'Z'};
+   544→
+   545→        /**
+   546→         * Creates an empty BitmapFontData for configuration before calling {@link #load(Fi, boolean)}, to subclass, or to
+   547→         * populate yourself, e.g. using stb-truetype or FreeType.
+   548→         */
+   549→        public FontData(){
+   550→        }
+   551→
+   552→        public FontData(Fi fontFile, boolean flip){
+   553→            this.fontFile = fontFile;
+   554→            this.flipped = flip;
+   555→            load(fontFile, flip);
+   556→        }
+   557→
+   558→        public void setOverride(FontData override){
+   559→            //not implemented for non-freetype fonts
+   560→        }
+   561→
+   562→        public void addFallback(FontData data){
+   563→            //not implemented for non-freetype fonts
+   564→        }
+   565→
+   566→        public void load(Fi fontFile, boolean flip){
+   567→            if(imagePaths != null) throw new IllegalStateException("Already loaded.");
+   568→
+   569→            BufferedReader reader = new BufferedReader(new InputStreamReader(fontFile.read()), 512);
+   570→            try{
+   571→                String line = reader.readLine(); // info
+   572→                if(line == null) throw new ArcRuntimeException("File is empty.");
+   573→
+   574→                line = line.substring(line.indexOf("padding=") + 8);
+   575→                String[] padding = line.substring(0, line.indexOf(' ')).split(",", 4);
+   576→                if(padding.length != 4) throw new ArcRuntimeException("Invalid padding.");
+   577→                padTop = Integer.parseInt(padding[0]);
+   578→                padRight = Integer.parseInt(padding[1]);
+   579→                padBottom = Integer.parseInt(padding[2]);
+   580→                padLeft = Integer.parseInt(padding[3]);
+   581→                float padY = padTop + padBottom;
+   582→
+   583→                line = reader.readLine();
+   584→                if(line == null) throw new ArcRuntimeException("Missing common header.");
+   585→                String[] common = line.split(" ", 7); // At most we want the 6th element; i.e. "page=N"
+   586→
+   587→                // At least lineHeight and base are required.
+   588→                if(common.length < 3) throw new ArcRuntimeException("Invalid common header.");
+   589→
+   590→                if(!common[1].startsWith("lineHeight=")) throw new ArcRuntimeException("Missing: lineHeight");
+   591→                lineHeight = Integer.parseInt(common[1].substring(11));
+   592→
+   593→                if(!common[2].startsWith("base=")) throw new ArcRuntimeException("Missing: base");
+   594→                float baseLine = Integer.parseInt(common[2].substring(5));
+   595→
+   596→                int pageCount = 1;
+   597→                if(common.length >= 6 && common[5] != null && common[5].startsWith("pages=")){
+   598→                    try{
+   599→                        pageCount = Math.max(1, Integer.parseInt(common[5].substring(6)));
+   600→                    }catch(NumberFormatException ignored){ // Use one page.
+   601→                    }
+   602→                }
+   603→
+   604→                imagePaths = new String[pageCount];
+   605→
+   606→                // Read each page definition.
+   607→                for(int p = 0; p < pageCount; p++){
+   608→                    // Read each "page" info line.
+   609→                    line = reader.readLine();
+   610→                    if(line == null) throw new ArcRuntimeException("Missing additional page definitions.");
+   611→
+   612→                    // Expect ID to mean "index".
+   613→                    Matcher matcher = Pattern.compile(".*id=(\\d+)").matcher(line);
+   614→                    if(matcher.find()){
+   615→                        String id = matcher.group(1);
+   616→                        try{
+   617→                            int pageID = Integer.parseInt(id);
+   618→                            if(pageID != p)
+   619→                                throw new ArcRuntimeException("Page IDs must be indices starting at 0: " + id);
+   620→                        }catch(NumberFormatException ex){
+   621→                            throw new ArcRuntimeException("Invalid page id: " + id, ex);
+   622→                        }
+   623→                    }
+   624→
+   625→                    matcher = Pattern.compile(".*file=\"?([^\"]+)\"?").matcher(line);
+   626→                    if(!matcher.find()) throw new ArcRuntimeException("Missing: file");
+   627→                    String fileName = matcher.group(1);
+   628→
+   629→                    imagePaths[p] = fontFile.parent().child(fileName).path().replaceAll("\\\\", "/");
+   630→                }
+   631→                descent = 0;
+   632→
+   633→                while(true){
+   634→                    line = reader.readLine();
+   635→                    if(line == null) break; // EOF
+   636→                    if(line.startsWith("kernings ")) break; // Starting kernings block.
+   637→                    if(!line.startsWith("char ")) continue;
+   638→
+   639→                    Glyph glyph = new Glyph();
+   640→
+   641→                    StringTokenizer tokens = new StringTokenizer(line, " =");
+   642→                    tokens.nextToken();
+   643→                    tokens.nextToken();
+   644→                    int ch = Integer.parseInt(tokens.nextToken());
+   645→                    if(ch <= 0)
+   646→                        missingGlyph = glyph;
+   647→                    else if(ch <= Character.MAX_VALUE)
+   648→                        setGlyph(ch, glyph);
+   649→                    else
+   650→                        continue;
+   651→                    glyph.id = ch;
+   652→                    tokens.nextToken();
+   653→                    glyph.srcX = Integer.parseInt(tokens.nextToken());
+   654→                    tokens.nextToken();
+   655→                    glyph.srcY = Integer.parseInt(tokens.nextToken());
+   656→                    tokens.nextToken();
+   657→                    glyph.width = Integer.parseInt(tokens.nextToken());
+   658→                    tokens.nextToken();
+   659→                    glyph.height = Integer.parseInt(tokens.nextToken());
+   660→                    tokens.nextToken();
+   661→                    glyph.xoffset = Integer.parseInt(tokens.nextToken());
+   662→                    tokens.nextToken();
+   663→                    if(flip)
+   664→                        glyph.yoffset = Integer.parseInt(tokens.nextToken());
+   665→                    else
+   666→                        glyph.yoffset = -(glyph.height + Integer.parseInt(tokens.nextToken()));
+   667→                    tokens.nextToken();
+   668→                    glyph.xadvance = Integer.parseInt(tokens.nextToken());
+   669→
+   670→                    // Check for page safely, it could be omitted or invalid.
+   671→                    if(tokens.hasMoreTokens()) tokens.nextToken();
+   672→                    if(tokens.hasMoreTokens()){
+   673→                        try{
+   674→                            glyph.page = Integer.parseInt(tokens.nextToken());
+   675→                        }catch(NumberFormatException ignored){
+   676→                        }
+   677→                    }
+   678→
+   679→                    if(glyph.width > 0 && glyph.height > 0) descent = Math.min(baseLine + glyph.yoffset, descent);
+   680→                }
+   681→                descent += padBottom;
+   682→
+   683→                while(true){
+   684→                    line = reader.readLine();
+   685→                    if(line == null) break;
+   686→                    if(!line.startsWith("kerning ")) break;
+   687→
+   688→                    StringTokenizer tokens = new StringTokenizer(line, " =");
+   689→                    tokens.nextToken();
+   690→                    tokens.nextToken();
+   691→                    int first = Integer.parseInt(tokens.nextToken());
+   692→                    tokens.nextToken();
+   693→                    int second = Integer.parseInt(tokens.nextToken());
+   694→                    if(first < 0 || first > Character.MAX_VALUE || second < 0 || second > Character.MAX_VALUE) continue;
+   695→                    Glyph glyph = getGlyph((char)first);
+   696→                    tokens.nextToken();
+   697→                    int amount = Integer.parseInt(tokens.nextToken());
+   698→                    if(glyph != null){ // Kernings may exist for glyph pairs not contained in the font.
+   699→                        glyph.setKerning(second, amount);
+   700→                    }
+   701→                }
+   702→
+   703→                Glyph spaceGlyph = getGlyph(' ');
+   704→                if(spaceGlyph == null){
+   705→                    spaceGlyph = new Glyph();
+   706→                    spaceGlyph.id = ' ';
+   707→                    Glyph xadvanceGlyph = getGlyph('l');
+   708→                    if(xadvanceGlyph == null) xadvanceGlyph = getFirstGlyph();
+   709→                    spaceGlyph.xadvance = xadvanceGlyph.xadvance;
+   710→                    setGlyph(' ', spaceGlyph);
+   711→                }
+   712→                if(spaceGlyph.width == 0){
+   713→                    spaceGlyph.width = (int)(padLeft + spaceGlyph.xadvance + padRight);
+   714→                    spaceGlyph.xoffset = (int)-padLeft;
+   715→                }
+   716→                spaceXadvance = spaceGlyph.xadvance;
+   717→
+   718→                Glyph xGlyph = null;
+   719→                for(char xChar : xChars){
+   720→                    xGlyph = getGlyph(xChar);
+   721→                    if(xGlyph != null) break;
+   722→                }
+   723→                if(xGlyph == null) xGlyph = getFirstGlyph();
+   724→                xHeight = xGlyph.height - padY;
+   725→
+   726→                Glyph capGlyph = null;
+   727→                for(char capChar : capChars){
+   728→                    capGlyph = getGlyph(capChar);
+   729→                    if(capGlyph != null) break;
+   730→                }
+
+[showing lines 31-730 of 997; use offset=731 with limit to continue reading]

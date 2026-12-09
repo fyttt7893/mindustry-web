@@ -1,0 +1,740 @@
+     1→/**
+     2→ * minimap.ts — port of mindustry.graphics.MinimapRenderer.
+     3→ *
+     4→ * Java reference (v159.7 @ c9686eb5, AUTHORITATIVE):
+     5→ *   mindustry/core/src/mindustry/graphics/MinimapRenderer.java
+     6→ *   mindustry/core/src/mindustry/io/MapIO.java (colorFor)
+     7→ *   mindustry/core/src/mindustry/ui/Minimap.java (HUD element: zoom + click)
+     8→ *
+     9→ * ── Pixel layout (DOCUMENTED deviation) ────────────────────────────────────
+    10→ *  - Java writes its pixmap y-flipped (`pixmap.set(tile.x, pixmap.height - 1
+    11→ *    - tile.y, color)`) because arc uploads textures unflipped and draws the
+    12→ *    minimap in a y-up world projection. This port's batch is y-down-native
+    13→ *    (see renderer.ts): we store the pixmap UNflipped (row = tileY directly)
+    14→ *    and upload with UNPACK_FLIP_Y_WEBGL disabled, so a plain full-texture
+    15→ *    region renders north-up in the UI pass. `getPixmap()` therefore returns
+    16→ *    a y-DIRECT pixmap (row 0 = map bottom row) — callers that expect the
+    17→ *    Java layout must flip.
+    18→ *
+    19→ * ── Colors (the W2-c black-screen fix) ─────────────────────────────────────
+    20→ *  - All block colors go through the verified mapio.ts helpers (`colorFor`,
+    21→ *    `packedMapColor`). This port's Block instances do NOT carry loaded
+    22→ *    mapColors (Java fills them from sprites/block_colors.png via
+    23→ *    ContentLoader.loadColors, which has no web port) — reading
+    24→ *    `block.mapColor` directly yields black, which is exactly what blacked
+    25→ *    out the minimap before this fix. The same table-backed helpers render
+    26→ *    the map previews (verified on 114 real maps).
+    27→ *  - `blockMinimapColor()` below mirrors mapio's `previewMinimapColor()`
+    28→ *    (Cliff / ColoredFloor / ColoredWall minimapColor overrides that this
+    29→ *    port's block classes don't implement).
+    30→ *  - Dark multiplies are RGB-only (arc `Color.mul(float)` never touches
+    31→ *    alpha); the liquid edge uses arc `mul(0.84, 0.84, 0.9, 1)`.
+    32→ *
+    33→ * Ported 1:1 otherwise:
+    34→ *  - batched tile updates flushed every 2 ticks (updateInterval), applied with
+    35→ *    1×1 texSubImage2D per tile (Java Pixmaps.drawPixel).
+    36→ *  - colorFor: block.minimapColor → floor fallback → MapIO.colorFor
+    37→ *    (synthetic blocks = team color; ore overlay colors; solid walls) →
+    38→ *    darkness multiply → under-wall 0.7 darkening → liquid top edge tint.
+    39→ *  - zoom (baseSize 16, clamped to map/32) + camera-centered getRegion().
+    40→ *  - drawEntities: units as team-colored square markers at the Java scale
+    41→ *    (Scl.scl(1f) * tilesize * 3 world px, mapped through the view transform —
+    42→ *    Java draws team-mixed unit ICONS, which read as ~3px blobs at default
+    43→ *    zoom), camera bounds rect in fullView. Cores are NOT drawn here (Java
+    44→ *    relies on the team-colored texture pixels, which this port produces the
+    45→ *    same way via colorFor → synthetic → team color).
+    46→ *  - input hooks for the UI layer (ui/hud.ts Minimap owns the actual camera
+    47→ *    pan): zoomBy/setZoom/getZoom, getRegion, getFullRegion,
+    48→ *    clickWorldPosition.
+    49→ *
+    50→ * Not ported (documented): fog of war shading, net player labels/pings,
+    51→ * objective markers, ui.editor guards (no editor UI in this port).
+    52→ * W10-F6: drawSpawns (spawn/wave indicator, fullView) and attack indicators
+    53→ * (both views) ARE ported — see drawEntities + game/attack-indicators.ts.
+    54→ *
+    55→ * `drawEntities` is a UI-SPACE call (y-down top-left screen coordinates, like
+    56→ * the scene): call it from the HUD fragment, not from inside renderer.draw's
+    57→ * world pass.
+    58→ */
+    59→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    60→import { Pal } from '../ui/styles';
+    61→import { Pixmap } from '@/game/arc/graphics/pixmap';
+    62→import { Texture } from '@/game/arc/graphics/texture';
+    63→import { TextureRegion } from '@/game/arc/graphics/region';
+    64→import { Color } from '@/game/arc/graphics/color';
+    65→import type { GL } from '@/game/arc/graphics/gl';
+    66→import { Mathf } from '@/game/arc/util/math';
+    67→import { Time } from '@/game/arc/util/time';
+    68→import { world } from '../world/world';
+    69→import type { Block } from '../world/block';
+    70→import type { Tile, FloorBlock } from '../world/tile';
+    71→import { Groups } from '../entities/groups';
+    72→import type { Unit } from '../entities/unit';
+    73→import { state } from '../core/state';
+    74→import { Events, WorldLoadEvent, TileChangeEvent, TilePreChangeEvent, BuildTeamChangeEvent } from '../core/events';
+    75→import { Vars } from '../core/vars';
+    76→import { waves } from '../game/waves';
+    77→import { attackIndicators } from '../game/attack-indicators';
+    78→import { Point2 } from '../world/tile';
+    79→import { Icon } from '../ui/icons';
+    80→import { Interp } from '../entities/effects';
+    81→import type { Glyph } from '@/game/arc/graphics/font';
+    82→import type { CameraLike } from './blockrenderer';
+    83→import { colorFor as mapIOColorFor, packedMapColor } from '../io/mapio';
+    84→
+    85→/** Java MinimapRenderer constants. */
+    86→const baseSize = 16;
+    87→const updateInterval = 2;
+    88→
+    89→/** Java Tmp.c1 (reused scratch). */
+    90→const tmpColor = new Color();
+    91→/** Java Tmp.c2 (drawSpawns brightened wave color). */
+    92→const tmpSpawnColor = new Color();
+    93→/** Attack-indicator lerp scratch (Java Draw.color(o, scarlet, s)). */
+    94→const tmpIndColor = new Color();
+    95→/** Icon.units glyph → region scratch (Java Icon.units.getRegion()). */
+    96→const tmpIconRegion = new TextureRegion();
+    97→/** 1×1 px RGBA upload scratch (Java Pixmaps.drawPixel). */
+    98→const px = new Uint8Array(4);
+    99→
+   100→// ---------------------------------------------------------------------------
+   101→// color helpers (arc semantics; see module header)
+   102→// ---------------------------------------------------------------------------
+   103→
+   104→/** arc Color.mul(float): multiplies RGB only (alpha untouched) + clamp. */
+   105→function mulRgb(c: Color, v: number): void {
+   106→  c.r = Math.min(1, c.r * v);
+   107→  c.g = Math.min(1, c.g * v);
+   108→  c.b = Math.min(1, c.b * v);
+   109→}
+   110→
+   111→/**
+   112→ * Clamp RGB channels to [0..1] — Java passes >1 float colors to GL which
+   113→ * clamps at the framebuffer; the port packs colors into bytes (packColor),
+   114→ * where >1 channels would corrupt neighboring bytes. Identical output.
+   115→ */
+   116→function clampRgb(c: Color): void {
+   117→  c.r = Math.min(1, Math.max(0, c.r));
+   118→  c.g = Math.min(1, Math.max(0, c.g));
+   119→  c.b = Math.min(1, Math.max(0, c.b));
+   120→}
+   121→
+   122→/**
+   123→ * Java Icon.units.getRegion() (MinimapRenderer.java L300) — the icon is a
+   124→ * glyph-backed TextureRegionDrawable in both (Java Fonts.getGlyph builds it
+   125→ * from the glyph's page UVs); the port's Icon fields are GlyphDrawables
+   126→ * (ui/icons.ts), so the region is assembled from the glyph the same way
+   127→ * GlyphDrawable.draw does. Null before Icon.load() / for blank glyphs.
+   128→ */
+   129→function iconUnitsRegion(): TextureRegion | null {
+   130→  const glyph = (Icon.units as unknown as { glyph?: Glyph }).glyph;
+   131→  if (glyph == null || glyph.texture == null) return null;
+   132→  tmpIconRegion.texture = glyph.texture;
+   133→  tmpIconRegion.u = glyph.u;
+   134→  tmpIconRegion.v = glyph.v;
+   135→  tmpIconRegion.u2 = glyph.u2;
+   136→  tmpIconRegion.v2 = glyph.v2;
+   137→  tmpIconRegion.width = glyph.width;
+   138→  tmpIconRegion.height = glyph.height;
+   139→  return tmpIconRegion;
+   140→}
+   141→
+   142→/** arc Color.mul(r, g, b, a) on the liquid-edge values. */
+   143→function mulLiquidEdge(c: Color): void {
+   144→  c.r = Math.min(1, c.r * 0.84);
+   145→  c.g = Math.min(1, c.g * 0.84);
+   146→  c.b = Math.min(1, c.b * 0.9);
+   147→  // a * 1 = unchanged
+   148→}
+   149→
+   150→/** packed-rgba × scalar (mirror of mapio.mulColorPacked — Cliff override). */
+   151→function mulColorPacked(packed: number, mul: number): number {
+   152→  const r = Math.min(1, (((packed >>> 24) & 0xff) / 255) * mul);
+   153→  const g = Math.min(1, (((packed >>> 16) & 0xff) / 255) * mul);
+   154→  const b = Math.min(1, (((packed >>> 8) & 0xff) / 255) * mul);
+   155→  return ((Math.trunc(r * 255) << 24) | (Math.trunc(g * 255) << 16) | (Math.trunc(b * 255) << 8) | 255) >>> 0;
+   156→}
+   157→
+   158→/**
+   159→ * Block.minimapColor(Tile) with the Java overrides this port's block classes
+   160→ * don't implement — mirrors mapio.ts previewMinimapColor() (kept local so
+   161→ * minimap.ts stays the only file this wave owns):
+   162→ *  - Cliff: floor mapColor brightened by 1.2 (Cliff.java)
+   163→ *  - ColoredFloor / ColoredWall: the color stored in tile extraData
+   164→ */
+   165→function blockMinimapColor(block: Block, tile: Tile): number {
+   166→  const base = block.minimapColor(tile);
+   167→  if (base !== 0) return base;
+   168→  if (block.name === 'cliff') {
+   169→    return mulColorPacked(packedMapColor(tile.floor), 1.2);
+   170→  }
+   171→  if (block.name === 'colored-floor' || block.name === 'colored-wall') {
+   172→    return (tile.extraData | 0xff) >>> 0;
+   173→  }
+   174→  return 0;
+   175→}
+   176→
+   177→// ---------------------------------------------------------------------------
+   178→// MinimapRenderer implementation
+   179→// ---------------------------------------------------------------------------
+   180→
+   181→class MinimapRendererImpl {
+   182→  pixmap: Pixmap | null = null;
+   183→  texture: Texture | null = null;
+   184→  /** full-texture region for UI drawing (reused instance, Java `region`). */
+   185→  private region: TextureRegion | null = null;
+   186→  /** camera-centered sub-region (Java getRegion, reused). */
+   187→  private subRegion: TextureRegion | null = null;
+   188→  private zoom = 4;
+   189→
+   190→  private updates = new Set<number>();
+   191→  private updateCounter = 0;
+   192→
+   193→  private gl: GL | null = null;
+   194→  private inited = false;
+   195→
+   196→  /** renderer.camera accessor (set by renderer.initGL; breaks import cycle). */
+   197→  cameraProvider: (() => CameraLike | null) | null = null;
+   198→
+   199→  /** `gl` may be null in headless tests — the pixmap still updates. */
+   200→  init(gl: GL | null): void {
+   201→    this.gl = gl;
+   202→    if (this.inited) return;
+   203→    this.inited = true;
+   204→
+   205→    Events.on(WorldLoadEvent, () => {
+   206→      this.reset();
+   207→      this.updateAll();
+   208→    });
+   209→    Events.on(TileChangeEvent, (e) => {
+   210→      const tile = e.tile as Tile | null;
+   211→      if (tile === null) return;
+   212→      // Java guards with !ui.editor.isShown() — no editor UI in this port.
+   213→      this.update(tile);
+   214→
+   215→      // update floor below block (Java TileChangeEvent handler)
+   216→      if (tile.block.solid && tile.y > 0 && tile.isCenter()) {
+   217→        tile.getLinkedTiles((t) => {
+   218→          const low = world.tile(t.x, t.y - 1);
+   219→          if (low !== null && low.block.id === 0) {
+   220→            this.update(low);
+   221→          }
+   222→        });
+   223→      }
+   224→    });
+   225→    Events.on(TilePreChangeEvent, (e) => {
+   226→      // update floor below a *recently removed* block (Java)
+   227→      const tile = e.tile as Tile | null;
+   228→      if (tile === null) return;
+   229→      if (tile.solid() && tile.y > 0) {
+   230→        const low = world.tile(tile.x, tile.y - 1);
+   231→        if (low !== null && low.block.id === 0) this.updatePixel(low);
+   232→      }
+   233→    });
+   234→    Events.on(BuildTeamChangeEvent, (e) => {
+   235→      const build = (e as unknown as { build: { tile: Tile | null } | null }).build;
+   236→      if (build != null && build.tile != null) this.update(build.tile);
+   237→    });
+   238→  }
+   239→
+   240→  // ── zoom ─────────────────────────────────────────────────────────────────
+   241→
+   242→  zoomBy(amount: number): void {
+   243→    this.setZoom(this.zoom + amount);
+   244→  }
+   245→
+   246→  setZoom(amount: number): void {
+   247→    this.zoom = Mathf.clamp(amount, 1, Math.min(world.width(), world.height()) / baseSize / 2);
+   248→  }
+   249→
+   250→  getZoom(): number {
+   251→    return this.zoom;
+   252→  }
+   253→
+   254→  // ── lifecycle ────────────────────────────────────────────────────────────
+   255→
+   256→  /** Java reset — (re)create the pixmap + texture at world size. */
+   257→  reset(): void {
+   258→    this.updates.clear();
+   259→    if (this.texture !== null) {
+   260→      // Java disposes both; the pixmap is GC'd here.
+   261→      this.texture.dispose();
+   262→      this.texture = null;
+   263→    }
+   264→    const w = world.width();
+   265→    const h = world.height();
+   266→    if (w <= 0 || h <= 0) {
+   267→      this.pixmap = null;
+   268→      this.region = null;
+   269→      this.subRegion = null;
+   270→      return;
+   271→    }
+   272→    this.pixmap = new Pixmap(w, h);
+   273→    if (this.gl !== null) {
+   274→      const data = new Uint8Array(w * h * 4);
+   275→      this.texture = this.uploadFull(data, w, h);
+   276→      this.region = this.texture !== null ? new TextureRegion(this.texture, 0, 0, w, h) : null;
+   277→      this.subRegion = this.texture !== null ? new TextureRegion(this.texture, 0, 0, w, h) : null;
+   278→    }
+   279→    this.setZoom(4);
+   280→  }
+   281→
+   282→  getPixmap(): Pixmap | null {
+   283→    return this.pixmap;
+   284→  }
+   285→
+   286→  getTexture(): Texture | null {
+   287→    return this.texture;
+   288→  }
+   289→
+   290→  /** Full RGBA upload with flip-Y disabled (see module header). */
+   291→  private uploadFull(data: Uint8Array, w: number, h: number): Texture | null {
+   292→    const gl = this.gl;
+   293→    if (gl === null) return null;
+   294→    const raw = gl.raw;
+   295→    const tex = new Texture();
+   296→    // Texture.gl is private; poke it so setFilter()/dispose() work later.
+   297→    (tex as unknown as { gl: WebGL2RenderingContext | null }).gl = raw;
+   298→    tex.glTexture = raw.createTexture();
+   299→    tex.width = w;
+   300→    tex.height = h;
+   301→    tex.minFilter = 'nearest';
+   302→    tex.magFilter = 'nearest';
+   303→    raw.bindTexture(raw.TEXTURE_2D, tex.glTexture);
+   304→    const prevFlip = raw.getParameter(raw.UNPACK_FLIP_Y_WEBGL) as boolean;
+   305→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, false);
+   306→    raw.texImage2D(raw.TEXTURE_2D, 0, raw.RGBA, w, h, 0, raw.RGBA, raw.UNSIGNED_BYTE, data);
+   307→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, prevFlip);
+   308→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.NEAREST);
+   309→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.NEAREST);
+   310→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_S, raw.CLAMP_TO_EDGE);
+   311→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_T, raw.CLAMP_TO_EDGE);
+   312→    return tex;
+   313→  }
+   314→
+   315→  // ── tile updates (batched, every 2 ticks) ────────────────────────────────
+   316→
+   317→  /** Java update() flush + update(Tile) queue (TS merge of the overloads). */
+   318→  update(tile?: Tile): void {
+   319→    if (tile !== undefined) {
+   320→      this.queueTileUpdate(tile);
+   321→      return;
+   322→    }
+   323→    if (this.pixmap === null || this.updates.size === 0) return;
+   324→    this.updateCounter += Time.delta;
+   325→    if (this.updateCounter < updateInterval) return;
+   326→    this.updateCounter %= updateInterval;
+   327→
+   328→    for (const pos of this.updates) {
+   329→      // Java: world.tile(pos) — packed Point2 position (this port packs x in
+   330→      // the HIGH 16 bits, y in the LOW; the old `% width` row-major decode
+   331→      // here silently dropped every queued tile update).
+   332→      const t = world.tile(pos);
+   333→      if (t === null) continue;
+   334→      const color = this.colorFor(t);
+   335→      this.pixmap.set(t.x, t.y, color);
+   336→      this.uploadPixel(t.x, t.y, color);
+   337→    }
+   338→    this.updates.clear();
+   339→  }
+   340→
+   341→  /** Java update(tile) body — multiblock coverage + floor below solids. */
+   342→  private queueTileUpdate(tile: Tile): void {
+   343→    if (world.isGenerating() || !state.isGame) return;
+   344→
+   345→    if (tile.build !== null && tile.isCenter()) {
+   346→      tile.getLinkedTiles((other) => {
+   347→        if (!other.isCenter()) this.updatePixel(other);
+   348→        if (tile.block.solid && other.y > 0) {
+   349→          const low = world.tile(other.x, other.y - 1);
+   350→          if (low !== null && !low.solid()) this.updatePixel(low);
+   351→        }
+   352→      });
+   353→    }
+   354→    this.updatePixel(tile);
+   355→  }
+   356→
+   357→  /** Java updatePixel — queue a single tile. */
+   358→  updatePixel(tile: Tile): void {
+   359→    this.updates.add(tile.pos());
+   360→  }
+   361→
+   362→  /** Java update(tile) — queue updates for a tile (multiblock-aware). */
+   363→  updateTile(tile: Tile): void {
+   364→    this.queueTileUpdate(tile);
+   365→  }
+   366→
+   367→  /** Java updateAll — recompute every pixel (world load). */
+   368→  updateAll(): void {
+   369→    const pix = this.pixmap;
+   370→    if (pix === null) return;
+   371→    for (let y = 0; y < pix.height; y++) {
+   372→      for (let x = 0; x < pix.width; x++) {
+   373→        const tile = world.rawTile(x, y);
+   374→        const color = this.colorFor(tile);
+   375→        pix.set(x, y, color);
+   376→      }
+   377→    }
+   378→    if (this.texture !== null && this.gl !== null) {
+   379→      const data = new Uint8Array(pix.width * pix.height * 4);
+   380→      this.packPixels(pix, data);
+   381→      const raw = this.gl.raw;
+   382→      raw.bindTexture(raw.TEXTURE_2D, this.texture.glTexture);
+   383→      const prevFlip = raw.getParameter(raw.UNPACK_FLIP_Y_WEBGL) as boolean;
+   384→      raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, false);
+   385→      raw.texSubImage2D(raw.TEXTURE_2D, 0, 0, 0, pix.width, pix.height, raw.RGBA, raw.UNSIGNED_BYTE, data);
+   386→      raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, prevFlip);
+   387→    }
+   388→  }
+   389→
+   390→  /** Pixmap 0xRRGGBBAA → RGBA bytes. */
+   391→  private packPixels(pix: Pixmap, out: Uint8Array): void {
+   392→    const n = pix.width * pix.height;
+   393→    for (let i = 0; i < n; i++) {
+   394→      const c = pix.pixels[i];
+   395→      out[i * 4] = (c >>> 24) & 0xff;
+   396→      out[i * 4 + 1] = (c >>> 16) & 0xff;
+   397→      out[i * 4 + 2] = (c >>> 8) & 0xff;
+   398→      out[i * 4 + 3] = c & 0xff;
+   399→    }
+   400→  }
+   401→
+   402→  /** 1×1 texSubImage2D (Java Pixmaps.drawPixel; flip-Y disabled). */
+   403→  private uploadPixel(x: number, y: number, rgba: number): void {
+   404→    const gl = this.gl;
+   405→    if (gl === null || this.texture === null || this.texture.glTexture === null) return;
+   406→    const raw = gl.raw;
+   407→    px[0] = (rgba >>> 24) & 0xff;
+   408→    px[1] = (rgba >>> 16) & 0xff;
+   409→    px[2] = (rgba >>> 8) & 0xff;
+   410→    px[3] = rgba & 0xff;
+   411→    raw.bindTexture(raw.TEXTURE_2D, this.texture.glTexture);
+   412→    const prevFlip = raw.getParameter(raw.UNPACK_FLIP_Y_WEBGL) as boolean;
+   413→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, false);
+   414→    raw.texSubImage2D(raw.TEXTURE_2D, 0, x, y, 1, 1, raw.RGBA, raw.UNSIGNED_BYTE, px);
+   415→    raw.pixelStorei(raw.UNPACK_FLIP_Y_WEBGL, prevFlip);
+   416→  }
+   417→
+   418→  // ── colors ───────────────────────────────────────────────────────────────
+   419→
+   420→  /** Java realBlock (fog of war not ported — always the actual block). */
+   421→  private realBlock(tile: Tile): Block {
+   422→    return tile.block;
+   423→  }
+   424→
+   425→  /** Java MinimapRenderer.colorFor — 0xRRGGBBAA packed. */
+   426→  colorFor(tile: Tile): number {
+   427→    const real = this.realBlock(tile);
+   428→    let bc = blockMinimapColor(real, tile);
+   429→    if (bc === 0 && tile.block.id === 0 && tile.overlay.id === 0) {
+   430→      bc = blockMinimapColor(tile.floor, tile);
+   431→    }
+   432→
+   433→    if (bc === 0) {
+   434→      // MapIO.colorFor via the verified mapio helpers (see module header):
+   435→      // synthetic blocks → team color; wall-ore → ore color; solid walls;
+   436→      // otherwise floor / overlay mapColor from the shipped color table.
+   437→      tmpColor.rgba8888(mapIOColorFor(real, tile.floor, tile.overlay, tile.team()));
+   438→    } else {
+   439→      tmpColor.rgba8888(bc >>> 0);
+   440→    }
+   441→    mulRgb(tmpColor, 1 - Mathf.clamp(world.getDarkness(tile.x, tile.y) / 4, 0, 1));
+   442→
+   443→    // Java: if(real == air && y < h-1 && above.solid) mul(0.7)
+   444→    //      else if(floor.isLiquid && (y >= h-1 || !above.floor.isLiquid)) mul(0.84, 0.84, 0.9, 1)
+   445→    // (the else-if must chain off the OUTER condition — a liquid tile below a
+   446→    // non-solid, non-liquid tile is a pool top edge and gets the tint)
+   447→    const above = tile.y < world.height() - 1 ? world.tile(tile.x, tile.y + 1) : null;
+   448→    if (real.id === 0 && above !== null && this.realBlock(above).solid) {
+   449→      mulRgb(tmpColor, 0.7);
+   450→    } else if ((tile.floor as FloorBlock).isLiquid === true
+   451→      && (above === null || !((above.floor as FloorBlock).isLiquid === true))) {
+   452→      mulLiquidEdge(tmpColor);
+   453→    }
+   454→
+   455→    return tmpColor.packRgba();
+   456→  }
+   457→
+   458→  // ── region + camera crop ─────────────────────────────────────────────────
+   459→
+   460→  /**
+   461→   * Java getRegion — camera-centered sub-region of the texture (adapted to the
+   462→   * unflipped pixel layout). Returns null before a world/GL texture exists.
+   463→   */
+   464→  getRegion(): TextureRegion | null {
+   465→    if (this.texture === null || this.subRegion === null) return null;
+   466→    const sz = Mathf.clamp(baseSize * this.zoom, baseSize, Math.min(world.width(), world.height()));
+   467→    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+   468→    let dx = cam !== null ? cam.position.x / Vars.tilesize : world.width() / 2;
+   469→    let dy = cam !== null ? cam.position.y / Vars.tilesize : world.height() / 2;
+   470→    dx = Mathf.clamp(dx, sz, world.width() - sz);
+   471→    dy = Mathf.clamp(dy, sz, world.height() - sz);
+   472→    const x = dx - sz;
+   473→    const y = dy - sz; // unflipped layout: tileY direct
+   474→    const width = sz * 2;
+   475→    const height = sz * 2;
+   476→    const invW = 1 / this.texture.width;
+   477→    const invH = 1 / this.texture.height;
+   478→    this.subRegion.u = x * invW;
+   479→    this.subRegion.v = y * invH;
+   480→    this.subRegion.u2 = (x + width) * invW;
+   481→    this.subRegion.v2 = (y + height) * invH;
+   482→    this.subRegion.width = width;
+   483→    this.subRegion.height = height;
+   484→    return this.subRegion;
+   485→  }
+   486→
+   487→  /**
+   488→   * Java drawEntities' `rect` — the world-space rectangle the zoomed minimap
+   489→   * view covers (NOTE: Java computes it with the UNclamped baseSize*zoom
+   490→   * here, unlike getRegion's clamped sz — kept 1:1).
+   491→   */
+   492→  getRect(): { x: number; y: number; width: number; height: number } {
+   493→    const sz = baseSize * this.zoom;
+   494→    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+   495→    let dx = cam !== null ? cam.position.x / Vars.tilesize : world.width() / 2;
+   496→    let dy = cam !== null ? cam.position.y / Vars.tilesize : world.height() / 2;
+   497→    dx = Mathf.clamp(dx, sz, world.width() - sz);
+   498→    dy = Mathf.clamp(dy, sz, world.height() - sz);
+   499→    return {
+   500→      x: (dx - sz) * Vars.tilesize,
+   501→      y: (dy - sz) * Vars.tilesize,
+   502→      width: sz * 2 * Vars.tilesize,
+   503→      height: sz * 2 * Vars.tilesize,
+   504→    };
+   505→  }
+   506→
+   507→  // ── entity overlays ──────────────────────────────────────────────────────
+   508→
+   509→  /**
+   510→   * Java drawEntities — team-colored markers over the terrain image.
+   511→   * (x, y) is the top-left of the drawn minimap rect in UI space, w × h its
+   512→   * size; fullView = whole-map view (fullscreen map view), else the camera
+   513→   * crop (HUD minimap).
+   514→   *
+   515→   * Not ported (documented in the module header): fog of war shading, net
+   516→   * player labels/pings, objective markers; units are flat squares instead
+   517→   * of rotated team-mixed icons.
+   518→   */
+   519→  drawEntities(x: number, y: number, w: number, h: number, fullView: boolean): void {
+   520→    const worldW = world.unitWidth();
+   521→    const worldH = world.unitHeight();
+   522→    if (worldW <= 0 || worldH <= 0) return;
+   523→
+   524→    // world → minimap transform (Java: trans matrix over `rect`)
+   525→    let rectX = 0;
+   526→    let rectY = 0;
+   527→    let rectW = worldW;
+   528→    let rectH = worldH;
+   529→    if (!fullView) {
+   530→      const r = this.getRect();
+   531→      rectX = r.x;
+   532→      rectY = r.y;
+   533→      rectW = r.width;
+   534→      rectH = r.height;
+   535→    }
+   536→    // Java trans.translate(tilesize/2f, tilesize/2f) (MinimapRenderer.java
+   537→    // L152) — a +ts/2 world-space pre-translate applied to EVERYTHING drawn
+   538→    // through the transform (W10-R3 finding #4); world y-up → UI y-down;
+   539→    // markers clamp into the rect (Java clipBegin).
+   540→    const ts = Vars.tilesize;
+   541→    const mapX = (wx: number): number => Mathf.clamp(x + ((wx + ts / 2 - rectX) / rectW) * w, x, x + w);
+   542→    const mapY = (wy: number): number => Mathf.clamp(y + h - ((wy + ts / 2 - rectY) / rectH) * h, y, y + h);
+   543→    // UI px per world px (Java trans.scl(w/rect.width, h/rect.height)); both
+   544→    // call sites are uniform (140×140 HUD element / ratio-compensated map).
+   545→    const sx = w / rectW;
+   546→    const sy = h / rectH;
+   547→
+   548→    // units — Java: scale = Scl.scl(1f) * tilesize * 3 world px, drawn through
+   549→    // the view transform (units limited to the crop in the HUD view)
+   550→    const unitScale = w / rectW;
+   551→    for (const unit of Groups.unit.all as Unit[]) {
+   552→      if (!unit.isValid() || !unit.type.drawMinimap) continue;
+   553→      if (!fullView
+   554→        && (unit.x < rectX || unit.x > rectX + rectW || unit.y < rectY || unit.y > rectY + rectH)) continue;
+   555→      Draw.color(unit.team.color);
+   556→      const s = Vars.tilesize * 3 * unitScale;
+   557→      Fill.crect(mapX(unit.x) - s / 2, mapY(unit.y) - s / 2, s, s);
+   558→    }
+   559→
+   560→    // spawn/wave indicator (Java L240-241: fullView-only drawSpawns()) — BEFORE
+   561→    // the camera bounds rect, exactly like Java's statement order
+   562→    if (fullView) {
+   563→      this.drawSpawns(mapX, mapY, sx, sy);
+   564→    }
+   565→
+   566→    // camera view rectangle (Java MinimapRenderer.java L243-250: fullView AND
+   567→    // !mobile — "not drawn on mobile because you can't shift it by tapping
+   568→    // anyway"; stroke Scl.scl(3f) / scaleFactor, Pal.accent)
+   569→    if (fullView && !Vars.mobile) {
+   570→      const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+   571→      if (cam !== null) {
+   572→        const scaleFactor = rectW / w; // Java: 1 / (w / rect.width)
+   573→        Lines.stroke(3 * scaleFactor);
+   574→        Draw.color(Pal.accent);
+   575→        Lines.rect(
+   576→          mapX(cam.position.x - cam.width / 2),
+   577→          mapY(cam.position.y + cam.height / 2),
+   578→          (cam.width / rectW) * w,
+   579→          (cam.height / rectH) * h,
+   580→        );
+   581→      }
+   582→    }
+   583→
+   584→    // attack indicators (Java L253-275) — BOTH views (outside the fullView
+   585→    // guard); pulsing orange→scarlet squares at damaged-building tiles
+   586→    this.drawAttackIndicators(mapX, mapY, sx);
+   587→
+   588→    Draw.color();
+   589→  }
+   590→
+   591→  /**
+   592→   * Java drawSpawns (MinimapRenderer.java L297-319) — the spawn/wave indicator:
+   593→   * Icon.units + pulsing `dropZoneRadius` rings at every spawn tile, in the
+   594→   * wave team color brightened to HSV value 1.2. Called from drawEntities
+   595→   * under the fullView guard only (Java L240-241). mapX/mapY/sx/sy are the
+   596→   * world→UI mapping built by drawEntities (Java draws in world space under
+   597→   * the active trans matrix; the port maps each vertex instead).
+   598→   */
+   599→  private drawSpawns(
+   600→    mapX: (wx: number) => number,
+   601→    mapY: (wy: number) => number,
+   602→    sx: number,
+   603→    sy: number,
+   604→  ): void {
+   605→    // Java L298: if(state.rules.hideSpawns || !state.hasSpawns() || !state.rules.waves) return;
+   606→    if (state.rules.hideSpawns || !state.hasSpawns() || !state.rules.waves) return;
+   607→
+   608→    const icon = iconUnitsRegion();
+   609→
+   610→    // Java L302: Lines.stroke(Scl.scl(3f)) — world units; the transform scales
+   611→    Lines.stroke(3 * sx);
+   612→
+   613→    // Java L304: Draw.color(waveTeam.color, Tmp.c2.set(color).value(1.2f),
+   614→    //                        Mathf.absin(Time.time, 16f, 1f))
+   615→    const wave = state.rules.waveTeam.color;
+   616→    tmpSpawnColor.setc(wave);
+   617→    // arc Color.value(amount): re-interpolate at HSV value = amount (L701-706)
+   618→    tmpSpawnColor.fromHSV(tmpSpawnColor.hue(), tmpSpawnColor.saturation(), 1.2);
+   619→    clampRgb(tmpSpawnColor); // GL clamps >1 channels; the port's packed color path must not overflow
+   620→    Draw.colorLerp(wave, tmpSpawnColor, Mathf.absin(Time.time, 16, 1));
+   621→
+   622→    const rad = state.rules.dropZoneRadius;
+   623→    // Java L307: Mathf.curve(Time.time % 240f, 120f, 240f) — one 2s pulse/4s
+   624→    const curve = Mathf.curve(Time.time % 240, 120, 240);
+   625→
+   626→    for (const tile of waves.getSpawns()) {
+   627→      const tx = tile.worldx();
+   628→      const ty = tile.worldy();
+   629→
+   630→      // Java L313: Draw.rect(icon, tx, ty, icon.width, icon.height) — region
+   631→      // size in WORLD px, scaled by the view transform
+   632→      if (icon !== null) Draw.rect(icon, mapX(tx), mapY(ty), icon.width * sx, icon.height * sy);
+   633→      // Java L314-315: Lines.circle world-space rings → ellipse when the view
+   634→      // transform is non-uniform (both call sites are uniform, kept for 1:1)
+   635→      if (sx === sy) {
+   636→        Lines.circle(mapX(tx), mapY(ty), rad * sx);
+   637→        if (curve > 0) Lines.circle(mapX(tx), mapY(ty), rad * Interp.pow3Out(curve) * sx);
+   638→      } else {
+   639→        Lines.ellipseSides(Lines.circleVertices(rad), mapX(tx), mapY(ty), rad * sx, rad * sy, 0);
+   640→        if (curve > 0) {
+   641→          const r2 = rad * Interp.pow3Out(curve);
+   642→          Lines.ellipseSides(Lines.circleVertices(rad), mapX(tx), mapY(ty), r2 * sx, r2 * sy, 0);
+   643→        }
+   644→      }
+   645→    }
+   646→
+   647→    Draw.reset();
+   648→  }
+   649→
+   650→  /**
+   651→   * Java MinimapRenderer.drawEntities L253-275 — attack indicators: a fading
+   652→   * pulse of orange→scarlet `Lines.square` outlines at tiles the player's
+   653→   * buildings were damaged on (see game/attack-indicators.ts). Drawn in BOTH
+   654→   * the HUD minimap and the fullscreen map (outside the fullView guard).
+   655→   */
+   656→  private drawAttackIndicators(
+   657→    mapX: (wx: number) => number,
+   658→    mapY: (wy: number) => number,
+   659→    sx: number,
+   660→  ): void {
+   661→    const indicators = attackIndicators.list();
+   662→    if (indicators.length === 0) return;
+   663→
+   664→    const fin = (Time.globalTime / 30) % 1;
+   665→    const rad = fin * 5 + Vars.tilesize - 2;
+   666→    // Java L256: Lines.stroke(Scl.scl((1f - fin) * 4f + 0.5f)) — world units
+   667→    Lines.stroke(((1 - fin) * 4 + 0.5) * sx);
+   668→
+   669→    for (const ind of indicators) {
+   670→      const ix = Point2.x(ind.pos);
+   671→      const iy = Point2.y(ind.pos);
+   672→      let offset = 0;
+   673→
+   674→      // fix multiblock offset - this is suboptimal (Java L266-270)
+   675→      const build = world.build(ind.pos);
+   676→      if (build != null && build.block != null) {
+   677→        offset = build.block.offset / Vars.tilesize;
+   678→      }
+   679→
+   680→      // Java L272: Draw.color(Color.orange, Color.scarlet, clamp(time / 70f))
+   681→      tmpIndColor.setc(Color.orange).lerp(Color.scarlet, Mathf.clamp(ind.time / 70, 0, 1));
+   682→      Draw.color(tmpIndColor);
+   683→
+   684→      // Java L274: Lines.square((ix + 0.5f + offset) * tilesize, ...)
+   685→      Lines.square(
+   686→        mapX((ix + 0.5 + offset) * Vars.tilesize),
+   687→        mapY((iy + 0.5 + offset) * Vars.tilesize),
+   688→        rad * sx,
+   689→      );
+   690→    }
+   691→
+   692→    Draw.reset();
+   693→  }
+   694→
+   695→  // ── widget draw + input hooks ────────────────────────────────────────────
+   696→
+   697→  /**
+   698→   * The FULL-texture region (whole map) — Java MinimapFragment draws
+   699→   * `Draw.wrap(renderer.minimap.getTexture())`; ui/hud.ts uses this for the
+   700→   * fullscreen map view. Null before a world + GL texture exists.
+   701→   */
+   702→  getFullRegion(): TextureRegion | null {
+   703→    return this.region;
+   704→  }
+   705→
+   706→  /**
+   707→   * Java mindustry.ui.Minimap right-click camera pan (Minimap.java L26-40),
+   708→   * adapted to the unflipped pixel layout: sx/sy are normalized [0..1]
+   709→   * coordinates inside the drawn minimap (y DOWN — screen space; sx=0 west,
+   710→   * sy=0 north/top). Returns the world position the camera should pan to, or
+   711→   * null when no region exists. The input layer (ui/hud.ts MinimapRegionElement)
+   712→   * owns the actual pan (Java: control.input.panCamera → camera.position.set,
+   713→   * InputHandler.java L2122-2126).
+   714→   *
+   715→   * Orientation proof (Java vs this port):
+   716→   *  - Java stores the pixmap y-FLIPPED (texture row 0 = north), so its crop
+   717→   *    v = north edge and v2 = south edge; the click maps sy through
+   718→   *    `lerp(1 - region.v2, 1 - region.v, sy)` — sy=0 (widget top) → north.
+   719→   *  - This port stores tiles DIRECTLY (texture row 0 = south), so v = south
+   720→   *    edge and v2 = north edge; the equivalent mapping is
+   721→   *    `lerp(region.v2, region.v, sy)` — sy=0 → v2 → north. Same world point.
+   722→   *  - sx is identical in both (lerp(u, u2, sx); u = west edge).
+   723→   *
+   724→   * sx/sy are clamped to [0..1] (callers pass a release position inside the
+   725→   * element, so inputs only overshoot by the Java margin quirk
+   726→   * `(cx - x)/width` with x = 5px margin — Minimap.java L33-35).
+   727→   */
+   728→  clickWorldPosition(sx: number, sy: number): { x: number; y: number } | null {
+   729→    const region = this.getRegion();
+   730→    if (region === null) return null;
+   731→    const wx = Mathf.lerp(region.u, region.u2, Mathf.clamp(sx, 0, 1)) * world.width() * Vars.tilesize;
+   732→    // unflipped layout: v2 = north = top of the drawn rect, v = south = bottom
+   733→    const wy = Mathf.lerp(region.v2, region.v, Mathf.clamp(sy, 0, 1)) * world.height() * Vars.tilesize;
+   734→    return { x: wx, y: wy };
+   735→  }
+   736→}
+   737→
+   738→/** The MinimapRenderer singleton (Java renderer.minimap). */
+   739→export const minimap = new MinimapRendererImpl();
+   740→

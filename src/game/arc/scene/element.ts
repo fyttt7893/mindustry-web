@@ -335,6 +335,12 @@ export const elementHooks: {
   createTable: (() => Group) | null;
 } = { createTable: null };
 
+/** Java Core.app.isMobile() for the arc layer — set from Vars.mobile at boot
+ * (mindustry/core/vars.ts) so the engine stays decoupled from game code. */
+function isMobileApp(): boolean {
+  return (globalThis as unknown as { __mindustryMobile__?: boolean }).__mindustryMobile__ === true;
+}
+
 /** arc.scene.Element */
 export class Element {
   x = 0;
@@ -493,11 +499,16 @@ export class Element {
   dragged(cons: (deltaX: number, deltaY: number) => void): void {
     let lastX = 0, lastY = 0;
     this.addListener(new class extends InputListener {
-      touchDown(_event: InputEvent, x: number, y: number, _pointer: number, _button: KeyCode | null): boolean {
+      touchDown(_event: InputEvent, x: number, y: number, pointer: number, _button: KeyCode | null): boolean {
+        // Java: Element.dragged (Element.java L222) — on mobile only the
+        // primary pointer (0) drives drag callbacks; a second finger never
+        // moves a slider/drag widget.
+        if (isMobileApp() && pointer !== 0) return false;
         lastX = x; lastY = y;
         return true;
       }
-      touchDragged(_event: InputEvent, x: number, y: number, _pointer: number): void {
+      touchDragged(_event: InputEvent, x: number, y: number, pointer: number): void {
+        if (isMobileApp() && pointer !== 0) return;
         cons(x - lastX, y - lastY);
         lastX = x; lastY = y;
       }

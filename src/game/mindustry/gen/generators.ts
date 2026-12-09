@@ -65,8 +65,19 @@ export interface GenOptions {
   width?: number;
   height?: number;
   seed?: number;
-  sector?: string;
   planet?: 'serpulo' | 'erekir';
+  /** Campaign sector identity (W18-A10 — Java PlanetGenerator.generate
+   *  L183-206): id seeds the rand stream (sec.id + seedOffset + baseSeed)
+   *  and the fresh wave rand; difficulty = sector.threat; the rect is the
+   *  REAL SectorRect basis (Java Sector.makeRect) instead of a synthesized
+   *  patch. (Replaces the old vestigial `sector?: string` — never read.) */
+  sector?: {
+    id: number;
+    difficulty: number;
+    center: Vec3;
+    top: Vec3;
+    right: Vec3;
+  };
 }
 
 /** Generated-world info (for reports/tests). */
@@ -323,7 +334,7 @@ class Generator {
   private readonly patch: SectorPatch;
   private readonly ps: PassState;
 
-  constructor(tiles: Tiles, planet: 'serpulo' | 'erekir', seed: number, rand: GenRand) {
+  constructor(tiles: Tiles, planet: 'serpulo' | 'erekir', seed: number, rand: GenRand, patch?: SectorPatch) {
     this.tiles = tiles;
     this.width = tiles.width;
     this.height = tiles.height;
@@ -331,9 +342,11 @@ class Generator {
     this.rand = rand;
     this.seed = seed + (planet === 'erekir' ? 2 : 0); // baseSeed: ErekirPlanetGenerator L32
     // rect radius = sectorSize / getSizeScl (PlanetGenerator.getSectorSize
-    // L177-180; serpulo scl 3200, erekir 2000*1.07*6/5 L52-54)
+    // L177-180; serpulo scl 3200, erekir 2000*1.07*6/5 L52-54). Campaign
+    // launches pass the REAL SectorRect basis (W18-A10); only random maps
+    // synthesize the patch from the seed.
     const sizeScl = planet === 'erekir' ? (2000 * 1.07 * 6) / 5 : 3200;
-    this.patch = SectorPatch.fromSeed(seed, Mathf.clamp(Math.max(tiles.width, tiles.height) / sizeScl, 0.04, 0.3));
+    this.patch = patch ?? SectorPatch.fromSeed(seed, Mathf.clamp(Math.max(tiles.width, tiles.height) / sizeScl, 0.04, 0.3));
     this.ps = { floor: Blocks.air, block: Blocks.air, ore: Blocks.air };
   }
 
@@ -1664,23 +1677,32 @@ export async function generateWorld(opts: GenOptions = {}): Promise<void> {
   const height = Math.max(16, opts.height ?? 250);
   const seed = opts.seed ?? Math.floor(Math.random() * 100000);
   const planet = opts.planet ?? 'serpulo';
+  const campaign = opts.sector ?? null;
 
-  // Java: PlanetGenerator.generate L188 `rand.setSeed(sec.id + params.seedOffset
-  // + baseSeed)` on the arc.math.Rand (xorshift128+) — the port has no sector
-  // id, so the world seed is the stand-in. GenRand (this file) is the
+  // Java: PlanetGenerator.generate L188 `rand.setSeed(sec.id + params.
+  // seedOffset + baseSeed)` on the arc.math.Rand (xorshift128+) — campaign
+  // sectors seed with sector.id (+ baseSeed 2 for erekir; params.seedOffset
+  // is 0 for campaign launches, WorldParams.java L6). Random maps use the
+  // world seed as the sector-id stand-in. GenRand (this file) is the
   // bit-exact arc/math/Rand.java port (the shared arc/util/math Rand is the
   // java.util.Random LCG, a completely different stream; see GenRand docs).
   const rand = new GenRand();
-  rand.setSeed(BigInt(seed));
-  // Java difficulty = sector.threat (0..1 by campaign distance); the port has
-  // no sector graph — draw a stable early/mid-game threat from the seed.
-  const difficulty = 0.25 + rand.nextFloat() * 0.35;
+  rand.setSeed(BigInt(campaign != null ? campaign.id + (planet === 'erekir' ? 2 : 0) : seed));
+  // Java difficulty = sector.threat (0..1 by campaign distance); random
+  // maps draw a stable early/mid-game threat from the seed.
+  const difficulty = campaign != null ? campaign.difficulty : 0.25 + rand.nextFloat() * 0.35;
+  // PlanetGenerator.generate L184: this.seed = params.seedOffset + baseSeed
+  // (the Generator ctor adds baseSeed itself → pass 0 for campaign runs).
+  const genSeed = campaign != null ? 0 : seed;
 
   // the tile array is (re)created inside; endMapLoad fires WorldLoadEvent,
   // which resets the WaveSpawner spawn list
   let naval = false;
   world.loadGenerator(width, height, (tiles) => {
-    const gen = new Generator(tiles, planet, seed, rand);
+    const patch = campaign != null
+      ? new SectorPatch(campaign.center, campaign.top, campaign.right)
+      : undefined;
+    const gen = new Generator(tiles, planet, genSeed, rand, patch);
     const result = gen.generate(difficulty);
     naval = result.naval;
     lastResult = {
@@ -1697,10 +1719,10 @@ export async function generateWorld(opts: GenOptions = {}): Promise<void> {
 
   // Java: Waves.generate(difficulty, new Rand(sector.id), ...) gets a FRESH
   // rand (SerpuloPlanetGenerator L741), not the consumed generator stream.
-  // The world seed is the sector-id stand-in; generateSpawns (waves.ts) takes
-  // the shared Rand class, so the fresh stream is that type (see W10-F5 report
-  // for the waves.ts xorshift follow-up).
-  applyGeneratedRules(planet, difficulty, new Rand(BigInt(seed)), naval);
+  // Campaign sectors use sector.id (no baseSeed); random maps use the world
+  // seed as the stand-in. generateSpawns (waves.ts) takes the shared Rand
+  // class (see W10-F5 report for the waves.ts xorshift follow-up).
+  applyGeneratedRules(planet, difficulty, new Rand(BigInt(campaign != null ? campaign.id : seed)), naval);
   // survive startGame's rules replacement (see stashRulesTail)
   stashRulesTail(planet, difficulty);
 

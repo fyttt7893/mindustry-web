@@ -1,0 +1,703 @@
+     1→/**
+     2→ * fogrenderer.ts — port of mindustry.graphics.FogRenderer (v159.7).
+     3→ *
+     4→ * Java reference (AUTHORITATIVE):
+     5→ *   mindustry/core/src/mindustry/graphics/FogRenderer.java   (whole file, 165 LOC)
+     6→ *   mindustry/core/assets/shaders/fog.frag                  (verbatim — shipped at public/assets/shaders/fog.frag, byte-identical)
+     7→ *   arc/arc-core/src/arc/graphics/g2d/Draw.java L292-309     (Draw.fbo — the composite quad UV math)
+     8→ *   arc/arc-core/src/arc/graphics/gl/GLFrameBuffer.java      (begin/end/resize/resizeCheck semantics)
+     9→ *   arc/arc-core/src/arc/graphics/g2d/SpriteBatch.java       (createShader vertex — the 255/254 alpha quirk)
+    10→ *   mindustry/core/src/mindustry/game/FogControl.java        (the DATA layer this renders — see the FOG1 seam below)
+    11→ *
+    12→ * ── What this renders (Java FogRenderer.drawFog) ───────────────────────────
+    13→ *  1. TWO world-size FrameBuffers, 1 px per tile: `staticFog` (discovered,
+    14→ *     ever) + `dynamicFog` (currently visible). staticFog updates only on
+    15→ *     events/clear; dynamicFog is re-rendered EVERY frame (smooth circles)
+    16→ *     while the CPU dynamic bits update at 25 FPS with radius+1 — both are
+    17→ *     needed, do not merge (FogControl.java dynamicUpdateInterval L23).
+    18→ *  2. Composite: `Draw.shader(Shaders.fog)` + `Draw.fbo(...)` — a camera-
+    19→ *     viewport quad through the fog quantize shader (fog.frag: alpha
+    20→ *     `(1 - floor(r/0.3)*0.3) * step(r, 0.99)` — fully-revealed texels are
+    21→ *     transparent, fogged texels quantize to 3 alpha steps), dynamic quad in
+    22→ *     rules.dynamicColor with alpha floor max(0.5, a) (NaN→0.5), static quad
+    23→ *     in rules.staticColor alpha 1 with the half-tile UV offset quirk
+    24→ *     (Java TODO FogRenderer.java L117 — "why does this require a half-tile
+    25→ *     offset while dynamic does not" — replicated verbatim).
+    26→ *  3. Drawn at Layer.fogOfWar = 155, after the shields/effects sub-passes and
+    27→ *     before Layer.space (160) — renderer.ts draw() tail (Renderer.java L405).
+    28→ *
+    29→ * ── Coordinate system ──────────────────────────────────────────────────────
+    30→ * The fog FBOs are rendered with an arc `Mat.setOrtho` Y-UP projection
+    31→ * (`Draw.proj(0, 0, w*tilesize, h*tilesize)` — dynamic pass, world units — and
+    32→ * `Draw.proj(0, 0, w, h)` — static pass, 1 unit = 1 texel). GL FBO row 0 is
+    33→ * the bottom of that projection, so texture v = 0 ↔ world y = 0 (south) — the
+    34→ * same convention as the port's darkness/shadow world textures
+    35→ * (blockrenderer.ts "the world textures are uploaded unflipped, so GL v =
+    36→ * worldY/wh"). The composite quad therefore uses exactly the drawDarkness UV
+    37→ * mapping (blockrenderer.ts L2333-2353).
+    38→ *
+    39→ * NOTE: the port's `Draw.proj(x, y, w, h)` is Y-DOWN (this port's UI
+    40→ * convention — see batch.ts) and can NOT be used for the FBO passes; arc's
+    41→ * `Draw.proj` is `Mat.setOrtho` (y-UP). setFboProj() below writes the y-up
+    42→ * form directly (makeOrtho(..., yDown=false) == arc Mat.setOrtho).
+    43→ *
+    44→ * ── The composite draw path (FogBlit) ──────────────────────────────────────
+    45→ * Java draws the fog quads THROUGH the sprite batch with the fog shader
+    46→ * swapped in (`Draw.shader(Shaders.fog)`). This port's SpriteBatch has no
+    47→ * shader-swap, so the composite is a direct GL quad: a program with the
+    48→ * SpriteShader vertex layout (a_position vec2 + a_texCoord0 vec2 + a_color
+    49→ * 4×UNSIGNED_BYTE, incl. the `v_color.a *= 255/254` arc quirk) + fog.frag
+    50→ * (preprocessShader, GLSL 100 → 300 es). u_projTrans receives the SAME matrix
+    51→ * the batch would use (camera.combined in the world pass / the scene ortho in
+    52→ * the UI pass). The batch is flushed first and re-binds its own program on its
+    53→ * next flush, so no GL state is leaked.
+    54→ *
+    55→ * ── FOG1 data-layer integration (game/fogcontrol.ts — LANDED) ────────────
+    56→ * Java wires FogControl (data) and FogRenderer (this) through Vars:
+    57→ *   - `fogControl.getDiscovered(player.team())` — drawFog early-out + copyFromCpu
+    58→ *   - `FogControl.pushEvent` → `renderer.fog.handleEvent(event)` (player-team
+    59→ *     static events; FogControl.java L168-175) — routed through
+    60→ *     `FogRenderHooks.handleEvent`, wired by renderer.initGL (this module
+    61→ *     stays import-cycle-free of graphics/renderer).
+    62→ *   - `SaveVersion.addCustomChunk("static-fog-data", fogControl)` (G6 — the
+    63→ *     RLE payload codec is FogControl.write/read; the saveio chunk registry
+    64→ *     + registration live in io/saveio.ts + renderer.initGL).
+    65→ * The FogEvent bit layout is owned by fogcontrol.ts (x16|y16|team8|rad13,
+    66→ * 2^53-safe — see its header) and imported here for renderEvent decoding.
+    67→ */
+    68→import { Draw, Fill, ScissorStack, packColor, makeOrtho } from '@/game/arc/graphics/batch';
+    69→import { preprocessShaderEx } from '@/game/arc/graphics/shaders';
+    70→import type { GL } from '@/game/arc/graphics/gl';
+    71→import { Events, WorldLoadEvent } from '../core/events';
+    72→import { state } from '../core/state';
+    73→import { Team } from '../core/teams';
+    74→import { Vars } from '../core/vars';
+    75→import { world } from '../world/world';
+    76→import type { Tile } from '../world/tile';
+    77→import { BlockFlag } from '../world/block';
+    78→import type { Building } from '../world/building';
+    79→import type { Unit } from '../entities/unit';
+    80→import { fogControl, FogEvent } from '../game/fogcontrol';
+    81→import type { CameraLike } from './blockrenderer';
+    82→
+    83→// ---------------------------------------------------------------------------
+    84→// FogBuffer — arc FrameBuffer (GLFrameBuffer.java) subset
+    85→// ---------------------------------------------------------------------------
+    86→
+    87→/**
+    88→ * World-size FBO, 1 px per tile (Java `new FrameBuffer()` + resize).
+    89→ * Java FrameBuffer textures are LINEAR + CLAMP_TO_EDGE (FrameBuffer.java
+    90→ * createTexture L135-141); NEAREST is set per-draw by the minimap
+    91→ * (MinimapRenderer.java L215/L227) and LINEAR re-set every drawFog
+    92→ * (FogRenderer.java L107-110), exactly like Java.
+    93→ */
+    94→class FogBuffer {
+    95→  private fb: WebGLFramebuffer | null = null;
+    96→  tex: WebGLTexture | null = null;
+    97→  w = 0;
+    98→  h = 0;
+    99→
+   100→  constructor(private readonly gl: GL) {}
+   101→
+   102→  /**
+   103→   * Java GLFrameBuffer.resize: (re)create on size change, min 2×2 ("prevent
+   104→   * incomplete attachment issues").
+   105→   */
+   106→  resize(width: number, height: number): void {
+   107→    width = Math.max(width, 2);
+   108→    height = Math.max(height, 2);
+   109→    if (this.fb !== null && this.w === width && this.h === height) return;
+   110→    const raw = this.gl.raw;
+   111→    this.dispose();
+   112→    this.tex = raw.createTexture();
+   113→    raw.bindTexture(raw.TEXTURE_2D, this.tex);
+   114→    raw.texImage2D(raw.TEXTURE_2D, 0, raw.RGBA, width, height, 0, raw.RGBA, raw.UNSIGNED_BYTE, null);
+   115→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.LINEAR);
+   116→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.LINEAR);
+   117→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_S, raw.CLAMP_TO_EDGE);
+   118→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_WRAP_T, raw.CLAMP_TO_EDGE);
+   119→    this.fb = raw.createFramebuffer();
+   120→    raw.bindFramebuffer(raw.FRAMEBUFFER, this.fb);
+   121→    raw.framebufferTexture2D(raw.FRAMEBUFFER, raw.COLOR_ATTACHMENT0, raw.TEXTURE_2D, this.tex, 0);
+   122→    raw.bindFramebuffer(raw.FRAMEBUFFER, null);
+   123→    this.w = width;
+   124→    this.h = height;
+   125→  }
+   126→
+   127→  /** Java FrameBuffer.resizeCheck: true when the size changed (→ content is garbage). */
+   128→  resizeCheck(width: number, height: number): boolean {
+   129→    const lastW = this.w, lastH = this.h;
+   130→    this.resize(width, height);
+   131→    return lastW !== this.w || lastH !== this.h;
+   132→  }
+   133→
+   134→  /**
+   135→   * Java GLFrameBuffer.begin / begin(Color): flush the batch, bind, viewport.
+   136→   * `clear !== null` also clears to that color (begin(clearColor)).
+   137→   */
+   138→  begin(clear: [number, number, number, number] | null): void {
+   139→    const raw = this.gl.raw;
+   140→    Draw.flush();
+   141→    raw.bindFramebuffer(raw.FRAMEBUFFER, this.fb);
+   142→    raw.viewport(0, 0, this.w, this.h);
+   143→    if (clear !== null) {
+   144→      raw.clearColor(clear[0], clear[1], clear[2], clear[3]);
+   145→      raw.clear(raw.COLOR_BUFFER_BIT);
+   146→    }
+   147→  }
+   148→
+   149→  /**
+   150→   * Java GLFrameBuffer.end: `Draw.flush()` FIRST (pending quads land in the
+   151→   * FBO), then unbind + restore the canvas viewport. (The port's
+   152→   * blockrenderer EffectBuffer.end unbinds before flushing — correct only
+   153→   * because its layer range pre-flushes; this class follows Java's order.)
+   154→   */
+   155→  end(): void {
+   156→    const raw = this.gl.raw;
+   157→    Draw.flush();
+   158→    raw.bindFramebuffer(raw.FRAMEBUFFER, null);
+   159→    raw.viewport(0, 0, raw.drawingBufferWidth, raw.drawingBufferHeight);
+   160→  }
+   161→
+   162→  /** TextureFilter.linear on both axes (Java setFilter(TextureFilter.linear)). */
+   163→  setFilterLinear(): void {
+   164→    if (this.tex === null) return;
+   165→    const raw = this.gl.raw;
+   166→    raw.bindTexture(raw.TEXTURE_2D, this.tex);
+   167→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.LINEAR);
+   168→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.LINEAR);
+   169→  }
+   170→
+   171→  /** TextureFilter.nearest (minimap "crisp pixels", MinimapRenderer.java L215/L227). */
+   172→  setFilterNearest(): void {
+   173→    if (this.tex === null) return;
+   174→    const raw = this.gl.raw;
+   175→    raw.bindTexture(raw.TEXTURE_2D, this.tex);
+   176→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MIN_FILTER, raw.NEAREST);
+   177→    raw.texParameteri(raw.TEXTURE_2D, raw.TEXTURE_MAG_FILTER, raw.NEAREST);
+   178→  }
+   179→
+   180→  dispose(): void {
+   181→    const raw = this.gl.raw;
+   182→    if (this.fb !== null) raw.deleteFramebuffer(this.fb);
+   183→    if (this.tex !== null) raw.deleteTexture(this.tex);
+   184→    this.fb = null;
+   185→    this.tex = null;
+   186→    this.w = 0;
+   187→    this.h = 0;
+   188→  }
+   189→}
+   190→
+   191→// ---------------------------------------------------------------------------
+   192→// FogBlit — Draw.shader(Shaders.fog) + Draw.fbo composite quad
+   193→// ---------------------------------------------------------------------------
+   194→
+   195→/** assets/shaders/fog.frag — VERBATIM (byte-identical to public/assets/shaders/fog.frag). */
+   196→const FOG_FRAG =
+   197→  '#define HIGHP\n' +
+   198→  '#define QUANT 0.3\n' +
+   199→  '\n' +
+   200→  'uniform sampler2D u_texture;\n' +
+   201→  '\n' +
+   202→  'varying vec4 v_color;\n' +
+   203→  'varying vec2 v_texCoords;\n' +
+   204→  '\n' +
+   205→  'void main(){\n' +
+   206→  '    vec4 color = texture2D(u_texture, v_texCoords.xy);\n' +
+   207→  '    gl_FragColor = vec4(1.0, 1.0, 1.0, (1.0 - floor(color.r / QUANT) * QUANT) * (step(color.r, 0.99))) * v_color;\n' +
+   208→  '}\n';
+   209→
+   210→/**
+   211→ * Vertex stage: the arc SpriteBatch shader (SpriteBatch.createShader /
+   212→ * shaders.ts SpriteShader.vertexShaderSource) reduced to this port's 2-float
+   213→ * position layout, keeping the `v_color.a * (255.0/254.0)` quirk so the
+   214→ * composite alpha matches a Java batch-drawn quad byte for byte.
+   215→ */
+   216→const FOG_VERT =
+   217→  'attribute vec2 a_position;\n' +
+   218→  'attribute vec2 a_texCoord0;\n' +
+   219→  'attribute vec4 a_color;\n' +
+   220→  'uniform mat4 u_projTrans;\n' +
+   221→  'varying vec4 v_color;\n' +
+   222→  'varying vec2 v_texCoords;\n' +
+   223→  '\n' +
+   224→  'void main(){\n' +
+   225→  '    v_color = a_color;\n' +
+   226→  '    v_color.a = v_color.a * (255.0/254.0);\n' +
+   227→  '    v_texCoords = a_texCoord0;\n' +
+   228→  '    gl_Position = u_projTrans * vec4(a_position, 0.0, 1.0);\n' +
+   229→  '}\n';
+   230→
+   231→/**
+   232→ * One 4-vertex TRIANGLE_STRIP through the fog shader. Corner/UV convention is
+   233→ * the port batch's own (batch.ts SpriteBatch.draw → emit): the quad's
+   234→ * SMALLER-y edge samples `v2`, the LARGER-y edge samples `v` (arc's
+   235→ * constructVertices has the identical relation — see module header).
+   236→ */
+   237→class FogBlit {
+   238→  private readonly prog: WebGLProgram;
+   239→  private readonly uProj: WebGLUniformLocation | null;
+   240→  private readonly uTexture: WebGLUniformLocation | null;
+   241→  private readonly vao: WebGLVertexArrayObject | null;
+   242→  private readonly vbo: WebGLBuffer;
+   243→  /** 4 verts × 24 B (x,y f32 + u,v f32 + rgba u8). */
+   244→  private readonly verts = new Float32Array(16);
+   245→  private readonly vertsU8 = new Uint8Array(this.verts.buffer);
+   246→  private ok = false;
+   247→
+   248→  constructor(private readonly gl: GL) {
+   249→    this.prog = gl.createProgram(FOG_VERT, preprocessShaderEx(FOG_FRAG, true));
+   250→    this.uProj = gl.getUniformLocationCached(this.prog, 'u_projTrans');
+   251→    this.uTexture = gl.getUniformLocationCached(this.prog, 'u_texture');
+   252→    const raw = gl.raw;
+   253→    const aPos = raw.getAttribLocation(this.prog, 'a_position');
+   254→    const aUV = raw.getAttribLocation(this.prog, 'a_texCoord0');
+   255→    const aColor = raw.getAttribLocation(this.prog, 'a_color');
+   256→    if (aPos < 0 || aUV < 0 || aColor < 0) {
+   257→      this.vbo = gl.createBuffer();
+   258→      this.vao = null;
+   259→      return;
+   260→    }
+   261→    const vao = raw.createVertexArray();
+   262→    this.vbo = gl.createBuffer();
+   263→    raw.bindVertexArray(vao);
+   264→    raw.bindBuffer(raw.ARRAY_BUFFER, this.vbo);
+   265→    raw.bufferData(raw.ARRAY_BUFFER, 4 * 24, raw.DYNAMIC_DRAW);
+   266→    raw.enableVertexAttribArray(aPos);
+   267→    raw.vertexAttribPointer(aPos, 2, raw.FLOAT, false, 24, 0);
+   268→    raw.enableVertexAttribArray(aUV);
+   269→    raw.vertexAttribPointer(aUV, 2, raw.FLOAT, false, 24, 8);
+   270→    raw.enableVertexAttribArray(aColor);
+   271→    raw.vertexAttribPointer(aColor, 4, raw.UNSIGNED_BYTE, true, 24, 16);
+   272→    raw.bindVertexArray(null);
+   273→    raw.bindBuffer(raw.ARRAY_BUFFER, null);
+   274→    this.vao = vao;
+   275→    this.ok = true;
+   276→  }
+   277→
+   278→  get usable(): boolean {
+   279→    return this.ok;
+   280→  }
+   281→
+   282→  /**
+   283→   * Draws the fog quad. (x0, y0) = smaller corner, (x1, y1) = larger corner,
+   284→   * in the space of `proj`. UVs follow the region convention: the smaller-y
+   285→   * edge samples v2, larger-y samples v (batch.ts emit).
+   286→   */
+   287→  draw(
+   288→    proj: Float32Array,
+   289→    tex: WebGLTexture,
+   290→    x0: number, y0: number, x1: number, y1: number,
+   291→    u: number, v: number, u2: number, v2: number,
+   292→    colorPacked: number,
+   293→  ): void {
+   294→    if (!this.ok || this.vao === null) return;
+   295→    const raw = this.gl.raw;
+   296→    Draw.flush(); // pending batch quads flush with the batch's own program
+   297→
+   298→    const c = colorPacked >>> 0;
+   299→    const cr = c & 0xff, cg = (c >>> 8) & 0xff, cb = (c >>> 16) & 0xff, ca = (c >>> 24) & 0xff;
+   300→    // corner order matches SpriteBatch.draw's emit: (x0,y0) (x0,y1) (x1,y1) (x1,y0)
+   301→    const f = this.verts, b = this.vertsU8;
+   302→    const put = (i: number, x: number, y: number, uu: number, vv: number): void => {
+   303→      const o = i * 4;
+   304→      f[o] = x; f[o + 1] = y; f[o + 2] = uu; f[o + 3] = vv;
+   305→      b[o * 4 + 4] = cr; b[o * 4 + 5] = cg; b[o * 4 + 6] = cb; b[o * 4 + 7] = ca;
+   306→    };
+   307→    put(0, x0, y0, u, v2);
+   308→    put(1, x0, y1, u, v);
+   309→    put(2, x1, y1, u2, v);
+   310→    put(3, x1, y0, u2, v2);
+   311→
+   312→    raw.useProgram(this.prog);
+   313→    raw.uniformMatrix4fv(this.uProj, false, proj);
+   314→    if (this.uTexture !== null) raw.uniform1i(this.uTexture, 0);
+   315→    raw.activeTexture(raw.TEXTURE0);
+   316→    raw.bindTexture(raw.TEXTURE_2D, tex);
+   317→    // blend state mirrors SpriteBatch.flush (arc Blending.normal)
+   318→    raw.depthMask(false);
+   319→    raw.enable(raw.BLEND);
+   320→    raw.blendFuncSeparate(raw.SRC_ALPHA, raw.ONE_MINUS_SRC_ALPHA, raw.ONE, raw.ONE_MINUS_SRC_ALPHA);
+   321→    raw.bindVertexArray(this.vao);
+   322→    raw.bindBuffer(raw.ARRAY_BUFFER, this.vbo);
+   323→    raw.bufferSubData(raw.ARRAY_BUFFER, 0, this.vertsU8, 0, 4 * 24);
+   324→    raw.drawArrays(raw.TRIANGLE_STRIP, 0, 4);
+   325→    raw.bindVertexArray(null);
+   326→    // the batch re-binds its program/VAO/blend at its next flush
+   327→  }
+   328→
+   329→  /**
+   330→   * Java arc Draw.fbo (Draw.java L297-309) — a camera-viewport quad with
+   331→   * ABSOLUTE UVs: x/y = camera center + offset, u = (x - cam.width/2)/ww etc,
+   332→   * then TextureRegion.set(u, v2, u2, v) (region.v = v2-param = the larger-y
+   333→   * edge's texcoord — this port's draw() takes them as plain v/v2).
+   334→   */
+   335→  drawFbo(
+   336→    cam: CameraLike,
+   337→    tex: WebGLTexture,
+   338→    worldWidth: number, worldHeight: number, tilesize: number, offset: number,
+   339→    colorPacked: number,
+   340→  ): void {
+   341→    const ww = worldWidth * tilesize, wh = worldHeight * tilesize;
+   342→    const x = cam.position.x + offset, y = cam.position.y + offset;
+   343→    const u = (x - cam.width / 2) / ww;
+   344→    const v = (y - cam.height / 2) / wh;
+   345→    const u2 = (x + cam.width / 2) / ww;
+   346→    const v2 = (y + cam.height / 2) / wh;
+   347→    this.draw(
+   348→      cam.combined, tex,
+   349→      cam.position.x - cam.width / 2, cam.position.y - cam.height / 2,
+   350→      cam.position.x + cam.width / 2, cam.position.y + cam.height / 2,
+   351→      // Java Draw.fbo (Draw.java L307): set(u, v2, u2, v) — region.v receives
+   352→      // the NORTH fraction (v2), so the larger-y corner samples NORTH texels.
+   353→      // Passing (v, v2) unswapped mirrored the composite N↔S (W14-R7-02).
+   354→      u, v2, u2, v, colorPacked,
+   355→    );
+   356→  }
+   357→}
+   358→
+   359→// ---------------------------------------------------------------------------
+   360→// FogRenderer
+   361→// ---------------------------------------------------------------------------
+   362→
+   363→/** Java Color.black (FrameBuffer.clearColor). */
+   364→const BLACK: [number, number, number, number] = [0, 0, 0, 1];
+   365→
+   366→// (Java indexer.getFlagged(team, BlockFlag.hasFogRadius) returns the per-team
+   367→// CACHED Seq — zero per-frame allocation. The port's BlockIndexer has no
+   368→// per-flag cache, so the caller fills a REUSED scratch array instead; the
+   369→// W18-A13 GC sweep removed the old per-frame `new Building[]` here.)
+   370→
+   371→class FogRendererImpl {
+   372→  /** Java private FrameBuffer staticFog / dynamicFog (created lazily — needs a GL). */
+   373→  private staticFog: FogBuffer | null = null;
+   374→  private dynamicFog: FogBuffer | null = null;
+   375→  private blit: FogBlit | null = null;
+   376→  /** Java LongSeq events — packed FogEvent numbers (static pass input). */
+   377→  private readonly events: number[] = [];
+   378→  /** Java @Nullable Team lastTeam (copyFromCpu on player-team change). */
+   379→  private lastTeam: Team | null = null;
+   380→  /**
+   381→   * GC scratch (W18-A13): Java stores no per-frame state here — `Draw.proj`
+   382→   * restores come from `Core.camera`, and arc allocates nothing in drawFog.
+   383→   * The port snapshots the projection instead; these persistent buffers keep
+   384→   * that snapshot ALLOCATION-FREE (was `new Float32Array(16)` ×2 per frame).
+   385→   * drawFog → copyFromCpu nests, so they need separate buffers.
+   386→   */
+   387→  private readonly projScratch = new Float32Array(16);
+   388→  private readonly copyProjScratch = new Float32Array(16);
+   389→  /** GC scratch: player-team hasFogRadius buildings (fills per frame, reused). */
+   390→  private readonly flaggedScratch: Building[] = [];
+   391→
+   392→  /** renderer.camera accessor (set by renderer.initGL; breaks import cycles). */
+   393→  cameraProvider: (() => CameraLike | null) | null = null;
+   394→
+   395→  private gl: GL | null = null;
+   396→  private inited = false;
+   397→
+   398→  constructor() {
+   399→    // Java FogRenderer ctor: Events.on(WorldLoadEvent, e -> { lastTeam = null; events.clear(); })
+   400→    Events.on(WorldLoadEvent, () => {
+   401→      this.lastTeam = null;
+   402→      this.events.length = 0;
+   403→    });
+   404→  }
+   405→
+   406→  /**
+   407→   * Graphics bootstrap (renderer.initGL calls this with the GL context; null
+   408→   * = headless — everything stays dormant, like Java's headless FogRenderer).
+   409→   */
+   410→  init(gl: GL | null): void {
+   411→    if (gl === null) return;
+   412→    this.gl = gl;
+   413→    if (this.inited) return;
+   414→    this.inited = true;
+   415→    this.staticFog = new FogBuffer(gl);
+   416→    this.dynamicFog = new FogBuffer(gl);
+   417→    try {
+   418→      this.blit = new FogBlit(gl);
+   419→    } catch {
+   420→      this.blit = null; // shader compile failure — fog stays off (documented)
+   421→    }
+   422→  }
+   423→
+   424→  /** Java handleEvent — pushed by the data layer for the player team. */
+   425→  handleEvent(event: number): void {
+   426→    this.events.push(event);
+   427→  }
+   428→
+   429→  /** Java getStaticTexture (minimap G5). */
+   430→  getStaticTexture(): WebGLTexture | null {
+   431→    return this.staticFog !== null ? this.staticFog.tex : null;
+   432→  }
+   433→
+   434→  /** Java getDynamicTexture (minimap G5). */
+   435→  getDynamicTexture(): WebGLTexture | null {
+   436→    return this.dynamicFog !== null ? this.dynamicFog.tex : null;
+   437→  }
+   438→
+   439→  /** Minimap G5 hook: TextureFilter.nearest on both buffers. */
+   440→  setNearestFilters(): void {
+   441→    this.staticFog?.setFilterNearest();
+   442→    this.dynamicFog?.setFilterNearest();
+   443→  }
+   444→
+   445→  /**
+   446→   * G5 minimap fog overlay (Java MinimapRenderer.java L211-236): one full-map
+   447→   * quad through the fog shader in UI space. The caller passes the quad in
+   448→   * ELEMENT coordinates (y-down; smaller-y corner first — the port's draw()
+   449→   * convention) and the fog texture's plain full UVs apply, because the fog
+   450→   * FBO's v=0 is world SOUTH (y-up FBO projection) = the quad's larger-y
+   451→   * (bottom) edge, exactly the batch's region mapping. Java uses
+   452→   * `Tmp.tr1.set(0f, 1f, 1f, 0f)` — the same NET orientation expressed in
+   453→   * arc's flipped-pixmap texture convention (see the minimap.ts module
+   454→   * header). The projection is the CURRENT batch projection (the UI ortho).
+   455→   */
+   456→  drawMinimapFogQuad(
+   457→    x0: number, y0: number, x1: number, y1: number,
+   458→    r: number, g: number, b: number, a: number,
+   459→  ): void {
+   460→    if (this.blit === null || !this.blit.usable) return;
+   461→    const proj = Draw.projNow();
+   462→    const dyn = this.dynamicFog;
+   463→    if (dyn === null || dyn.tex === null) return;
+   464→    this.blit.draw(proj, dyn.tex, x0, y0, x1, y1, 0, 0, 1, 1, packColor(r, g, b, a));
+   465→  }
+   466→
+   467→  /**
+   468→   * G5 minimap static-fog overlay (Java MinimapRenderer.java L226-233) — the
+   469→   * static texture in BLACK ("must be black to fit with borders").
+   470→   */
+   471→  drawMinimapStaticQuad(
+   472→    x0: number, y0: number, x1: number, y1: number,
+   473→  ): void {
+   474→    if (this.blit === null || !this.blit.usable) return;
+   475→    const proj = Draw.projNow();
+   476→    const stat = this.staticFog;
+   477→    if (stat === null || stat.tex === null) return;
+   478→    this.blit.draw(proj, stat.tex, x0, y0, x1, y1, 0, 0, 1, 1, packColor(0, 0, 0, 1));
+   479→  }
+   480→
+   481→  /**
+   482→   * Java FogRenderer.drawFog (L44-122) — called every frame at Layer.fogOfWar.
+   483→   */
+   484→  drawFog(): void {
+   485→    const gl = this.gl;
+   486→    if (gl === null || this.blit === null || !this.blit.usable) return;
+   487→    const blit = this.blit;
+   488→    const staticFog = this.staticFog;
+   489→    const dynamicFog = this.dynamicFog;
+   490→    if (staticFog === null || dynamicFog === null) return;
+   491→    const team = Vars.player.team;
+   492→
+   493→    // Java L46: there is no fog (no data for this team).
+   494→    if (fogControl.getDiscovered(team) === null) return;
+   495→
+   496→    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+   497→    if (cam === null) return;
+   498→
+   499→    // Java L77/L104/L162: Draw.proj(Core.camera) — snapshot the world-pass
+   500→    // projection (camera.combined during the world pass) and restore it after
+   501→    // each FBO pass, exactly like the three Java restore sites.
+   502→    // (GC: reused buffer — Java allocates nothing per frame here.)
+   503→    const savedProj = this.projScratch;
+   504→    savedProj.set(Draw.projNow());
+   505→
+   506→    // Java L49-51: resize if world size changes. resizeCheck → the buffer was
+   507→    // recreated, its content is garbage → clearStatic.
+   508→    let clearStatic = staticFog.resizeCheck(world.width(), world.height());
+   509→    dynamicFog.resize(world.width(), world.height());
+   510→
+   511→    // Java L53-57: player team changed → re-copy the CPU static bits; the
+   512→    // copy consumes the garbage buffer so clearStatic is forced false.
+   513→    if (state.rules.staticFog && team !== this.lastTeam) {
+   514→      this.copyFromCpu();
+   515→      this.lastTeam = team;
+   516→      // Java L56: clearStatic = false;
+   517→      clearStatic = false;
+   518→    }
+   519→
+   520→    // Java L59-78: draw dynamic fog every frame.
+   521→    {
+   522→      // Java L61: Draw.proj(0, 0, staticFog.getWidth() * tilesize,
+   523→      // staticFog.getHeight() * tilesize) — WORLD units over the whole map
+   524→      // (arc setOrtho, y-UP — NOT this port's y-down Draw.proj; see header).
+   525→      this.setFboProj(staticFog.w * Vars.tilesize, staticFog.h * Vars.tilesize);
+   526→      dynamicFog.begin(BLACK);
+   527→      // Java L63: ScissorStack.push(rect.set(1, 1, w-2, h-2)) — FBO-pixel
+   528→      // space (window coords) so a 1-px border stays black.
+   529→      ScissorStack.pushWindow(1, 1, staticFog.w - 2, staticFog.h - 2);
+   530→
+   531→      // Java L67-69: every fog-radius building of the player team.
+   532→      for (const build of this.flaggedFogBuildings(team)) {
+   533→        this.poly(build.x, build.y, build.fogRadius() * Vars.tilesize);
+   534→      }
+   535→
+   536→      // Java L71-73: every unit of the player team.
+   537→      const units = state.teams.get(team).units;
+   538→      for (let i = 0; i < units.length; i++) {
+   539→        const unit = units[i] as Unit | null;
+   540→        if (unit == null || unit.type == null) continue;
+   541→        this.poly(unit.x, unit.y, unit.type.fogRadius * Vars.tilesize);
+   542→      }
+   543→
+   544→      dynamicFog.end();
+   545→      ScissorStack.pop();
+   546→      this.restoreProj(savedProj);
+   547→    }
+   548→
+   549→    // Java L81-105: grab static events (only on resize-garbage or new events).
+   550→    if (state.rules.staticFog && (clearStatic || this.events.length > 0)) {
+   551→      this.renderStaticPass(clearStatic, savedProj);
+   552→    }
+   553→
+   554→    // Java L107-110: LINEAR filtering for the composite.
+   555→    if (state.rules.staticFog) staticFog.setFilterLinear();
+   556→    dynamicFog.setFilterLinear();
+   557→
+   558→    // Java L112-114: Draw.shader(Shaders.fog); Draw.color(dynamicColor, NaN ?
+   559→    // 0.5 : max(0.5, a)); Draw.fbo(dynamicFog, w, h, tilesize).
+   560→    const dyn = state.rules.dynamicColor;
+   561→    const dynA = Number.isNaN(dyn.a) ? 0.5 : Math.max(0.5, dyn.a);
+   562→    if (dynamicFog.tex !== null) {
+   563→      blit.drawFbo(cam, dynamicFog.tex, world.width(), world.height(), Vars.tilesize, 0,
+   564→        packColor(dyn.r, dyn.g, dyn.b, dynA));
+   565→    }
+   566→
+   567→    // Java L116-120: static fog quad — NOTE the half-tile offset quirk (Java
+   568→    // TODO L117: "why does this require a half-tile offset while dynamic does
+   569→    // not") — ported verbatim.
+   570→    if (state.rules.staticFog) {
+   571→      const st = state.rules.staticColor;
+   572→      if (staticFog.tex !== null) {
+   573→        blit.drawFbo(cam, staticFog.tex, world.width(), world.height(), Vars.tilesize, Vars.tilesize / 2,
+   574→          packColor(st.r, st.g, st.b, 1));
+   575→      }
+   576→    }
+   577→    // Java L121: Draw.shader() — nothing to restore; the batch re-binds its
+   578→    // own program at the next flush.
+   579→  }
+   580→
+   581→  /**
+   582→   * Java L81-105 (the static-events block, factored): pixel-space projection,
+   583→   * optional black clear, white 20-gon per queued event inside the 1-px
+   584→   * scissor border. Only runs when `clearStatic || events.length > 0` (the
+   585→   * caller checks, like Java L81).
+   586→   */
+   587→  private renderStaticPass(clearStatic: boolean, savedProj: Float32Array): void {
+   588→    const buf = this.staticFog;
+   589→    if (buf === null) return;
+   590→    // Java L83: Draw.proj(0, 0, staticFog.getWidth(), staticFog.getHeight()) — 1 unit = 1 texel.
+   591→    this.setFboProj(buf.w, buf.h);
+   592→    // Java L86-90: if the buffer resized it contains garbage → clear black.
+   593→    if (clearStatic) buf.begin(BLACK);
+   594→    else buf.begin(null);
+   595→
+   596→    ScissorStack.pushWindow(1, 1, buf.w - 2, buf.h - 2);
+   597→
+   598→    // Java L94: Draw.color(Color.white).
+   599→    Draw.color();
+   600→
+   601→    // Java L97-99: process new static fog events.
+   602→    for (let i = 0; i < this.events.length; i++) {
+   603→      this.renderEvent(this.events[i]!);
+   604→    }
+   605→    this.events.length = 0;
+   606→
+   607→    buf.end();
+   608→    ScissorStack.pop();
+   609→    this.restoreProj(savedProj);
+   610→  }
+   611→
+   612→  /** Java poly (L124-126): Fill.poly(x, y, 20, rad). */
+   613→  private poly(x: number, y: number, rad: number): void {
+   614→    Fill.poly(x, y, 20, rad);
+   615→  }
+   616→
+   617→  /**
+   618→   * Java indexer.getFlagged(team, BlockFlag.hasFogRadius) (BlockIndexer.java
+   619→   * L315 — returns the cached per-team Seq, no allocation). The port's teams
+   620→   * data has one flat buildings array, so filter into the reused scratch.
+   621→   */
+   622→  private flaggedFogBuildings(team: Team): Building[] {
+   623→    const out = this.flaggedScratch;
+   624→    out.length = 0;
+   625→    const buildings = state.teams.get(team).buildings;
+   626→    for (let i = 0; i < buildings.length; i++) {
+   627→      const b = buildings[i] as Building | null;
+   628→      if (b != null && b.block != null && b.block.flags.has(BlockFlag.hasFogRadius)) out.push(b);
+   629→    }
+   630→    return out;
+   631→  }
+   632→
+   633→  /** Java renderEvent (L128-136). */
+   634→  private renderEvent(e: number): void {
+   635→    const tile: Tile | null = world.tile(FogEvent.x(e), FogEvent.y(e));
+   636→    let o = 0;
+   637→    // Java L132: visual offset for uneven blocks; not reflected on the CPU.
+   638→    if (tile !== null && tile.block.size % 2 === 0 && tile.isCenter()) {
+   639→      o = 0.5;
+   640→    }
+   641→    Fill.poly(FogEvent.x(e) + 0.5 + o, FogEvent.y(e) + 0.5 + o, 20, FogEvent.radius(e) + 0.3);
+   642→  }
+   643→
+   644→  /**
+   645→   * Java copyFromCpu (L138-163): redraw the whole static FBO from the CPU
+   646→   * discovered bits (world load / player-team change). 1×1 white rects with a
+   647→   * 1-px clipped border (Java TODO L150 "slow, could do scanlines").
+   648→   */
+   649→  copyFromCpu(): void {
+   650→    const buf = this.staticFog;
+   651→    if (buf === null) return;
+   652→    // GC: reused buffer (drawFog's own snapshot stays live — nested call).
+   653→    const savedProj = this.copyProjScratch;
+   654→    savedProj.set(Draw.projNow());
+   655→    const team = Vars.player.team;
+   656→
+   657→    buf.resize(world.width(), world.height());
+   658→    buf.begin(BLACK);
+   659→    // Java L141: Draw.proj(0, 0, staticFog.getWidth(), staticFog.getHeight()) — pixel space.
+   660→    this.setFboProj(buf.w, buf.h);
+   661→    // Java L142: Draw.color() — white.
+   662→    Draw.color();
+   663→    const ww = world.width(), wh = world.height();
+   664→
+   665→    const discovered = fogControl.getDiscovered(team);
+   666→    const len = ww * wh;
+   667→    if (discovered !== null) {
+   668→      for (let i = 0; i < len; i++) {
+   669→        if (discovered.get(i)) {
+   670→          const x = i % ww, y = Math.trunc(i / ww);
+   671→          // Java L154: manually clip with 1 pixel of padding so the borders
+   672→          // are never fully revealed.
+   673→          if (x > 0 && y > 0 && x < ww - 1 && y < wh - 1) {
+   674→            Fill.rect(x + 0.5, y + 0.5, 1, 1);
+   675→          }
+   676→        }
+   677→      }
+   678→    }
+   679→
+   680→    buf.end();
+   681→    this.restoreProj(savedProj);
+   682→  }
+   683→
+   684→  /** arc Draw.proj(x, y, w, h) == Mat.setOrtho (y-UP) — see module header. */
+   685→  private setFboProj(w: number, h: number): void {
+   686→    const batch = Draw.batch;
+   687→    if (batch === null) return;
+   688→    batch.flush();
+   689→    makeOrtho(batch.projection, 0, 0, w, h, false);
+   690→  }
+   691→
+   692→  /** Draw.proj(Core.camera) restore. */
+   693→  private restoreProj(saved: Float32Array): void {
+   694→    const batch = Draw.batch;
+   695→    if (batch === null) return;
+   696→    batch.flush();
+   697→    batch.projection.set(saved);
+   698→  }
+   699→}
+   700→
+   701→/** The FogRenderer singleton (Java renderer.fog). */
+   702→export const fogRenderer: FogRendererImpl = new FogRendererImpl();
+   703→

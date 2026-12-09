@@ -1,0 +1,872 @@
+// ---------------------------------------------------------------------------
+// JoinDialog — 1:1 port of mindustry.ui.dialogs.JoinDialog (v159.7)
+// ---------------------------------------------------------------------------
+// Java: mindustry/core/src/mindustry/ui/dialogs/JoinDialog.java.
+//
+// Browser reality (W15-D1, documented): raw TCP/UDP sockets do not exist in
+// browsers. The connect attempt runs through the WebSocket↔TCP bridge
+// (mini-services/proxy, reached as /?XTransformPort=3001) and sends a genuine
+// vanilla ConnectPacket (net-client.ts); every failure surfaces exactly like
+// Net.showError (vanilla net/Net.java L96-142 → bundle `connectfail` dialog).
+// LAN discovery (UDP multicast 227.2.7.7) and server-info pings (UDP {-2,1}
+// probe — servers answer ONLY via the UDP discovery handler, arc Server.java
+// L311-317) are impossible in a browser, so those sections show the vanilla
+// "no hosts" / unpingable card states instead of pretending.
+
+interface JoinServerData {
+  ip: string;
+  port: number;
+}
+
+function countChar(s: string, c: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s[i] === c) n++;
+  return n;
+}
+
+/** Java JoinDialog.Server (JoinDialog.java L757-795). */
+class JoinServer {
+  ip = '';
+  port = Vars.port;
+  /** transient card content table (Java `transient Table content`). */
+  content: Table | null = null;
+  /** Java `transient Host lastHost` — never set in-browser (no UDP info ping). */
+  lastHost: Host | null = null;
+
+  /** Java Server.setIP (L764-783): "[ipv6]:port" / "host:port" / bare host. */
+  setIP(ip: string): void {
+    try {
+      const isIpv6 = countChar(ip, ':') > 1;
+      const lastBracket = ip.lastIndexOf(']:');
+      if (isIpv6 && lastBracket !== -1 && lastBracket !== ip.length - 1) {
+        const idx = ip.indexOf(']:');
+        this.ip = ip.substring(1, idx);
+        this.port = parseInt(ip.substring(idx + 2), 10);
+      } else if (!isIpv6 && ip.lastIndexOf(':') !== -1 && ip.lastIndexOf(':') !== ip.length - 1) {
+        const idx = ip.lastIndexOf(':');
+        this.ip = ip.substring(0, idx);
+        this.port = parseInt(ip.substring(idx + 1), 10);
+      } else {
+        this.ip = ip;
+        this.port = Vars.port;
+      }
+      if (!Number.isFinite(this.port)) throw new Error('nan');
+    } catch {
+      this.ip = ip;
+      this.port = Vars.port;
+    }
+  }
+
+  /** Java Server.displayIP (L785-791). */
+  displayIP(): string {
+    if (countChar(this.ip, ':') > 1) {
+      return this.port !== Vars.port ? `[${this.ip}]:${this.port}` : this.ip;
+    }
+    return this.ip + (this.port !== Vars.port ? `:${this.port}` : '');
+  }
+
+  static fromData(d: JoinServerData): JoinServer {
+    const s = new JoinServer();
+    s.ip = d.ip;
+    s.port = d.port;
+    return s;
+  }
+
+  toData(): JoinServerData {
+    return { ip: this.ip, port: this.port };
+  }
+}
+
+/** Java Vars.playerColors (Vars.java L145-160) — palette + default player color. */
+const PLAYER_COLORS = [
+  '82759a', 'c0c1c5', 'ffffff', '7d2953', 'ff074e', 'ff072a', 'ff76a6', 'a95238',
+  'ffa108', 'feeb2c', 'ffcaa8', '008551', '00e339', '423c7b', '4b5ef1', '2cabfe',
+].map((hex) => new Color().setHex(`#${hex}`));
+
+/** arc Strings.animated (Strings.java L406-408) — cycling dots. */
+function stringsAnimated(length: number, scale: number, replacement: string): string {
+  const n = Math.abs(Math.trunc(Time.time / scale) % length);
+  return replacement.repeat(n);
+}
+
+function colorEquals(a: Color, b: Color): boolean {
+  return Math.abs(a.r - b.r) < 0.01 && Math.abs(a.g - b.g) < 0.01 && Math.abs(a.b - b.b) < 0.01;
+}
+
+/** rgba8888 pack (arc Color.rgba() = rgba8888(), Color.java L365-368). */
+function packRgba(c: Color): number {
+  return ((c.r * 255) << 24) | ((c.g * 255) << 16) | ((c.b * 255) << 8) | (c.a * 255);
+}
+
+/**
+ * Java PaletteDialog (PaletteDialog.java, 44 lines): 4-column grid of the 16
+ * player colors as 48px square toggles; picking fires the cons and hides.
+ */
+class PaletteDialog extends Dialog {
+  private cons: ((color: Color) => void) | null = null;
+
+  constructor() {
+    super('');
+    this.cont.table((table) => {
+      for (let i = 0; i < PLAYER_COLORS.length; i++) {
+        const color = PLAYER_COLORS[i];
+        // Java: table.button(Tex.whiteui, Styles.squareTogglei, 34, () -> {cons.get(color); hide();}).size(48)
+        const button = table.button(Styles.whiteui, Styles.squareTogglei as ImageButtonStyle, 34, () => {
+          this.cons?.(color);
+          this.hide();
+        }).size(48).get() as ImageButton;
+        button.setChecked(colorEquals(Vars.player.color, color));
+        if (button.style != null) button.style.imageUpColor = color.cpy();
+        if (i % 4 === 3) table.row();
+      }
+    });
+    this.closeOnBack();
+  }
+
+  show(cons: (color: Color) => void): void {
+    this.cons = cons;
+    super.show();
+  }
+}
+
+/**
+ * Java ui.loadfrag (LoadingFragment.java) — the full-screen connect overlay:
+ * black8 backdrop, 133 spacer, WarningBar, status label, WarningBar, invisible
+ * progress-bar cell, cancel button (visible only via setButton — JoinDialog's
+ * connect() uses it). Built here because the port's world-load fragment is
+ * private to loadrenderer.ts (cross-file patch noted in W15-D1.md).
+ */
+class ConnectingOverlay extends Table {
+  private readonly nameLabel: Label;
+  private readonly cancelButton: TextButton;
+  private cancelListener: (() => void) | null = null;
+  private fading = false;
+
+  constructor() {
+    super();
+    this.setFillParent(true);
+    this.touchable = 'enabled';
+    this.visible = false;
+    this.add().height(133).row();
+    this.add(new WarningBar()).growX().height(24).row();
+    this.nameLabel = new Label('', Styles.outlineLabel);
+    this.add(this.nameLabel).pad(10).row();
+    this.add(new WarningBar()).growX().height(24).row();
+    // Java: Bar().pad(3).padTop(6).size(500, 40).visible(false) — cell keeps space
+    this.add().pad(3).padTop(6).size(500, 40).row();
+    this.cancelButton = new TextButton(bundleGet('cancel'), Styles.defaultt as TextButtonStyle);
+    this.cancelButton.clicked(() => {
+      this.cancelListener?.();
+    });
+    this.cancelButton.visible = false;
+    this.add(this.cancelButton).pad(20).size(250, 70).row();
+  }
+
+  draw(batch: SpriteBatch): void {
+    // Java: Styles.black8 full-screen rect faded by the table's alpha
+    const g = Core.graphics;
+    if (g != null) {
+      const prev = Draw.getColor();
+      Draw.color(0, 0, 0, 0.8 * this.color.a * this.parentAlpha);
+      Fill.crect(0, 0, g.width, g.height);
+      Draw.color(prev);
+    }
+    super.draw(batch);
+  }
+
+  act(delta: number): void {
+    super.act(delta);
+    if (!this.fading) return;
+    // Java hide(): actions(fadeOut(0.5f), visible(false))
+    this.color.a = Math.max(0, this.color.a - delta / 0.5);
+    if (this.color.a <= 0) {
+      this.fading = false;
+      this.visible = false;
+      this.remove();
+    }
+  }
+
+  /** Java LoadingFragment.show(text) (L110-121). */
+  show(text: string): void {
+    this.cancelButton.visible = false;
+    this.cancelListener = null;
+    this.fading = false;
+    this.color.a = 1;
+    this.nameLabel.setText(text);
+    this.visible = true;
+    const scene = Core.scene;
+    if (scene != null) scene.add(this);
+    this.toFront();
+  }
+
+  /** Java setText(String). */
+  setText(text: string): void {
+    this.nameLabel.setText(text);
+  }
+
+  /** Java setButton(Runnable) (L100-106). */
+  setButton(listener: () => void): void {
+    this.cancelButton.visible = true;
+    this.cancelListener = listener;
+  }
+
+  /** Java hide(): fadeOut(0.5f). */
+  hide(): void {
+    this.fading = true;
+  }
+}
+
+/**
+ * arc Collapser-lite: wraps a table and collapses it out of layout (the port's
+ * layout keeps space for invisible elements exactly like arc, so the wrapper
+ * cell height is zeroed instead — Java Collapser animates to height 0 over
+ * 0.1s; the end state is identical).
+ */
+class CollapserLite extends Table {
+  private collapsed = false;
+  private readonly cellRef: Cell<Table>;
+
+  constructor(child: Table, collapsed: boolean) {
+    super();
+    this.collapsed = collapsed;
+    this.cellRef = this.add(child).grow();
+    this.applyCollapse();
+  }
+
+  private applyCollapse(): void {
+    if (this.collapsed) this.cellRef.height(0).growX();
+    else this.cellRef.grow();
+    this.invalidate();
+  }
+
+  toggle(): void {
+    this.collapsed = !this.collapsed;
+    this.applyCollapse();
+  }
+
+  isCollapsed(): boolean {
+    return this.collapsed;
+  }
+}
+
+class JoinDialogImpl extends BaseDialog {
+  private readonly local = new Table();
+  private readonly remote = new Table();
+  private readonly global = new Table();
+  private readonly hosts = new Table();
+  private servers: JoinServer[] = [];
+  private addDialog!: BaseDialog;
+  private addField!: TextField;
+  private renaming: JoinServer | null = null;
+  private showHidden = false;
+  private refreshes = 0;
+  private serverSearch = '';
+  private totalHosts = 0;
+  private discoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectController: JoinConnectController | null = null;
+  private readonly overlay = new ConnectingOverlay();
+  private cardStyle!: TextButtonStyle;
+
+  constructor() {
+    // Java: super("@joingame")
+    super(bundleGet('joingame'), javaDialogStyle());
+    this.makeButtonOverlay();
+
+    // Java L53-60: server-card TextButtonStyle (flatOver/black5, Fonts.def)
+    this.cardStyle = new TextButtonStyle(Styles.black5, Styles.flatOver, null, defFont());
+    this.cardStyle.fontColor = Color.white.cpy();
+    this.cardStyle.disabledFontColor = Color.gray.cpy();
+
+    this.loadServers();
+
+    // Java L64-78: button row [60 spacer][growX][Back][@server.add][growX]["?"]
+    const infoButton = !Vars.steam && !Vars.mobile;
+    if (infoButton) this.buttons.add().width(60);
+    this.buttons.add().growX();
+    this.addCloseButton(Vars.mobile ? 190 : 210);
+    javaTextIconButton(this.buttons, bundleGet('server.add'), Icon.add, Styles.defaultt as TextButtonStyle, () => {
+      this.renaming = null;
+      this.addDialog.show();
+    });
+    this.buttons.add().growX();
+    if (infoButton) {
+      this.buttons.button('?', Styles.defaultt as TextButtonStyle, () => {
+        UI.showInfo(bundleGet('join.info'));
+      }).size(60, 64);
+    }
+
+    // Java L80-109: the add/edit server dialog
+    this.addDialog = new BaseDialog(bundleGet('joingame.title'), javaDialogStyle());
+    this.addDialog.cont.add(bundleGet('joingame.ip')).padRight(5).left();
+    this.addField = this.addDialog.cont.field(appSettings().getString('ip', ''), (text) => {
+      appSettings().putString('ip', text);
+    }).size(320, 54).maxTextLength(100).get();
+    this.addDialog.cont.row();
+    this.addDialog.buttons.defaults().size(140, 60).pad(4);
+    this.addDialog.buttons.button(bundleGet('cancel'), () => this.addDialog.hide());
+    this.addDialog.buttons.button(bundleGet('ok'), () => {
+      // Java L91-101: add new / rename, persist, rebuild cards
+      if (this.renaming == null) {
+        const server = new JoinServer();
+        server.setIP(appSettings().getString('ip', ''));
+        this.servers.push(server);
+      } else {
+        this.renaming.setIP(appSettings().getString('ip', ''));
+      }
+      this.saveServers();
+      this.setupRemote();
+      this.refreshRemote();
+      this.addDialog.hide();
+    }).disabled(() => appSettings().getString('ip', '').length === 0);
+    this.addDialog.shown(() => {
+      // Java L104-109: title + field swap when renaming
+      this.addDialog.title.setText(this.renaming != null ? bundleGet('server.edit') : bundleGet('server.add'));
+      if (this.renaming != null) {
+        this.addField.setText(this.renaming.displayIP());
+      }
+    });
+
+    // Java L111: keyDown(f5, this::refreshAll)
+    this.keyDown(KeyCode.f5, () => this.refreshAll());
+
+    this.shown(() => {
+      this.setup();
+      this.refreshAll();
+      // Java L117-119: settings.getBoolOnce("joininfo") → ui.showInfo("@join.info")
+      if (!Vars.steam) {
+        appSettings().getBoolOnce('joininfo', () => UI.showInfo(bundleGet('join.info')));
+      }
+    });
+  }
+
+  // -- persistence (Java loadServers/saveServers L650-661, L734-736) --------
+
+  private loadServers(): void {
+    // Java: Core.settings.getJson("servers", Seq.class, Server.class, Seq::new)
+    const data = appSettings().getJson<JoinServerData[]>('servers', []);
+    this.servers = data.map((d) => JoinServer.fromData(d));
+  }
+
+  private saveServers(): void {
+    appSettings().putJson('servers', this.servers.map((s) => s.toData()));
+  }
+
+  // -- layout helpers (Java columns L503-505, targetWidth L646-648) ----------
+
+  /** Java columns(): clamp((int)((width / Scl.scl * 0.9) / targetWidth()), 1, 4). */
+  private columns(): number {
+    const w = Core.graphics?.width ?? 800;
+    return Math.max(1, Math.min(4, Math.trunc((w / Scl.scl * 0.9) / this.targetWidth())));
+  }
+
+  /** Java targetWidth(): min(width / Scl.scl * 0.9, 550). */
+  private targetWidth(): number {
+    const w = Core.graphics?.width ?? 800;
+    return Math.min(w / Scl.scl * 0.9, 550);
+  }
+
+  // -- setup (Java L309-350) --------------------------------------------------
+
+  private setup(): void {
+    this.local.clearChildren();
+    this.remote.clearChildren();
+    this.global.clearChildren();
+    this.hosts.clearChildren();
+    const w = this.targetWidth();
+
+    // Java L317: hosts.marginBottom(70f) — the button overlay needs room
+    this.hosts.marginBottom(70);
+
+    this.section(bundleGet('servers.local'), this.local, false);
+    this.section(bundleGet('servers.remote'), this.remote, false);
+    if (appSettings().getBool('communityservers', true)) {
+      this.section(bundleGet('servers.global'), this.global, true);
+    }
+
+    const pane = new ScrollPane(this.hosts);
+    pane.setFadeScrollBars(false);
+    pane.setScrollingDisabled(true, false);
+
+    this.setupRemote();
+
+    this.cont.clearChildren();
+    this.cont.table((t) => {
+      // Java L333-346: name field + palette color button
+      t.add(bundleGet('name')).padRight(10);
+      t.field(appSettings().getString('name', ''), (text) => {
+        Vars.player.name = text;
+        appSettings().putString('name', text);
+      }).grow().pad(8).maxTextLength(Vars.maxNameLength);
+      const button = t.button(Styles.whiteui, Styles.squarei as ImageButtonStyle, 40, () => {
+        new PaletteDialog().show((color) => {
+          Vars.player.color.set(color);
+          appSettings().putInt('color-0', packRgba(color));
+        });
+      }).size(54).get() as ImageButton;
+      button.update(() => {
+        if (button.style != null) button.style.imageUpColor = Vars.player.color;
+      });
+    }).width(w).height(70).pad(4);
+    this.cont.row();
+    this.cont.add(pane).width((w + 5) * this.columns() + 33).pad(0);
+    this.cont.row();
+  }
+
+  /** Java section() (L352-377): accent label + collapse toggle + 3px divider. */
+  private section(label: string, servers: Table, eye: boolean): void {
+    const coll = new CollapserLite(servers, appSettings().getBool(`collapsed-${label}`, false));
+
+    this.hosts.table((name) => {
+      name.add(label).pad(10).growX().left().color(Pal.accent);
+
+      if (eye) {
+        // Java L360-364: show/hide hidden community servers
+        const eyeBtn = name.button(Icon.eyeSmall, Styles.emptyi as ImageButtonStyle, () => {
+          this.showHidden = !this.showHidden;
+          this.refreshCommunity();
+        }).size(40).right().padRight(3).get() as ImageButton;
+        eyeBtn.update(() => {
+          if (eyeBtn.style != null) {
+            eyeBtn.style.imageUp = this.showHidden ? Icon.eyeSmall : Icon.eyeOffSmall;
+          }
+        });
+        eyeBtn.tooltip(bundleGet('servers.showhidden'));
+      }
+
+      // Java L367-370: collapse toggle arrow
+      const downBtn = name.button(Icon.downOpen, Styles.emptyi as ImageButtonStyle, () => {
+        coll.toggle();
+        appSettings().putBool(`collapsed-${label}`, coll.isCollapsed());
+      }).size(40).right().padRight(10).get() as ImageButton;
+      downBtn.update(() => {
+        if (downBtn.style != null) {
+          downBtn.style.imageUp = !coll.isCollapsed() ? Icon.upOpen : Icon.downOpen;
+        }
+      });
+    }).growX();
+    this.hosts.row();
+    this.hosts.image(Styles.whiteui).growX().pad(5).padLeft(10).padRight(10).height(3).color(Pal.accent);
+    this.hosts.row();
+    this.hosts.add(coll).width((this.targetWidth() + 5) * this.columns());
+    this.hosts.row();
+  }
+
+  // -- remote server cards (Java setupRemote L145-207) ------------------------
+
+  private setupRemote(): void {
+    this.remote.clearChildren();
+
+    for (const server of this.servers) {
+      const button = this.remote.button(() => { /* card content */ }, this.cardStyle, () => {
+        // Java L153-160: whole-card click connects (children guard)
+        if (!childrenPressed(button)) {
+          if (server.lastHost != null) {
+            this.safeConnect(server.lastHost.address, server.lastHost.port, server.lastHost.version);
+          } else {
+            this.connect(server.ip, server.port);
+          }
+        }
+      }).width(this.targetWidth()).growY().top().left().pad(4).get();
+
+      if (this.remote.getChildren().length % this.columns() === 0) {
+        this.remote.row();
+      }
+
+      const inner = new Table(Styles.whiteui);
+      inner.setColor(Pal.gray);
+      button.clearChildren();
+      button.add(inner).growX();
+
+      // Java L173: "[accent]" + displayIP, outline style, wrap
+      labelStyle(inner.add(`[accent]${server.displayIP()}`).left().padLeft(10).wrap().growX(), Styles.outlineLabel);
+
+      // Java L175-201: reorder / refresh / edit / delete icon buttons
+      inner.button(Icon.upOpen, Styles.emptyi as ImageButtonStyle, () => {
+        this.moveRemote(server, -1);
+      }).margin(3).padTop(6).top().right();
+      inner.button(Icon.downOpen, Styles.emptyi as ImageButtonStyle, () => {
+        this.moveRemote(server, 1);
+      }).margin(3).pad(2).padTop(6).top().right();
+      inner.button(Icon.refresh, Styles.emptyi as ImageButtonStyle, () => {
+        this.refreshServer(server);
+      }).margin(3).pad(2).padTop(6).top().right();
+      inner.button(Icon.pencil, Styles.emptyi as ImageButtonStyle, () => {
+        this.renaming = server;
+        this.addDialog.show();
+      }).margin(3).pad(2).padTop(6).top().right();
+      inner.button(Icon.trash, Styles.emptyi as ImageButtonStyle, () => {
+        // Java L195-200: ui.showConfirm("@confirm", "@server.delete", ...)
+        showConfirmDialog(bundleGet('confirm'), bundleGet('server.delete'), () => {
+          this.servers.splice(this.servers.indexOf(server), 1);
+          this.saveServers();
+          this.setupRemote();
+          this.refreshRemote();
+        });
+      }).margin(3).pad(2).pad(6).top().right();
+
+      button.row();
+      // Java L205: server.content = button.table(t -> {}).grow().get()
+      server.content = button.table(() => { /* filled by refreshServer */ }).grow().get();
+    }
+  }
+
+  /** Java moveRemote (L209-227). */
+  private moveRemote(server: JoinServer, sign: number): void {
+    const index = this.servers.indexOf(server);
+    if (index + sign < 0) return;
+    if (index + sign > this.servers.length - 1) return;
+    this.servers.splice(index, 1);
+    this.servers.splice(index + sign, 0, server);
+    this.saveServers();
+    this.setupRemote();
+    for (const other of this.servers) {
+      if (other.lastHost != null) {
+        this.setupServerCard(other);
+      } else {
+        this.refreshServer(other);
+      }
+    }
+  }
+
+  private refreshAll(): void {
+    this.refreshes++;
+    this.refreshLocal();
+    this.refreshRemote();
+    if (appSettings().getBool('communityservers', true)) {
+      this.refreshCommunity();
+    }
+  }
+
+  // -- local/LAN section (Java refreshLocal L379-386, finishLocalHosts L558-568)
+  // Browsers cannot UDP-broadcast (Java ArcNetProvider.discoverServers L298-314),
+  // so after the vanilla 3s discovery window the section settles on the exact
+  // vanilla no-hosts state: "@hosts.none" + a refresh button.
+
+  private refreshLocal(): void {
+    this.totalHosts = 0;
+    this.local.clearChildren();
+    this.local.background(null);
+    // Java L384: "[accent]@hosts.discovering.any" + animated dots
+    this.local.table(Styles.button, (t) => {
+      t.label(() => `[accent]${bundleGet('hosts.discovering.any')}${stringsAnimated(4, 10, '.')}`).pad(10);
+    }).growX();
+    if (this.discoverTimer != null) clearTimeout(this.discoverTimer);
+    // Java discoverHosts(..., 3000, ...) — 3s UDP window with no responses
+    this.discoverTimer = setTimeout(() => this.finishLocalHosts(), 3000);
+  }
+
+  /** Java finishLocalHosts (L558-568). */
+  private finishLocalHosts(): void {
+    this.discoverTimer = null;
+    if (this.totalHosts === 0) {
+      this.local.clearChildren();
+      this.local.background(Styles.button);
+      this.local.add(bundleGet('hosts.none')).pad(10);
+      this.local.add().growX();
+      this.local.button(Icon.refresh, Styles.emptyi as ImageButtonStyle, () => this.refreshLocal())
+        .pad(-12).padLeft(0).size(70);
+    } else {
+      this.local.background(null);
+    }
+  }
+
+  // -- remote refresh (Java refreshRemote/refreshServer L229-254) -------------
+  // No UDP info ping exists in a browser; the honest card shows the probe's
+  // real TCP round-trip (vanilla chartBar "Nms" line, L303-305) when the
+  // bridge can reach the server, and the vanilla "@host.invalid" state when
+  // it cannot (L246).
+
+  private refreshRemote(): void {
+    for (const server of this.servers) {
+      this.refreshServer(server);
+    }
+  }
+
+  private refreshServer(server: JoinServer): void {
+    if (server.content == null) return;
+    server.content.clearChildren();
+    server.content.background(whitePaneDrawable()).setColor(Pal.gray);
+    // Java L240: "@server.refreshing" + animated dots
+    labelStyle(
+      server.content.label(() => `${bundleGet('server.refreshing')}${stringsAnimated(4, 11, '.')}`)
+        .grow().center().padBottom(4),
+      Styles.outlineLabel,
+    );
+
+    // real reachability probe through the bridge (WS → TCP dial)
+    void testProxyConnection({
+      proxyUrl: DEFAULT_PROXY_URL,
+      host: server.ip,
+      port: server.port,
+      transport: 'websocket',
+      timeoutMs: 4000,
+    }).then((result) => {
+      if (server.content == null) return;
+      server.content.clearChildren();
+      server.content.background(whitePaneDrawable()).setColor(Pal.gray);
+      if (result.ok) {
+        // reachable, but no info ping — show the genuine RTT (vanilla L303-305:
+        // Iconc.chartBar + " " + host.ping + "ms")
+        server.content.add(`${Iconc.chartBar} ${Math.max(1, Math.round(result.elapsedMs))}ms`).left();
+      } else {
+        // Java L246: "@host.invalid"
+        server.content.add(bundleGet('host.invalid')).grow().center();
+      }
+    });
+  }
+
+  /** Java setupServer (L250-254) — needs a Host (never obtainable in-browser). */
+  private setupServerCard(_server: JoinServer): void {
+    // kept for parity with moveRemote (Java L222); no UDP ping ⇒ no Host data
+  }
+
+  // -- community section (Java refreshCommunity L388-460) ---------------------
+
+  private refreshCommunity(): void {
+    this.global.clearChildren();
+    this.global.background(null);
+
+    // Java L394-396: kick off the fetch if needed; the async result re-renders
+    if (!communityServersFetched()) {
+      const cur = this.refreshes;
+      void fetchCommunityServers().then(() => {
+        if (this.refreshes === cur) this.refreshCommunity();
+      });
+    }
+
+    // Java L398-404: search row
+    this.global.table((t) => {
+      t.add(bundleGet('search')).padRight(10);
+      const field = t.field(this.serverSearch, (text) => {
+        // Java: text.trim().replaceAll(" +", " ").toLowerCase()
+        this.serverSearch = text.trim().replace(/ +/g, ' ').toLowerCase();
+      }).grow().pad(8).get();
+      field.keyDown(KeyCode.enter, () => this.refreshCommunity());
+      t.button(Icon.zoom, Styles.emptyi as ImageButtonStyle, () => this.refreshCommunity()).size(54);
+    }).width((this.targetWidth() + 5) * this.columns()).height(70).pad(4).row();
+
+    const groups = cachedCommunityGroups();
+    // Java L410-411: rotate the list so it doesn't always start identically
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[(i + Math.trunc(groups.length / 2)) % groups.length];
+      const hidden = group.hidden();
+      if (hidden && !this.showHidden) continue;
+
+      // Java L447-451: groupTable header (created lazily on ping in Java;
+      // created eagerly here — every listed address renders a card)
+      const headerHolder = new Table();
+      this.global.add(headerHolder).fillX().left().row();
+      this.addHeader(headerHolder, group, hidden);
+
+      const container = headerHolder.table(() => undefined).top().left().grow().get();
+      for (const address of group.addresses) {
+        this.addCommunityHost(group, address, container);
+      }
+    }
+  }
+
+  /** Java addHeader (L462-501): group name + line + favorite star + hide eye. */
+  private addHeader(header: Table, group: ServerGroup, hidden: boolean): void {
+    header.table((head) => {
+      // Java L472: prioritized groups get the accent color
+      const col = group.prioritized ? Pal.accent : Color.lightGray;
+      if (group.name.length > 0) {
+        head.add(group.name).color(col).padRight(4);
+      }
+      head.image(Styles.whiteui).height(3).growX().color(col);
+
+      // Java L480-487: favorite star toggle
+      const favorite = group.favorite();
+      const starBtn = head.button(Icon.star, Styles.emptyi as ImageButtonStyle, () => {
+        group.setFavorite(!group.favorite());
+        if (starBtn.style != null) {
+          starBtn.style.imageUpColor = group.favorite() ? Pal.accent : LIGHTISH_GRAY;
+        }
+      }).size(40).get() as ImageButton;
+      if (starBtn.style != null) starBtn.style.imageUpColor = favorite ? Pal.accent : LIGHTISH_GRAY;
+
+      // Java L490-497: hide-group eye toggle with tooltip
+      const eyeBtn = head.button(hidden ? Icon.eyeOffSmall : Icon.eyeSmall, Styles.grayi as ImageButtonStyle, () => {
+        group.setHidden(!group.hidden());
+        if (eyeBtn.style != null) {
+          eyeBtn.style.imageUp = group.hidden() ? Icon.eyeOffSmall : Icon.eyeSmall;
+        }
+        if (group.hidden() && !this.showHidden) {
+          this.refreshCommunity();
+        }
+      }).size(40).get() as ImageButton;
+      // Java: Tooltip(label(() -> !group.hidden() ? "@server.shown" : "@server.hidden"))
+      eyeBtn.tooltipText = bundleGet(hidden ? 'server.hidden' : 'server.shown');
+      eyeBtn.update(() => {
+        eyeBtn.tooltipText = bundleGet(group.hidden() ? 'server.hidden' : 'server.shown');
+      });
+    }).width(this.targetWidth() * this.columns()).padBottom(-2).row();
+  }
+
+  /**
+   * Java addCommunityHost (L507-556). Without a UDP info ping the card shows
+   * the server address as its title (the only identity the browser has) and
+   * connects through the bridge on click; the [+] button still adds the
+   * server to the remote list (Java L540-547).
+   */
+  private addCommunityHost(group: ServerGroup, address: string, container: Table): void {
+    this.global.background(null);
+    const w = this.targetWidth();
+    container.left().top();
+
+    // Java L427-428: "host:port" split with the default port fallback
+    const parts = address.split(':');
+    const isIpv6 = countChar(address, ':') > 1;
+    let host = address;
+    let port = Vars.port;
+    if (!isIpv6 && parts.length === 2) {
+      host = parts[0];
+      const parsed = parseInt(parts[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) port = parsed;
+    }
+
+    // Java search filter (L441-445) on name/description/map/mode — the
+    // browser only has the group name + address
+    if (this.serverSearch.length > 0) {
+      const hay = `${group.name.toLowerCase()} ${address.toLowerCase()}`;
+      if (!hay.includes(this.serverSearch)) return;
+    }
+
+    const button = container.button(() => { /* card body */ }, this.cardStyle, () => {
+      // Java L516-529: disclaimer flow then safeConnect
+      if (childrenPressed(button)) return;
+      if (!appSettings().getBool('server-disclaimer', false)) {
+        showConfirmDialog(bundleGet('warning'), bundleGet('servers.disclaimer'), () => {
+          appSettings().putBool('server-disclaimer', true);
+          this.safeConnect(host, port, -1);
+        });
+      } else {
+        this.safeConnect(host, port, -1);
+      }
+    }).width(w).padBottom(7).padRight(4).top().left().growY().uniformY().get();
+
+    const inner = new Table(Styles.whiteui);
+    inner.setColor(Pal.gray);
+    button.clearChildren();
+    button.add(inner).height(45).growX();
+
+    // Java L538: host.name + "   " + versionString — no ping ⇒ address only
+    labelStyle(inner.add(address.replace(/\n/g, ' ')).left().padLeft(10).wrap().growX(), Styles.outlineLabel);
+
+    // Java L540-547: [+] add to remote servers
+    inner.button(Icon.add, Styles.emptyi as ImageButtonStyle, () => {
+      const server = new JoinServer();
+      server.setIP(`${host}:${port}`);
+      this.servers.push(server);
+      this.saveServers();
+      this.setupRemote();
+      this.refreshRemote();
+    }).margin(3).pad(8).padRight(4).top().right();
+
+    button.row();
+
+    if (container.getChildren().length % this.columns() === 0) {
+      container.row();
+    }
+  }
+
+  // -- connect (Java connect L588-614 / safeConnect L637-644 / NetClient) -----
+
+  /** Java JoinDialog.connect (L588-614). */
+  private connect(ip: string, port: number): void {
+    // Java L589-592: name check
+    if (Vars.player.name.trim().length === 0) {
+      UI.showInfo(bundleGet('noname'));
+      return;
+    }
+
+    // Java L594-599: ui.loadfrag.show("@connecting") + cancel → disconnectQuietly
+    this.overlay.show(bundleGet('connecting'));
+    this.overlay.setButton(() => {
+      this.overlay.hide();
+      this.connectController?.cancel(); // netClient.disconnectQuietly()
+    });
+
+    // Java L601: ui.editor.hide()
+    UI.editor?.hide();
+
+    // Java L603: Time.runTask(2f, ...) — 2 ticks
+    setTimeout(() => {
+      // Java L604-605: logic.reset(); net.reset() — nothing to reset from the
+      // menu; net-client world loading is W4-N.
+      // netClient.beginConnecting() + net.connect(...) → the WS bridge:
+      this.connectController = joinConnect(ip, port, {
+        onEstablish: () => {
+          // Java NetClient L93: ui.loadfrag.show("@connecting.establish")
+          this.overlay.setText(bundleGet('connecting.establish'));
+        },
+        onServerData: () => {
+          // world stream / kick invoke began — opaque until W4-N
+        },
+        onDisconnected: () => {
+          // Java NetClient Disconnect handler (L128-149): reason dialog + hide
+          this.overlay.hide();
+          UI.showText(bundleGet('disconnect'), bundleGet('disconnect.closed'));
+        },
+        onFail: (raw) => {
+          // Java Net.showError (net/Net.java L96-142): map the raw error to a
+          // bundle message and show "[scarlet]connectfail\n\n[accent]{error}"
+          const kind = classifyNetError(raw);
+          console.warn('[join] connect failed:', raw);
+          this.overlay.hide();
+          UI.showText('', bundleFormat('connectfail', [bundleGet(kind)]));
+        },
+      }, {
+        // Java NetClient ConnectPacket build (core/NetClient.java L105-118)
+        version: Version.build,
+        versionType: Version.type,
+        name: Vars.player.name,
+        locale: localeString(),
+        usid: getUsid(ip),
+        uuid: platform.getUUID(),
+        mobile: Vars.mobile,
+        color: packRgba(Vars.player.color),
+      });
+    }, (2 / 60) * 1000);
+  }
+
+  /** Java safeConnect (L637-644). */
+  private safeConnect(ip: string, port: number, version: number): void {
+    if (version !== Version.build && Version.build !== -1 && version !== -1) {
+      // Java L639-640: KickReason.clientOutdated/serverOutdated + server.versions
+      const reason = version > Version.build ? 'server.kicked.clientOutdated' : 'server.kicked.serverOutdated';
+      UI.showInfo(`[scarlet]${bundleGet(reason)}[]\n${bundleFormat('server.versions', [Version.build, version])}`);
+    } else {
+      this.connect(ip, port);
+    }
+  }
+}
+
+/** Java Pal.lightishGray (Pal.java L58). */
+const LIGHTISH_GRAY = new Color().setHex('#a2a2a2');
+
+let whitePane: Drawable | null = null;
+/** Java Tex.whitePane — atlas region "white-pane". */
+function whitePaneDrawable(): Drawable {
+  if (whitePane == null) {
+    const region = Core.atlas?.find('white-pane');
+    whitePane = region != null ? new TextureRegionDrawable(region) : Styles.whiteui;
+  }
+  return whitePane;
+}
+
+/** Java NetClient locale resolution (core/NetClient.java L100-103). */
+function localeString(): string {
+  const loc = appSettings().getString('locale', 'default');
+  if (loc === 'default' || loc.length === 0) {
+    return typeof navigator !== 'undefined' ? navigator.language : 'en';
+  }
+  return loc;
+}
+
+let joinInstance: JoinDialogImpl | null = null;
+
+export function joinDialog(): BaseDialog {
+  if (joinInstance == null) joinInstance = new JoinDialogImpl();
+  return joinInstance;
+}

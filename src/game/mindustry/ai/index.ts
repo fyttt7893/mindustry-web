@@ -152,6 +152,25 @@ export function getOrAssignCommandAI(unit: Unit): CommandAI | null {
 }
 
 /**
+ * Java UnitComp.isCommandable / allowCommand (UnitComp.java L498-506 — in
+ * v159.7 both are `controller instanceof CommandAI`). Port semantics under
+ * the lazy install (getOrAssignCommandAI above): a unit with NO installed
+ * controller is commandable — in Java its spawn default IS a CommandAI
+ * (UnitType.java L278-281 controller prov) and the port materializes one on
+ * the first order — while a unit with an installed NON-CommandAI controller
+ * is NOT commandable: evoke/incite/emanate (BuilderAI, UnitTypes.java
+ * L4342/L4408/L4487), manifold (CargoAI, L4569) and precept (AssemblerAI,
+ * L4596) install their controller for EVERY team, and LogicAI/possessed
+ * units replace it entirely. W18-A6: this replaces the previous
+ * `u.player == null` approximation in every input-layer commandable gate.
+ */
+export function isUnitCommandable(unit: Unit): boolean {
+  if (unit.player != null) return false;
+  const ai = controllers.get(unit);
+  return ai == null || ai instanceof CommandAI;
+}
+
+/**
  * Tick a unit's dedicated AI (Java Unit.update → controller.updateUnit()).
  * Creates the controller lazily on first tick. Returns false (and does
  * nothing) when the type has no dedicated AI or the unit is player-held —

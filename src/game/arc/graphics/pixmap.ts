@@ -7,8 +7,8 @@
  * RGBA8888 pixmap colors (arc Pixmap.get/set docs: "the color in RGBA8888 format",
  * and Color.rgba() packs (r << 24) | (g << 16) | (b << 8) | a).
  *
- * PixmapPacker — shelf packer with 1px padding and multiple pages, replacing the
- * (much larger) arc.graphics.g2d.PixmapPacker for glyph-cache use. Pages rasterize
+ * PixmapPacker — shelf packer with per-glyph padding and multiple pages, replacing
+ * the (much larger) arc.graphics.g2d.PixmapPacker for glyph-cache use. Pages rasterize
  * lazily into OffscreenCanvases (`pageImages`) so `pack()` itself is pure data and
  * works headless (e.g. in tests); `pageDirty[i]` marks pages needing texture re-upload.
  */
@@ -397,12 +397,16 @@ interface ShelfPage {
 }
 
 /**
- * Shelf packer (rows per page, 1px padding, unbounded pages).
+ * Shelf packer (rows per page, 2px inter-glyph spacing, unbounded pages).
  *
  * Every `pack(w, h)` reserves an allocation box of (w+2) x (h+2) and returns the
- * inner rect at (box + 1, box + 1), so packed regions never share an edge pixel
- * (prevents texture bleeding / glyph overlap). Rects larger than the page size
- * get a dedicated oversized page, so pack() never fails.
+ * inner rect at (box + 1, box + 1). This matches the NET spacing of Mindustry's
+ * UI.packer = new PixmapPacker(4096, 2048, 2, true) (Fonts.java L241 — arc
+ * PixmapPacker padding 2 + duplicateBorder): 2 pixels between neighboring glyph
+ * inks, and font.ts writes the duplicateBorder edge-replication ring (arc
+ * PixmapPacker.java L274-286) into that padding, so packed regions never share
+ * an edge pixel nor bleed through linear filtering. Rects larger than the page
+ * size get a dedicated oversized page, so pack() never fails.
  */
 export class PixmapPacker {
   readonly pageWidth: number;

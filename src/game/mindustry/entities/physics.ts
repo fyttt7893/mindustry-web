@@ -390,6 +390,17 @@ export function markUnitWalked(unit: Unit): void {
   unitPhysState(unit).walked = true;
 }
 
+// W17-R3: MechComp walked flag (MechComp.java L21/L26/L30 — set from
+// Unit.moveAt/approach, consumed+cleared by MechComp.update each frame).
+// Same flag the TankComp hooks above use; no unit is both Mechc and Tankc
+// (UnitTypes.java L34-45), so the consume/reset is race-free.
+export function consumeUnitWalked(unit: Unit): boolean {
+  const ps = unitStates.get(unit);
+  if (ps === undefined || !ps.walked) return false;
+  ps.walked = false;
+  return true;
+}
+
 /**
  * Floor-speed slowdown from tiles under the unit (Java TankComp.floorSpeedMultiplier
  * @Replace L115-121 × lastSlowdown; CrawlComp L35-40 × lastCrawlSlowdown).
@@ -424,8 +435,10 @@ export function treadTime(unit: Unit): number {
 /**
  * Tank-crushed unitMoveBreakable blocks (props) are deconstructed: break
  * effect + sound, BlockBuildEndEvent, then the tile goes to air.
+ * W17-R3: exported — entities/legs.ts leg-splash crush (LegsComp.java
+ * L199-201) calls the same ConstructBlock.deconstructFinish.
  */
-function deconstructFinish(tile: Tile, block: Block, builder: Unit): void {
+export function deconstructFinish(tile: Tile, block: Block, builder: Unit): void {
   // Java: L63-66 — effect/sound gated on fog visibility (fog unported →
   // always visible, matching the rest of this port).
   if (block.breakEffect !== null) {

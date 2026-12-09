@@ -25,7 +25,9 @@ export class Color {
   static forest = new Color(0.11, 0.47, 0.09, 1);
   static olive = new Color(0.42, 0.5, 0.06, 1);
   static purple = new Color(0.5, 0, 0.5, 1);
-  static scarlet = new Color(1, 0.14, 0.14, 1);
+  // Java: arc/graphics/Color.java L52 — scarlet = new Color(0xff341cff) =
+  // (1, 0x34/255, 0x1c/255) (W12-R5 D6; was (1, 0.14, 0.14) — wrong hex).
+  static scarlet = new Color(1, 0x34 / 255, 0x1c / 255, 1);
   static pink = new Color(1, 0.68, 0.81, 1);
   static coral = new Color(1, 0.5, 0.31, 1);
   static brown = new Color(0.45, 0.29, 0.07, 1);

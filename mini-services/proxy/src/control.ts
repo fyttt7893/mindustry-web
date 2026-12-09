@@ -36,6 +36,9 @@ export interface ConnectOptions {
   timeoutMs?: number;
   middleware?: string[];
   auth?: { token?: string };
+  /** W17-A8 arcnet handshake mode (see src/arcnet.ts): the proxy performs
+   *  the arc UDP registration for this session and relays UDP datagrams. */
+  arcnet?: boolean;
 }
 
 export interface ConnectMessage {
@@ -186,6 +189,10 @@ function parseConnect(obj: Record<string, unknown>): ParseResult {
       }
       options.auth = auth;
     }
+    if (o.arcnet !== undefined) {
+      if (typeof o.arcnet !== 'boolean') return { ok: false, error: 'options.arcnet must be a boolean' };
+      options.arcnet = o.arcnet;
+    }
   }
 
   return {
@@ -271,6 +278,7 @@ async function handleConnect(ws: ProxyWebSocket, msg: ConnectMessage): Promise<v
       timeoutMs: msg.options?.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
       middlewareNames,
       compression: msg.options?.compression ?? false,
+      arcnet: msg.options?.arcnet ?? false,
     },
     resolveMiddlewares(middlewareNames),
   );
@@ -308,8 +316,10 @@ async function handleConnect(ws: ProxyWebSocket, msg: ConnectMessage): Promise<v
   logLine(
     'proxy',
     `session ${session.id} relaying ${ws.data.ip} <-> ${msg.target.host}:${msg.target.port}` +
-      (middlewareNames.length > 0 ? ` (middleware: ${middlewareNames.join(',')})` : ''),
+      (middlewareNames.length > 0 ? ` (middleware: ${middlewareNames.join(',')})` : '') +
+      (msg.options?.arcnet === true ? ' (arcnet handshake mode)' : ''),
   );
+  if (msg.options?.arcnet === true) session.attachArcnet();
   sendJson(ws, { type: 'connected', sessionId: session.id });
 }
 
@@ -320,9 +330,16 @@ export function handleBinaryFrame(ws: ProxyWebSocket, data: Uint8Array): void {
   const { tag, payload } = frame;
 
   if (tag === UDP_DATA) {
+    // W17-A8 arcnet mode: forward the datagram through the session's UDP relay.
+    const activeId = ws.data.activeSessionId;
+    const session = activeId ? ws.data.sessions.get(activeId) : undefined;
+    if (session && session.arcnet !== null && session.state !== 'closed') {
+      session.arcnet.sendClientDatagram(payload);
+      return;
+    }
     if (!ws.data.udpNoticeLogged) {
       ws.data.udpNoticeLogged = true;
-      logLine('proxy', 'udp not supported on this transport (binary frame with tag 0x02 dropped)');
+      logLine('proxy', 'udp frame on a non-arcnet session (binary frame with tag 0x02 dropped)');
     }
     return;
   }

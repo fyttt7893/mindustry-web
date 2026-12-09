@@ -1,0 +1,832 @@
+     1→/**
+     2→ * env-binding.ts — wires the mlog logic runtime (logic/lexecutor.ts) to the
+     3→ * real game state (W10-A4a).
+     4→ *
+     5→ * Java equivalent: the static `Vars.logicVars` population
+     6→ * (mindustry/logic/GlobalVars.java L105-180: content constants + logicids.dat)
+     7→ * plus the implicit LExecutor→Vars access that Java gets for free through
+     8→ * static imports (`state`, `world`, `Groups`, `Call`, `ui`, `control.sound`,
+     9→ * `player`, `net`, `Core.bundle`, Fonts.logic). This port keeps the VM
+    10→ * decoupled behind the LogicEnv interface (logic/logic.ts L2259), so all those
+    11→ * statics are injected here:
+    12→ *
+    13→ *   initLogicEnv()  — idempotent; registers @content constants, loads
+    14→ *                     logicids.dat (async), installs the team provider and
+    15→ *                     valid-break provider, then calls setLogicEnv() with live
+    16→ *                     adapters over state/world/Groups/UI/audio. Called
+    17→ *                     lazily from the first processor tick
+    18→ *                     (LogicBuild.updateTile → tickLogicEnv) — no boot hook.
+    19→ *   tickLogicEnv()  — per-tick GlobalVars.update (Java: Logic.update →
+    20→ *                     logicVars.update(), core/Logic.java L538). Guarded on
+    21→ *                     state.updateId so it runs exactly once per game tick
+    22→ *                     regardless of how many processors tick.
+    23→ *
+    24→ * Documented deviations (missing subsystems on the port):
+    25→ *   - Fonts.logic does not exist; draw-print uses the default font metrics.
+    26→ *   - Sound ids: no Sounds.getSoundId() stable registry exists, so @sfx-* ids
+    27→ *     are assigned from the audio-manifest order (Java assigns by asset load
+    28→ *     order). `playsound @sfx-name` works; raw-int ids from Java saves may
+    29→ *     point at different sounds.
+    30→ *   - markers/markerFactory → logic/mapobjectives.ts (state.markers + the
+    31→ *     makemarker factory); the marker draw pass lives in ui/dialogs-messages.ts.
+    32→ *   - Call.* remotes that need multiplayer run locally (singleplayer port).
+    33→ *   - findClosestOre is a full-map scan (no ore indexer); ulocate already
+    34→ *     throttles to once per 40 ticks per instruction (LocateCache +
+    35→ *     checkTargetTimer), so this stays cheap.
+    36→ */
+    37→import Core from '@/game/core';
+    38→import { Time } from '@/game/arc/util/time';
+    39→import { Mathf } from '@/game/arc/util/math';
+    40→import { Color } from '@/game/arc/graphics/color';
+    41→import { content, ContentType } from '@/game/mindustry/core/content';
+    42→import { state } from '@/game/mindustry/core/state';
+    43→import { Vars } from '@/game/mindustry/core/vars';
+    44→import { Team, type TeamData } from '@/game/mindustry/core/teams';
+    45→import { world, World } from '@/game/mindustry/world/world';
+    46→import type { Tile } from '@/game/mindustry/world/tile';
+    47→import type { Building } from '@/game/mindustry/world/building';
+    48→import { Groups } from '@/game/mindustry/entities/groups';
+    49→import { getSound, getMusic, initAudioManifest, audio, type Sound, type Music } from '@/game/arc/audio/audio';
+    50→import { soundctl } from '@/game/mindustry/audio/soundctl';
+    51→import { waves } from '@/game/mindustry/game/waves';
+    52→import { UI } from '@/game/mindustry/ui/ui';
+    53→import { StatusEffects } from '@/game/mindustry/content/statuses';
+    54→import type { StatusEffect } from '@/game/mindustry/type/types';
+    55→import { setValidBreakProvider, setLogicEnv, getLogicEnv, applyMapArea } from './lexecutor';
+    56→import {
+    57→  logicVars, setTeamProvider, defaultFontMetrics, toDoubleBitsf, colorFromDouble,
+    58→  type BlockLike, type BuildingLike, type ContentLike, type LogicEnv, type LogicRules,
+    59→  type MarkersView, type MusicLike, type ObjectiveMarkerLike, type PlayerView, type SoundLike,
+    60→  type TeamDataLike, type TeamLike, type TileLike, type UnitLike, type UnitTypeLike,
+    61→  type EffectEntryLike,
+    62→} from './logic';
+    63→import { objectivesRuntime, createMarkerByName, type ObjectiveMarker } from './mapobjectives';
+    64→import { Fx, Effect, Interp } from '@/game/mindustry/entities/effects';
+    65→import { formatIcons } from '@/game/mindustry/ui/icons';
+    66→// Lazily-dereferenced (hook bodies only — never at module eval): renderer is
+    67→// in the UI/graphics graph which this module's importers (logicblocks) reach
+    68→// through other paths; the reference stays runtime-only so no TDZ can fire.
+    69→import { renderer } from '@/game/mindustry/graphics/renderer';
+    70→import { minimap } from '@/game/mindustry/graphics/minimap';
+    71→
+    72→// ---------------------------------------------------------------------------
+    73→// tile adapter (real Tile exposes block/floor/overlay as properties; the VM's
+    74→// TileLike calls them as methods — Java Tile.block() etc.)
+    75→// ---------------------------------------------------------------------------
+    76→
+    77→/** Tile → TileLike view for the logic VM. */
+    78→export function tileView(tile: Tile | null): TileLike | null {
+    79→  if (tile === null) return null;
+    80→  return {
+    81→    x: tile.x,
+    82→    y: tile.y,
+    83→    worldx: () => tile.worldx(),
+    84→    worldy: () => tile.worldy(),
+    85→    build: (tile.build ?? null) as unknown as BuildingLike | null,
+    86→    block: () => tile.block as unknown as BlockLike,
+    87→    floor: () => tile.floor as unknown as BlockLike,
+    88→    overlay: () => tile.overlay as unknown as BlockLike,
+    89→    team: () => tile.team() as TeamLike,
+    90→    setNet: (block: BlockLike, team: TeamLike, rotation: number) =>
+    91→      tile.setBlock(block as never, team as never, rotation),
+    92→    setFloorNet: (floor: BlockLike) => tile.setFloor(floor as never),
+    93→    setOverlayNet: (overlay: BlockLike) => tile.setOverlay(overlay as never),
+    94→  };
+    95→}
+    96→
+    97→// ---------------------------------------------------------------------------
+    98→// rules adapter — LIVE view (getters/setters) over the real GameRules.
+    99→// bannedBlocks/bannedUnits are name-sets in the port but content-sets in Java;
+   100→// the bridge add/delete mutates the shared name set.
+   101→// ---------------------------------------------------------------------------
+   102→
+   103→function nameSetBridge(real: Set<string>): Set<BlockLike> {
+   104→  const nameOf = (v: unknown): string => (typeof v === 'string' ? v : (v as BlockLike).name);
+   105→  return {
+   106→    has: (v: unknown) => real.has(nameOf(v)),
+   107→    add: (v: unknown) => { real.add(nameOf(v)); return nameSetBridge(real); },
+   108→    delete: (v: unknown) => real.delete(nameOf(v)),
+   109→    clear: () => real.clear(),
+   110→    get size() { return real.size; },
+   111→    [Symbol.iterator]: () => real[Symbol.iterator]() as never,
+   112→    entries: () => real.entries() as never,
+   113→    keys: () => real.keys() as never,
+   114→    values: () => real.values() as never,
+   115→    forEach: (cb: (v: BlockLike, k: BlockLike, s: Set<BlockLike>) => void) =>
+   116→      real.forEach((n) => cb(n as never, n as never, nameSetBridge(real))),
+   117→  } as unknown as Set<BlockLike>;
+   118→}
+   119→
+   120→function liveRules(): LogicRules {
+   121→  const r = state.rules;
+   122→  return {
+   123→    get waveTimer() { return r.waveTimer; },
+   124→    set waveTimer(v) { r.waveTimer = v; },
+   125→    get waves() { return r.waves; },
+   126→    set waves(v) { r.waves = v; },
+   127→    get waveSending() { return r.waveSending; },
+   128→    set waveSending(v) { r.waveSending = v; },
+   129→    get attackMode() { return r.attackMode; },
+   130→    set attackMode(v) { r.attackMode = v; },
+   131→    get waveSpacing() { return r.waveSpacing; },
+   132→    set waveSpacing(v) { r.waveSpacing = v; },
+   133→    get enemyCoreBuildRadius() { return r.enemyCoreBuildRadius; },
+   134→    set enemyCoreBuildRadius(v) { r.enemyCoreBuildRadius = v; },
+   135→    get dropZoneRadius() { return r.dropZoneRadius; },
+   136→    set dropZoneRadius(v) { r.dropZoneRadius = v; },
+   137→    get unitCap() { return r.unitCap; },
+   138→    set unitCap(v) { r.unitCap = v; },
+   139→    get lighting() { return r.lighting; },
+   140→    set lighting(v) { r.lighting = v; },
+   141→    get canGameOver() { return r.canGameOver; },
+   142→    set canGameOver(v) { r.canGameOver = v; },
+   143→    get pauseDisabled() { return r.pauseDisabled; },
+   144→    set pauseDisabled(v) { r.pauseDisabled = v; },
+   145→    get musicVolume() { return r.musicVolume; },
+   146→    set musicVolume(v) { r.musicVolume = v; },
+   147→    get ambientLight() {
+   148→      // Java Rules.ambientLight is a Color; the logic VM sees packed double
+   149→      // bits (arc Color.toDoubleBits).
+   150→      const c = r.ambientLight;
+   151→      return toDoubleBitsf(c.r, c.g, c.b, c.a);
+   152→    },
+   153→    set ambientLight(v) {
+   154→      // Java SetRule: state.rules.ambientLight.fromDouble(value.num())
+   155→      // (LExecutor.java L1792 — arc Color.fromDouble unpacks the bits).
+   156→      const c = colorFromDouble(v);
+   157→      r.ambientLight.set(c.r, c.g, c.b, c.a);
+   158→    },
+   159→    get solarMultiplier() { return r.solarMultiplier; },
+   160→    set solarMultiplier(v) { r.solarMultiplier = v; },
+   161→    get dragMultiplier() { return r.dragMultiplier; },
+   162→    set dragMultiplier(v) { r.dragMultiplier = v; },
+   163→    get limitMapArea() { return r.limitMapArea; },
+   164→    set limitMapArea(v) { r.limitMapArea = v; },
+   165→    get limitX() { return r.limitX; },
+   166→    set limitX(v) { r.limitX = v; },
+   167→    get limitY() { return r.limitY; },
+   168→    set limitY(v) { r.limitY = v; },
+   169→    get limitWidth() { return r.limitWidth; },
+   170→    set limitWidth(v) { r.limitWidth = v; },
+   171→    get limitHeight() { return r.limitHeight; },
+   172→    set limitHeight(v) { r.limitHeight = v; },
+   173→    bannedBlocks: nameSetBridge(r.bannedBlocks as unknown as Set<string>),
+   174→    bannedUnits: nameSetBridge(r.bannedUnits as unknown as Set<string>) as unknown as Set<UnitTypeLike>,
+   175→    objectiveFlags: r.objectiveFlags,
+   176→    get mission() { return r.mission ?? undefined; },
+   177→    set mission(v) { r.mission = v ?? null; },
+   178→    get logicUnitControl() { return r.logicUnitControl; },
+   179→    set logicUnitControl(v) { r.logicUnitControl = v; },
+   180→    get logicUnitBuild() { return r.logicUnitBuild; },
+   181→    set logicUnitBuild(v) { r.logicUnitBuild = v; },
+   182→    get logicUnitDeconstruct() { return r.logicUnitDeconstruct; },
+   183→    set logicUnitDeconstruct(v) { r.logicUnitDeconstruct = v; },
+   184→    get allowLogicData() { return r.allowLogicData; },
+   185→    set allowLogicData(v) { r.allowLogicData = v; },
+   186→    get disableWorldProcessors() { return r.disableWorldProcessors; },
+   187→    set disableWorldProcessors(v) { r.disableWorldProcessors = v; },
+   188→    get allowEditWorldProcessors() { return r.allowEditWorldProcessors; },
+   189→    set allowEditWorldProcessors(v) { r.allowEditWorldProcessors = v; },
+   190→    spawns: r.spawns as unknown[],
+   191→    get defaultTeam() { return r.defaultTeam as TeamLike; },
+   192→  };
+   193→}
+   194→
+   195→// ---------------------------------------------------------------------------
+   196→// team data adapter (TeamDataLike view over core/teams.ts TeamData)
+   197→// ---------------------------------------------------------------------------
+   198→
+   199→function teamDataView(data: TeamData): TeamDataLike {
+   200→  return {
+   201→    team: data.team as TeamLike,
+   202→    units: data.units as unknown as UnitLike[],
+   203→    players: data.players.map((p) => ({ unit: () => ((p as unknown as { unit: unknown }).unit ?? null) as UnitLike | null })),
+   204→    cores: data.cores as unknown as BuildingLike[],
+   205→    buildings: data.buildings as unknown as BuildingLike[],
+   206→    unitCache: (type) => data.unitCache(type as never) as unknown as UnitLike[] | null,
+   207→    getBuildings: (block) => data.getBuildings(block) as unknown as BuildingLike[],
+   208→    rules: () => data.team.rules() as unknown as ReturnType<TeamDataLike['rules']>,
+   209→  } as unknown as TeamDataLike;
+   210→}
+   211→
+   212→// ---------------------------------------------------------------------------
+   213→// UI announce/toast (message statement) — delegated to ui/dialogs-messages
+   214→// (Java 1:1 paths: UI.announce, HudFragment.showToast + scheduleToast queue,
+   215→// UI.showInfoToast, UI.hasAnnouncement, HudFragment.hasToast). Registered at
+   216→// HUD build; until then the legacy fallbacks run.
+   217→// ---------------------------------------------------------------------------
+   218→
+   219→/** The dialogs-messages implementation of the Java `ui` message surface. */
+   220→export interface LogicMessageUI {
+   221→  hasAnnouncement(): boolean;
+   222→  hasToast(): boolean;
+   223→  announce(text: string, duration: number): void;
+   224→  showToast(text: string): void;
+   225→  showInfoToast(text: string, duration: number): void;
+   226→}
+   227→
+   228→let messageUI: LogicMessageUI | null = null;
+   229→/** Registered by ui/dialogs-messages.ts (initMessagesUI). */
+   230→export function setLogicMessageUI(impl: LogicMessageUI | null): void {
+   231→  messageUI = impl;
+   232→}
+   233→
+   234→/** Registered by ui/hud.ts (D5: setrule ban/unban → blockfrag.rebuild). */
+   235→let blockfragRebuild: (() => void) | null = null;
+   236→export function setBlockfragRebuild(fn: (() => void) | null): void {
+   237→  blockfragRebuild = fn;
+   238→}
+   239→
+   240→const uiHooks: LogicEnv['ui'] = {
+   241→  // Java UI.hasAnnouncement: lastAnnouncement still in the scene (UI.java L626-628).
+   242→  hasAnnouncement: () => (messageUI != null ? messageUI.hasAnnouncement() : false),
+   243→  // Java HudFragment.hasToast: Time.timeSinceMillis(lastToast) < 3.5s (L740-742).
+   244→  hasToast: () => (messageUI != null ? messageUI.hasToast() : false),
+   245→  announce: (text, duration) => {
+   246→    if (messageUI != null) messageUI.announce(text, duration);
+   247→    else UI.announce(text, duration);
+   248→  },
+   249→  showToast: (text) => {
+   250→    if (messageUI != null) messageUI.showToast(text);
+   251→    else UI.showInfoToast(text, 5);
+   252→  },
+   253→  showInfoToast: (text, duration) => {
+   254→    if (messageUI != null) messageUI.showInfoToast(text, duration);
+   255→    else UI.showInfoToast(text, duration);
+   256→  },
+   257→  // UI.formatIcons (':icon:' → unicode) — icons.ts.
+   258→  formatIcons: (text) => formatIcons(text),
+   259→};
+   260→
+   261→// ---------------------------------------------------------------------------
+   262→// LogicFx registry (mindustry.logic.LogicFx — the `effect` statement). The
+   263→// 34-entry name→Effect table with size/rotate/color flags (LogicFx.java
+   264→// L13-51). The entry's at() adapter converts the packed-double color the
+   265→// executor passes (arc Color.toDoubleBits) into a real Color, mirroring
+   266→// Java's Tmp.c1.fromDouble(col) (LExecutor.java EffectI L1921).
+   267→// ---------------------------------------------------------------------------
+   268→
+   269→function logicFxEntry(
+   270→  name: string, fx: Effect,
+   271→  flags: { size?: boolean; rotate?: boolean; color?: boolean } = {},
+   272→): EffectEntryLike {
+   273→  return {
+   274→    name,
+   275→    color: flags.color === true,
+   276→    size: flags.size === true,
+   277→    rotate: flags.rotate === true,
+   278→    data: null,
+   279→    effect: {
+   280→      at(x: number, y: number, rotation: number, color: number, data: unknown): void {
+   281→        const c = colorFromDouble(color);
+   282→        fx.at(x, y, rotation, new Color(c.r, c.g, c.b, c.a), data);
+   283→      },
+   284→    },
+   285→  };
+   286→}
+   287→
+   288→const logicFxRegistry: Map<string, EffectEntryLike> = new Map();
+   289→function registerLogicFx(): void {
+   290→  if (logicFxRegistry.size > 0) return;
+   291→  const entries: [string, Effect, { size?: boolean; rotate?: boolean; color?: boolean }?][] = [
+   292→    ['warn', Fx.unitCapKill],
+   293→    ['cross', Fx.unitEnvKill],
+   294→    ['blockFall', Fx.blockCrash],
+   295→    ['placeBlock', Fx.placeBlock, { size: true }],
+   296→    ['placeBlockSpark', Fx.coreLaunchConstruct, { size: true }],
+   297→    ['breakBlock', Fx.breakBlock, { size: true }],
+   298→    ['spawn', Fx.spawn],
+   299→    ['trail', Fx.colorTrail, { size: true, color: true }],
+   300→    ['breakProp', Fx.breakProp, { size: true, color: true }],
+   301→    ['smokeCloud', Fx.missileTrailSmoke, { color: true }],
+   302→    ['vapor', Fx.vapor, { color: true }],
+   303→    ['hit', Fx.hitBulletColor, { color: true }],
+   304→    ['hitSquare', Fx.hitSquaresColor, { color: true }],
+   305→    ['shootSmall', Fx.shootSmall, { color: true, rotate: true }],
+   306→    ['shootBig', Fx.shootTitan, { color: true, rotate: true }],
+   307→    ['smokeSmall', Fx.shootSmallSmoke, { rotate: true }],
+   308→    ['smokeBig', Fx.shootBigSmoke, { rotate: true }],
+   309→    ['smokeColor', Fx.shootSmokeTitan, { rotate: true, color: true }],
+   310→    ['smokeSquare', Fx.shootSmokeSquare, { rotate: true, color: true }],
+   311→    ['smokeSquareBig', Fx.shootSmokeSquareBig, { rotate: true, color: true }],
+   312→    ['spark', Fx.hitLaserBlast, { color: true }],
+   313→    ['sparkBig', Fx.circleColorSpark, { color: true }],
+   314→    ['sparkShoot', Fx.colorSpark, { rotate: true, color: true }],
+   315→    ['sparkShootBig', Fx.randLifeSpark, { rotate: true, color: true }],
+   316→    ['drill', Fx.mine, { color: true }],
+   317→    ['drillBig', Fx.mineHuge, { color: true }],
+   318→    ['lightBlock', Fx.lightBlock, { size: true, color: true }],
+   319→    ['explosion', Fx.dynamicExplosion, { size: true }],
+   320→    ['smokePuff', Fx.smokePuff, { color: true }],
+   321→    ['sparkExplosion', Fx.titanExplosion, { color: true }],
+   322→    ['crossExplosion', Fx.dynamicSpikes, { size: true, color: true }],
+   323→    ['wave', Fx.dynamicWave, { size: true, color: true }],
+   324→    ['bubble', Fx.airBubble],
+   325→  ];
+   326→  for (const [name, fx, flags] of entries) {
+   327→    logicFxRegistry.set(name, logicFxEntry(name, fx, flags));
+   328→  }
+   329→}
+   330→
+   331→const effectsHook: LogicEnv['effects'] = {
+   332→  get: (name) => {
+   333→    registerLogicFx();
+   334→    return logicFxRegistry.get(name) ?? null;
+   335→  },
+   336→};
+   337→
+   338→// ---------------------------------------------------------------------------
+   339→// sound registry (@sfx-* constants; Java assigns ids by asset load order)
+   340→// ---------------------------------------------------------------------------
+   341→
+   342→const soundIds = new Map<string, number>();
+   343→const soundsById = new Map<number, Sound>();
+   344→
+   345→function registerSoundConstants(names: string[]): void {
+   346→  let id = 0;
+   347→  soundIds.clear();
+   348→  soundsById.clear();
+   349→  for (const name of names) {
+   350→    soundIds.set(name, id);
+   351→    soundsById.set(id, getSound(name));
+   352→    logicVars.registerSound(name, id);
+   353→    id++;
+   354→  }
+   355→}
+   356→
+   357→const soundsHook: LogicEnv['sounds'] = {
+   358→  getSound: (id) => {
+   359→    const s = soundsById.get(id);
+   360→    if (s !== undefined) return s as unknown as SoundLike;
+   361→    for (const [name, sid] of soundIds) {
+   362→      if (sid === id) {
+   363→        const lazy = getSound(name);
+   364→        soundsById.set(id, lazy);
+   365→        return lazy as unknown as SoundLike;
+   366→      }
+   367→    }
+   368→    return null;
+   369→  },
+   370→};
+   371→
+   372→// ---------------------------------------------------------------------------
+   373→// audio / music
+   374→// ---------------------------------------------------------------------------
+   375→
+   376→function musicName(m: Music | null): string | null {
+   377→  if (m === null) return null;
+   378→  const url = (m as { url?: string }).url ?? '';
+   379→  const base = url.split('/').pop() ?? '';
+   380→  return base.replace(/\.[a-z0-9]+$/i, '') || null;
+   381→}
+   382→
+   383→const audioHook: LogicEnv['audio'] = {
+   384→  get sfxVolume() { return audio.soundVolume; },
+   385→  isPlaying: () => soundctl.isPlaying(),
+   386→  getCurrent: () => {
+   387→    const cur = soundctl.getCurrent();
+   388→    const name = musicName(cur);
+   389→    return name == null ? null : ({ name } as MusicLike);
+   390→  },
+   391→  playMusic: (music, interrupt) => {
+   392→    // Java SoundControl.play(music, interrupt) — interrupt silences the
+   393→    // current track; play() is protected on the port's impl.
+   394→    if (interrupt) soundctl.stop();
+   395→    const real = music?.name != null ? getMusic(music.name) : null;
+   396→    (soundctl as unknown as { play(m: Music | null): void }).play.call(soundctl, real);
+   397→  },
+   398→  findMusic: (name) => ({ name }) as MusicLike,
+   399→};
+   400→
+   401→// ---------------------------------------------------------------------------
+   402→// player adapter
+   403→// ---------------------------------------------------------------------------
+   404→
+   405→function playerView(): PlayerView {
+   406→  const p = Vars.player;
+   407→  return {
+   408→    locale: () => p.locale ?? 'en',
+   409→    unit: () => (p.unit ?? null) as UnitLike | null,
+   410→    name: () => p.name,
+   411→    team: () => p.team as TeamLike,
+   412→  };
+   413→}
+   414→
+   415→// ---------------------------------------------------------------------------
+   416→// markers (Java state.markers — MapObjectives MapMarkers, live instances that
+   417→// renderer draws via ui/dialogs-messages.ts)
+   418→// ---------------------------------------------------------------------------
+   419→
+   420→const markers: MarkersView = {
+   421→  get size() { return objectivesRuntime.stateMarkers.size; },
+   422→  has: (id) => objectivesRuntime.stateMarkers.has(id),
+   423→  get: (id) => objectivesRuntime.stateMarkers.get(id),
+   424→  remove: (id) => { objectivesRuntime.stateMarkers.remove(id); },
+   425→  add: (id, m) => { objectivesRuntime.stateMarkers.add(id, m as ObjectiveMarker); },
+   426→};
+   427→
+   428→// ---------------------------------------------------------------------------
+   429→// world / units / call hooks
+   430→// ---------------------------------------------------------------------------
+   431→
+   432→const worldHook: LogicEnv['world'] = {
+   433→  width: () => world.width(),
+   434→  height: () => world.height(),
+   435→  tile: (x, y) => tileView(world.tile(x, y)),
+   436→  tileWorld: (x, y) => tileView(world.tileWorld(x, y)),
+   437→  build: (x, y) => (world.build(x, y) ?? null) as unknown as BuildingLike | null,
+   438→  buildWorld: (x, y) => (world.buildWorld(x, y) ?? null) as unknown as BuildingLike | null,
+   439→  // Java World.conv/unconv/toTile are STATIC (World.java) — the port keeps
+   440→  // them static on the World class too (world/world.ts L199-208); calling
+   441→  // them on the `world` singleton is a runtime TypeError.
+   442→  conv: (c) => World.conv(c),
+   443→  unconv: (c) => World.unconv(c),
+   444→  toTile: (c) => World.toTile(c),
+   445→  // Getter (not a plain value): this object literal is evaluated at module
+   446→  // init inside an import cycle (content/blocks → logicblocks → env-binding
+   447→  // → world/world), and reading `world` eagerly crashes with a TDZ
+   448→  // "Cannot access 'world' before initialization" on boot (W10-A4a follow-up).
+   449→  // Java World.tileSize is static; the port keeps it in Vars.tilesize.
+   450→  get tilesize() { return Vars.tilesize; },
+   451→  checkMapArea: (x, y, w, h) => world.checkMapArea(x, y, w, h),
+   452→};
+   453→
+   454→/** Units.getCap (Units.java L119-128): wave team / disabled cap → MAX. */
+   455→function unitCap(team: TeamLike): number {
+   456→  if (state.rules.disableUnitCap || (team as Team).ignoreUnitCap ||
+   457→    ((team as Team) === state.rules.waveTeam && !state.rules.pvp)) {
+   458→    return Number.MAX_SAFE_INTEGER;
+   459→  }
+   460→  const data = state.teams.get(team as Team);
+   461→  return state.rules.unitCap + data.unitCap;
+   462→}
+   463→
+   464→const unitsHook: LogicEnv['units'] = {
+   465→  nearby: (team, x, y, range) => {
+   466→    const out: UnitLike[] = [];
+   467→    for (const u of Groups.unit.bucket(team as Team)) {
+   468→      if (!u.dead && u.added && u.within(x, y, range)) {
+   469→        out.push(u as unknown as UnitLike);
+   470→      }
+   471→    }
+   472→    return out;
+   473→  },
+   474→  closest: (team, x, y, range, pred) => {
+   475→    let best: UnitLike | null = null;
+   476→    let bestDst = range * range;
+   477→    for (const u of Groups.unit.bucket(team as Team)) {
+   478→      if (u.dead || !u.added) continue;
+   479→      const d = Mathf.dst2(u.x, u.y, x, y);
+   480→      if (d <= bestDst && pred(u as unknown as UnitLike)) {
+   481→        bestDst = d;
+   482→        best = u as unknown as UnitLike;
+   483→      }
+   484→    }
+   485→    return best;
+   486→  },
+   487→  findDamagedTile: (team, x, y) => {
+   488→    // Java Units.findDamagedTile — nearest damaged building of the team.
+   489→    let best: BuildingLike | null = null;
+   490→    let bestDst = Infinity;
+   491→    for (const b of state.teams.get(team as Team).buildings) {
+   492→      if (b == null || !b.isValid() || b.health >= b.block!.health) continue;
+   493→      const bx = b.x ?? 0, by = b.y ?? 0;
+   494→      const d = (bx - x) * (bx - x) + (by - y) * (by - y);
+   495→      if (d < bestDst) {
+   496→        bestDst = d;
+   497→        best = b as unknown as BuildingLike;
+   498→      }
+   499→    }
+   500→    return best;
+   501→  },
+   502→  canCreate: (team, type) => {
+   503→    const t = type as { useUnitCap?: boolean; name: string };
+   504→    if (!t.useUnitCap) return true;
+   505→    const data = state.teams.get(team as Team);
+   506→    return data.countType(type as never) < unitCap(team) &&
+   507→      !state.rules.isBannedUnit(t.name);
+   508→  },
+   509→  findClosestOre: (unit, item) => {
+   510→    // Java indexer.findClosestOre — nearest ore tile of that item type.
+   511→    // Full-map scan; ulocate throttles calls to once per 40 ticks per
+   512→    // instruction (LocateCache + checkTargetTimer in the executor).
+   513→    const u = unit as unknown as { x: number; y: number };
+   514→    let best: Tile | null = null;
+   515→    let bestDst = Infinity;
+   516→    for (let y = 0; y < world.height(); y++) {
+   517→      for (let x = 0; x < world.width(); x++) {
+   518→        const tile = world.tile(x, y);
+   519→        if (tile !== null && tile.build === null && tile.overlayID !== 0 && tile.overlay.name === item.name) {
+   520→          const d = Mathf.dst2(tile.worldx(), tile.worldy(), u.x, u.y);
+   521→          if (d < bestDst) {
+   522→            bestDst = d;
+   523→            best = tile;
+   524→          }
+   525→        }
+   526→      }
+   527→    }
+   528→    return tileView(best);
+   529→  },
+   530→  getEnemyBuildings: (team, flag) => {
+   531→    const out: BuildingLike[] = [];
+   532→    for (const data of state.teams.getActive()) {
+   533→      if (data.team.id === (team as Team).id) continue;
+   534→      for (const b of data.buildings) {
+   535→        if ((b.block as unknown as { flags?: Set<unknown> }).flags?.has(flag)) {
+   536→          out.push(b as unknown as BuildingLike);
+   537→        }
+   538→      }
+   539→    }
+   540→    return out;
+   541→  },
+   542→  getFlaggedBuildings: (team, flag) => {
+   543→    const out: BuildingLike[] = [];
+   544→    for (const b of state.teams.get(team as Team).buildings) {
+   545→      if ((b.block as unknown as { flags?: Set<unknown> }).flags?.has(flag)) {
+   546→        out.push(b as unknown as BuildingLike);
+   547→      }
+   548→    }
+   549→    return out;
+   550→  },
+   551→  getSpawns: () => waves.getSpawns().map((t) => tileView(t) as TileLike),
+   552→  data: (team) => teamDataView(state.teams.get(team as Team)),
+   553→  present: () => state.teams.getActive().map(teamDataView),
+   554→  bulletsIntersect: () => { /* bullet quadtree query — unused by vanilla logic */ },
+   555→};
+   556→
+   557→const callHook: LogicEnv['call'] = {
+   558→  payloadDropped: (unit, x, y) => {
+   559→    const u = unit as unknown as { dropPayload?(x: number, y: number): void };
+   560→    u.dropPayload?.(x, y);
+   561→  },
+   562→  pickedUnitPayload: (_unit, _result) => { /* payload units not ported (batch 2) */ },
+   563→  pickedBuildPayload: (_unit, _build, _whole) => { /* payload units not ported (batch 2) */ },
+   564→  unitBuildingControlSelect: (unit, build) => {
+   565→    const u = unit as unknown as { plans: unknown[] };
+   566→    if (u && Array.isArray(u.plans)) u.plans.length = 0;
+   567→    void build;
+   568→  },
+   569→  transferItemTo: (unit, item, amount, x, y, to) => {
+   570→    void x; void y;
+   571→    // Java Call.transferItemTo → to.handleItem(source, item)
+   572→    const b = to as unknown as { handleItem?(source: unknown, item: unknown): void };
+   573→    for (let i = 0; i < Math.max(1, amount); i++) b.handleItem?.(unit, item);
+   574→  },
+   575→  takeItems: (from, item, amount, to) => {
+   576→    const b = from as unknown as { items?: { get(i: unknown): number; remove(i: unknown, n: number): void } | null };
+   577→    if (b.items == null) return;
+   578→    const take = Math.min(b.items.get(item), amount);
+   579→    if (take <= 0) return;
+   580→    b.items.remove(item, take);
+   581→    const u = to as unknown as { stack?: { amount: number; item?: unknown } };
+   582→    if (u.stack) {
+   583→      u.stack.item = item;
+   584→      u.stack.amount = take;
+   585→    }
+   586→  },
+   587→  createWeather: (weather, intensity, duration, windX, windY) => {
+   588→    weather.instance().setLife(duration);
+   589→    void intensity; void windX; void windY;
+   590→  },
+   591→  setFlag: (flag, add) => {
+   592→    // Java Call.setFlag → state.rules.objectiveFlags
+   593→    if (add) state.rules.objectiveFlags.add(flag);
+   594→    else state.rules.objectiveFlags.delete(flag);
+   595→  },
+   596→  setMapArea: (x, y, w, h) => {
+   597→    // Java Call.setMapArea → LExecutor.setMapArea(x, y, w, h) →
+   598→    // checkMapArea(x, y, w, h, true) — sets rules.limitX/Y/Width/Height +
+   599→    // re-enables newly-covered buildings (W11-R3 D1 fix: the old hook only
+   600→    // ran world.checkMapArea, the building pass, so the area never moved).
+   601→    // checkMapArea returns false when the rules CHANGED.
+   602→    if (!applyMapArea(x, y, w, h)) {
+   603→      // Java checkMapArea also runs renderer.updateAllDarkness() (!headless —
+   604→      // LExecutor.java L1848-1850 & L1869-1871): the darkness overlay is a
+   605→      // cached texture built from the limit rect (the port's
+   606→      // BlockRenderer.buildWorldTextures, the BlockRenderer.java L309-322
+   607→      // updateDarkness equivalent), so an area change must rebuild it —
+   608→      // public reload() is the port's full rebuild — and repaint the minimap
+   609→      // (Java Renderer.updateAllDarkness → minimap.updateAll(), L251-254).
+   610→      // W12-F4 D6: Java updateAllDarkness = blocks.updateDarkness() (dark
+   611→      // texture ONLY — BlockRenderer.java L309-342) + minimap.updateAll();
+   612→      // the port's full reload() re-builds every texture (GZ tutorial P4
+   613→      // mid-game hitch).
+   614→      renderer.blocks.updateDarkness();
+   615→      minimap.updateAll();
+   616→    }
+   617→  },
+   618→  rebuildBlockfrag: () => { blockfragRebuild?.(); },
+   619→  logicExplosion: (team, x, y, radius, damage, air, ground, pierce, effect) => {
+   620→    // Java Call.logicExplosion → Damage.damage(...) — damage system hook
+   621→    const damageFn = (world as unknown as {
+   622→      damageCircle?(team: unknown, x: number, y: number, radius: number, damage: number, air?: boolean, ground?: boolean, pierce?: boolean): void;
+   623→    }).damageCircle;
+   624→    damageFn?.(team, x, y, radius, damage, air, ground, pierce);
+   625→    void effect;
+   626→  },
+   627→  syncVariable: (_building, _variable, _value) => { /* net sync — singleplayer */ },
+   628→  clientLogicDataReliable: () => { /* net only */ },
+   629→  clientLogicDataUnreliable: () => { /* net only */ },
+   630→};
+   631→
+   632→// ---------------------------------------------------------------------------
+   633→// cutscene input state (Java control.input.logicCutscene + camera fields).
+   634→// The camera/input waves can read/write this object (see W10-A4a report).
+   635→// ---------------------------------------------------------------------------
+   636→
+   637→export const logicCutsceneState = {
+   638→  active: false,
+   639→  /** Persistent pan target (Java Renderer cutscene cam). Object identity is
+   640→   * STABLE so mlog `cutscene position x y` writes (env.input.logicCamPan.x)
+   641→   * reach the renderer — W11-R7 defect D1: a fresh {x,y} per getter read
+   642→   * silently dropped writes. */
+   643→  pan: { x: 0, y: 0 },
+   644→  panSpeed: 0.02,
+   645→  zoom: 0,
+   646→};
+   647→
+   648→// ---------------------------------------------------------------------------
+   649→// init + per-tick
+   650→// ---------------------------------------------------------------------------
+   651→
+   652→let initialized = false;
+   653→let lastUpdateId = -1;
+   654→
+   655→/**
+   656→ * GlobalVars.init content registration (GlobalVars.java L105-135):
+   657→ * baseTeams, items, liquids, blocks (no item equivalent), units (not
+   658→ * internal), weathers, sounds — then logicids.dat.
+   659→ */
+   660→export function initLogicEnv(): void {
+   661→  if (initialized) return;
+   662→  initialized = true;
+   663→
+   664→  // team constants (@sharded, @crux, @malis, ...)
+   665→  for (const team of Team.baseTeams) {
+   666→    if (team != null) logicVars.registerTeam(team.name, team as TeamLike);
+   667→  }
+   668→
+   669→  // items + liquids
+   670→  for (const item of content.byType(ContentType.item) as unknown as ContentLike[]) {
+   671→    logicVars.registerContent(item.name, item);
+   672→  }
+   673→  for (const liquid of content.byType(ContentType.liquid) as unknown as ContentLike[]) {
+   674→    logicVars.registerContent(liquid.name, liquid);
+   675→  }
+   676→
+   677→  // blocks — only register blocks that have no item equivalent (Java:
+   678→  // content.item(block.name) == null; skips e.g. sand)
+   679→  for (const block of content.byType(ContentType.block) as unknown as ContentLike[]) {
+   680→    if (content.getByName(ContentType.item, block.name) == null) {
+   681→      logicVars.registerContent(block.name, block);
+   682→    }
+   683→  }
+   684→
+   685→  // units (skip internal) + weathers
+   686→  for (const unit of content.byType(ContentType.unit) as unknown as (ContentLike & { internal?: boolean })[]) {
+   687→    if (!unit.internal) logicVars.registerContent(unit.name, unit);
+   688→  }
+   689→  for (const weather of content.byType(ContentType.weather) as unknown as ContentLike[]) {
+   690→    logicVars.registerContent(weather.name, weather);
+   691→  }
+   692→
+   693→  // team lookup (lookup-instruction team ids + teamById)
+   694→  setTeamProvider((id) => Team.get(id) as TeamLike);
+   695→
+   696→  // valid-break provider (Build.validBreak — Build.java L317-320, used by
+   697→  // the privileged `setblock` destructible check)
+   698→  setValidBreakProvider((team, x, y) => {
+   699→    const tile = world.tile(x, y);
+   700→    const air = content.getByName(ContentType.block, 'air');
+   701→    return tile !== null && tile.block !== air &&
+   702→      tile.block.canBreak(tile) && (tile.breakable() || state.rules.allowEnvironmentDeconstruct) &&
+   703→      tile.interactable(team as Team);
+   704→  });
+   705→
+   706→  // the live environment
+   707→  setLogicEnv(buildEnv());
+   708→
+   709→  // async tail: logicids.dat + sound ids from the audio manifest
+   710→  void loadLogicIds();
+   711→  void initAudioManifest()
+   712→    .then((m) => registerSoundConstants(Object.keys(m.sounds)))
+   713→    .catch(() => { /* sound ids stay unregistered (silent playsound) */ });
+   714→}
+   715→
+   716→async function loadLogicIds(): Promise<void> {
+   717→  try {
+   718→    const fi = Core.files?.internal('logicids.dat');
+   719→    if (fi == null || !(await fi.exists())) return;
+   720→    const bytes = await fi.readBytes();
+   721→    logicVars.loadLogicIds(bytes, {
+   722→      getByName: (ctype, name) => content.getByName(ctype as never, name) as ContentLike | null,
+   723→      countBy: (ctype) => content.byType(ctype as never).length,
+   724→    });
+   725→  } catch (e) {
+   726→    // Java: "don't crash?" (GlobalVars.java L182)
+   727→    console.warn('[logic] logicids.dat load failed:', e);
+   728→  }
+   729→}
+   730→
+   731→function buildEnv(): LogicEnv {
+   732→  return {
+   733→    headless: false,
+   734→    time: {
+   735→      get delta() { return Time.delta; },
+   736→      get time() { return Time.time; },
+   737→      millis: () => Time.millis(),
+   738→      timeSinceMillis: (m) => Time.timeSinceMillis(m),
+   739→    },
+   740→    state: {
+   741→      get tick() { return state.tick; },
+   742→      get wave() { return state.wave; },
+   743→      get wavetime() { return state.wavetime; },
+   744→      get mapWidth() { return world.width(); },
+   745→      get mapHeight() { return world.height(); },
+   746→      rules: liveRules(),
+   747→      teams: { get present() { return state.teams.getActive().map(teamDataView); } },
+   748→      markers,
+   749→      mapLocales: { getProperty: () => null, containsProperty: () => false },
+   750→      data: {},
+   751→    },
+   752→    world: worldHook,
+   753→    net: { client: () => false, server: () => false, active: () => false },
+   754→    logicVars,
+   755→    font: defaultFontMetrics(),
+   756→    airBlock: (content.getByName(ContentType.block, 'air') ?? { name: 'air' }) as BlockLike,
+   757→    sounds: soundsHook,
+   758→    effects: effectsHook, // LogicFx registry (LogicFx.java)
+   759→    statusEffects: {
+   760→      get: (name) => (StatusEffects as unknown as Record<string, StatusEffect | undefined>)[name] ?? null,
+   761→    },
+   762→    audio: audioHook,
+   763→    ui: uiHooks,
+   764→    bundle: {
+   765→      has: (key) => Core.bundle?.has(key) ?? false,
+   766→      get: (key) => Core.bundle?.get(key) ?? key,
+   767→    },
+   768→    // W11-R7 D1: getters AND setters — `cutscene` mlog statements WRITE
+   769→    // logicCutscene/logicCamSpeed/logicCutsceneZoom; getter-only props
+   770→    // threw strict-mode TypeErrors inside the guarded() processor. The pan
+   771→    // getter hands out the persistent object (writes land).
+   772→    input: {
+   773→      get logicCutscene() { return logicCutsceneState.active; },
+   774→      set logicCutscene(v: boolean) { logicCutsceneState.active = v; },
+   775→      get logicCamPan() { return logicCutsceneState.pan; },
+   776→      get logicCamSpeed() { return logicCutsceneState.panSpeed; },
+   777→      set logicCamSpeed(v: number) { logicCutsceneState.panSpeed = v; },
+   778→      get logicCutsceneZoom() { return logicCutsceneState.zoom; },
+   779→      set logicCutsceneZoom(v: number) { logicCutsceneState.zoom = v; },
+   780→    },
+   781→    call: callHook,
+   782→    units: unitsHook,
+   783→    logic: {
+   784→      skipWave: () => state.skipWave(),
+   785→      spawnEffect: (unit) => waves.spawnEffect(unit as never),
+   786→      spawnUnit: (group, x, y) => waves.spawnUnit(group as never, x, y),
+   787→    },
+   788→    markers,
+   789→    // Java MapObjectives.markerNameToType (makemarker) — live marker
+   790→    // instances drawn by ui/dialogs-messages.ts.
+   791→    markerFactory: { get: (type) => createMarkerByName(type) },
+   792→    player: playerView(),
+   793→    mobile: false,
+   794→  };
+   795→}
+   796→
+   797→/**
+   798→ * Per-tick GlobalVars.update (Java: Logic.update → logicVars.update(),
+   799→ * core/Logic.java L538) — refreshes @tick/@time/@waveNumber/@waveTime/
+   800→ * @mapw/@maph and the client vars. Runs once per game tick (updateId guard)
+   801→ * before the first processor executes.
+   802→ */
+   803→export function tickLogicEnv(): void {
+   804→  initLogicEnv();
+   805→  if (state.updateId === lastUpdateId) return;
+   806→  lastUpdateId = state.updateId;
+   807→  logicVars.update(
+   808→    {
+   809→      get tick() { return state.tick; },
+   810→      get wave() { return state.wave; },
+   811→      get wavetime() { return state.wavetime; },
+   812→      get mapWidth() { return world.width(); },
+   813→      get mapHeight() { return world.height(); },
+   814→      rules: liveRules(),
+   815→      teams: { present: [] },
+   816→      markers,
+   817→      mapLocales: { getProperty: () => null, containsProperty: () => false },
+   818→      data: {},
+   819→    },
+   820→    { client: () => false, server: () => false, active: () => false },
+   821→    playerView(),
+   822→    false,
+   823→    { isPlaying: () => soundctl.isPlaying(), getCurrent: () => soundctl.getCurrent() as unknown as MusicLike | null },
+   824→  );
+   825→}
+   826→
+   827→/** The live LogicEnv (initializes on first use). */
+   828→export function currentEnv(): LogicEnv {
+   829→  initLogicEnv();
+   830→  return getLogicEnv();
+   831→}
+   832→

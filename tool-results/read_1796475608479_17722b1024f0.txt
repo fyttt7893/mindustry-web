@@ -1,0 +1,770 @@
+     1→package mindustry.core;
+     2→
+     3→import arc.*;
+     4→import arc.assets.*;
+     5→import arc.audio.*;
+     6→import arc.graphics.g2d.*;
+     7→import arc.input.*;
+     8→import arc.math.*;
+     9→import arc.scene.style.*;
+    10→import arc.scene.ui.*;
+    11→import arc.struct.*;
+    12→import arc.util.*;
+    13→import mindustry.*;
+    14→import mindustry.audio.*;
+    15→import mindustry.content.*;
+    16→import mindustry.content.TechTree.*;
+    17→import mindustry.core.GameState.*;
+    18→import mindustry.entities.*;
+    19→import mindustry.game.*;
+    20→import mindustry.game.EventType.*;
+    21→import mindustry.game.Objectives.*;
+    22→import mindustry.game.Saves.*;
+    23→import mindustry.game.Teams.*;
+    24→import mindustry.gen.*;
+    25→import mindustry.input.*;
+    26→import mindustry.io.*;
+    27→import mindustry.io.SaveIO.*;
+    28→import mindustry.maps.Map;
+    29→import mindustry.maps.*;
+    30→import mindustry.net.*;
+    31→import mindustry.type.*;
+    32→import mindustry.ui.dialogs.*;
+    33→import mindustry.world.*;
+    34→import mindustry.world.blocks.power.*;
+    35→import mindustry.world.blocks.storage.CoreBlock.*;
+    36→
+    37→import java.io.*;
+    38→import java.text.*;
+    39→import java.util.*;
+    40→
+    41→import static arc.Core.*;
+    42→import static mindustry.Vars.*;
+    43→
+    44→/**
+    45→ * Control module.
+    46→ * Handles all input, saving and keybinds.
+    47→ * Should <i>not</i> handle any logic-critical state.
+    48→ * This class is not created in the headless server.
+    49→ */
+    50→public class Control implements ApplicationListener, Loadable{
+    51→    public Saves saves;
+    52→    public SoundControl sound;
+    53→    public InputHandler input;
+    54→    public AttackIndicators indicators;
+    55→    public @Nullable CoreBuild lastDamagedCore; //TODO not sure where else to put this
+    56→
+    57→    private Interval timer = new Interval(2);
+    58→    private boolean hiscore = false;
+    59→    private boolean wasPaused = false, backgroundPaused = false;
+    60→    private Seq<Building> toBePlaced = new Seq<>(false);
+    61→    private Seq<Object[]> toBePlacedConfigs = new Seq<>();
+    62→
+    63→    public Control(){
+    64→        saves = new Saves();
+    65→        sound = new SoundControl();
+    66→        indicators = new AttackIndicators();
+    67→
+    68→        Events.on(BuildDamageEvent.class, e -> {
+    69→            if(e.build.team == Vars.player.team()){
+    70→                indicators.add(e.build.tileX(), e.build.tileY());
+    71→            }
+    72→        });
+    73→
+    74→        //show dialog saying that mod loading was skipped.
+    75→        Events.on(ClientLoadEvent.class, e -> {
+    76→            if(Vars.mods.skipModLoading() && Vars.mods.list().any()){
+    77→                Time.runTask(4f, () -> {
+    78→                    ui.showInfo("@mods.initfailed");
+    79→                });
+    80→            }
+    81→            checkAutoUnlocks();
+    82→        });
+    83→
+    84→        Events.on(StateChangeEvent.class, event -> {
+    85→            if((event.from == State.playing && event.to == State.menu) || (event.from == State.menu && event.to != State.menu)){
+    86→                Time.runTask(5f, platform::updateRPC);
+    87→            }
+    88→        });
+    89→
+    90→        Events.on(PlayEvent.class, event -> {
+    91→            player.team(netServer.assignTeam(player));
+    92→            player.add();
+    93→
+    94→            state.set(State.playing);
+    95→        });
+    96→
+    97→        Events.on(WorldLoadEvent.class, event -> {
+    98→            if(Mathf.zero(player.x) && Mathf.zero(player.y)){
+    99→                Building core = player.bestCore();
+   100→                if(core != null){
+   101→                    player.set(core);
+   102→                    camera.position.set(core);
+   103→                }
+   104→            }else{
+   105→                camera.position.set(player);
+   106→            }
+   107→        });
+   108→
+   109→        Events.on(SaveLoadEvent.class, event -> {
+   110→            input.checkUnit();
+   111→        });
+   112→
+   113→        Events.on(ResetEvent.class, event -> {
+   114→            player.reset();
+   115→            toBePlaced.clear();
+   116→            toBePlacedConfigs.clear();
+   117→            indicators.clear();
+   118→
+   119→            hiscore = false;
+   120→            saves.resetSave();
+   121→        });
+   122→
+   123→        Events.on(WaveEvent.class, event -> {
+   124→            if(state.map.getHightScore() < state.wave){
+   125→                hiscore = true;
+   126→                state.map.setHighScore(state.wave);
+   127→            }
+   128→
+   129→            Sounds.waveSpawn.play();
+   130→        });
+   131→
+   132→        Events.on(GameOverEvent.class, event -> {
+   133→            state.stats.wavesLasted = state.wave;
+   134→            Effect.shake(5, 6, Core.camera.position.x, Core.camera.position.y);
+   135→            //the restart dialog can show info for any number of scenarios
+   136→            Call.gameOver(event.winner);
+   137→        });
+   138→
+   139→        //add player when world loads regardless
+   140→        Events.on(WorldLoadEvent.class, e -> {
+   141→            player.add();
+   142→            //make player admin on any load when hosting
+   143→            if(net.active() && net.server()){
+   144→                player.admin = true;
+   145→            }
+   146→        });
+   147→
+   148→        //autohost for pvp maps
+   149→        Events.on(WorldLoadEvent.class, event -> app.post(() -> {
+   150→            if(state.rules.pvp && !net.active() && !state.rules.pauseDisabled){
+   151→                try{
+   152→                    net.host(port);
+   153→                    player.admin = true;
+   154→                }catch(IOException e){
+   155→                    ui.showException("@server.error", e);
+   156→                    state.set(State.menu);
+   157→                }
+   158→            }
+   159→        }));
+   160→
+   161→        Events.on(UnlockEvent.class, e -> {
+   162→            if(e.content.showUnlock()){
+   163→                ui.hudfrag.showUnlock(e.content);
+   164→            }
+   165→
+   166→            checkAutoUnlocks();
+   167→
+   168→            if(e.content instanceof SectorPreset){
+   169→                for(TechNode node : TechTree.all){
+   170→                    if(!node.content.unlocked() && node.objectives.contains(o -> o instanceof SectorComplete sec && sec.preset == e.content) && !node.objectives.contains(o -> !o.complete())){
+   171→                        ui.hudfrag.showToast(new TextureRegionDrawable(node.content.uiIcon), iconLarge, bundle.get("available"));
+   172→                    }
+   173→                }
+   174→            }
+   175→        });
+   176→
+   177→        Events.on(SectorCaptureEvent.class, e -> {
+   178→            app.post(this::checkAutoUnlocks);
+   179→
+   180→            if(!net.client() && e.sector.preset != null && e.sector.preset.isLastSector && e.initialCapture){
+   181→                Time.run(60f * 2f, () -> {
+   182→                    ui.campaignComplete.show(e.sector.planet);
+   183→                });
+   184→            }
+   185→        });
+   186→
+   187→        //delete save on campaign game over
+   188→        Events.on(GameOverEvent.class, e -> {
+   189→            if(state.isCampaign() && !net.client() && !headless){
+   190→
+   191→                //save gameover state immediately
+   192→                if(saves.getCurrent() != null){
+   193→                    saves.getCurrent().save();
+   194→                }
+   195→            }
+   196→        });
+   197→
+   198→        Events.run(Trigger.newGame, () -> {
+   199→            var core = player.bestCore();
+   200→            if(core == null) return;
+   201→
+   202→            camera.position.set(core);
+   203→            player.set(core);
+   204→
+   205→            float coreDelay = 0f;
+   206→            if(!settings.getBool("skipcoreanimation") && !state.rules.pvp){
+   207→                coreDelay = core.launchDuration();
+   208→                //delay player respawn so animation can play.
+   209→                player.deathTimer = Player.deathDelay - core.launchDuration();
+   210→                //TODO this sounds pretty bad due to conflict
+   211→                if(settings.getInt("musicvol") > 0){
+   212→                    //TODO what to do if another core with different music is already playing?
+   213→                    Music music = core.landMusic();
+   214→                   if(music != null){
+   215→                       music.stop();
+   216→                       music.play();
+   217→                       music.setVolume(settings.getInt("musicvol") / 100f);
+   218→                   }
+   219→                }
+   220→
+   221→                renderer.showLanding(core);
+   222→            }
+   223→
+   224→            if(state.isCampaign()){
+   225→                if(state.rules.sector.info.importRateCache != null){
+   226→                    state.rules.sector.info.refreshImportRates(state.rules.sector.planet);
+   227→                }
+   228→
+   229→                //don't run when hosting, that doesn't really work.
+   230→                if(state.rules.sector.planet.prebuildBase){
+   231→                    toBePlaced.clear();
+   232→                    float unitsPerTick = 2f;
+   233→                    float buildRadius = state.rules.enemyCoreBuildRadius * 1.5f;
+   234→
+   235→                    //TODO if the save is unloaded or map is hosted, these blocks do not get built.
+   236→                    boolean anyBuilds = false;
+   237→                    float maxDelay = 0f;
+   238→
+   239→                    for(var build : state.rules.defaultTeam.data().buildings){
+   240→                        //some blocks need to be configured later once everything is built
+   241→                        if(build.block.delayLandingConfig){
+   242→                            toBePlacedConfigs.add(new Object[]{build, build.config()});
+   243→                        }
+   244→                    }
+   245→
+   246→                    for(var build : state.rules.defaultTeam.data().buildings.copy()){
+   247→                        if(!(build instanceof CoreBuild) && !build.block.privileged){
+   248→                            var ccore = build.closestCore();
+   249→
+   250→                            if(ccore != null){
+   251→                                anyBuilds = true;
+   252→
+   253→                                if(!net.active() && !state.rules.pauseDisabled){
+   254→                                    build.pickedUp();
+   255→                                    build.tile.remove();
+   256→
+   257→                                    toBePlaced.add(build);
+   258→                                    float delay = build.dst(ccore) / unitsPerTick + coreDelay;
+   259→                                    maxDelay = Math.max(delay, maxDelay);
+   260→
+   261→                                    Time.run(delay, () -> {
+   262→                                        if(build.tile.build != build){
+   263→                                            placeLandBuild(build);
+   264→
+   265→                                            toBePlaced.remove(build);
+   266→                                        }
+   267→                                    });
+   268→                                }else{
+   269→                                    //when already hosting, instantly build everything. this looks bad but it's better than a desync
+   270→                                    Fx.coreBuildBlock.at(build.x, build.y, 0f, build.block);
+   271→                                    build.block.placeEffect.at(build.x, build.y, build.block.size);
+   272→                                }
+   273→                            }
+   274→                        }
+   275→                    }
+   276→
+   277→                    if(anyBuilds){
+   278→                        Time.run(maxDelay + 1f, this::configurePlaced);
+   279→                        for(var ccore : state.rules.defaultTeam.data().cores){
+   280→                            Time.run(coreDelay, () -> {
+   281→                                Fx.coreBuildShockwave.at(ccore.x, ccore.y, buildRadius);
+   282→                            });
+   283→                        }
+   284→                    }
+   285→                }
+   286→            }
+   287→        });
+   288→
+   289→        Events.on(SaveWriteEvent.class, e -> {
+   290→            if(!net.client() && state.isCampaign()){
+   291→                state.getPlanet().saveStats();
+   292→            }
+   293→            forcePlaceAll();
+   294→        });
+   295→        Events.on(HostEvent.class, e -> forcePlaceAll());
+   296→        Events.on(HostEvent.class, e -> {
+   297→            state.set(State.playing);
+   298→        });
+   299→    }
+   300→
+   301→    private void forcePlaceAll(){
+   302→        //force set buildings when a save is done or map is hosted, to prevent desyncs
+   303→        for(var build : toBePlaced){
+   304→            placeLandBuild(build);
+   305→        }
+   306→
+   307→        configurePlaced();
+   308→        toBePlaced.clear();
+   309→    }
+   310→
+   311→    private void configurePlaced(){
+   312→        for(Object[] obj : toBePlacedConfigs){
+   313→            Building build = (Building)obj[0];
+   314→            Object config = obj[1];
+   315→            build.configureAny(config);
+   316→        }
+   317→        toBePlacedConfigs.clear();
+   318→    }
+   319→
+   320→    private void placeLandBuild(Building build){
+   321→        build.tile.setBlock(build.block, build.team, build.rotation, () -> build);
+   322→        build.dropped();
+   323→
+   324→        Fx.coreBuildBlock.at(build.x, build.y, 0f, build.block);
+   325→        build.block.placeEffect.at(build.x, build.y, build.block.size);
+   326→    }
+   327→
+   328→    @Override
+   329→    public void loadAsync(){
+   330→        Draw.scl = 1f / Core.atlas.find("scale_marker").width;
+   331→
+   332→        Core.input.setCatch(KeyCode.back, true);
+   333→
+   334→        Core.settings.defaults(
+   335→        "ip", "localhost",
+   336→        "color-0", playerColors[8].rgba(),
+   337→        "name", "",
+   338→        "lastBuild", 0
+   339→        );
+   340→
+   341→        saves.load();
+   342→    }
+   343→
+   344→    @Override
+   345→    public void loadSync(){
+   346→        createPlayer();
+   347→    }
+   348→
+   349→    /** Automatically unlocks things with no requirements and no locked parents. */
+   350→    public void checkAutoUnlocks(){
+   351→        if(net.client()) return;
+   352→
+   353→        for(TechNode node : TechTree.all){
+   354→            if(!node.content.unlocked() && (node.parent == null || node.parent.content.unlocked()) && node.requirements.length == 0 && !node.objectives.contains(o -> !o.complete())){
+   355→                node.content.unlock();
+   356→            }
+   357→        }
+   358→    }
+   359→
+   360→    void createPlayer(){
+   361→        player = Player.create();
+   362→        player.name = Core.settings.getString("name");
+   363→
+   364→        String locale = Core.settings.getString("locale");
+   365→        if(locale.equals("default")){
+   366→            locale = Locale.getDefault().toString();
+   367→        }
+   368→        player.locale = locale;
+   369→
+   370→        player.color.set(Core.settings.getInt("color-0"));
+   371→
+   372→        if(mobile){
+   373→            input = new MobileInput();
+   374→        }else{
+   375→            input = new DesktopInput();
+   376→        }
+   377→
+   378→        if(state.isGame()){
+   379→            player.add();
+   380→        }
+   381→
+   382→        Events.on(ClientLoadEvent.class, e -> input.add());
+   383→    }
+   384→
+   385→    public void setInput(InputHandler newInput){
+   386→        Block block = input.block;
+   387→        boolean added = Core.input.getInputProcessors().contains(input);
+   388→        input.remove();
+   389→        this.input = newInput;
+   390→        newInput.block = block;
+   391→        if(added){
+   392→            newInput.add();
+   393→        }
+   394→    }
+   395→
+   396→    public void playMap(Map map, Rules rules){
+   397→        playMap(map, rules, false);
+   398→    }
+   399→
+   400→    public void playMap(Map map, Rules rules, boolean playtest){
+   401→        ui.loadAnd(() -> {
+   402→            logic.reset();
+   403→            world.loadMap(map, rules);
+   404→            var oldRules = state.rules;
+   405→            rules.retainContentFields(oldRules);
+   406→            state.rules = rules;
+   407→            if(playtest) state.playtestingMap = map;
+   408→            state.rules.sector = null;
+   409→            state.rules.editor = false;
+   410→            logic.play();
+   411→            if(settings.getBool("savecreate") && !world.isInvalidMap() && !playtest){
+   412→                control.saves.addSave(map.name() + " " + new SimpleDateFormat("MMM dd h:mm", Locale.getDefault()).format(new Date()));
+   413→            }
+   414→            Events.fire(Trigger.newGame);
+   415→
+   416→            //booted out of map, resume editing
+   417→            if(world.isInvalidMap() && playtest){
+   418→                Dialog current = scene.getDialog();
+   419→                ui.editor.resumeAfterPlaytest(map);
+   420→                if(current != null){
+   421→                    current.update(current::toFront);
+   422→                }
+   423→            }
+   424→        });
+   425→    }
+   426→
+   427→    public void playSector(Sector sector){
+   428→        playSector(sector, sector);
+   429→    }
+   430→
+   431→    public void playSector(@Nullable Sector origin, Sector sector){
+   432→        playSector(origin, sector, new WorldReloader());
+   433→    }
+   434→
+   435→    void playSector(@Nullable Sector origin, Sector sector, WorldReloader reloader){
+   436→        ui.loadAnd(() -> {
+   437→            if(saves.getCurrent() != null && state.isGame()){
+   438→                control.saves.getCurrent().save();
+   439→                control.saves.resetSave();
+   440→            }
+   441→
+   442→            if(sector.preset != null){
+   443→                sector.preset.quietUnlock();
+   444→            }
+   445→
+   446→            ui.planet.hide();
+   447→            SaveSlot slot = sector.save;
+   448→            sector.planet.setLastSector(sector);
+   449→
+   450→            boolean clearSave = sector.planet.clearSectorOnLose || sector.planet.campaignRules.clearSectorOnLose;
+   451→
+   452→            if(slot != null && !clearSectors && (!clearSave || sector.info.hasCore)){
+   453→
+   454→                try{
+   455→                    boolean hadNoCore = !sector.info.hasCore;
+   456→                    reloader.begin();
+   457→                    //pass in a sector context to make absolutely sure the correct sector is written; it may differ from what's in the meta due to remapping.
+   458→                    slot.load(world.makeSectorContext(sector));
+   459→                    slot.setAutosave(true);
+   460→                    state.rules.sector = sector;
+   461→                    state.rules.cloudColor = sector.planet.landCloudColor;
+   462→
+   463→                    //if there is no base, simulate a new game and place the right loadout at the spawn position
+   464→                    if(state.rules.defaultTeam.cores().isEmpty() || hadNoCore){
+   465→
+   466→                        //don't carry over the spawn position and plans if the sector preset name or map size changed
+   467→                        if(clearSave || sector.info.spawnPosition == 0 || !sector.info.sectorDataMatches(sector)){
+   468→                            playNewSector(origin, sector, reloader);
+   469→                        }else{
+   470→                            int spawnPos = sector.info.spawnPosition;
+   471→
+   472→                            //set spawn for sector damage to use
+   473→                            Tile spawn = world.tile(spawnPos);
+   474→                            if(spawn == null){
+   475→                                playNewSector(origin, sector, reloader);
+   476→                                return;
+   477→                            }
+   478→                            spawn.setBlock(sector.planet.defaultCore, state.rules.defaultTeam);
+   479→
+   480→                            //apply damage to simulate the sector being lost
+   481→                            SectorDamage.apply(1f);
+   482→
+   483→                            //save the plans and buildings from the previous save; they will be used to re-populate the sector
+   484→                            var previousPlans = state.rules.defaultTeam.data().plans.toArray(BlockPlan.class);
+   485→                            var previousBuildings = state.rules.defaultTeam.data().buildings.<Building>toArray(Building.class);
+   486→                            var previousDerelicts = Team.derelict.data().buildings.<Building>toArray(Building.class);
+   487→
+   488→                            logic.reset();
+   489→
+   490→                            //now, load a fresh save; the old one was only used to grab previous building data
+   491→                            playNewSector(origin, sector, reloader, new WorldParams(){{
+   492→                                corePositionOverride = spawnPos;
+   493→                            }}, () -> {
+   494→                                var teamData = state.rules.defaultTeam.data();
+   495→
+   496→                                //all the derelicts from the new save have to be removed.
+   497→                                for(var generatedDerelict : Team.derelict.data().buildings.<Building>toArray(Building.class)){
+   498→                                    generatedDerelict.tile.remove();
+   499→                                }
+   500→
+   501→                                //retain old derelicts from the previous save.
+   502→                                for(var build : previousDerelicts){
+   503→                                    Tile tile = world.tile(build.tileX(), build.tileY());
+   504→                                    if(tile != null && tile.build == null && Build.validPlace(build.block, Team.derelict, build.tileX(), build.tileY(), build.rotation, false, false)){
+   505→                                        tile.setBlock(build.block, Team.derelict, build.rotation, () -> build);
+   506→                                    }
+   507→                                }
+   508→
+   509→                                //all the derelict power graphs are invalid
+   510→                                for(var build : previousBuildings){
+   511→                                    if(build.power != null){
+   512→                                        build.power.graph = new PowerGraph();
+   513→                                        build.power.links.clear();
+   514→                                    }
+   515→                                }
+   516→
+   517→                                //copy over all buildings from the previous save, retaining config and health, and making them derelict
+   518→                                for(var build : previousBuildings){
+   519→                                    Tile tile = world.tile(build.tileX(), build.tileY());
+   520→                                    if(tile != null && tile.build == null && Build.validPlace(build.block, state.rules.defaultTeam, build.tileX(), build.tileY(), build.rotation, false, false)){
+   521→                                        build.addPlan(false, true);
+   522→                                        tile.setBlock(build.block, state.rules.defaultTeam, build.rotation, () -> build);
+   523→                                        build.changeTeam(Team.derelict);
+   524→                                        build.dropped(); //TODO: call pickedUp too? this may screw up power networks in a major way as they refer to potentially deleted entities
+   525→                                    }
+   526→                                }
+   527→
+   528→                                for(var build : previousBuildings){
+   529→                                    if(build.isValid()){
+   530→                                        build.updateProximity();
+   531→                                    }
+   532→                                }
+   533→
+   534→                                //carry over all previous plans that don't already have the corresponding block at their position
+   535→                                for(var plan : previousPlans){
+   536→                                    var build = world.build(plan.x, plan.y);
+   537→                                    if(!(build != null && build.block == plan.block && build.tileX() == plan.x && build.tileY() == plan.y && build.team != state.rules.waveTeam)){
+   538→                                        teamData.plans.add(plan);
+   539→                                    }
+   540→                                }
+   541→                            });
+   542→
+   543→                            Core.app.post(() -> {
+   544→                                //blocks placed after WorldLoadEvent didn't queue an update, so fix that.
+   545→                                renderer.minimap.updateAll();
+   546→                            });
+   547→                        }
+   548→                    }else{
+   549→                        state.set(State.playing);
+   550→                        reloader.end();
+   551→                    }
+   552→
+   553→                }catch(SaveException e){
+   554→                    Log.err(e);
+   555→                    sector.save = null;
+   556→                    Time.runTask(10f, () -> ui.showErrorMessage("@save.corrupted"));
+   557→                    slot.delete();
+   558→                    playSector(origin, sector);
+   559→                }
+   560→                ui.planet.hide();
+   561→            }else{
+   562→                playNewSector(origin, sector, reloader);
+   563→            }
+   564→        });
+   565→    }
+   566→
+   567→    public void playNewSector(@Nullable Sector origin, Sector sector, WorldReloader reloader){
+   568→        playNewSector(origin, sector, reloader, new WorldParams(), null);
+   569→    }
+   570→
+   571→    public void playNewSector(@Nullable Sector origin, Sector sector, WorldReloader reloader, WorldParams params, @Nullable Runnable beforePlay){
+   572→        reloader.begin();
+   573→        world.loadSector(sector, params);
+   574→        state.rules.sector = sector;
+   575→        sector.info.origin = origin;
+   576→        sector.info.destination = origin;
+   577→        sector.info.attempts ++;
+   578→
+   579→        if(beforePlay != null){
+   580→            beforePlay.run();
+   581→        }
+   582→
+   583→        logic.play();
+   584→        control.saves.saveSector(sector);
+   585→        Events.fire(new SectorLaunchEvent(sector));
+   586→        Events.fire(Trigger.newGame);
+   587→        reloader.end();
+   588→        state.set(State.playing);
+   589→    }
+   590→
+   591→    public boolean isHighScore(){
+   592→        return hiscore;
+   593→    }
+   594→
+   595→    @Override
+   596→    public void dispose(){
+   597→        //try to save when exiting
+   598→        if(saves != null && saves.getCurrent() != null && saves.getCurrent().isAutosave() && !net.client() && !state.isMenu() && !state.gameOver){
+   599→            try{
+   600→                SaveIO.save(control.saves.getCurrent().file);
+   601→                settings.forceSave();
+   602→                Log.info("Saved on exit.");
+   603→            }catch(Throwable t){
+   604→                Log.err(t);
+   605→            }
+   606→        }
+   607→
+   608→        for(Music music : assets.getAll(Music.class, new Seq<>())){
+   609→            music.stop();
+   610→        }
+   611→
+   612→        net.dispose();
+   613→    }
+   614→
+   615→    @Override
+   616→    public void pause(){
+   617→        if(settings.getBool("backgroundpause", true) && !net.active() && !state.rules.pauseDisabled){
+   618→            backgroundPaused = true;
+   619→            wasPaused = state.is(State.paused);
+   620→            if(state.is(State.playing)) state.set(State.paused);
+   621→        }
+   622→    }
+   623→
+   624→    @Override
+   625→    public void resume(){
+   626→        if(state.is(State.paused) && !wasPaused && settings.getBool("backgroundpause", true) && !net.active() && !state.rules.pauseDisabled){
+   627→            state.set(State.playing);
+   628→        }
+   629→        backgroundPaused = false;
+   630→    }
+   631→
+   632→    @Override
+   633→    public void init(){
+   634→        platform.updateRPC();
+   635→
+   636→        //display UI scale changed dialog
+   637→        if(Core.settings.getBool("uiscalechanged", false)){
+   638→            Core.app.post(() -> Core.app.post(() -> {
+   639→                BaseDialog dialog = new BaseDialog("@confirm");
+   640→                dialog.setFillParent(true);
+   641→
+   642→                float[] countdown = {60 * 11};
+   643→                Runnable exit = () -> {
+   644→                    Core.settings.put("uiscale", 100);
+   645→                    Core.settings.put("uiscalechanged", false);
+   646→                    dialog.hide();
+   647→                    Core.app.exit();
+   648→                };
+   649→
+   650→                dialog.cont.label(() -> {
+   651→                    if(countdown[0] <= 0){
+   652→                        exit.run();
+   653→                    }
+   654→                    return Core.bundle.format("uiscale.reset", (int)((countdown[0] -= Time.delta) / 60f));
+   655→                }).pad(10f).expand().center();
+   656→
+   657→                dialog.buttons.defaults().size(200f, 60f);
+   658→                dialog.buttons.button("@uiscale.cancel", exit);
+   659→
+   660→                dialog.buttons.button("@ok", () -> {
+   661→                    Core.settings.put("uiscalechanged", false);
+   662→                    dialog.hide();
+   663→                });
+   664→
+   665→                dialog.show();
+   666→            }));
+   667→        }
+   668→    }
+   669→
+   670→    @Override
+   671→    public void update(){
+   672→        //this happens on Android and nobody knows why
+   673→        if(assets == null) return;
+   674→
+   675→        saves.update();
+   676→
+   677→        //update and load any requested assets
+   678→        try{
+   679→            assets.update();
+   680→        }catch(Exception ignored){
+   681→        }
+   682→
+   683→        input.updateState();
+   684→
+   685→        sound.update();
+   686→
+   687→        if(Core.input.keyTap(Binding.fullscreen)){
+   688→            boolean full = settings.getBool("fullscreen");
+   689→            graphics.setFullscreen(!full);
+   690→            settings.put("fullscreen", !full);
+   691→        }
+   692→
+   693→        if(Float.isNaN(Vars.player.x) || Float.isNaN(Vars.player.y)){
+   694→            player.set(0, 0);
+   695→            if(!player.dead()) player.unit().kill();
+   696→        }
+   697→        if(Float.isNaN(camera.position.x)) camera.position.x = world.unitWidth()/2f;
+   698→        if(Float.isNaN(camera.position.y)) camera.position.y = world.unitHeight()/2f;
+   699→
+   700→        if(!scene.hasKeyboard()){
+   701→            if(Core.input.keyTap(Binding.performanceMetrics)) Core.settings.toggle("showperformance");
+   702→        }
+   703→
+   704→        if(state.isGame()){
+   705→            input.update();
+   706→            input.updateSelectQuadtree();
+   707→            if(!state.isPaused()){
+   708→                indicators.update();
+   709→            }
+   710→
+   711→            //auto-update rpc every 5 seconds
+   712→            if(timer.get(0, 60 * 5)){
+   713→                platform.updateRPC();
+   714→            }
+   715→
+   716→            //unlock core items
+   717→            var core = state.rules.defaultTeam.core();
+   718→            if(!net.client() && core != null && state.isCampaign()){
+   719→                core.items.each((i, a) -> i.unlock());
+   720→            }
+   721→
+   722→            if(backgroundPaused && settings.getBool("backgroundpause") && !net.active() && !state.rules.pauseDisabled){
+   723→                state.set(State.paused);
+   724→            }
+   725→
+   726→            //cannot launch while paused
+   727→            if(state.isPaused() && renderer.isCutscene()){
+   728→                state.set(State.playing);
+   729→            }
+   730→
+   731→            if(!net.client() && Core.input.keyTap(Binding.pause) && !(state.isCampaign() && state.afterGameOver) && !renderer.isCutscene() && !scene.hasDialog() && !scene.hasKeyboard() && !ui.restart.isShown() && (state.is(State.paused) || state.is(State.playing))){
+   732→                if(state.rules.pauseDisabled){
+   733→                    ui.hudfrag.showPauseDisabled();
+   734→                }else{
+   735→                    state.set(state.isPaused() ? State.playing : State.paused);
+   736→                }
+   737→            }
+   738→
+   739→            if(state.isCampaign() && state.afterGameOver){
+   740→                state.set(State.paused);
+   741→            }
+   742→
+   743→            if((input instanceof DesktopInput ? Core.input.keyTap(Binding.menu) : Core.input.keyTap(KeyCode.back)) && !ui.restart.isShown() && !ui.minimapfrag.shown()){
+   744→                if(ui.chatfrag.shown()){
+   745→                    ui.chatfrag.hide();
+   746→                }else if(!ui.paused.isShown() && !scene.hasDialog()){
+   747→                    ui.paused.show();
+   748→                    if(!net.active() && !state.rules.pauseDisabled){
+   749→                        state.set(State.paused);
+   750→                    }
+   751→                }
+   752→            }
+   753→
+   754→            if(!mobile && Core.input.keyTap(Binding.screenshot) && !scene.hasField() && !scene.hasKeyboard()){
+   755→                renderer.takeMapScreenshot();
+   756→            }
+   757→
+   758→        }else{
+   759→            //this runs in the menu
+   760→            if(!state.isPaused()){
+   761→                Time.update();
+   762→            }
+   763→
+   764→            if(!scene.hasDialog() && !scene.root.getChildren().isEmpty() && !(scene.root.getChildren().peek() instanceof Dialog) && Core.input.keyTap(KeyCode.back)){
+   765→                platform.hide();
+   766→            }
+   767→        }
+   768→    }
+   769→}
+   770→

@@ -31,7 +31,6 @@ import { LAccess } from '../../logic/logic';
 import type { LAccessE } from '../../logic/logic';
 import { GeneratorBuild } from './powerblocks';
 import {
-  BehaviorBuild,
   Timers,
   canDraw,
   findRegion,
@@ -39,6 +38,7 @@ import {
   playSound,
   runEffect,
   st,
+  BehaviorBuild,
 } from './behavior-bridge';
 
 const tilesize = Vars.tilesize;
@@ -188,7 +188,10 @@ export class ImpactReactorBuild extends GeneratorBuild {
 
     // Java DrawPlasma.draw L36-47: 4 additive, counter-rotating plasma blobs
     if (Draw.batch !== null) {
-      Draw.batch.setBlendFunc(0x0302, 0x0001); // arc Blending.additive (SRC_ALPHA, ONE)
+      // arc Blending.additive (Blending.java L8): (SRC_ALPHA, ONE, ONE,
+      // ONE_MINUS_SRC_ALPHA) — all four factors (W18-B1: alpha-channel pair
+      // matters when drawn into FBOs, e.g. the effect buffer).
+      Draw.batch.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
       for (let i = 0; i < IMPACT_PLASMAS; i++) {
         const region = findRegion(`${this.block.name}-plasma-${i}`);
         if (region === null) continue;

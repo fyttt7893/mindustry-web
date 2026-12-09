@@ -1,0 +1,702 @@
+     1→/**
+     2→ * turrets.ts — behavior classes for turret blocks (W3-N).
+     3→ * Java sources:
+     4→ *   world/blocks/defense/turrets/{BaseTurret,ReloadTurret,Turret,ItemTurret,
+     5→ *   PowerTurret,LaserTurret,LiquidTurret}.java (+ approximations for the
+     6→ *   specialized erekir turrets, see file bottom).
+     7→ *
+     8→ * Port notes:
+     9→ * - Java TurretBuild shadows `Building.rotation` (0-3) with a float rotation
+    10→ *   in degrees. Here the float lives in `turRotation`; the integer tile
+    11→ *   rotation is synced each update when `block.rotate`.
+    12→ * - Target finding uses the behavior-bridge unit query (registered by the
+    13→ *   entities wave) + a world.builds() scan for enemy buildings. Default sort
+    14→ *   is closest-first (Java UnitSorts.closest).
+    15→ * - `Predict.intercept` IS ported (entities/predict.ts): targetPosition()
+    16→ *   leads moving targets by bullet speed (Turret.java L453-473). The
+    17→ *   `accurateDelay` charge-time offset stays 0 — no vanilla turret enables it
+    18→ *   (lancer sets accurateDelay = false, Blocks.java L3577).
+    19→ * - Ammo resolution: the FINAL content wave stores turret ammo as AmmoData
+    20→ *   records (content/blocks-def.ts) — `Map<Item, AmmoData>` for ItemTurrets,
+    21→ *   `Map<Liquid, AmmoData>` for LiquidTurrets, `shootType: AmmoData` for
+    22→ *   PowerTurrets. `bulletFromAmmoData()` materializes a live BulletType from
+    23→ *   such a record on first use (mirroring Java's inline anonymous bullets,
+    24→ *   which are real content entries).
+    25→ * - Shoot patterns: per-pattern bullet offsets + per-bullet DELAYS are 1:1
+    26→ *   with Java (delay = firstShotDelay + shotDelay·i, scheduled via Time.run
+    27→ *   with the barrel-counter swap — Turret.java L744-776; vanilla users:
+    28→ *   lancer firstShot 40, scatter 5, swarmer 5, salvo 3). Only the ShootHelix
+    29→ *   weave MOVER is unported (bullet-system limitation, documented deviation).
+    30→ */
+    31→import { Mathf } from '@/game/arc/util/math';
+    32→import { Time } from '@/game/arc/util/time';
+    33→import { Reads, Writes } from '@/game/arc/util/io';
+    34→import { Color } from '@/game/arc/graphics/color';
+    35→import { content, ContentType } from '@/game/mindustry/core/content';
+    36→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    37→import { Drawf } from '@/game/mindustry/graphics/drawf';
+    38→import { Layer } from '@/game/mindustry/graphics/layer';
+    39→import { Vars } from '@/game/mindustry/core/vars';
+    40→import { Team } from '@/game/mindustry/core/teams';
+    41→import { state } from '@/game/mindustry/core/state';
+    42→import { Predict } from '@/game/mindustry/entities/predict';
+    43→import { Building } from '../building';
+    44→import type { Block } from '../block';
+    45→import { BlockStatus } from '../block';
+    46→import { world } from '../world';
+    47→import type { Item, Liquid } from '../../type/types';
+    48→import type { AmmoData, ShootPatternData } from '../../content/blocks-def';
+    49→import {
+    50→  ArtilleryBulletType,
+    51→  BasicBulletType,
+    52→  BombBulletType,
+    53→  Bullet,
+    54→  BulletType,
+    55→  ContinuousBulletType,
+    56→  ContinuousLaserBulletType,
+    57→  FlakBulletType,
+    58→  LaserBoltBulletType,
+    59→  LaserBulletType,
+    60→  LightningBulletType,
+    61→  LiquidBulletType,
+    62→  MissileBulletType,
+    63→  RailBulletType,
+    64→  SapBulletType,
+    65→  ShrapnelBulletType,
+    66→  SpaceLiquidBulletType,
+    67→} from '../../entities/bullets';
+    68→import type { BulletOwner } from '../../entities/bullets';
+    69→import {
+    70→  Timers,
+    71→  UnitRef,
+    72→  angleTo,
+    73→  approachDelta,
+    74→  canDraw,
+    75→  findRegion,
+    76→  moveTowardAngle,
+    77→  playSound,
+    78→  queryUnits,
+    79→  runEffect,
+    80→  st,
+    81→  trnsx,
+    82→  trnsy,
+    83→  BehaviorBuild,
+    84→} from './behavior-bridge';
+    85→import { Effect, Pal, Interp, Drawf as DrawfFx } from '../../entities/effects';
+    86→import { LAccess } from '../../logic/logic';
+    87→import type { LAccessE } from '../../logic/logic';
+    88→// T10: turret active-sound loops (Turret.java L298/L498-499) + DrawParts
+    89→// dispatch (T12 — DrawTurret.java L90-119).
+    90→// M3: tractor-beam global loop voice (TractorBeamTurret.java L112-114 →
+    91→// SoundControl.java L357-460) + world-unload cleanup (weather.ts pattern).
+    92→import { getSound, calcPan, calcFalloff, type Sound } from '@/game/arc/audio/audio';
+    93→import { Core } from '@/game/core';
+    94→import { Events, ResetEvent, WorldLoadEvent } from '../../core/events';
+    95→import { renderer } from '../../graphics/renderer';
+    96→import { queueZDraw } from '../../graphics/blockrenderer';
+    97→import {
+    98→  DrawPart,
+    99→  PartMove,
+   100→  PartParams,
+   101→  PartProgress,
+   102→  RegionPart,
+   103→  ShapePart,
+   104→  arcAbsin,
+   105→  partParams,
+   106→  pp,
+   107→} from '../../graphics/drawparts';
+   108→
+   109→const tilesize = Vars.tilesize;
+   110→
+   111→/** Java Units.bestEnemy skips units on the derelict team. */
+   112→const TeamDerelictId = Team.derelict.id;
+   113→
+   114→// ===========================================================================
+   115→// stat interfaces (populated by content/blocks-def.ts — FINAL shapes)
+   116→// ===========================================================================
+   117→
+   118→/** BaseTurret + Turret fields (TurretBlock in blocks-def.ts). */
+   119→export interface TurretStats {
+   120→  range?: number;
+   121→  reload?: number;
+   122→  rotateSpeed?: number;
+   123→  /** inaccuracy in degrees */
+   124→  inaccuracy?: number;
+   125→  /** degrees within which the turret can shoot */
+   126→  shootCone?: number;
+   127→  targetAir?: boolean;
+   128→  targetGround?: boolean;
+   129→  /** whether buildings can be targeted (Turret.targetBlocks, default true) */
+   130→  targetBlocks?: boolean;
+   131→  /** Turret.targetUnderBlocks — also target blocks with underBullets (conveyors). Default TRUE (Java). */
+   132→  targetUnderBlocks?: boolean;
+   133→  /** turret can heal ally buildings (targetHealing) */
+   134→  targetHealing?: boolean;
+   135→  /** barrel sprite offset (Turret.shootX/shootY; shootY -inf = auto) */
+   136→  shootX?: number;
+   137→  shootY?: number;
+   138→  recoil?: number;
+   139→  recoilTime?: number;
+   140→  cooldownTime?: number;
+   141→  /** shoot warmup */
+   142→  shootWarmupSpeed?: number;
+   143→  minWarmup?: number;
+   144→  targetInterval?: number;
+   145→  newTargetInterval?: number;
+   146→  /** name of the shoot sound (audio wave) */
+   147→  shootSound?: string;
+   148→  /** Volume of the shoot sound (Turret.shootSoundVolume, default 1). */
+   149→  shootSoundVolume?: number;
+   150→  loopSound?: string;
+   151→  /** Active loop base volume (Turret.loopSoundVolume, default 0.5). */
+   152→  loopSoundVolume?: number;
+   153→  soundPitchMin?: number;
+   154→  soundPitchMax?: number;
+   155→  /** Number of per-barrel recoil counters (Turret.recoils, -1 = none). */
+   156→  recoils?: number;
+   157→  /** velocity randomization fraction (Turret.velocityRnd) */
+   158→  velocityRnd?: number;
+   159→  /** coolant consumer attached by the content wave (ConsumeCoolantDef). */
+   160→  coolant?: { amount: number } | null;
+   161→  coolantMultiplier?: number;
+   162→  /** shoot pattern data (blocks-def ShootPatternData — Java entities.pattern.*). */
+   163→  shootPattern?: ShootPatternData | null;
+   164→  /** whether the turret rotates to the target (default true) */
+   165→  rotate?: boolean;
+   166→  /** Whether the turret keeps tracking while charging (Turret.moveWhileCharging,
+   167→   *  default true; lancer false — Turret.java L80/L665-667). */
+   168→  moveWhileCharging?: boolean;
+   169→  /** Whether reload continues while charging (Turret.reloadWhileCharging, default
+   170→   *  true — no vanilla turret pauses; Turret.java L82/L717). */
+   171→  reloadWhileCharging?: boolean;
+   172→  /** Sound played once when a charge begins (Turret.chargeSound, default 'none';
+   173→   *  lancer 'chargeLancer' — Turret.java L126/L750). */
+   174→  chargeSound?: string;
+   175→  /** If true, ammo is only consumed once per shot regardless of bullet count (Turret.consumeAmmoOnce, default true). */
+   176→  consumeAmmoOnce?: boolean;
+   177→  /** Optional override for all shoot effects (Turret.shootEffect — null = the bullet type's own). */
+   178→  shootEffect?: string | null;
+   179→  /** Optional override for all smoke effects (Turret.smokeEffect). */
+   180→  smokeEffect?: string | null;
+   181→  /** Effect created when ammo is used (Turret.ammoUseEffect, default 'none'). */
+   182→  ammoUseEffect?: string;
+   183→  /** How far back casings eject from the block center (Turret.ammoEjectBack, default 1). */
+   184→  ammoEjectBack?: number;
+   185→  /** Screen shake intensity per shot (Turret.shake, default 0 = none). */
+   186→  shake?: number;
+   187→  /** DrawTurret.basePrefix (DrawTurret.java L27) — erekir turrets use "reinforced-"
+   188→   *  so the base falls back to reinforced-block-<size>. */
+   189→  basePrefix?: string;
+   190→  /** Visual elevation of the turret shadow, -1 = size/2 (Turret.java L149-150/L207). */
+   191→  elevation?: number;
+   192→  /** Power curve applied to visual recoil (Turret.recoilPow, default 1.8 — L146). */
+   193→  recoilPow?: number;
+   194→  /** Turret heat glow color (Turret.heatColor = Pal.turretHeat ab3400 — Turret.java L114). */
+   195→  heatColor?: Color;
+   196→  /** Ticks shoot warmup is held after losing target (Turret.warmupMaintainTime,
+   197→   *  default 0 = disabled; titan/smite/malign override 120 — L84). */
+   198→  warmupMaintainTime?: number;
+   199→  /** Minimum firing distance in world units (Turret.minRange, default 0). */
+   200→  minRange?: number;
+   201→  /** Extra lifetime fraction for artillery shells (Turret.scaleLifetimeOffset). */
+   202→  scaleLifetimeOffset?: number;
+   203→}
+   204→
+   205→/** TractorBeamTurret fields (TractorBeamTurret.java L24-26 — parallax). */
+   206→export interface TractorBeamTurretStats extends TurretStats {
+   207→  shootLength?: number;
+   208→  laserWidth?: number;
+   209→}
+   210→
+   211→/** ItemTurret ammo map (blocks-def ItemTurretBlock.ammoTypes: Map<Item, AmmoData>). */
+   212→export type AmmoTypesStat =
+   213→  | Map<Item, AmmoData>
+   214→  | [Item, AmmoData][]
+   215→  | { item: Item; ammo?: AmmoData; type?: AmmoData }[]
+   216→  | Record<string, AmmoData>;
+   217→
+   218→export interface ItemTurretStats extends TurretStats {
+   219→  ammoTypes?: AmmoTypesStat;
+   220→  ammoPerShot?: number;
+   221→  maxAmmo?: number;
+   222→}
+   223→
+   224→export interface LiquidTurretStats extends TurretStats {
+   225→  ammoTypes?: Map<Liquid, AmmoData> | [Liquid, AmmoData][] | Record<string, AmmoData>;
+   226→  extinguish?: boolean;
+   227→}
+   228→
+   229→export interface PowerTurretStats extends TurretStats {
+   230→  shootType?: AmmoData | null;
+   231→}
+   232→
+   233→export interface LaserTurretStats extends PowerTurretStats {
+   234→  shootDuration?: number;
+   235→  firingMoveFract?: number;
+   236→}
+   237→
+   238→// ===========================================================================
+   239→// AmmoData -> live BulletType materialization
+   240→// ===========================================================================
+   241→
+   242→/** Structural view of content/blocks-def AmmoData used by the converter. */
+   243→export type AmmoDataRef = AmmoData;
+   244→
+   245→/** Concrete BulletType for the abstract base (Java `new BulletType(...){}`). */
+   246→class PlainBulletType extends BulletType {}
+   247→
+   248→/** Extra data-driven fields on AmmoData not present on every bullet class. */
+   249→interface AmmoDataExtra {
+   250→  type?: string;
+   251→  speed?: number;
+   252→  damage?: number;
+   253→  lifetime?: number;
+   254→  ammoMultiplier?: number;
+   255→  reloadMultiplier?: number;
+   256→  rangeChange?: number;
+   257→  splashDamage?: number;
+   258→  splashDamageRadius?: number;
+   259→  status?: unknown;
+   260→  statusDuration?: number;
+   261→  pierce?: boolean;
+   262→  pierceCap?: number;
+   263→  collidesAir?: boolean;
+   264→  collidesGround?: boolean;
+   265→  collidesTiles?: boolean;
+   266→  homingPower?: number;
+   267→  homingRange?: number;
+   268→  knockback?: number;
+   269→  width?: number;
+   270→  height?: number;
+   271→  lightning?: number;
+   272→  lightningDamage?: number;
+   273→  lightningLength?: number;
+   274→  fragBullets?: number;
+   275→  fragDamage?: number;
+   276→  hitEffect?: string;
+   277→  despawnEffect?: string;
+   278→  shootEffect?: string;
+   279→  smokeEffect?: string;
+   280→  /** Bullet-type-level shoot sound (BulletType.shootSound — overrides the block's). */
+   281→  shootSound?: string;
+   282→  spawnUnit?: string;
+   283→  length?: number;
+   284→  buildingDamageMultiplier?: number;
+   285→  armorMultiplier?: number;
+   286→  pierceBuilding?: boolean;
+   287→  inaccuracy?: number;
+   288→  puddleLiquid?: Liquid | null;
+   289→  /** BulletType.hitColor override (meltdown: Pal.meltdownHit ffb98b — Blocks.java L4334). */
+   290→  hitColor?: string;
+   291→  /** BulletType.timescaleDamage (meltdown true — continuous lasers scale damage
+   292→   *  with state timeScale; Blocks.java L4337). */
+   293→  timescaleDamage?: boolean;
+   294→  /** BulletType.chargeEffect — string[] = Java MultiEffect children fired
+   295→   *  together (lancer: lancerLaserCharge + lancerLaserChargeBegin, Blocks.java L3587). */
+   296→  chargeEffect?: string | string[];
+   297→}
+   298→
+   299→const ammoBulletCache = new WeakMap<object, BulletType>();
+   300→
+   301→/**
+   302→ * Charge FX names per materialized bullet type (Java MultiEffect —
+   303→ * MultiEffect.java L18-24 fires EVERY child effect at the same position;
+   304→ * lancer: lancerLaserCharge + lancerLaserChargeBegin, Blocks.java L3587).
+   305→ * BulletType.chargeEffect holds a single name, so the full list rides here
+   306→ * and TurretBuild.shoot fires them all (MultiEffect semantics).
+   307→ */
+   308→const chargeEffectList = new WeakMap<BulletType, string[]>();
+   309→
+   310→/** All charge FX names for a bullet type (empty when none). */
+   311→function chargeEffectsOf(type: BulletType): string[] {
+   312→  const list = chargeEffectList.get(type);
+   313→  if (list != null) return list;
+   314→  return type.chargeEffect !== 'none' ? [type.chargeEffect] : [];
+   315→}
+   316→
+   317→/**
+   318→ * Materialize a live BulletType from an AmmoData record (the content wave's
+   319→ * representation of Java's inline anonymous bullets). Cached per record.
+   320→ * NOTE: depends on Bullets.load() having run (init() references the internal
+   321→ * lightning types).
+   322→ */
+   323→export function bulletFromAmmoData(data: AmmoDataRef): BulletType | null {
+   324→  if (data == null) return null;
+   325→  const cached = ammoBulletCache.get(data as unknown as object);
+   326→  if (cached !== undefined) return cached;
+   327→
+   328→  const d = data as AmmoDataExtra;
+   329→  let type: BulletType;
+   330→
+   331→  switch (d.type) {
+   332→    case 'BasicBulletType':
+   333→      type = new BasicBulletType(d.speed ?? 1, d.damage ?? 1);
+   334→      if (d.width !== undefined) (type as BasicBulletType).width = d.width;
+   335→      if (d.height !== undefined) (type as BasicBulletType).height = d.height;
+   336→      break;
+   337→    case 'ArtilleryBulletType':
+   338→      type = new ArtilleryBulletType(d.speed ?? 1, d.damage ?? 1);
+   339→      if (d.width !== undefined) (type as BasicBulletType).width = d.width;
+   340→      if (d.height !== undefined) (type as BasicBulletType).height = d.height;
+   341→      break;
+   342→    case 'FlakBulletType':
+   343→      type = new FlakBulletType(d.speed ?? 1, d.damage ?? 1);
+   344→      break;
+   345→    case 'MissileBulletType':
+   346→      type = new MissileBulletType(d.speed ?? 1, d.damage ?? 1);
+   347→      break;
+   348→    case 'LaserBoltBulletType':
+   349→      type = new LaserBoltBulletType(d.speed ?? 1, d.damage ?? 1);
+   350→      break;
+   351→    case 'BombBulletType':
+   352→      type = new BombBulletType(d.damage ?? 1, d.splashDamageRadius ?? 30);
+   353→      break;
+   354→    case 'LiquidBulletType':
+   355→      type = new LiquidBulletType();
+   356→      if (d.puddleLiquid != null) type.puddleLiquid = d.puddleLiquid as never;
+   357→      break;
+   358→    case 'SpaceLiquidBulletType':
+   359→      type = new SpaceLiquidBulletType();
+   360→      break;
+   361→    case 'SapBulletType':
+   362→      type = new SapBulletType();
+   363→      break;
+   364→    case 'ShrapnelBulletType':
+   365→      type = new ShrapnelBulletType();
+   366→      if (d.length !== undefined) (type as ShrapnelBulletType).length = d.length;
+   367→      break;
+   368→    case 'RailBulletType':
+   369→      type = new RailBulletType();
+   370→      if (d.length !== undefined) (type as RailBulletType).length = d.length;
+   371→      break;
+   372→    case 'LightningBulletType':
+   373→      type = new LightningBulletType();
+   374→      if (d.damage !== undefined) type.damage = d.damage;
+   375→      break;
+   376→    case 'LaserBulletType':
+   377→      type = new LaserBulletType(d.damage ?? 1);
+   378→      if (d.length !== undefined) (type as LaserBulletType).length = d.length;
+   379→      break;
+   380→    case 'ContinuousBulletType':
+   381→    case 'ContinuousFlameBulletType':
+   382→    case 'ContinuousLaserBulletType':
+   383→      type = d.type === 'ContinuousLaserBulletType'
+   384→        ? new ContinuousLaserBulletType(d.damage ?? 1)
+   385→        : new ContinuousBulletType(d.damage ?? 1);
+   386→      if (d.length !== undefined) (type as ContinuousBulletType).length = d.length;
+   387→      break;
+   388→    case 'PointLaserBulletType':
+   389→      // approximation: instant laser bolt (real class is renderer-oriented)
+   390→      type = new LaserBulletType(d.damage ?? 1);
+   391→      if (d.length !== undefined) (type as LaserBulletType).length = d.length;
+   392→      break;
+   393→    case 'BulletType':
+   394→    default:
+   395→      type = new PlainBulletType(d.speed ?? 1, d.damage ?? 1);
+   396→      break;
+   397→  }
+   398→
+   399→  // common data-driven fields (1:1 with the Java AmmoData keys used by content)
+   400→  if (d.lifetime !== undefined) type.lifetime = d.lifetime;
+   401→  if (d.ammoMultiplier !== undefined) type.ammoMultiplier = d.ammoMultiplier;
+   402→  if (d.reloadMultiplier !== undefined) type.reloadMultiplier = d.reloadMultiplier;
+   403→  if (d.rangeChange !== undefined) type.rangeChange = d.rangeChange;
+   404→  if (d.splashDamage !== undefined) type.splashDamage = d.splashDamage;
+   405→  if (d.splashDamageRadius !== undefined) type.splashDamageRadius = d.splashDamageRadius;
+   406→  if (d.status !== undefined && d.status !== null) type.status = d.status as never;
+   407→  if (d.statusDuration !== undefined) type.statusDuration = d.statusDuration;
+   408→  if (d.pierce !== undefined) type.pierce = d.pierce;
+   409→  if (d.pierceCap !== undefined) type.pierceCap = d.pierceCap;
+   410→  if (d.pierceBuilding !== undefined) type.pierceBuilding = d.pierceBuilding;
+   411→  if (d.collidesAir !== undefined) type.collidesAir = d.collidesAir;
+   412→  if (d.collidesGround !== undefined) type.collidesGround = d.collidesGround;
+   413→  if (d.collidesTiles !== undefined) type.collidesTiles = d.collidesTiles;
+   414→  if (d.homingPower !== undefined) type.homingPower = d.homingPower;
+   415→  if (d.homingRange !== undefined) type.homingRange = d.homingRange;
+   416→  if (d.knockback !== undefined) type.knockback = d.knockback;
+   417→  if (d.lightning !== undefined) type.lightning = d.lightning;
+   418→  if (d.lightningDamage !== undefined) type.lightningDamage = d.lightningDamage;
+   419→  if (d.lightningLength !== undefined) type.lightningLength = d.lightningLength;
+   420→  if (d.fragBullets !== undefined) {
+   421→    // content wave stores frag damage only; build a small frag bullet
+   422→    type.fragBullets = d.fragBullets;
+   423→    const frag = new PlainBulletType(d.speed ?? 1, d.fragDamage ?? (d.damage ?? 1) / 2);
+   424→    frag.lifetime = type.lifetime * 0.6;
+   425→    type.fragBullet = frag;
+   426→  }
+   427→  if (d.hitEffect !== undefined) type.hitEffect = d.hitEffect;
+   428→  if (d.despawnEffect !== undefined) type.despawnEffect = d.despawnEffect;
+   429→  if (d.shootEffect !== undefined) type.shootEffect = d.shootEffect;
+   430→  if (d.smokeEffect !== undefined) type.smokeEffect = d.smokeEffect;
+   431→  // Java: ammo-level shootSound (e.g. breach carbide Sounds.shootBreachCarbide,
+   432→  // Blocks.java L4411) — BulletType.shootSound wins over the block's (Turret.java L796).
+   433→  if (d.shootSound !== undefined) type.shootSound = d.shootSound;
+   434→  if (d.buildingDamageMultiplier !== undefined) type.buildingDamageMultiplier = d.buildingDamageMultiplier;
+   435→  if (d.armorMultiplier !== undefined) type.armorMultiplier = d.armorMultiplier;
+   436→  if (d.inaccuracy !== undefined) type.inaccuracy = d.inaccuracy;
+   437→  // W13-R1 L4 — meltdown shootType keys (Blocks.java L4334/L4337):
+   438→  // hitColor = Pal.meltdownHit (ffb98b — the class default would be colors[2]
+   439→  // ff9c5a, tinting the muzzle FX slightly off) + timescaleDamage = true
+   440→  // (continuous lasers only — BulletType field lives on ContinuousBulletType).
+   441→  if (d.timescaleDamage !== undefined && type instanceof ContinuousBulletType) {
+   442→    type.timescaleDamage = d.timescaleDamage;
+   443→  }
+   444→  if (d.hitColor !== undefined) type.hitColor = new Color().setHex(d.hitColor);
+   445→  // Charge FX: a list = Java MultiEffect children, fired together from
+   446→  // TurretBuild.shoot (see chargeEffectList).
+   447→  if (d.chargeEffect !== undefined) {
+   448→    const fx = Array.isArray(d.chargeEffect) ? d.chargeEffect : [d.chargeEffect];
+   449→    if (fx.length > 0 && fx[0] !== 'none') {
+   450→      type.chargeEffect = fx[0];
+   451→      chargeEffectList.set(type, fx);
+   452→    }
+   453→  }
+   454→  if (d.spawnUnit !== undefined && d.spawnUnit !== null) {
+   455→    const ut = content.getByName(ContentType.unit, d.spawnUnit);
+   456→    if (ut != null) type.spawnUnit = ut as never;
+   457→  }
+   458→
+   459→  type.init();
+   460→
+   461→  ammoBulletCache.set(data as unknown as object, type);
+   462→  return type;
+   463→}
+   464→
+   465→// ===========================================================================
+   466→// ammo entries
+   467→// ===========================================================================
+   468→
+   469→export class ItemEntry {
+   470→  amount = 0;
+   471→  private resolved: BulletType | null | undefined;
+   472→
+   473→  constructor(public item: Item, public data: AmmoDataRef) {}
+   474→
+   475→  type(): BulletType | null {
+   476→    if (this.resolved === undefined) this.resolved = bulletFromAmmoData(this.data);
+   477→    return this.resolved;
+   478→  }
+   479→}
+   480→
+   481→// ===========================================================================
+   482→// SoundLoop (T10 — active turret loop sounds)
+   483→// ===========================================================================
+   484→
+   485→/**
+   486→ * Port of mindustry/audio/SoundLoop.java — a looping sound at a position with
+   487→ * a 0.05·delta fade in/out, one per active turret (Turret.java L298:
+   488→ * `soundLoop = loopSound == Sounds.none ? null : new SoundLoop(loopSound,
+   489→ * loopSoundVolume)`; driven from updateTile L498-499).
+   490→ *
+   491→ * DEVIATION (documented): arc's `Core.audio.set(id, pan, volume)` — live
+   492→ * update of a playing voice — has no equivalent in the WebAudio port, so a
+   493→ * changed audible volume re-anchors the voice (stop + re-loop) once it moved
+   494→ * by >= 0.1, the same approach as the weather loop system (type/weather.ts
+   495→ * updateSoundLoops).
+   496→ */
+   497→class TurretSoundLoop {
+   498→  /** SoundLoop.java L10 — fadeSpeed. */
+   499→  private static readonly fadeSpeed = 0.05;
+   500→
+   501→  private voiceId = 0;
+   502→  private anchoredVol = -1;
+   503→  private volume = 0;
+   504→
+   505→  constructor(private readonly sound: Sound, private readonly baseVolume: number) {}
+   506→
+   507→  /** SoundLoop.update(x, y, play, volumeScl) (SoundLoop.java L25-47). */
+   508→  update(x: number, y: number, play: boolean, volumeScl: number): void {
+   509→    if (this.baseVolume <= 0) return;
+   510→
+   511→    if (play) {
+   512→      // Java L34-36: fade in.
+   513→      this.volume = Mathf.clamp(this.volume + TurretSoundLoop.fadeSpeed * Time.delta, 0, 1);
+   514→    } else {
+   515→      // Java L37-43: fade out; release the voice once silent.
+   516→      this.volume = Mathf.clamp(this.volume - TurretSoundLoop.fadeSpeed * Time.delta, 0, 1);
+   517→      if (this.volume <= 0.001) {
+   518→        this.stop();
+   519→        return;
+   520→      }
+   521→    }
+   522→
+   523→    const cam = renderer.camera;
+   524→    // Java L30/L45: sound.calcVolume(x, y) * volume * baseVolume * volumeScl —
+   525→    // calcVolume = calcFalloff (arc Sound.java L151-160, Audio.falloff 16000);
+   526→    // the sfxVolume factor is applied by the sound bus in this port.
+   527→    const vol = calcFalloff(x, y, cam.position.x, cam.position.y) * this.volume * this.baseVolume * volumeScl;
+   528→    const pan = calcPan(x, cam.position.x, cam.width);
+   529→
+   530→    if (this.voiceId <= 0) {
+   531→      if (vol > 0.01) {
+   532→        this.voiceId = this.sound.loop(vol, pan, 1, false);
+   533→        this.anchoredVol = vol;
+   534→      }
+   535→    } else if (vol <= 0.001) {
+   536→      this.stop();
+   537→    } else if (Math.abs(vol - this.anchoredVol) >= 0.1) {
+   538→      // DEViation (class doc): re-anchor instead of Core.audio.set.
+   539→      this.sound.stopVoice(this.voiceId);
+   540→      this.voiceId = this.sound.loop(vol, pan, 1, false);
+   541→      this.anchoredVol = vol;
+   542→    }
+   543→  }
+   544→
+   545→  /** SoundLoop.stop (L49-55). */
+   546→  stop(): void {
+   547→    if (this.voiceId > 0) {
+   548→      this.sound.stopVoice(this.voiceId);
+   549→      this.voiceId = 0;
+   550→      this.volume = 0;
+   551→    }
+   552→    this.anchoredVol = -1;
+   553→  }
+   554→}
+   555→
+   556→/** Normalize AmmoTypesStat into [item, AmmoData][] pairs. */
+   557→export function normalizeAmmoTypes(stat: AmmoTypesStat | undefined): [Item, AmmoDataRef][] {
+   558→  if (stat == null) return [];
+   559→  const out: [Item, AmmoDataRef][] = [];
+   560→  if (stat instanceof Map) {
+   561→    for (const [item, data] of stat) {
+   562→      if (item != null && data != null) out.push([item as Item, data]);
+   563→    }
+   564→  } else if (Array.isArray(stat)) {
+   565→    for (const entry of stat) {
+   566→      if (Array.isArray(entry)) {
+   567→        if (entry[0] != null && entry[1] != null) out.push([entry[0] as Item, entry[1]]);
+   568→      } else if (entry != null && entry.item != null) {
+   569→        const data = entry.ammo ?? entry.type;
+   570→        if (data != null) out.push([entry.item, data]);
+   571→      }
+   572→    }
+   573→  } else {
+   574→    for (const itemName of Object.keys(stat)) {
+   575→      const item = content.getByName<Item>(ContentType.item, itemName);
+   576→      const data = (stat as Record<string, AmmoDataRef>)[itemName];
+   577→      if (item != null && data != null) out.push([item, data]);
+   578→    }
+   579→  }
+   580→  return out;
+   581→}
+   582→
+   583→/** Normalize LiquidTurret ammo stats into [liquid, AmmoData][] pairs. */
+   584→export function normalizeLiquidAmmoTypes(stat: LiquidTurretStats['ammoTypes']): [Liquid, AmmoDataRef][] {
+   585→  if (stat == null) return [];
+   586→  const out: [Liquid, AmmoDataRef][] = [];
+   587→  if (stat instanceof Map) {
+   588→    for (const [liquid, data] of stat) {
+   589→      if (liquid != null && data != null) out.push([liquid as Liquid, data]);
+   590→    }
+   591→  } else if (Array.isArray(stat)) {
+   592→    for (const [liquid, data] of stat) {
+   593→      if (liquid != null && data != null) out.push([liquid as Liquid, data]);
+   594→    }
+   595→  } else {
+   596→    for (const liquidName of Object.keys(stat)) {
+   597→      const liquid = content.getByName<Liquid>(ContentType.liquid, liquidName);
+   598→      const data = (stat as Record<string, AmmoDataRef>)[liquidName];
+   599→      if (liquid != null && data != null) out.push([liquid, data]);
+   600→    }
+   601→  }
+   602→  return out;
+   603→}
+   604→
+   605→// ===========================================================================
+   606→// TurretBuild base
+   607→// ===========================================================================
+   608→
+   609→/** A turret target: unit or building. */
+   610→export interface TargetPos {
+   611→  x: number;
+   612→  y: number;
+   613→  hitSize: number;
+   614→  team: { id: number };
+   615→  dead: boolean;
+   616→  isValid(): boolean;
+   617→}
+   618→
+   619→export class TurretBuild extends BehaviorBuild {
+   620→  /** float turret rotation in degrees (Java TurretBuild.rotation). */
+   621→  turRotation = 0;
+   622→  reloadCounter = 0;
+   623→  target: TargetPos | null = null;
+   624→  targetPosX = 0;
+   625→  targetPosY = 0;
+   626→  logicControlTime = -1;
+   627→  logicShooting = false;
+   628→  wasShooting = false;
+   629→  isShooting = false;
+   630→  shootWarmup = 0;
+   631→  warmupHold = 0;
+   632→  charge = 0;
+   633→  curRecoil = 0;
+   634→  heat = 0;
+   635→  totalShots = 0;
+   636→  barrelCounter = 0;
+   637→  queuedBullets = 0;
+   638→  activationTimer = 0;
+   639→  /** Java TurretBuild.soundLoop (Turret.java L298) — built lazily on first
+   640→   *  update (null when loopSound == Sounds.none). */
+   641→  protected soundLoop: TurretSoundLoop | null | undefined;
+   642→  /** Java TurretBuild.curRecoils (Turret.java L297) — per-barrel recoil
+   643→   *  counters (duo 2, cyclone 3); null while Turret.recoils <= 0. */
+   644→  curRecoils: number[] | null = null;
+   645→
+   646→  // ------------------------------------------------------------------ stats
+   647→
+   648→  get range(): number {
+   649→    const base = st<TurretStats>(this.block).range ?? 80;
+   650→    const ammo = this.peekAmmo();
+   651→    return ammo != null && ammo.rangeChange > 0 ? base + ammo.rangeChange : base;
+   652→  }
+   653→
+   654→  get reload(): number {
+   655→    return st<TurretStats>(this.block).reload ?? 10;
+   656→  }
+   657→
+   658→  get rotateSpeed(): number {
+   659→    return st<TurretStats>(this.block).rotateSpeed ?? 5;
+   660→  }
+   661→
+   662→  get shootCone(): number {
+   663→    return st<TurretStats>(this.block).shootCone ?? 8;
+   664→  }
+   665→
+   666→  get ammoPerShot(): number {
+   667→    return st<ItemTurretStats>(this.block).ammoPerShot ?? 1;
+   668→  }
+   669→
+   670→  get maxAmmo(): number {
+   671→    return st<ItemTurretStats>(this.block).maxAmmo ?? 30;
+   672→  }
+   673→
+   674→  get rotatesToTarget(): boolean {
+   675→    return st<TurretStats>(this.block).rotate !== false;
+   676→  }
+   677→
+   678→  get shootsAir(): boolean {
+   679→    return st<TurretStats>(this.block).targetAir !== false;
+   680→  }
+   681→
+   682→  get shootsGround(): boolean {
+   683→    return st<TurretStats>(this.block).targetGround !== false;
+   684→  }
+   685→
+   686→  /** Java Turret.consumeAmmoOnce (default true). */
+   687→  get consumeAmmoOnce(): boolean {
+   688→    return st<TurretStats>(this.block).consumeAmmoOnce !== false;
+   689→  }
+   690→
+   691→  /** Java shoot.firstShotDelay (ShootPattern.java L11 — lancer 40, Blocks.java L3565). */
+   692→  get firstShotDelay(): number {
+   693→    return st<TurretStats>(this.block).shootPattern?.firstShotDelay ?? 0;
+   694→  }
+   695→
+   696→  /** Java TurretBuild.progress (Turret.java L425-427) — clamp(reloadCounter /
+   697→   *  reload); LaserTurretBuild overrides with 1 - clamp (LaserTurret.java
+   698→   *  L110-112). Used by DrawTurret parts (1 - progress). */
+   699→  progressValue(): number {
+   700→    return Mathf.clamp(this.reloadCounter / this.reload);
+
+[showing lines 1-700 of 3174; use offset=701 with limit to continue reading]

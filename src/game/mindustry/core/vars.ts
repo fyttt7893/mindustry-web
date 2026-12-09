@@ -11,6 +11,7 @@ import { Core } from '@/game/core';
 import { Fi, WebFiles } from '@/game/arc/files/fi';
 import { settings as sharedSettings, Settings } from '@/game/arc/settings';
 import { base64Encode } from '@/game/arc/util/io';
+import { Scl } from '@/game/arc/util/math';
 import { Color } from '@/game/arc/graphics/color';
 import { state } from './state';
 import { Team } from './teams';
@@ -235,13 +236,64 @@ export function appSettings(): Settings {
   return (Core.settings as Settings | null) ?? sharedSettings;
 }
 
-function detectMobile(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+/** Forced device mode (round-7 item 13): the `?device=mobile|desktop` URL query
+ *  param. Highest priority — wins over auto-detection. No persistence: the mode
+ *  is read ONCE at module load; switching requires a page RELOAD (the whole UI
+ *  tree, input handler and styles branch on `Vars.mobile` at construction time).
+ *  Web equivalent of Java Vars.testMobile (Vars.java L200-203 "if true, game is
+ *  set up in mobile mode, even on desktop. used for debugging"; Vars.java L378
+ *  `mobile = Core.app.isMobile() || testMobile`) — a forced param, not a saved
+ *  setting, so QA/development can A-B both input schemes. */
+export type ForcedDevice = 'mobile' | 'desktop' | null;
+
+function readForcedDevice(): ForcedDevice {
+  if (typeof window === 'undefined' || window.location == null) return null;
   try {
-    return window.matchMedia('(pointer: coarse)').matches;
+    const value = new URLSearchParams(window.location.search).get('device');
+    return value === 'mobile' || value === 'desktop' ? value : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** The forced mode from `?device=` (null = auto-detect). */
+export const forcedDevice: ForcedDevice = readForcedDevice();
+
+/**
+ * Auto-detection (used only when `?device=` is absent). Java: `mobile` is a
+ * BUILD/platform flag (Core.app.isMobile() — the Android/iOS builds; Vars.java
+ * L378). The web equivalent is the device's PRIMARY input + UA:
+ *  1. '(pointer: coarse)' — the primary pointer is touch (phones/tablets).
+ *  2. Mobile UA strings (Android/iPhone/iPad/…/Mobile).
+ *  3. iPadOS 13+ masquerades as desktop Safari: Macintosh UA + multi-touch.
+ *  4. Legacy 'ontouchstart' — only when there is NO fine pointer at all
+ *     (touchscreen laptops keep a fine primary pointer and stay desktop).
+ * Reload-only: like the forced param, the result is fixed for the page load.
+ */
+function autoDetectMobile(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+      return true;
+    }
+  } catch { /* matchMedia unavailable — fall through */ }
+  const nav = typeof navigator !== 'undefined' ? navigator : null;
+  const ua = nav?.userAgent ?? '';
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua)) {
+    return true;
+  }
+  // iPadOS desktop-mode Safari: Macintosh UA with >1 touch points.
+  const touchPoints = nav?.maxTouchPoints ?? 0;
+  if (/Macintosh/.test(ua) && touchPoints > 1) return true;
+  // Legacy touch signal, only without a fine primary pointer.
+  if ('ontouchstart' in window) {
+    try {
+      if (typeof window.matchMedia !== 'function' || !window.matchMedia('(pointer: fine)').matches) {
+        return true;
+      }
+    } catch { return true; }
+  }
+  return false;
 }
 
 /** Loads (and falls back for) the player name from settings (Control.createPlayer). */
@@ -250,13 +302,39 @@ export function loadName(): void {
   Vars.player.name = stored.length > 0 ? stored : 'Player';
 }
 
+/**
+ * The mobile-only 'keyboard' pref (Java SettingsMenuDialog.java L378-386: on
+ * mobile builds, checking "keyboard" swaps in DesktopInput). Boot-time tier
+ * per W14-M2b: `?device=` > settings 'keyboard' > UA auto-detect. The port's
+ * input mode is boot-fixed (no runtime control.setInput swap), so a saved
+ * keyboard=true boots desktop input/UI on a touch device; toggling back =
+ * `?device=mobile` or unchecking the pref + reload.
+ */
+function keyboardPref(): boolean {
+  try {
+    return appSettings().getBool('keyboard', false);
+  } catch {
+    return false;
+  }
+}
+
 export const Vars = {
   /** main application name, capitalized */
   appName: 'Mindustry',
   /** the local player */
   player: new Player(),
-  /** whether the game is running on a mobile device (touch/coarse pointer) */
-  mobile: detectMobile(),
+  /**
+   * Whether the game is running in mobile input/UI mode (Java Vars.mobile,
+   * Vars.java L378 `mobile = Core.app.isMobile() || testMobile`). Three-way
+   * model (round-7 item 13a): `?device=mobile|desktop` FORCES the mode
+   * (highest priority); then a saved mobile 'keyboard' pref boots desktop
+   * mode (see keyboardPref); otherwise auto-detected from pointer type + UA
+   * (see autoDetectMobile). Reload-only — dynamic changes (e.g. folding a
+   * convertible) are NOT tracked; the flag is read once at module load.
+   */
+  mobile: forcedDevice === 'mobile' ? true : forcedDevice === 'desktop' ? false : !keyboardPref() && autoDetectMobile(),
+  /** The `?device=` override behind `mobile` ('mobile' | 'desktop' | null = auto). */
+  forcedDevice,
   /** whether the game is running on a headless server */
   headless: false,
   /** whether the graphical game client has loaded */
@@ -374,6 +452,26 @@ export const Vars = {
     return this.dataDirectory.child('server_list.json');
   },
 };
+
+// W14-M2b wiring patch: apply the mobile UI scale EARLY — graphics/renderer.ts
+// evaluates `export const renderer = new RendererImpl()` at module load and
+// reads Scl (targetscale), before ui/mobileui.ts's applyMobileScl() runs.
+// arc Scl.java L20-34 mobile branch (addition=0, product=1 per Vars.java L516):
+// max(round((density/1.5)/0.5)*0.5, 1). Desktop keeps Scl=1 (byte-identical).
+// W15-P2 (W15-R3b CRITICAL #1): Java's density multiplies LOGICAL sizes in the
+// PHYSICAL-pixel space (AndroidGraphics.getWidth() = surface px); this port's
+// UI/scene space is CSS px (= physical/dpr, webapp.ts graphics.setSize), so the
+// Java formula must be divided by dpr to land on the same on-screen fractions
+// (dpr 1 → Scl 1, desktop unchanged; dpr 2.625 → 0.762; dpr 3 → 0.667).
+if (Vars.mobile && typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number') {
+  const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  Scl.set(Math.max(Math.round((dpr / 1.5) / 0.5) * 0.5, 1) / dpr); // /dpr: CSS-px space ≡ Java physical/dpr
+}
+
+// Boot global for arc-layer consumers (arc/scene tooltip offset) that must not
+// import mindustry/vars (strict arc→mindustry import boundary; same pattern as
+// __mindustryBundle).
+(globalThis as unknown as { __mindustryMobile__?: boolean }).__mindustryMobile__ = Vars.mobile;
 
 // apply the stored player name at import time (Java: Control.createPlayer)
 loadName();

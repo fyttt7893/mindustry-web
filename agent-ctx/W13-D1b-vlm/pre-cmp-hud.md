@@ -1,0 +1,11 @@
+# pre-cmp-hud
+
+**1. TEXT WEIGHT: slightly-bolder.** IMG2's glyphs ("FPS: 26", "Mem: 97mb", "Obtain: 0/15", "Copper") show noticeably thicker stroke width relative to their cap height than IMG1's ("Wave 10", "7 Enemies Remaining", "Wave in 3:56"). The white text in IMG2 fills its glyph interior more heavily; IMG1's strokes are thinner/finer (e.g., the strokes of "Enemies" and "Remaining" in IMG1 are thin relative to glyph size, while "Mem: 97mb" in IMG2 has chunkier strokes). It's not a huge jump — the font style is otherwise consistent — so "slightly-bolder" rather than "much-bolder."
+
+**2. TEXT CRISPNESS: match / acceptable, no ghosting.** IMG2's glyphs have clean, hard pixel edges with no visible blur, halo bleed, or double-strike artifacts. Comparing edges at equal effective zoom (IMG1's text is somewhat larger per-glyph due to different crop framing), both show crisp aliased pixel-art edges typical of the font rasterization. No smear on the diagonal strokes of "/" in "/15" or the numerals "26". Only minor caveat: the copper item icon is soft/blurry (looks nearest-neighbor upscaled from a low-res sprite), but that's an icon, not text.
+
+**3. OUTLINE: match.** Both images use a thin dark outline ring around white/yellow text. In IMG2 ("Copper", "Mem: 97mb") the outline is roughly one pixel-width equivalent around each glyph; in IMG1 ("Wave in 3:56", white text) the outline is similarly thin and uniform. Ring thickness relative to glyph size is comparable, and quality is fine in both — no broken or patchy outline spots visible in IMG2.
+
+**4. ITEM ICON PLACEMENT: sits on the line correctly, but slightly oversized and slightly offset low.**
+- **Vertical position:** The copper icon's vertical center sits on the baseline region of the "Copper" text — it does not overlap any letters (there's clear whitespace between the icon and the "C" of Copper). However, its bottom extends a bit below the text baseline, so it reads as sitting slightly *below* the text's vertical center rather than perfectly centered — mildly low-hanging.
+- **Size:** The icon height is roughly ~1.3–1.4× the cap-height of "Copper," i.e., a bit larger than the text height. Vanilla-style inline item icons are typically ~equal to cap height. Sensible/recognizable, but slightly oversized for inline text embedding — worth shrinking ~20–25% for ideal alignment.

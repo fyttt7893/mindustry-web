@@ -1,0 +1,902 @@
+     1→/**
+     2→ * production.ts — behavior classes for production/crafting blocks (W3-N).
+     3→ * Java sources:
+     4→ *   world/blocks/production/{Drill,GenericCrafter,AttributeCrafter,Pump,
+     5→ *   SolidPump,Separator,WallCrafter}.java
+     6→ *
+     7→ * This file also covers the "crafting" family (GenericCrafter + subclasses);
+     8→ * a separate crafting.ts was not needed — all crafting logic fits here.
+     9→ *
+    10→ * Stats are read through structural `*Stats` interfaces populated by the
+    11→ * content wave. Heat-based crafters (HeatCrafter, e.g. atmospheric-concentrator)
+    12→ * run with the GenericCrafterBuild behavior — heat input is treated as
+    13→ * satisfied (documented deviation; heat wave can refine).
+    14→ */
+    15→import { Mathf } from '@/game/arc/util/math';
+    16→import { Time } from '@/game/arc/util/time';
+    17→import { Reads, Writes } from '@/game/arc/util/io';
+    18→import { content, ContentType } from '@/game/mindustry/core/content';
+    19→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    20→import { Color } from '@/game/arc/graphics/color';
+    21→import { Align, GlyphLayout } from '@/game/arc/graphics/font';
+    22→import { Core } from '@/game/core';
+    23→import { bundle } from '../../core/bundles';
+    24→import { Effect, Interp, Pal } from '../../entities/effects';
+    25→import { AttributeCrafter, BaseTurretBlock, BeamDrillBlock, BurstDrillBlock, FrackerBlock, GenericDrill, PumpBlock, SolidPumpBlock, ThermalGeneratorBlock, WallCrafterBlock } from '../../content/blocks-def';
+    26→import { Vars } from '@/game/mindustry/core/vars';
+    27→import { state } from '@/game/mindustry/core/state';
+    28→import { Layer } from '../../graphics/layer';
+    29→import { blockrenderer, crackRegions, maxCrackSize } from '../../graphics/blockrenderer';
+    30→import { Building } from '../building';
+    31→import type { Block } from '../block';
+    32→import { world } from '../world';
+    33→import { Geometry } from '../tile';
+    34→import { Drawf } from '../../graphics/drawf'; // W12-A3c P6: canonical dashLine
+    35→import { drawPowerBlockPlace } from './powerblocks'; // W12-A3c P1
+    36→import type { Tile } from '../tile';
+    37→import type { Item, Liquid } from '../../type/types';
+    38→import { ItemStack } from '../../type/types';
+    39→import { Attribute, ConsumeLiquidBase } from '../block';
+    40→import {
+    41→  Timers,
+    42→  approachDelta,
+    43→  playSound,
+    44→  randomRange,
+    45→  canDraw,
+    46→  findRegion,
+    47→  runEffect,
+    48→  st,
+    49→  BehaviorBuild,
+    50→} from './behavior-bridge';
+    51→
+    52→// ===========================================================================
+    53→// stat interfaces (populated by content/blocks-def.ts)
+    54→// ===========================================================================
+    55→
+    56→/** Drill.java fields. */
+    57→export interface DrillStats {
+    58→  tier?: number;
+    59→  drillTime?: number;
+    60→  hardnessDrillMultiplier?: number;
+    61→  liquidBoostIntensity?: number;
+    62→  warmupSpeed?: number;
+    63→  rotateSpeed?: number;
+    64→  drawMineItem?: boolean;
+    65→  /** Drill.drawRim (Drill.java L68, default false; blast-drill sets true). */
+    66→  drawRim?: boolean;
+    67→  /** Drill.drawSpinSprite (Drill.java L69, default true — no vanilla drill disables it). */
+    68→  drawSpinSprite?: boolean;
+    69→  /** Drill.heatColor (Drill.java L70, default ff5512). */
+    70→  heatColor?: Color;
+    71→  drillEffectChance?: number;
+    72→  /** Effect played when an item is produced (Drill.drillEffect, default 'mine'; 'mineBig'/'mineHuge'/'mineImpact' on large/impact drills). */
+    73→  drillEffect?: string;
+    74→  /** Drill FX spawn radius (Drill.drillEffectRnd, -1 = block size). */
+    75→  drillEffectRnd?: number;
+    76→  updateEffectChance?: number;
+    77→  updateEffect?: string;
+    78→  /** item the drill cannot mine (Java blockedItem — Drill.init() folds it into blockedItems). */
+    79→  blockedItem?: Item | null;
+    80→  /** items the drill cannot mine (Java blockedItems: Seq<Item>) */
+    81→  blockedItems?: Item[];
+    82→  /** per-item drill time multipliers (Java ObjectFloatMap<Item>, default 1). */
+    83→  drillMultipliers?: Map<Item, number>;
+    84→}
+    85→
+    86→/** Java GenericCrafter.legacyReadWarmup — only the cultivator sets it (Blocks.java). */
+    87→const legacyReadWarmupBlocks = new Set(['cultivator']);
+    88→
+    89→/** GenericCrafter.java fields. */
+    90→export interface GenericCrafterStats {
+    91→  craftTime?: number;
+    92→  outputItem?: ItemStack | null;
+    93→  outputItems?: ItemStack[] | null;
+    94→  outputLiquid?: LiquidStackDef | null;
+    95→  outputLiquids?: LiquidStackDef[] | null;
+    96→  liquidOutputDirections?: number[];
+    97→  dumpExtraLiquid?: boolean;
+    98→  ignoreLiquidFullness?: boolean;
+    99→  warmupSpeed?: number;
+   100→  /** AttributeCrafter */
+   101→  attribute?: string;
+   102→  baseEfficiency?: number;
+   103→  boostScale?: number;
+   104→  maxBoost?: number;
+   105→  minEfficiency?: number;
+   106→  displayEfficiency?: boolean;
+   107→  scaleLiquidConsumption?: boolean;
+   108→  /** Separator */
+   109→  results?: ItemStack[];
+   110→  /** effect names (entities wave) */
+   111→  craftEffect?: string;
+   112→  updateEffect?: string;
+   113→  updateEffectChance?: number;
+   114→}
+   115→
+   116→/** mindustry.type.LiquidStack. */
+   117→export interface LiquidStackDef {
+   118→  liquid: Liquid;
+   119→  amount: number;
+   120→}
+   121→
+   122→/** Pump.java fields. */
+   123→export interface PumpStats {
+   124→  pumpAmount?: number;
+   125→  consumeTime?: number;
+   126→  warmupSpeed?: number;
+   127→}
+   128→
+   129→/** SolidPump.java fields (water-extractor). */
+   130→export interface SolidPumpStats {
+   131→  pumpAmount?: number;
+   132→  rotateSpeed?: number;
+   133→  updateEffectChance?: number;
+   134→  /** SolidPump.updateEffect (L20, Fx.none; oil-extractor sets Fx.pulverize). */
+   135→  updateEffect?: string;
+   136→  baseEfficiency?: number;
+   137→  attribute?: string;
+   138→  /** result liquid name (content lookup when not a Liquid instance) */
+   139→  result?: Liquid | string;
+   140→}
+   141→
+   142→/** WallCrafter.java fields (cliff-crusher). */
+   143→export interface WallCrafterStats {
+   144→  drillTime?: number;
+   145→  rotateSpeed?: number;
+   146→  output?: Item | string;
+   147→  tieDirection?: number;
+   148→  /** WallCrafter.liquidBoostIntensity (L37, 1.6) — no vanilla instance has a
+   149→   *  liquid booster (large-cliff-crusher's hydrogen is a plain consumer),
+   150→   *  kept for parity. */
+   151→  liquidBoostIntensity?: number;
+   152→  /** WallCrafter.updateEffect (L39, Fx.mineWallSmall). */
+   153→  updateEffect?: string;
+   154→  /** WallCrafter.updateEffectChance (L40, 0.02). */
+   155→  updateEffectChance?: number;
+   156→  /** WallCrafter.itemBoostIntensity (L47, 1.6) — graphite booster on large-cliff-crusher. */
+   157→  itemBoostIntensity?: number;
+   158→  /** WallCrafter.boostItemUseTime (L45, 120). */
+   159→  boostItemUseTime?: number;
+   160→}
+   161→
+   162→/** BurstDrill.java fields (impact/eruption drills — content/blocks-def.ts BurstDrillBlock). */
+   163→export interface BurstDrillStats extends DrillStats {
+   164→  /** BurstDrill.shake (L18). */
+   165→  shake?: number;
+   166→  /** BurstDrill.arrowSpacing / arrowOffset (L27). */
+   167→  arrowSpacing?: number;
+   168→  arrowOffset?: number;
+   169→  /** BurstDrill.arrows (L28, Java default 3). */
+   170→  arrows?: number;
+   171→  /** BurstDrill.arrowColor (L29, feb380). */
+   172→  arrowColor?: Color;
+   173→  /** BurstDrill.baseArrowColor (L29, 6e7080). */
+   174→  baseArrowColor?: Color;
+   175→  /** BurstDrill.glowColor (L30, = arrowColor.cpy()). */
+   176→  glowColor?: Color;
+   177→  /** BurstDrill.invertedTime (L26, 200). */
+   178→  invertedTime?: number;
+   179→  /** BurstDrill.speedCurve (L19, Interp.pow2In). */
+   180→  speedCurve?: (a: number) => number;
+   181→  /** BurstDrill.drillSound (L32, Sounds.drillImpact) + volume/pitch rand (L33). */
+   182→  drillSound?: string;
+   183→  drillSoundVolume?: number;
+   184→  drillSoundPitchRand?: number;
+   185→}
+   186→
+   187→/** Java Drill.heatColor default (Drill.java L70: Color.valueOf("ff5512")). */
+   188→const drillHeatColor = new Color().setHex('ff5512');
+   189→
+   190→/** Java BurstDrill.arrowColor default (BurstDrill.java L29). */
+   191→const burstArrowColor = new Color().setHex('feb380');
+   192→
+   193→/** Java BurstDrill.baseArrowColor default (BurstDrill.java L29). */
+   194→const burstBaseArrowColor = new Color().setHex('6e7080');
+   195→
+   196→/** Scratch color for BurstDrillBuild's glow (Java Tmp.c2, BurstDrill.java L177). */
+   197→const burstTmpC2 = new Color();
+   198→
+   199→// ===========================================================================
+   200→// Drill
+   201→// ===========================================================================
+   202→
+   203→/**
+   204→ * Java BuildingComp.drawCracks (BuildingComp.java L1237-1245), called as
+   205→ * drawDefaultCracks() from DrillBuild/SolidPumpBuild/BurstDrillBuild.draw —
+   206→ * cracks drawn BETWEEN the base region and the rotator (Drill.java L350-352,
+   207→ * SolidPump.java L107-109, BurstDrill.java L135). The block.drawCracks clause
+   208→ * of the Java guard is subsumed: these classes always draw their cracks
+   209→ * (their drawCracks() override below keeps BlockRenderer's OUTER pass a
+   210→ * no-op — W12-R9b C8).
+   211→ */
+   212→function drawDefaultCracks(build: Building): void {
+   213→  if (build.block === null || !build.damaged() || build.block.size > maxCrackSize) return;
+   214→  const cracks = blockrenderer.cracks;
+   215→  if (cracks === null) return;
+   216→  const id = build.pos();
+   217→  const region = cracks[build.block.size - 1]?.[Mathf.clamp(Math.trunc((1 - build.healthf()) * crackRegions), 0, crackRegions - 1)] ?? null;
+   218→  if (region === null) return;
+   219→  Draw.colorla(0.2, 0.1 + (1 - build.healthf()) * 0.6);
+   220→  Draw.rect(region, build.x, build.y, (id % 4) * 90);
+   221→  Draw.color();
+   222→}
+   223→
+   224→export class DrillBuild extends BehaviorBuild {
+   225→  /** Java field `progress` (renamed: Building.progress() is a method in the port). */
+   226→  progressv = 0;
+   227→  /** Java field `warmup` (renamed: Building.warmup() is a method in the port). */
+   228→  warmupv = 0;
+   229→  timeDrilled = 0;
+   230→  lastDrillSpeed = 0;
+   231→
+   232→  dominantItems = 0;
+   233→  dominantItem: Item | null = null;
+   234→
+   235→  shouldConsume(): boolean {
+   236→    return this.items!.total < this.block.itemCapacity && this.enabled && this.dominantItem !== null;
+   237→  }
+   238→
+   239→  shouldAmbientSound(): boolean {
+   240→    return this.efficiency > 0.01 && this.items!.total < this.block.itemCapacity;
+   241→  }
+   242→
+   243→  /** Java DrillBuild.drawCracks (Drill.java L339) — EMPTY override: cracks
+   244→   *  are drawn inside draw() (the blockCracks sandwich); BlockRenderer's
+   245→   *  outer virtual call (BlockRenderer.java L748-752) must be a no-op —
+   246→   *  dispatched via blockrenderer's per-instance check (W12-R9b C8).
+   247→   *  BurstDrillBuild inherits this override through DrillBuild. */
+   248→  drawCracks(): void {}
+   249→
+   250→  /** drill warmup visual */
+   251→  warmupValue(): number {
+   252→    return this.warmupv;
+   253→  }
+   254→
+   255→  onProximityUpdate(): void {
+   256→    super.onProximityUpdate();
+   257→    // Java DrillBuild.onProximityUpdate: countOre(tile); dominantItem/Items
+   258→    // read the block-level return fields (Drill.java L198-229 + countOre use).
+   259→    countOre(this.block, this.tile);
+   260→    this.dominantItem = drillReturnItem;
+   261→    this.dominantItems = drillReturnCount;
+   262→  }
+   263→
+   264→  getDrillTime(item: Item): number {
+   265→    return drillTimeOf(this.block, item);
+   266→  }
+   267→
+   268→  updateTile(): void {
+   269→    if (this.timer(Timers.dump, 5 / this.timeScaleValue())) {
+   270→      this.dump(this.dominantItem !== null && this.items!.has(this.dominantItem) ? this.dominantItem : null);
+   271→    }
+   272→
+   273→    if (this.dominantItem === null) {
+   274→      return;
+   275→    }
+   276→
+   277→    this.timeDrilled += this.warmupv * this.delta();
+   278→
+   279→    const delay = this.getDrillTime(this.dominantItem);
+   280→    const stats = st<DrillStats>(this.block);
+   281→
+   282→    if (this.items!.total < this.block.itemCapacity && this.dominantItems > 0 && this.efficiency > 0) {
+   283→      const speed = Mathf.lerp(1, stats.liquidBoostIntensity ?? 1.6, this.optionalEfficiency) * this.efficiency;
+   284→
+   285→      this.lastDrillSpeed = (speed * this.dominantItems * this.warmupv) / delay;
+   286→      this.warmupv = approachDelta(this.warmupv, speed, stats.warmupSpeed ?? 0.015);
+   287→      this.progressv += this.delta() * this.dominantItems * speed * this.warmupv;
+   288→
+   289→      // Java: Mathf.chanceDelta(updateEffectChance * warmup)
+   290→      const updateChance = (stats.updateEffectChance ?? 0) * this.warmupv;
+   291→      if (updateChance > 0 && Math.random() < updateChance * Time.delta) {
+   292→        runEffect(stats.updateEffect, this.x + randomRange(this.block.size * 2), this.y + randomRange(this.block.size * 2));
+   293→      }
+   294→    } else {
+   295→      this.lastDrillSpeed = 0;
+   296→      this.warmupv = approachDelta(this.warmupv, 0, stats.warmupSpeed ?? 0.015);
+   297→      return;
+   298→    }
+   299→
+   300→    if (this.dominantItems > 0 && this.progressv >= delay && this.items!.total < this.block.itemCapacity) {
+   301→      const amount = Math.trunc(this.progressv / delay);
+   302→      for (let i = 0; i < amount; i++) {
+   303→        this.offload(this.dominantItem!);
+   304→      }
+   305→
+   306→      this.progressv %= delay;
+   307→
+   308→      // Java: Drill.java L322-323 — wasVisible && Mathf.chanceDelta(
+   309→      // drillEffectChance * warmup) → drillEffect.at(x + range(drillEffectRnd),
+   310→      // y + range(drillEffectRnd), dominantItem.color). drillEffectRnd < 0
+   311→      // becomes the block size (Drill.init L96).
+   312→      const drillChance = (stats.drillEffectChance ?? 0.02) * this.warmupv;
+   313→      if (drillChance > 0 && Math.random() < drillChance * Time.delta) {
+   314→        const rnd = stats.drillEffectRnd != null && stats.drillEffectRnd >= 0 ? stats.drillEffectRnd : this.block.size;
+   315→        runEffect(stats.drillEffect ?? 'mine', this.x + randomRange(rnd), this.y + randomRange(rnd), 0, this.dominantItem!.color.packRgba());
+   316→      }
+   317→    }
+   318→  }
+   319→
+   320→  progressValue(): number {
+   321→    return this.dominantItem === null ? 0 : Mathf.clamp(this.progressv / this.getDrillTime(this.dominantItem));
+   322→  }
+   323→
+   324→  draw(): void {
+   325→    // Java: DrillBuild.draw (Drill.java L345-377) — 1:1 (W12-F1 D4a + D16).
+   326→    if (!canDraw()) return;
+   327→    const stats = st<DrillStats>(this.block);
+   328→
+   329→    const region = findRegion(this.block.name);
+   330→    if (region !== null) Draw.rect(region, this.x, this.y);
+   331→
+   332→    Draw.z(Layer.blockCracks);
+   333→    drawDefaultCracks(this);
+   334→    Draw.z(Layer.blockAfterCracks);
+   335→
+   336→    if (stats.drawRim === true) {
+   337→      // Java L347-348 + L355-362: s = 0.3, ts = 0.6; rim drawn additive at a
+   338→      // pulsing warmup alpha (blast-drill only — Blocks.java L2904).
+   339→      const rim = findRegion(`${this.block.name}-rim`);
+   340→      if (rim !== null) {
+   341→        const s = 0.3, ts = 0.6;
+   342→        Draw.color(stats.heatColor ?? drillHeatColor);
+   343→        Draw.alpha(this.warmupv * ts * (1 - s + Mathf.absin(Time.time, 3, s)));
+   344→        Draw.batch!.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303); // Java: Draw.blend(Blending.additive)
+   345→        Draw.rect(rim, this.x, this.y);
+   346→        Draw.batch!.blend();
+   347→        Draw.color();
+   348→      }
+   349→    }
+   350→
+   351→    const rotator = findRegion(`${this.block.name}-rotator`);
+   352→    if (rotator !== null) {
+   353→      if (stats.drawSpinSprite !== false) {
+   354→        Drawf.spinSprite(rotator, this.x, this.y, this.timeDrilled * (stats.rotateSpeed ?? 2)); // Java L365
+   355→      } else {
+   356→        Draw.rect(rotator, this.x, this.y, this.timeDrilled * (stats.rotateSpeed ?? 2)); // Java L367
+   357→      }
+   358→    }
+   359→
+   360→    const top = findRegion(`${this.block.name}-top`);
+   361→    if (top !== null) Draw.rect(top, this.x, this.y);
+   362→
+   363→    if (this.dominantItem !== null && stats.drawMineItem !== false) {
+   364→      // Java DrillBuild.draw (Drill.java L372-376): itemRegion ("@-item" /
+   365→      // "drill-item-@size") tinted with the dominant item's color at region
+   366→      // size. (Previously looked up "<item>" — an atlas name that does not
+   367→      // exist for items — so the mine item never drew.)
+   368→      const itemRegion = drillItemRegion(this.block);
+   369→      if (itemRegion !== null) {
+   370→        Draw.color(this.dominantItem.color);
+   371→        Draw.rect(itemRegion, this.x, this.y);
+   372→        Draw.color();
+   373→      }
+   374→    }
+   375→  }
+   376→
+   377→  // Java: Drill.java L380-382 — save revision 1 (progress/warmup fields).
+   378→  version(): number {
+   379→    return 1;
+   380→  }
+   381→
+   382→  write(write: Writes): void {
+   383→    write.f(this.progressv);
+   384→    write.f(this.warmupv);
+   385→  }
+   386→
+   387→  read(read: Reads, revision: number): void {
+   388→    // Java DrillBuild.read: fields only exist since revision 1.
+   389→    if (revision >= 1) {
+   390→      this.progressv = read.f();
+   391→      this.warmupv = read.f();
+   392→    }
+   393→  }
+   394→}
+   395→
+   396→// ===========================================================================
+   397→// BurstDrill (impact drill / eruption drill) — charge-up arrows, NO rotator
+   398→// ===========================================================================
+   399→
+   400→/**
+   401→ * Java BurstDrill.BurstDrillBuild (BurstDrill.java L70-181) — the impact and
+   402→ * eruption drills use a completely different draw from DrillBuild: a charge-up
+   403→ * arrows animation (4 directions × `arrows` arrows lerping baseArrowColor →
+   404→ * arrowColor, additive blur pass, glow) with NO rotator spin at all. Ported
+   405→ * 1:1 in W12-F1 (R6-D4e); applies to blocks whose content class is
+   406→ * BurstDrillBlock (impact-drill, eruption-drill).
+   407→ */
+   408→export class BurstDrillBuild extends DrillBuild {
+   409→  /** Java L72: used so the lights don't fade out immediately. */
+   410→  smoothProgress = 0;
+   411→  /** Java L73: 0..1 flash of the inverted top after each burst. */
+   412→  invertTime = 0;
+   413→
+   414→  updateTile(): void {
+   415→    // Java: BurstDrillBuild.updateTile (BurstDrill.java L76-120).
+   416→    if (this.dominantItem === null) {
+   417→      return;
+   418→    }
+   419→
+   420→    const stats = st<BurstDrillStats>(this.block);
+   421→
+   422→    if (this.invertTime > 0) this.invertTime -= this.delta() / (stats.invertedTime ?? 200); // Java L81
+   423→
+   424→    if (this.timer(Timers.dump, 5 / this.timeScaleValue())) {
+   425→      this.dump(this.items!.has(this.dominantItem) ? this.dominantItem : null);
+   426→    }
+   427→
+   428→    const delay = this.getDrillTime(this.dominantItem);
+   429→
+   430→    this.smoothProgress = Mathf.lerpDelta(this.smoothProgress, this.progressv / (delay - 20), 0.1); // Java L89
+   431→
+   432→    if (this.items!.total <= this.block.itemCapacity - this.dominantItems && this.dominantItems > 0 && this.efficiency > 0) {
+   433→      this.warmupv = approachDelta(this.warmupv, this.progressv / delay, 0.01); // Java L92
+   434→
+   435→      const speed = Mathf.lerp(1, stats.liquidBoostIntensity ?? 1.6, this.optionalEfficiency) * this.efficiency;
+   436→
+   437→      this.timeDrilled += (stats.speedCurve ?? Interp.pow2In)(this.progressv / delay) * speed; // Java L96 (NOT delta-scaled)
+   438→
+   439→      this.lastDrillSpeed = (1 / delay) * speed * this.dominantItems;
+   440→      this.progressv += this.delta() * speed; // Java L99 — no dominantItems/warmup factor
+   441→    } else {
+   442→      this.warmupv = approachDelta(this.warmupv, 0, 0.01);
+   443→      this.lastDrillSpeed = 0;
+   444→      return;
+   445→    }
+   446→
+   447→    if (this.dominantItems > 0 && this.progressv >= delay && this.items!.total < this.block.itemCapacity) {
+   448→      for (let i = 0; i < this.dominantItems; i++) {
+   449→        this.offload(this.dominantItem!);
+   450→      }
+   451→
+   452→      this.invertTime = 1; // Java L111
+   453→      this.progressv %= delay;
+   454→
+   455→      if (this.wasVisible) {
+   456→        // Java L115-118: shake + drillSound + drillEffect (colored).
+   457→        Effect.shake(stats.shake ?? 0, stats.shake ?? 0, this.x, this.y);
+   458→        playSound(stats.drillSound ?? 'drillImpact', this.x, this.y,
+   459→          stats.drillSoundVolume ?? 0.6, 1 + Mathf.range(stats.drillSoundPitchRand ?? 0.1));
+   460→        const rnd = stats.drillEffectRnd != null && stats.drillEffectRnd >= 0 ? stats.drillEffectRnd : this.block.size;
+   461→        runEffect(stats.drillEffect ?? 'mine', this.x + randomRange(rnd), this.y + randomRange(rnd), 0, this.dominantItem!.color.packRgba());
+   462→      }
+   463→    }
+   464→  }
+   465→
+   466→  override ambientVolume(): number {
+   467→    // Java L122-125: super.ambientVolume() * Mathf.pow(progress(), 4f).
+   468→    return super.ambientVolume() * Math.pow(this.progressValue(), 4);
+   469→  }
+   470→
+   471→  override shouldConsume(): boolean {
+   472→    // Java L127-130.
+   473→    return this.items!.total <= this.block.itemCapacity - this.dominantItems && this.enabled;
+   474→  }
+   475→
+   476→  draw(): void {
+   477→    // Java: BurstDrillBuild.draw (BurstDrill.java L133-179) — no rotator, no
+   478→    // rim; cracks inline (L135, no z-wrap in Java), charge arrows + glow.
+   479→    if (!canDraw()) return;
+   480→    const stats = st<BurstDrillStats>(this.block);
+   481→
+   482→    const region = findRegion(this.block.name);
+   483→    if (region !== null) Draw.rect(region, this.x, this.y);
+   484→    drawDefaultCracks(this);
+   485→
+   486→    const top = findRegion(`${this.block.name}-top`);
+   487→    if (top !== null) Draw.rect(top, this.x, this.y);
+   488→    const topInvert = findRegion(`${this.block.name}-top-invert`);
+   489→    if (this.invertTime > 0 && topInvert !== null) {
+   490→      // Java L138-142
+   491→      Draw.alpha(Interp.pow3Out(this.invertTime));
+   492→      Draw.rect(topInvert, this.x, this.y);
+   493→      Draw.color();
+   494→    }
+   495→
+   496→    if (this.dominantItem !== null && stats.drawMineItem !== false) {
+   497→      // Java L144-148
+   498→      const itemRegion = drillItemRegion(this.block);
+   499→      if (itemRegion !== null) {
+   500→        Draw.color(this.dominantItem.color);
+   501→        Draw.rect(itemRegion, this.x, this.y);
+   502→        Draw.color();
+   503→      }
+   504→    }
+   505→
+   506→    const arrowRegion = findRegion(`${this.block.name}-arrow`);
+   507→    const arrowBlurRegion = findRegion(`${this.block.name}-arrow-blur`);
+   508→    const glowRegion = findRegion(`${this.block.name}-glow`);
+   509→    const arrowColor = stats.arrowColor ?? burstArrowColor;
+   510→    const baseArrowColor = stats.baseArrowColor ?? burstBaseArrowColor;
+   511→    const arrows = stats.arrows ?? 3;
+   512→    const arrowSpacing = stats.arrowSpacing ?? 4;
+   513→    const arrowOffset = stats.arrowOffset ?? 0;
+   514→
+   515→    const fract = this.smoothProgress;
+   516→    Draw.color(arrowColor);
+   517→    if (arrowRegion !== null) {
+   518→      for (let i = 0; i < 4; i++) {
+   519→        for (let j = 0; j < arrows; j++) {
+   520→          // Java L154-156
+   521→          const arrowFract = arrows - 1 - j;
+   522→          const a = Mathf.clamp(fract * arrows - arrowFract);
+   523→          const len = j * arrowSpacing + arrowOffset;
+   524→          const ax = this.x + Mathf.cosDeg(i * 90 + 45) * len;
+   525→          const ay = this.y + Mathf.sinDeg(i * 90 + 45) * len;
+   526→
+   527→          // Java L159-161
+   528→          Draw.z(Layer.block);
+   529→          Draw.colorLerp(baseArrowColor, arrowColor, a);
+   530→          Draw.rect(arrowRegion, ax, ay, i * 90);
+   531→
+   532→          Draw.color(arrowColor);
+   533→
+   534→          if (arrowBlurRegion !== null) {
+   535→            // Java L165-171
+   536→            Draw.z(Layer.blockAdditive);
+   537→            Draw.batch!.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303); // Java: Draw.blend(Blending.additive)
+   538→            Draw.alpha(Math.pow(a, 10));
+   539→            Draw.rect(arrowBlurRegion, ax, ay, i * 90);
+   540→            Draw.batch!.blend();
+   541→          }
+   542→        }
+   543→      }
+   544→    }
+   545→    Draw.color();
+   546→
+   547→    if (glowRegion !== null) {
+   548→      // Java L176-178: Drawf.additive(glowRegion, Tmp.c2.set(glowColor)
+   549→      //   .a(Mathf.pow(fract, 3f) * glowColor.a), x, y).
+   550→      const glowColor = stats.glowColor ?? burstArrowColor.cpy();
+   551→      Drawf.additive(glowRegion,
+   552→        burstTmpC2.setc(glowColor).aof(Math.pow(fract, 3) * glowColor.a),
+   553→        this.x, this.y);
+   554→    }
+   555→  }
+   556→}
+   557→
+   558→// ===========================================================================
+   559→// Drill + BeamDrill placement drawing (W12-A4) — Java Drill.drawPlace,
+   560→// BeamDrill.drawPlace, Drawf.dashLine, Block.drawPlaceText
+   561→// ===========================================================================
+   562→
+   563→/** Java Vars.tilesize (8). */
+   564→const tilesize = Vars.tilesize;
+   565→
+   566→/** Java Vars.iconSmall (8*3). */
+   567→const iconSmall = 8 * 3;
+   568→
+   569→/**
+   570→ * arc Strings.fixed (arc-core/src/arc/util/Strings.java L727-760) — fixed-point
+   571→ * string with exactly `places` decimals. Used by Bundle.formatFloat
+   572→ * (arc I18NBundle.java L472-474: format(get(key), Strings.fixed(value, places))).
+   573→ */
+   574→function stringsFixed(d: number, places: number): string {
+   575→  const negative = d < 0;
+   576→  d = Math.abs(d);
+   577→  // Java: dec.append((int)(float)(d * Math.pow(10, decimalPlaces) + 0.0001f))
+   578→  const dec = String(Math.trunc(Math.fround(d * Math.pow(10, places) + Math.fround(0.0001))));
+   579→  const decimalPosition = dec.length - places;
+   580→  let result = negative ? '-' : '';
+   581→  if (places === 0) {
+   582→    return negative ? `-${dec}` : dec;
+   583→  } else if (decimalPosition > 0) {
+   584→    // insert a dot in the right place
+   585→    result += `${dec.substring(0, decimalPosition)}.${dec.substring(decimalPosition)}`;
+   586→  } else {
+   587→    result += '0.';
+   588→    // insert leading zeroes into the decimal part
+   589→    for (let p = decimalPosition; p < 0; p++) result += '0';
+   590→    result += dec;
+   591→  }
+   592→  return result;
+   593→}
+   594→
+   595→/** Java Core.bundle.formatFloat(key, value, places) — I18NBundle.java L472-474. */
+   596→function bundleFormatFloat(key: string, value: number, places: number): string {
+   597→  return bundle.get(key, [stringsFixed(value, places)]);
+   598→}
+   599→
+   600→
+   601→/**
+   602→ * Java Block.drawPlaceText (world/Block.java L531-533): outline-font text at
+   603→ * the place position, colored accent/remove by validity. Returns text width.
+   604→ * (File-local port — block.ts is not A4-owned; merge note in W12-A4.md.)
+   605→ */
+   606→function drawPlaceText(text: string, block: Block, x: number, y: number, valid: boolean): number {
+   607→  return drawPlaceTextColored(text, block, x, y, valid ? Pal.accent : Pal.remove, true);
+   608→}
+   609→
+   610→/** Java Pools.obtain(GlyphLayout.class) reuse (Block.drawPlaceText). */
+   611→const placeTextLayout = new GlyphLayout();
+   612→
+   613→/**
+   614→ * Java Block.drawPlaceText (world/Block.java L535-565): draws a quarter-scale
+   615→ * outline-font string with a two-pass underline above the placement position.
+   616→ */
+   617→function drawPlaceTextColored(text: string, block: Block, x: number, y: number, color: Color, drawLine: boolean): number {
+   618→  // Java: if(renderer.pixelate) return 0 — the port has no pixelate mode (off).
+   619→  const font = Core.fonts?.get('outline');
+   620→  if (font === undefined) return 0;
+   621→
+   622→  const layout = placeTextLayout;
+   623→  const ints = font.usesIntegerPositions();
+   624→  font.setUseIntegerPositions(false);
+   625→  // Java: 1f / 4f / Scl.scl(1f); Scl.scl(1) == 1 on desktop/web (arc Scl.java)
+   626→  font.data.setScale(1 / 4 / 1);
+   627→  layout.setText(font, text);
+   628→
+   629→  const width = layout.width;
+   630→
+   631→  font.color.setc(color); // Java font.setColor(color)
+   632→  const dx = x * tilesize + block.offset, dy = y * tilesize + block.offset + (block.size * tilesize) / 2 + 3;
+   633→  font.draw(text, dx, dy + layout.height + 1, undefined, Align.center);
+   634→  const lineY = dy - 1;
+   635→  if (drawLine) {
+   636→    Lines.stroke(2, Color.darkGray);
+   637→    Lines.line(dx - layout.width / 2 - 2, lineY, dx + layout.width / 2 + 1.5, lineY);
+   638→    Lines.stroke(1, color);
+   639→    Lines.line(dx - layout.width / 2 - 2, lineY, dx + layout.width / 2 + 1.5, lineY);
+   640→  }
+   641→
+   642→  font.setUseIntegerPositions(ints);
+   643→  font.color.setc(Color.white); // Java font.setColor(Color.white)
+   644→  font.data.setScale(1);
+   645→  Draw.reset();
+   646→
+   647→  return width;
+   648→}
+   649→
+   650→/** Java Drill countOre return fields (Drill.java L47-48, protected). */
+   651→let drillReturnItem: Item | null = null;
+   652→let drillReturnCount = 0;
+   653→
+   654→/** Java Drill.getDrillTime (Drill.java L170-172) — block level. */
+   655→function drillTimeOf(block: Block, item: Item): number {
+   656→  const stats = st<DrillStats>(block);
+   657→  const mult = stats.drillMultipliers?.get(item) ?? 1;
+   658→  return ((stats.drillTime ?? 300) + (stats.hardnessDrillMultiplier ?? 50) * item.hardness) / mult;
+   659→}
+   660→
+   661→/** Java Drill.canMine (Drill.java L231-236) — block level. */
+   662→function drillCanMine(block: Block, tile: Tile): boolean {
+   663→  if (tile.block.isStatic()) return false;
+   664→  // Java blockedItems: Seq<Item> — object containment, not names. (Java
+   665→  // Drill.init() folds a lone blockedItem into blockedItems; the port has no
+   666→  // Drill.init hook, so fold it here — behaviorally identical.)
+   667→  const stats = st<DrillStats>(block);
+   668→  const blocked = stats.blockedItems ?? (stats.blockedItem != null ? [stats.blockedItem] : []);
+   669→  const drops = tile.drop();
+   670→  return drops !== null && drops.hardness <= (stats.tier ?? 1) && !blocked.includes(drops);
+   671→}
+   672→
+   673→/**
+   674→ * Java Drill.countOre (Drill.java L198-229): counts minable ore under the
+   675→ * block, then picks the dominant item (ascending sort by (!lowPriority,
+   676→ * count, id) → last element). Results in drillReturnItem/drillReturnCount.
+   677→ */
+   678→function countOre(block: Block, tile: Tile): void {
+   679→  drillReturnItem = null;
+   680→  drillReturnCount = 0;
+   681→
+   682→  const oreCount = new Map<number, number>();
+   683→
+   684→  const tiles: Tile[] = [];
+   685→  tile.getLinkedTilesAs(block, tiles);
+   686→  for (const other of tiles) {
+   687→    if (drillCanMine(block, other)) {
+   688→      const drop = other.drop()!;
+   689→      oreCount.set(drop.id, (oreCount.get(drop.id) ?? 0) + 1);
+   690→    }
+   691→  }
+   692→
+   693→  const itemArray = [...oreCount.keys()].map((id) => content.get<Item>(ContentType.item, id));
+   694→  itemArray.sort((item1, item2) => {
+   695→    const type = Number(!item1.lowPriority) - Number(!item2.lowPriority);
+   696→    if (type !== 0) return type;
+   697→    const amounts = (oreCount.get(item1.id) ?? 0) - (oreCount.get(item2.id) ?? 0);
+   698→    if (amounts !== 0) return amounts;
+   699→    return item1.id - item2.id;
+   700→  });
+   701→
+   702→  if (itemArray.length === 0) {
+   703→    return;
+   704→  }
+   705→
+   706→  drillReturnItem = itemArray[itemArray.length - 1];
+   707→  drillReturnCount = oreCount.get(drillReturnItem.id) ?? 0;
+   708→}
+   709→
+   710→/**
+   711→ * Drill itemRegion — Java @Load(value = "@-item", fallback = "drill-item-@size")
+   712→ * (Drill.java L74): "<name>-item" (impact/eruption drills ship one), falling
+   713→ * back to "drill-item-<size>".
+   714→ */
+   715→function drillItemRegion(block: Block) {
+   716→  return findRegion(`${block.name}-item`) ?? findRegion(`drill-item-${block.size}`);
+   717→}
+   718→
+   719→/**
+   720→ * Java Drill.drawPlace (Drill.java L140-168): ore count / drill speed text
+   721→ * above the cursor tile + the item icon, or the drill-tier requirement when
+   722→ * only un-mineable ore is present.
+   723→ */
+   724→function drillDrawPlace(block: Block, x: number, y: number, _rotation: number, valid: boolean): void {
+   725→  // Java super.drawPlace → Block.drawPlace (Block.java L491-494:
+   726→  // drawPotentialLinks + drawOverlay) — potential power/beam links drawing is
+   727→  // not ported yet (see W12-A4.md remaining list).
+   728→
+   729→  const tile = world.tile(x, y);
+   730→  if (tile === null) return;
+   731→
+   732→  countOre(block, tile);
+   733→
+   734→  if (drillReturnItem !== null) {
+   735→    const width = drawPlaceText(bundleFormatFloat('bar.drillspeed', (60 / drillTimeOf(block, drillReturnItem)) * drillReturnCount, 2), block, x, y, valid);
+   736→    const dx = x * tilesize + block.offset - width / 2 - 4, dy = y * tilesize + block.offset + (block.size * tilesize) / 2 + 5, s = iconSmall / 4;
+   737→    const iconRegion = findRegion(drillReturnItem.icon());
+   738→    if (iconRegion !== null) {
+   739→      Draw.mixcol(Color.darkGray, 1);
+   740→      Draw.rect(iconRegion, dx, dy - 1, s, s);
+   741→      Draw.reset();
+   742→      Draw.rect(iconRegion, dx, dy, s, s);
+   743→    }
+   744→
+   745→    if (st<DrillStats>(block).drawMineItem !== false) {
+   746→      const itemRegion = drillItemRegion(block);
+   747→      if (itemRegion !== null) {
+   748→        Draw.color(drillReturnItem.color);
+   749→        Draw.rect(itemRegion, tile.worldx() + block.offset, tile.worldy() + block.offset);
+   750→        Draw.color();
+   751→      }
+   752→    }
+   753→  } else {
+   754→    const stats = st<DrillStats>(block);
+   755→    const tier = stats.tier ?? 1;
+   756→    const blocked = stats.blockedItems ?? (stats.blockedItem != null ? [stats.blockedItem] : []);
+   757→    const tiles: Tile[] = [];
+   758→    tile.getLinkedTilesAs(block, tiles);
+   759→    // Java: find(t -> t.drop() != null && (t.drop().hardness > tier || blockedItems.contains(t.drop())))
+   760→    let to: Tile | null = null;
+   761→    for (const t of tiles) {
+   762→      const drop = t.drop();
+   763→      if (drop !== null && (drop.hardness > tier || blocked.includes(drop))) {
+   764→        to = t;
+   765→        break;
+   766→      }
+   767→    }
+   768→    const item = to === null ? null : to.drop();
+   769→    if (item !== null) {
+   770→      drawPlaceText(bundle.get('bar.drilltierreq'), block, x, y, valid);
+   771→    }
+   772→  }
+   773→}
+   774→
+   775→/** BeamDrill.java fields carried on BeamDrillBlock (content/blocks-def.ts L992). */
+   776→interface BeamDrillPlaceStats {
+   777→  drillTime?: number;
+   778→  range?: number;
+   779→  tier?: number;
+   780→  /** Not on the TS class — read structurally; no vanilla bore sets either. */
+   781→  drillMultipliers?: Map<Item, number>;
+   782→  blockedItems?: Item[] | Set<Item>;
+   783→}
+   784→
+   785→/** Java BeamDrill.getDrillTime (BeamDrill.java L216-218) — block level. */
+   786→function beamDrillTimeOf(block: Block, item: Item): number {
+   787→  const s = st<BeamDrillPlaceStats>(block);
+   788→  const m = s.drillMultipliers != null ? (s.drillMultipliers.get(item) ?? 1) : 1;
+   789→  return (s.drillTime ?? 200) / m;
+   790→}
+   791→
+   792→/** Java BeamDrill blockedItems membership (BeamDrill.java L154/L205). */
+   793→function beamBlockedHas(block: Block, item: Item): boolean {
+   794→  const b = st<BeamDrillPlaceStats>(block).blockedItems;
+   795→  if (b == null) return false;
+   796→  if (b instanceof Set) return b.has(item);
+   797→  return b.includes(item);
+   798→}
+   799→
+   800→/**
+   801→ * Java BeamDrill.drawPlace (BeamDrill.java L138-195): a dashed line from each
+   802→ * side of the block toward the first solid wall-ore tile in range (red when
+   803→ * nothing mineable found, accent while placing), then the drill speed text +
+   804→ * item icon — or the drill-tier requirement when only un-mineable ore exists.
+   805→ */
+   806→function beamDrillDrawPlace(block: Block, x: number, y: number, rotation: number, valid: boolean): void {
+   807→  const s = st<BeamDrillPlaceStats>(block);
+   808→  const range = s.range ?? 5;
+   809→  const tier = s.tier ?? 1;
+   810→
+   811→  let item: Item | null = null, invalidItem: Item | null = null;
+   812→  let multiple = false;
+   813→  let count = 0;
+   814→
+   815→  const p1 = { x: 0, y: 0 }; // Java Tmp.p1
+   816→
+   817→  for (let i = 0; i < block.size; i++) {
+   818→    block.nearbySide(x, y, rotation, i, p1);
+   819→
+   820→    let j = 0;
+   821→    let found: Item | null = null;
+   822→    for (; j < range; j++) {
+   823→      const rx = p1.x + Geometry.d4x[rotation] * j, ry = p1.y + Geometry.d4y[rotation] * j;
+   824→      const other = world.tile(rx, ry);
+   825→      if (other !== null && other.solid()) {
+   826→        const drop = other.wallDrop();
+   827→        if (drop !== null) {
+   828→          if (drop.hardness <= tier && !beamBlockedHas(block, drop)) {
+   829→            found = drop;
+   830→            count++;
+   831→          } else {
+   832→            invalidItem = drop;
+   833→          }
+   834→        }
+   835→        break;
+   836→      }
+   837→    }
+   838→
+   839→    if (found !== null) {
+   840→      // check if multiple items will be drilled
+   841→      if (item !== found && item !== null) {
+   842→        multiple = true;
+   843→      }
+   844→      item = found;
+   845→    }
+   846→
+   847→    const len = Math.min(j, range - 1);
+   848→    Drawf.dashLine(found === null ? Pal.remove : Pal.placing,
+   849→      p1.x * tilesize,
+   850→      p1.y * tilesize,
+   851→      (p1.x + Geometry.d4x[rotation] * len) * tilesize,
+   852→      (p1.y + Geometry.d4y[rotation] * len) * tilesize,
+   853→    );
+   854→  }
+   855→
+   856→  if (item !== null) {
+   857→    const width = drawPlaceText(bundleFormatFloat('bar.drillspeed', (60 / beamDrillTimeOf(block, item)) * count, 2), block, x, y, valid);
+   858→    if (!multiple) {
+   859→      const dx = x * tilesize + block.offset - width / 2 - 4, dy = y * tilesize + block.offset + (block.size * tilesize) / 2 + 5, is = iconSmall / 4;
+   860→      const iconRegion = findRegion(item.icon());
+   861→      if (iconRegion !== null) {
+   862→        Draw.mixcol(Color.darkGray, 1);
+   863→        Draw.rect(iconRegion, dx, dy - 1, is, is);
+   864→        Draw.reset();
+   865→        Draw.rect(iconRegion, dx, dy, is, is);
+   866→      }
+   867→    }
+   868→  } else if (invalidItem !== null) {
+   869→    // Java passes `false` (not `valid`) here — BeamDrill.java L192.
+   870→    drawPlaceText(bundle.get('bar.drilltierreq'), block, x, y, false);
+   871→  }
+   872→}
+   873→
+   874→/**
+   875→ * Java Pump.drawPlace (Pump.java L40-71): pump speed text + liquid icon when
+   876→ * the (valid) placement covers a single liquid. canPump (Pump.java L106-108):
+   877→ * any floor with a liquidDrop.
+   878→ */
+   879→function pumpDrawPlace(block: Block, x: number, y: number, _rotation: number, valid: boolean): void {
+   880→  // Java super.drawPlace → Block.drawPlace — no-op in the port (see W12-A4.md).
+   881→
+   882→  const tile = world.tile(x, y);
+   883→
+   884→  if (valid && tile !== null) {
+   885→    let amount = 0;
+   886→    let liquidDrop: Liquid | null = null;
+   887→
+   888→    const tiles: Tile[] = [];
+   889→    tile.getLinkedTilesAs(block, tiles);
+   890→    for (const other of tiles) {
+   891→      const floor = other.floor as unknown as { liquidDrop?: Liquid | null; liquidMultiplier?: number };
+   892→      if (floor.liquidDrop != null) {
+   893→        if (liquidDrop !== null && floor.liquidDrop !== liquidDrop) {
+   894→          liquidDrop = null;
+   895→          break;
+   896→        }
+   897→        liquidDrop = floor.liquidDrop;
+   898→        amount += floor.liquidMultiplier ?? 1;
+   899→      }
+   900→    }
+
+[showing lines 1-900 of 1700; use offset=901 with limit to continue reading]

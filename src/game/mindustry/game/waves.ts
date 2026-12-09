@@ -403,10 +403,17 @@ class WaveSpawnerImpl {
     for (const g of state.rules.spawns) {
       if (g.type == null) continue;
 
-      const spawned = g.getSpawned(state.wave - 1);
+      let spawned = g.getSpawned(state.wave - 1);
       if (spawned === 0) continue;
 
-      // campaign enemySpawnMultiplier not ported (no campaign here)
+      // Java WaveSpawner.java L76-82: campaign waves scale by the planet
+      // difficulty enemySpawn multiplier (boss squads floor, others round)
+      // — W12-A7c D7a.
+      if (state.isCampaign) {
+        const mult = state.campaignEnemySpawnMultiplier;
+        const boss = g.effect != null && g.effect === 'boss';
+        spawned = Math.max(1, boss ? Math.trunc(spawned * mult) : Math.round(spawned * mult)); // Java Mathf.round
+      }
 
       const type = content.getByName<UnitType>(ContentType.unit, g.type);
       if (type == null) continue;
@@ -425,10 +432,10 @@ class WaveSpawnerImpl {
 
         this.eachGroundSpawn(g.spawn, (spawnX, spawnY, _shockwave) => {
           for (let i = 0; i < spawned; i++) {
-            // Tmp.v1.rnd(spread): random angle, random length <= spread
+            // Tmp.v1.rnd(spread) (Vec2.java L408-411): random angle,
+            // CONSTANT radius — a RING, not a disc (W12-A7c D7b).
             const ang = Math.random() * Math.PI * 2;
-            const len = Math.random() * spread;
-            this.spawnUnit(g, spawnX + Math.cos(ang) * len, spawnY + Math.sin(ang) * len);
+            this.spawnUnit(g, spawnX + Math.cos(ang) * spread, spawnY + Math.sin(ang) * spread);
           }
         });
       }

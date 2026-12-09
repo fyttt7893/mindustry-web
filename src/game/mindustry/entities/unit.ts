@@ -34,14 +34,16 @@
  *   (Java async PhysicsProcess) — TODO entities/wave wave.
  * - Payloads/abilities/building are stubs (later waves).
  */
-import { Vec2 } from '../../arc/util/math';
+import { Vec2, Mathf } from '../../arc/util/math';
 import { Time } from '../../arc/util/time';
 import { Reads, Writes } from '../../arc/util/io';
 import { world } from '../world/world';
-import { Point2, airBlock } from '../world/tile';
+import { Point2, airBlock, Geometry } from '../world/tile';
 import type { Tile } from '../world/tile';
 import type { Building } from '../world/building';
 import { Events, UnitDestroyEvent, UnitDrownEvent } from '../core/events';
+import { fogControl } from '../game/fogcontrol';
+import { Core } from '../../core';
 import { state } from '../core/state';
 import { Team } from '../core/teams';
 import { Vars } from '../core/vars';
@@ -58,7 +60,18 @@ import { Effect, Fx } from './effects';
 import { Predict } from './predict';
 import { Pathfinder, costGround, costLegs, costNaval, costNone, costHover, fieldCore } from '../ai/pathfinder';
 import { runUnitAI, clearUnitAI, unitAiFactories } from '../ai'; // W10-C4: per-type AI registry
+// W17-A6 (R9-6a): Java BuilderComp.activelyBuilding/buildPlan for AI units —
+// ai/plans.ts is already in this module's runtime graph via ../ai (ai/index
+// imports it); the direct import adds no new cycle.
+import { activelyBuilding as aiActivelyBuilding, buildPlan as aiBuildPlan } from '../ai/plans';
 import { markUnitWalked, unitSlowdown, drownFloor } from './physics'; // W10-C3: TankComp hooks (acyclic — physics has no runtime unit.ts import)
+// W17-R3: LegsComp/MechComp runtime (entities/legs.ts — legs simulation, mech
+// walk, drawLegs/drawMech, drownFloor/solidity @Replaces). Type-only Unit
+// import there → no cycle.
+import {
+  updateLegsAndMech, legsDrownFloor, mechDrownFloor, mechRotateMove,
+  isMechUnit, legsDestroyEffects, legsUseLegSolid, legsSolidAt,
+} from './legs';
 import type { BuildPlanLike } from '../logic/logic'; // type-only (logic/logic.ts imports only arc/util)
 import { playSound } from '../world/blocks/behavior-bridge';
 import type { UnitType, WeaponMount, Ability } from '../content/units';
@@ -86,6 +99,59 @@ function approachDelta(from: number, to: number, amount: number): number {
   if (d > a) return from + a;
   if (d < -a) return from - a;
   return to;
+}
+
+// ---------------------------------------------------------------------------
+// W17-A6: BuilderComp view + player probe (R9-6a/R9-6b)
+// ---------------------------------------------------------------------------
+
+/**
+ * Read-only view of a build plan for the unit-side BuilderComp visual state
+ * (buildAlpha/lastActive). Java BuilderComp stores Queue<BuildPlan> on every
+ * unit; this port splits that queue three ways — the PLAYER unit's plans live
+ * on the input handler (inputhandler.ts plans/activeSite), AI units' plans in
+ * ai/plans.ts (WeakMap registry) and the logic executor's ucontrol stubs in
+ * Unit.plans — so the draw code consumes this uniform view instead.
+ * (Java BuildPlan.drawx/drawy: BuildPlan.java L142-147.)
+ */
+export interface BuildPlanView {
+  /** Tile coordinates. */
+  x: number;
+  y: number;
+  /** Java BuildPlan.breaking — deconstruction plan. */
+  breaking: boolean;
+  /** Block size in tiles (Java drawBuildingBeam L362 resolution baked in:
+   *  breaking → the tile's current block size, else plan.block.size). */
+  size: number;
+  /** World draw position (Java BuildPlan.drawx/drawy). */
+  drawx: number;
+  drawy: number;
+}
+
+/**
+ * W17-A6: the input handler's BuilderComp surface for the PLAYER unit
+ * (Java player.unit().plans/updateBuilding live on the unit in vanilla; this
+ * port keeps them on InputHandlerImpl). Registered at boot by inputhandler.ts
+ * — the same provider-injection pattern as mapobjectives.ts
+ * setSelectedUnitsProvider.
+ */
+export interface PlayerBuilderProbe {
+  /** Java BuilderComp.activelyBuilding (L301-310) for the local player unit. */
+  activelyBuilding(unit: Unit): boolean;
+  /** The plan the builder WORKED this frame (the active ConstructBuild site's
+   *  plan) — Java updateBuildLogic L148-153 sets lastActive/buildAlpha=1 for
+   *  exactly this plan. Null when nothing was worked. */
+  workedPlan(unit: Unit): BuildPlanView | null;
+  /** The current plan (Java buildPlan() L312-314 — the queue head; the port
+   *  prefers the active site's plan since the port does not rotate the queue). */
+  currentPlan(unit: Unit): BuildPlanView | null;
+}
+
+let playerBuilderProbe: PlayerBuilderProbe | null = null;
+
+/** Installs the player-builder probe (inputhandler.ts boot). */
+export function setPlayerBuilderProbe(probe: PlayerBuilderProbe | null): void {
+  playerBuilderProbe = probe;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +485,11 @@ export class Unit implements BulletOwner {
   spawnedByCore = false;
   flag = 0;
 
+  /** Java: UnitComp.lastFogPos (UnitComp.java L61, transient) — last tile
+   * position (tx + ty * width) a static fog event was pushed for; compared
+   * by FogControl.update each frame (FogControl.java L265-268). */
+  lastFogPos = 0;
+
   constructor(type: UnitType, team: Team) {
     this.type = type;
     this.team = team;
@@ -462,6 +533,28 @@ export class Unit implements BulletOwner {
   killable(): boolean { return this.type.killable; }
   targetable(_from: Team): boolean { return this.type.targetable; }
   isValid(): boolean { return !this.dead && this.added; }
+
+  /** Java: UnitComp.inFogTo (UnitComp.java L227-245, @Replace over TeamComp
+   * L22-24) — whether this unit is hidden to `viewer` by dynamic fog. Small
+   * units check their center tile; large hitboxes check a d8 ring at
+   * hitSize/2 (Geometry.d8 = arc Geometry.java L25-34). */
+  inFogTo(viewer: Team | null): boolean {
+    if (this.team === viewer || !state.rules.fog) return false;
+
+    if (this.hitSize <= 16) {
+      return !fogControl.isVisible(viewer, this.x, this.y);
+    }
+
+    // for large hitsizes, check around the unit instead
+    const trns = this.hitSize / 2;
+    for (const p of Geometry.d8) {
+      if (fogControl.isVisible(viewer, this.x + p.x * trns, this.y + p.y * trns)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
 
   hasWeapons(): boolean { return this.type.weapons.length > 0; }
   hasEffect(effect: StatusEffect): boolean {
@@ -627,6 +720,12 @@ export class Unit implements BulletOwner {
 
   /** Java UnitComp.rotateMove. */
   rotateMove(vec: Vec2): void {
+    // W17-R3: MechComp.rotateMove @Replace (MechComp.java L89-98) — mechs
+    // rotate their BASE (walk direction), not their facing/rotation.
+    if (isMechUnit(this.type)) {
+      mechRotateMove(this, vec);
+      return;
+    }
     const len = Math.sqrt(vec.x * vec.x + vec.y * vec.y);
     this.moveAt(new Vec2(Angles2.trnsx(this.rotation, len), Angles2.trnsy(this.rotation, len)));
 
@@ -666,6 +765,13 @@ export class Unit implements BulletOwner {
   }
 
   private solidAt(x: number, y: number): boolean {
+    // W17-R3: LegsComp.solidity @Replace (LegsComp.java L38-42 — same for
+    // CrawlComp.java L29-32): allowLegStep units collide via
+    // EntityCollisions.legsSolid = `tile == null || tile.legSolid()`, letting
+    // them walk over staticDarkness<2 props instead of pathing around them.
+    if (legsUseLegSolid(this)) {
+      return legsSolidAt(x, y);
+    }
     return world.solid(Math.floor(x / Vars.tilesize), Math.floor(y / Vars.tilesize));
   }
 
@@ -776,6 +882,109 @@ export class Unit implements BulletOwner {
   /** Java BuilderComp.canBuild (L40-42). */
   canBuild(): boolean {
     return this.type.buildSpeed > 0 && this.buildSpeedMultiplier > 0;
+  }
+
+  // -- W17-A6: BuilderComp activity + build-beam visual state (R9-6a/R9-6b) --
+
+  /** Java BuilderComp.buildAlpha (L38) — beam/square fade, lerped in
+   *  updateBuildLogic L85 and snapped to 1 while a plan is worked (L152). */
+  buildAlpha = 0;
+  /** Java BuilderComp.lastActive (L37) — the last worked plan, kept for the
+   *  fade-out beam (drawBuildingBeam L355) until buildAlpha <= 0.01 (L81-83). */
+  lastActiveBuild: BuildPlanView | null = null;
+  /** Java BuilderComp.lastSize (L38) — breaking-plan block size for the fade. */
+  lastBuildSize = 1;
+
+  /**
+   * Java BuilderComp.activelyBuilding (L301-310): plans exist, building is
+   * enabled (updateBuilding) and the head plan is within buildRange —
+   * editor/infinite resources skip the range check. W17-A6 (R9-6a): the
+   * PLAYER unit's queue lives on the input handler (probe), AI units use the
+   * ai/plans.ts registry, logic-executor stubs use this.plans.
+   */
+  activelyBuilding(): boolean {
+    if (this.isPlayer()) {
+      return playerBuilderProbe !== null && playerBuilderProbe.activelyBuilding(this);
+    }
+    if (aiActivelyBuilding(this)) return true;
+    // logic-executor stub plans (ucontrol build/deconstruct)
+    if (this.plans.length === 0 || !this.updateBuilding) return false;
+    const plan = this.plans[0];
+    if (!state.isEditor && !state.rules.infiniteResources) {
+      const off = plan.block != null ? ((plan.block as unknown as { offset?: number }).offset ?? 0) : 0;
+      if (!this.within(plan.x * Vars.tilesize + off, plan.y * Vars.tilesize + off, this.type.buildRange)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Java BuilderComp.buildPlan (L312-314) — the plan the beam points at,
+   * mapped to the uniform BuildPlanView (player probe / ai registry / stub).
+   * W17-A6.
+   */
+  buildPlan(): BuildPlanView | null {
+    if (this.isPlayer()) {
+      return playerBuilderProbe !== null ? playerBuilderProbe.currentPlan(this) : null;
+    }
+    const ai = aiBuildPlan(this);
+    if (ai != null) {
+      const tile = ai.tile();
+      const size = ai.breaking
+        ? (tile !== null ? tile.block.size : (ai.block != null ? ai.block.size : 1))
+        : (ai.block != null ? ai.block.size : 1);
+      return { x: ai.x, y: ai.y, breaking: ai.breaking, size, drawx: ai.drawx(), drawy: ai.drawy() };
+    }
+    const stub = this.plans[0];
+    if (stub == null) return null;
+    const blk = stub.block as { size?: number; offset?: number } | null;
+    // Java BuilderComp.buildPlan: a BREAKING plan's size comes from the tile's
+    // current block (world.tile(x,y).block().size), not 1 (W17-R1 cross-task).
+    const breakSize = world.tile(stub.x, stub.y)?.block?.size ?? 1;
+    const size = !stub.breaking
+      ? (blk != null && blk.size != null ? blk.size : 1)
+      : breakSize;
+    const off = blk != null ? (blk.offset ?? 0) : 0;
+    return { x: stub.x, y: stub.y, breaking: stub.breaking, size, drawx: stub.x * Vars.tilesize + off, drawy: stub.y * Vars.tilesize + off };
+  }
+
+  /**
+   * Java BuilderComp.updateBuildLogic visual half (L79-86, !headless) + the
+   * per-work snapshot (L151-153): buildAlpha lerps toward activelyBuilding
+   * and snaps to 1 while a plan is worked; a fully-faded lastActive drops.
+   * Called from update() every frame. W17-A6.
+   */
+  updateBuildVisual(): void {
+    const active = this.activelyBuilding();
+    // Java L85
+    this.buildAlpha = Mathf.lerpDelta(this.buildAlpha, active ? 1 : 0, 0.15);
+    if (active) {
+      const plan = this.isPlayer() && playerBuilderProbe !== null
+        ? playerBuilderProbe.workedPlan(this)
+        : this.buildPlan();
+      if (plan != null) {
+        this.lastActiveBuild = plan; // Java L151
+        if (plan.breaking) this.lastBuildSize = plan.size; // Java L153
+        this.buildAlpha = 1; // Java L152
+      }
+    } else if (this.lastActiveBuild != null && this.buildAlpha <= 0.01) {
+      this.lastActiveBuild = null; // Java L81-83
+    }
+  }
+
+  /**
+   * Java drawBuildingBeam L370 `tile.build instanceof ConstructBuild` — the
+   * fade square is suppressed while a construction site still exists on the
+   * plan tile. Duck-typed: ConstructBuild carries a `plan` field (buildblock
+   * .ts L91), regular buildings do not. W17-A6.
+   */
+  hasConstructSite(x: number, y: number): boolean {
+    const tile = world.tile(x, y);
+    return tile !== null && tile.build != null && (tile.build as unknown as { plan?: unknown }).plan !== undefined;
+  }
+
+  /** Java drawBuilding L328 `plan.tile() == null` — out-of-bounds plan check. */
+  buildPlanTileValid(plan: BuildPlanView): boolean {
+    return world.tile(plan.x, plan.y) !== null;
   }
 
   /** Java UnitComp.isAI — the controller is an AI (not the player). */
@@ -920,6 +1129,25 @@ export class Unit implements BulletOwner {
           }
         }
       }
+
+      // Java: StatusEffect.java L164-167 — chance-gated status particles
+      // (burning flames, melting drips, wet splashes, ...).
+      // `!headless && effect != Fx.none && Mathf.chanceDelta(effectChance)` —
+      // the Java inFogTo(player.team) gate is a fog-of-war render check this
+      // port does not have (everything renders); Tmp.v1.rnd(Mathf.range(
+      // hitSize/2)) is a random unit direction scaled by a signed random
+      // length — i.e. a random point in the hitSize/2 disc.
+      if (effect.effect != null && effect.effect !== 'none' && chanceDelta(effect.effectChance)) {
+        const fx = fxByName(effect.effect);
+        if (fx !== null) {
+          const len = rangeRand(this.type.hitSize / 2);
+          const ang = (Math.random() * 360 * Math.PI) / 180;
+          fx.at(
+            this.x + Math.cos(ang) * len, this.y + Math.sin(ang) * len,
+            0, effect.color, effect.parentizeEffect ? this : null
+          );
+        }
+      }
     }
   }
 
@@ -1046,6 +1274,10 @@ export class Unit implements BulletOwner {
   destroy(): void {
     if (!this.added || !this.killable()) return;
 
+    // W17-R3: LegsComp.destroy @MethodPriority(-1) (LegsComp.java L60-83) —
+    // per-leg explode effects + Fx.legDestroy fire BEFORE the body explosion.
+    legsDestroyEffects(this);
+
     // carried item explosion stats
     const item = this.item();
     const explosiveness = 2 + (item ? item.explosiveness * this.stack.amount * 1.53 : 0);
@@ -1065,11 +1297,23 @@ export class Unit implements BulletOwner {
     }
 
     // shake + death sound (Java: Effect.shake + type.deathSound.at)
+    // Java: UnitComp.java L879-881 — scorch decal on unit death (under every
+    // unit whose type sets createScorch; size = hitSize/5, clamped 0..9).
+    if (this.type.createScorch) {
+      Effect.scorch(this.x, this.y, Math.trunc(this.hitSize / 5));
+    }
     const shake = this.type.deathShake < 0 ? 3 + this.hitSize / 3 : this.type.deathShake;
     Effect.shake(shake, shake, this.x, this.y);
     playSound(this.type.deathSound, this.x, this.y, this.type.deathSoundVolume, 1);
 
     Events.fire(new UnitDestroyEvent(this));
+
+    // Java: Logic.java L218-221 — the UnitDestroyEvent listener in Logic.init
+    // increments the enemy kill counter (Onset DestroyUnits objective +
+    // game-over "enemies destroyed" stat read state.stats.enemyUnitsDestroyed).
+    if (this.team !== state.rules.defaultTeam) {
+      state.stats.enemyUnitsDestroyed++;
+    }
 
     // shootOnDeath weapons (suicide bombers)
     for (const mount of this.mounts) {
@@ -1084,6 +1328,21 @@ export class Unit implements BulletOwner {
     if (this.type.flying && !this.spawnedByCore && this.type.createWreck && state.rules.unitCrashDamage(this.team) > 0) {
       const crashDamage = Math.pow(this.hitSize, 0.75) * this.type.crashDamageMultiplier * 2.5 * state.rules.unitCrashDamage(this.team);
       Damage.damage(this.team, this.x, this.y, Math.pow(this.hitSize, 0.94) * 1.25, crashDamage, true, false, true);
+    }
+
+    // Java: UnitComp.java L912-920 — wreck decals around the death spot
+    // (createScorch gates wrecks too). UnitType.load fills wreckRegions with
+    // `<name>-wreck0..2`; Tmp.v1.rnd(range) is a random unit direction scaled
+    // by hitSize/4; decal rotation = unit rotation - 90 (sprite-space).
+    if (this.type.createScorch) {
+      const range = this.type.hitSize / 4;
+      for (let i = 0; i < 3; i++) {
+        const name = `${this.type.name}-wreck${i}`;
+        if (Core.atlas !== null && Core.atlas.has(name)) {
+          const ang = (Math.random() * 360 * Math.PI) / 180;
+          Effect.decal(name, this.x + Math.cos(ang) * range, this.y + Math.sin(ang) * range, this.rotation - 90);
+        }
+      }
     }
 
     // Java UnitComp.destroy L922-924: ability death behaviors
@@ -1156,7 +1415,18 @@ export class Unit implements BulletOwner {
     return this.type.mineSpeed * state.rules.unitMineSpeed(this.team) > 0 && this.type.mineTier >= 0;
   }
 
-  mining(): boolean { return this.mineTile != null; }
+  /**
+   * Java MinerComp.mining (MinerComp.java L35-37): `mineTile != null &&
+   * !self().activelyBuilding()` — BUILDING HAS PRIORITY. Neither side clears
+   * the other's state (tryBeginMine InputHandler.java L2045-2051 sets mineTile
+   * only; nothing clears it on addBuild): while a build plan is in range and
+   * building is enabled, mining progress (updateMining L1264), the mining
+   * beam and the mining sound all pause; they resume once the queue empties.
+   * W17-A6 (R9-6a).
+   */
+  mining(): boolean {
+    return this.mineTile != null && !this.activelyBuilding();
+  }
 
   /** Java MinerComp.offloadImmediately — players deposit instantly. */
   offloadImmediately(): boolean {
@@ -1844,8 +2114,19 @@ export class Unit implements BulletOwner {
     // input handler sets mineTile for players, the MinerAI for AI units)
     this.updateMining();
 
+    // W17-A6: BuilderComp.updateBuildLogic visual half (L79-86 + L151-153) —
+    // buildAlpha/lastActive for the build beam (drawn by unitrenderer's
+    // drawBuildBeams pass).
+    this.updateBuildVisual();
+
     // VelComp: integrate velocity + drag
     this.updatePhysics();
+
+    // W17-R3: LegsComp.update / MechComp.update (LegsComp.java L113-234,
+    // MechComp.java L24-58) — leg IK walk + mech walk animation, after
+    // physics so this frame's delta is final (Java merges both into the
+    // generated update(); delta source equivalent).
+    updateLegsAndMech(this);
 
     // WeaponsComp: update all mounts
     this.updateWeapons();
@@ -1884,9 +2165,20 @@ export class Unit implements BulletOwner {
     // i.e. no drowning on mixed terrain, like Java).
     const comps = this.type.entityComponents;
     const tankLike = comps.includes('Tankc') || comps.includes('Crawlc');
+    // W17-R3: LegsComp.drownFloor @Replace (LegsComp.java L44-48 — the leg
+    // system's tracked deep floor: legs units only drown when EVERY leg is
+    // over deep liquid) and MechComp.drownFloor @Replace (MechComp.java
+    // L60-73 — hitSize>=12 mechs drown only when all 8 neighbor floors are
+    // deep).
+    const legsLike = comps.includes('Legsc');
+    const mechLike = comps.includes('Mechc');
     const floor: FloorLike | null = tankLike
       ? (drownFloor(this) as unknown as FloorLike | null)
-      : this.floorOn();
+      : legsLike
+        ? (legsDrownFloor(this) as unknown as FloorLike | null)
+        : mechLike
+          ? (mechDrownFloor(this) as unknown as FloorLike | null)
+          : this.floorOn();
 
     if (floor != null && floor.isLiquid && (floor.drownTime ?? 0) > 0 && this.canDrown()) {
       this.drownTime += Time.delta / (this.hitSize / 8 * this.type.drownTimeMultiplier * floor.drownTime!);
@@ -2002,9 +2294,18 @@ export class Unit implements BulletOwner {
   updateBounds(): void {
     if (!this.type.bounded) return;
 
-    const left = 0, bot = 0;
-    const right = world.unitWidth();
-    const top = world.unitHeight();
+    let left = 0, bot = 0;
+    let right = world.unitWidth();
+    let top = world.unitHeight();
+    // Java UnitComp.java L662-667: hidden map rules clamp non-AI teams to
+    // the limited map area (W12-A7c D4 — the player could walk into the
+    // pitch-black out-of-area region).
+    if (state.rules.limitMapArea && !this.team.isAI()) {
+      bot = state.rules.limitY * Vars.tilesize;
+      left = state.rules.limitX * Vars.tilesize;
+      top = state.rules.limitHeight * Vars.tilesize + bot;
+      right = state.rules.limitWidth * Vars.tilesize + left;
+    }
 
     // repel unit out of bounds (Java UnitComp L673-677; /warpDst binds to the
     // WHOLE subtraction — (x - (right - tilesize)) / warpDst)

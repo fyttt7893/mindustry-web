@@ -40,22 +40,39 @@ import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
 import { Core } from '@/game/core';
 import type { AtlasRegion } from '@/game/arc/graphics/region';
 import { Color } from '@/game/arc/graphics/color';
-import { Mathf } from '@/game/arc/util/math';
+import { Mathf, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { Log } from '@/game/arc/util/struct';
 import { Groups } from '../entities/groups';
 import type { Unit } from '../entities/unit';
+// W17-R3 cross-task (orchestrator-applied): mech body sway — Java UnitType.java
+// L1499-1509/L1597-1599 unit.trns(legOffset) around the body draw.
+import { isMechUnit, mechSwayOffset } from '../entities/legs';
+// W17-A6: BuildPlanView — the BuilderComp plan view consumed by the beam pass.
+import type { BuildPlanView } from '../entities/unit';
 import type { Bullet } from '../entities/bullets';
 import {
   BasicBulletType,
+  ContinuousLaserBulletType,
+  Damage,
   LaserBulletType,
   SapBulletType,
   ShrapnelBulletType,
 } from '../entities/bullets';
 import type { BulletType } from '../entities/bullets';
 import type { UnitType, Weapon, WeaponMount, UnitEngine } from '../content/units';
+// W17-A6: BuildWeapon instanceof (Java type/weapons/BuildWeapon.java — the
+// build beam of drawBuildBeam=false core units originates at its muzzle).
+// Runtime import adds no cycle: content/units' graph never reaches this file.
+import { BuildWeapon } from '../content/units';
 import { Drawf } from '../entities/effects';
+// graphics/drawf.ts is the canonical Drawf port (flameFront); the effects.ts
+// Drawf above is the legacy minimal subset (tri/light) still used by the
+// other bullet draw methods.
+import { Drawf as GfxDrawf } from './drawf';
 import { Vars } from '../core/vars';
+import { state } from '../core/state'; // W17-A6: buildBeam range gate (BuilderComp L328)
+import { Pal } from '../entities/effects'; // W17-A6: drawBuildingBeam L365 colors
 import { Layer, randomSeedMax } from './layer';
 import { partParams, flushHeatGlows } from './drawparts';
 
@@ -76,6 +93,8 @@ function rotPointY(angle: number, x: number, y = 0): number {
 
 const tmpColor = new Color();
 const tmpColor2 = new Color();
+// W17-R3: mech sway scratch vector (Java UnitType Tmp.v1).
+const mechSwayVec = new Vec2();
 
 /** Java UnitType.cellColor — black → team color by health (pulsing when low). */
 function cellColor(unit: Unit): Color {
@@ -133,6 +152,11 @@ class UnitRendererImpl {
     for (const unit of Groups.unit.all) {
       if (!unit.added) continue; // falling wrecks (dead-but-added) render like Java
       const type = unit.type;
+
+      // Java: the shadow draws INSIDE UnitType.draw (L1493-1495), behind the
+      // `if(unit.inFogTo(player.team())) return;` gate (L1470) — fogged units
+      // cast no shadow either (W14-FOG3 G4).
+      if (unit.inFogTo(Vars.player.team)) continue;
 
       if (unit.isFlying() || type.shadowElevation > 0) {
         // Java UnitType.drawShadow: full body sprite, Pal.shadow tint,
@@ -199,6 +223,13 @@ class UnitRendererImpl {
   private drawUnit(unit: Unit): void {
     const atlas = Core.atlas!;
     const type = unit.type;
+    // W17-R3: module-level scratch for the mech sway offset (Java Tmp.v1).
+    
+    // Java: UnitType.java L1469-1471 — `if(unit.inFogTo(Vars.player.team()))
+    // return;` units in fog are NOT drawn at all (no wasVisible stickiness
+    // like buildings — units move; W14-FOG3 G4). With the fog rule off
+    // inFogTo is false, so behavior is unchanged (Ground Zero).
+    if (unit.inFogTo(Vars.player.team)) return;
 
     // Java: z = groundLayer + clamp(hitSize/4000, 0, 0.01) (ground) or flyingLayer
     const z = unit.isFlying()
@@ -224,6 +255,14 @@ class UnitRendererImpl {
     }
 
     // outline under the body (Java drawOutline, z-0.02 handled by order)
+    // W17-R3: mech body sway — Java UnitType.java L1499-1509 applies the leg
+    // offset (unit.trns(legOffset)) to EVERYTHING drawn for the unit body.
+    const mechSway = isMechUnit(type);
+    if (mechSway) {
+      mechSwayOffset(unit, mechSwayVec);
+      unit.x += mechSwayVec.x;
+      unit.y += mechSwayVec.y;
+    }
     const outline = atlas.opt(`${type.name}-outline`);
     if (outline !== null) {
       applyColor(unit);
@@ -310,6 +349,12 @@ class UnitRendererImpl {
     // NOTE: no world-space health bar — Java UnitType.draw has none; unit
     // health bars exist only in the hover/selection display TABLE (UnitComp
     // .display → type.display, a scene UI element, not a world draw).
+
+    // W17-R3: restore the mech sway offset (Java UnitType.java L1597-1599).
+    if (mechSway) {
+      unit.x -= mechSwayVec.x;
+      unit.y -= mechSwayVec.y;
+    }
 
     Draw.reset();
     Draw.mixcol(null);
@@ -516,6 +561,108 @@ class UnitRendererImpl {
     Draw.reset();
   }
 
+  // ── W17-A6: build beams (Java UnitType.draw L1473 → BuilderComp.drawBuilding) ──
+
+  /**
+   * Java UnitType.draw L1473-1475: `if(buildSpeed > 0f) unit.drawBuilding();`
+   * — every builder unit draws its build beam inside its own draw call.
+   * Java's z-sorted batch places the beam at Layer.buildBeam (122), ABOVE
+   * overlayUI (120) and every flying unit (115); this port's batch is
+   * pass-ordered, so the whole pass runs from renderer.ts after the overlay
+   * callbacks and before the z-queue flush (same layering intent). The
+   * mining beam (Layer.flyingUnit+0.1) stays in the input handler's overlay
+   * pass — the established pass-ordered deviation (inputhandler L4171-4184).
+   */
+  drawBuildBeams(): void {
+    if (!this.atlasReady()) return;
+    for (const unit of Groups.unit.all) {
+      if (!unit.added || unit.dead) continue;
+      // Java L1470: fogged units draw nothing (drawBuilding included).
+      if (unit.inFogTo(Vars.player.team)) continue;
+      // Java L1473: buildSpeed > 0f gate.
+      if (unit.type.buildSpeed <= 0) continue;
+      this.drawBuilding(unit);
+    }
+    Draw.reset();
+  }
+
+  /** Java BuilderComp.drawBuilding (L317-347). */
+  private drawBuilding(unit: Unit): void {
+    // Java L319-320: nothing to draw while inactive with no last plan.
+    const active = unit.activelyBuilding();
+    if (!active && unit.lastActiveBuild == null) return;
+
+    // Java L324: plan = active ? buildPlan() : lastActive.
+    const plan = active ? unit.buildPlan() : unit.lastActiveBuild;
+    if (plan == null) return;
+
+    // Java L325/L328 + L356/L358: `Tile tile = plan.tile(); if(tile == null
+    // || !within(plan, ...buildRange)) return;` — infinite/editor are always
+    // in range (Java passes Float.MAX_VALUE).
+    if (!unit.buildPlanTileValid(plan)) return;
+    const range = state.isEditor || state.rules.infiniteResources
+      ? Number.POSITIVE_INFINITY : unit.type.buildRange;
+    if (!unit.within(plan.drawx, plan.drawy, range)) return;
+
+    // (Java L333-338 re-draws remote players' plans — no multiplayer units.)
+
+    if (unit.type.drawBuildBeam) {
+      // Java L340-345: focusLen = buildBeamOffset + absin(time, 3f, 0.6f);
+      // px/py = unit pos + trns(rotation, focusLen).
+      const focusLen = unit.type.buildBeamOffset + Mathf.absin(Time.time, 3, 0.6);
+      const px = unit.x + rotPointX(unit.rotation, focusLen);
+      const py = unit.y + rotPointY(unit.rotation, focusLen);
+      this.drawBuildingBeam(unit, px, py, plan, active);
+    } else {
+      // Java BuildWeapon.draw (type/weapons/BuildWeapon.java L48-65): when the
+      // type disables the standard beam (incite, UnitTypes.java L4473), the
+      // beam originates at the build weapon's muzzle instead — while
+      // activelyBuilding. Muzzle: weapon pos + trns(weaponRotation, shootX,
+      // shootY) (Java wx/wy + px/py).
+      if (!active) return;
+      for (const mount of unit.mounts) {
+        if (!(mount.weapon instanceof BuildWeapon)) continue;
+        const pos = this.weaponPos(unit, mount.weapon, mount);
+        const px = pos.x + rotPointX(pos.weaponRotation, mount.weapon.shootX, mount.weapon.shootY);
+        const py = pos.y + rotPointY(pos.weaponRotation, mount.weapon.shootX, mount.weapon.shootY);
+        this.drawBuildingBeam(unit, px, py, plan, active);
+        break;
+      }
+    }
+  }
+
+  /** Java BuilderComp.drawBuildingBeam (L349-380). */
+  private drawBuildingBeam(unit: Unit, px: number, py: number, plan: BuildPlanView, active: boolean): void {
+    // Java L362: size = breaking ? (active ? tile.block().size : lastSize)
+    // : plan.block.size — the breaking size is baked into BuildPlanView.size
+    // while active; lastSize carries the fade.
+    const size = plan.breaking ? (active ? plan.size : unit.lastBuildSize) : plan.size;
+    // Java L365: Lines.stroke(1f, plan.breaking ? Pal.remove : Pal.accent).
+    const color = plan.breaking ? Pal.remove : Pal.accent;
+
+    Lines.stroke(1, color);
+    Draw.z(Layer.buildBeam); // Java L366 (tracked z-hint — the pass provides the position)
+
+    // Java L368: Draw.alpha(buildAlpha).
+    Draw.alpha(unit.buildAlpha);
+
+    // Java L370-372: fading beam without a construction site on the tile
+    // keeps a solid square at the plan position.
+    if (!active && !unit.hasConstructSite(plan.x, plan.y)) {
+      Fill.square(plan.drawx, plan.drawy, (size * Vars.tilesize) / 2);
+    }
+
+    // Java L374: Drawf.buildBeam(px, py, tx, ty, tilesize * size / 2f).
+    GfxDrawf.buildBeam(px, py, plan.drawx, plan.drawy, (Vars.tilesize * size) / 2);
+
+    // Java L376: Fill.square(px, py, 1.8f + absin(time, 2.2f, 1.1f),
+    // rotation + 45) — the rotating focus square at the beam origin (arc
+    // Fill.square 4-arg = rotated rect).
+    Fill.squareRot(px, py, 1.8 + Mathf.absin(Time.time, 2.2, 1.1), unit.rotation + 45);
+
+    Draw.reset(); // Java L378
+  }
+
   // ── bullets ──────────────────────────────────────────────────────────────
 
   /** All bullets at Layer.bullet (Java BulletComp.draw → type.draw(b)). */
@@ -541,8 +688,12 @@ class UnitRendererImpl {
       this.drawSapBullet(b, type);
     } else if (type instanceof ShrapnelBulletType) {
       this.drawShrapnelBullet(b, type);
+    } else if (type instanceof ContinuousLaserBulletType) {
+      // ContinuousLaserBulletType IS a real drawn bullet (meltdown beam) —
+      // ContinuousLaserBulletType.java L44-72, not effect-driven.
+      this.drawContinuousLaserBullet(b, type);
     }
-    // ContinuousLaser/Rail/Lightning/Fire draw through their effects; nothing here.
+    // Rail/Lightning/Fire draw through their effects; nothing here.
   }
 
   /** Java BasicBulletType.draw. */
@@ -625,6 +776,41 @@ class UnitRendererImpl {
       Lines.stroke(type.width * 8 * b.fout());
       Lines.line(b.x, b.y, tx, ty);
     }
+    Draw.reset();
+  }
+
+  /** Java ContinuousLaserBulletType.draw (meltdown beam) — L44-72, verbatim. */
+  private drawContinuousLaserBullet(b: Bullet, type: ContinuousLaserBulletType): void {
+    // Java L45: fade out over the last fadeTime ticks.
+    const fout = Mathf.clamp(
+      b.time > b.lifetime - type.fadeTime
+        ? 1 - (b.time - (b.lifetime - type.fadeTime)) / type.fadeTime
+        : 1,
+    );
+    const realLength = Damage.findLength(b, type.length * fout, type.laserAbsorb, type.pierceCap);
+    const rot = b.rotationValue();
+
+    for (let i = 0; i < type.colors.length; i++) {
+      Draw.color(tmpColor.setc(type.colors[i]).mulFloat(1 + Mathf.absin(Time.time, 1, 0.1)));
+
+      const colorFin = i / (type.colors.length - 1);
+      const baseStroke = Mathf.lerp(type.strokeFrom, type.strokeTo, colorFin);
+      const stroke = (type.width + Mathf.absin(Time.time, type.oscScl, type.oscMag)) * fout * baseStroke;
+      const ellipseLenScl = Mathf.lerp(1 - i / type.colors.length, 1, type.pointyScaling);
+
+      Lines.stroke(stroke);
+      Lines.lineAngleCap(b.x, b.y, rot, Math.max(0, realLength - type.frontLength), false);
+
+      // back ellipse
+      GfxDrawf.flameFront(b.x, b.y, type.divisions, rot + 180, type.backLength, stroke / 2);
+
+      // front ellipse (Tmp.v1.trnsExact(rot, max(0, realLength - frontLength)))
+      const vx = rotPointX(rot, Math.max(0, realLength - type.frontLength));
+      const vy = rotPointY(rot, Math.max(0, realLength - type.frontLength));
+      GfxDrawf.flameFront(b.x + vx, b.y + vy, type.divisions, rot, type.frontLength * ellipseLenScl, stroke / 2);
+    }
+
+    // Java L70-73: Drawf.light beam (no light renderer — no-op) + Draw.reset().
     Draw.reset();
   }
 

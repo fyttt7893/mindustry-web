@@ -33,21 +33,40 @@
  *  - followParent: the state tracks `data` (Posc-like: object with numeric
  *    x/y, not an array) each render; rotWithParent adds parent rotation.
  *  - Fx.rand / Fx.v module statics are kept (exported) like Java.
- *  - Effects whose Java versions depend on systems not yet ported fall back to
- *    `Fx.none`-alike no-op renderers and are marked with a DEVIGATION comment:
- *    trailFade (Trail), airBubble (renderer.bubbles), payloadDeposit (YeetData),
- *    legDestroy (LegDestroyData), arcShieldBreak (ShieldArcAbility geometry).
+ *  - W11-A3: all five former no-op DEVIGATION fallbacks are now ported 1:1 —
+ *    trailFade (needs the Trail class, ported below), airBubble (bubble-0..15
+ *    atlas regions, Java Renderer.java L51/L108), payloadDeposit (duck-typed
+ *    YeetData {target,item}), arcShieldBreak (duck-typed ShieldArcAbility —
+ *    structural check, no class import: content/units.ts imports this module,
+ *    a static import would be a cycle), legDestroy (guarded on
+ *    LegDestroyData-like {a,b,region} — legs are not simulated yet, so nothing
+ *    passes that data; the body is ready for when they are).
+ *  - W11-A3: Effect.decal/scorch/rubble/floorDust/floorDustAngle/shockwaveDust
+ *    statics (Effect.java L214-289) + a lightweight Decal list mirroring
+ *    DecalComp (entities/comp/DecalComp.java) are implemented below. Decals
+ *    render at the START of Effect.render() (Draw.z(Layer.scorch)) until the
+ *    renderer calls Effect.renderDecals() itself and sets
+ *    Effect.decalPassHooked = true (patch in the W11-A3 report).
  *  - Drawf.light is a no-op hook (light renderer arrives with the render wave).
  *  - Draw.z is a hint only (the batch has no z-sorting yet); layer values are
- *    still recorded like Java.
+ *    still recorded like Java. W14-A8: the renderer now HONORS per-effect
+ *    layers via Effect.renderRange(minZ, maxZ) boundary sub-passes called at
+ *    every Java pass boundary (see renderer.ts draw()) — effects below
+ *    Layer.darkness (e.g. ventSteam = darkness-1) draw under the darkness
+ *    overlay again, 1:1 with Java's globally z-sorted batch.
  */
 import { Color } from '@/game/arc/graphics/color';
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
 import { Mathf, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
+import { Core } from '@/game/core';
 import { Vars } from '@/game/mindustry/core/vars';
+import { state } from '@/game/mindustry/core/state';
 import { Liquids } from '@/game/mindustry/content/liquids';
-import { registerEffectRunner } from '@/game/mindustry/world/blocks/behavior-bridge';
+import { registerEffectRunner, playSound } from '@/game/mindustry/world/blocks/behavior-bridge';
+import { BuildingFxHooks } from '@/game/mindustry/world/building-hooks';
+// cycle-safe (graph-verified): world.ts does not transitively import this module
+import { world } from '@/game/mindustry/world/world';
 
 const tilesize = Vars.tilesize;
 
@@ -170,6 +189,7 @@ export const Interp = {
   pow3: ((a) => (a <= 0.5 ? Math.pow(a * 2, 3) / 2 : Math.pow((a - 1) * 2, 3) / (3 % 2 === 0 ? -2 : 2) + 1)) as InterpFn,
   pow3In: powIn(3),
   pow3Out: powOut(3),
+  pow4In: powIn(4),
   pow4Out: powOut(4),
   pow5In: powIn(5),
   pow5Out: powOut(5),
@@ -478,7 +498,7 @@ function randLenVectorsAngle(
 }
 
 /** randLenVectors(seed, fin, amount, length, ParticleConsumer). */
-function randLenVectorsFin(
+export function randLenVectorsFin(
   seed: number, fin: number, amount: number, length: number,
   cons: (x: number, y: number, in_: number, out: number) => void,
 ): void {
@@ -779,19 +799,28 @@ export class Effect {
 
   // ----- lifecycle -----
 
-  /** Advances all live effects by Time.delta (1 == one tick @60tps). */
+  /** Advances all live effects (and decals) by Time.delta (1 == one tick @60tps). */
   static update(): void {
-    if (states.length === 0) return;
     const delta = Time.delta;
-    for (let i = states.length - 1; i >= 0; i--) {
-      const s = states[i];
-      if (s.delay > 0) {
-        s.delay -= delta;
-        continue;
+    if (states.length > 0) {
+      for (let i = states.length - 1; i >= 0; i--) {
+        const s = states[i];
+        if (s.delay > 0) {
+          s.delay -= delta;
+          continue;
+        }
+        s.time += delta;
+        if (s.time >= s.lifetime) {
+          states.splice(i, 1);
+        }
       }
-      s.time += delta;
-      if (s.time >= s.lifetime) {
-        states.splice(i, 1);
+    }
+    // W11-A3: Decal entities (Java Timedc update — DecalComp.java)
+    if (decalStates.length > 0) {
+      for (let i = decalStates.length - 1; i >= 0; i--) {
+        const d = decalStates[i];
+        d.time += delta;
+        if (d.time >= d.lifetime) decalStates.splice(i, 1);
       }
     }
   }
@@ -802,8 +831,34 @@ export class Effect {
    * truth (kept in the signature for the W3-P contract).
    */
   static render(_batch?: unknown): void {
-    if (Draw.batch === null || states.length === 0) return;
+    Effect.renderRange(-Infinity, Infinity);
+  }
+
+  /**
+   * W14-A8: draws live effects whose `layer` falls in [minZ, maxZ).
+   *
+   * Java: EffectState is a Drawc entity inside ONE globally z-sorted batch
+   * (Renderer.java `Draw.sort(true)` + `Groups.draw`, Effect.java L177-179
+   * `Draw.z(layer)`) — every effect interleaves with the world passes at its
+   * exact layer. Our batch has no z-sort, so the renderer approximates this
+   * with boundary sub-passes: it calls renderRange at every Java pass
+   * boundary (Layer.blockProp / groundUnit / darkness / bullet / flyingUnit /
+   * overlayUI / buildBeam — renderer.ts draw()). The sub-passes partition the
+   * layer space, so each state still renders exactly once per frame; within
+   * one sub-pass the creation order is kept (Java equal-z = stable insertion
+   * order).
+   */
+  static renderRange(minZ: number, maxZ: number): void {
+    if (Draw.batch === null) return;
+    // W11-A3 decals (Layer.scorch=10): fallback draw inside the sub-pass that
+    // owns the scorch layer, until the renderer hooks the exact pass
+    // (blockrenderer.draw calls renderDecals + sets decalPassHooked).
+    if (!Effect.decalPassHooked && Layer.scorch >= minZ && Layer.scorch < maxZ) {
+      Effect.renderDecals();
+    }
+    if (states.length === 0) return;
     for (const s of states) {
+      if (s.effect.layer < minZ || s.effect.layer >= maxZ) continue;
       if (s.delay > 0) continue;
       if (s.parent !== null) {
         s.x = s.parent.x;
@@ -816,23 +871,140 @@ export class Effect {
     }
   }
 
-  /** Clears all live effect states. */
+  /** Clears all live effect states (and decals — Java entities reset with the world). */
   static clear(): void {
     states.length = 0;
+    decalStates.length = 0;
   }
 
   /** Java static none (alias of Fx.none, assigned after Fx is declared). */
   static none: Effect = null as unknown as Effect;
 
+  // ----- W11-A3: decal statics (Java: Effect.java L214-289 + DecalComp.java) -----
+
+  /**
+   * Java: Effect.java L234-247 decal(region, x, y, rotation, lifetime, color).
+   * Region may be an atlas NAME string or a TextureRegion-like object.
+   */
+  static decal(region: string | { name?: string; width?: number } | null, x: number, y: number, rotation: number,
+    lifetime = 3600, color: Color = Pal.rubble): void {
+    const name = typeof region === 'string' ? region : region?.name;
+    if (!name || !Core.atlas || !Core.atlas.has(name)) return; // Java: region null || !isFound
+
+    const tile = world.tileWorld(x, y);
+    if (tile == null || !floorHasSurface(tile)) return;
+
+    decalStates.push({
+      x, y, rotation,
+      lifetime,
+      time: 0,
+      color: color.cpy(),
+      region: name,
+    });
+    if (decalStates.length > maxDecals) decalStates.splice(0, decalStates.length - maxDecals);
+  }
+
+  /** Java: Effect.java L249-256 scorch — scorch marks on bullet/unit death. */
+  static scorch(x: number, y: number, size: number): void {
+    if (!effectsEnabled) return; // headless
+
+    size = Mathf.clamp(size, 0, 9);
+
+    const region = `scorch-${size}-${Mathf.randomInt(0, 2)}`;
+    Effect.decal(region, x, y, Mathf.randomInt(0, 4) * 90, 3600, Pal.rubble);
+  }
+
+  /** Java: Effect.java L258-263 rubble — rubble decals on building destroy. */
+  static rubble(x: number, y: number, blockSize: number): void {
+    if (!effectsEnabled) return;
+
+    const alt = Core.atlas?.has(`rubble-${blockSize}-1`) === true ? `${Mathf.randomInt(0, 1)}` : '0';
+    const region = `rubble-${blockSize}-${alt}`;
+    Effect.decal(region, x, y, Mathf.randomInt(0, 4) * 90, 3600, Pal.rubble);
+  }
+
+  /** Java: Effect.java L265-289 shockwaveDust — core-landing dust rings. */
+  static shockwaveDust(x: number, y: number, rad: number, density = 1): void {
+    const spacing = 12;
+    const waves = Math.max(1, Mathf.ceil(rad / spacing));
+    for (let i = 0; i < waves; i++) {
+      const fi = i;
+      Time.run(i * 3.5, () => {
+        const radius = 1 + spacing * fi;
+        const rays = Mathf.ceil((radius * Mathf.PI2) / 6 * density);
+        for (let r = 0; r < rays; r++) {
+          if (chance(0.7 - fi * 0.02)) {
+            const angle = (r * 360) / rays;
+            const ox = trnsx(angle, radius), oy = trnsy(angle, radius);
+            const t = world.tileWorld(x + ox, y + oy);
+            if (t != null) {
+              const fc = new Color().setInt(t.getFloorColor()).mulFloat(1.7 + Mathf.range(0.15));
+              Fx.podLandDust.at(t.worldx(), t.worldy(), angle + Mathf.range(30), fc);
+            }
+          }
+        }
+      });
+    }
+  }
+
+  /** Java: Effect.java L214-220 floorDust — unitLand dust with floor color. */
+  static floorDust(x: number, y: number, size: number): void {
+    const tile = world.tileWorld(x, y);
+    if (tile != null) {
+      Fx.unitLand.at(x, y, size, new Color().setInt(tile.getFloorColor()));
+    }
+  }
+
+  /** Java: Effect.java L222-228 floorDustAngle — tread dust with floor color. */
+  static floorDustAngle(effect: Effect, x: number, y: number, angle: number): void {
+    const tile = world.tileWorld(x, y);
+    if (tile != null) {
+      effect.at(x, y, angle, new Color().setInt(tile.getFloorColor()));
+    }
+  }
+
+  /**
+   * Decal draw pass (Java: Decal entities draw at Layer.scorch, DecalComp.java
+   * L19-26). The renderer should call this right after the FLOOR pass and set
+   * `Effect.decalPassHooked = true` so Effect.render() stops drawing them in
+   * the effects pass (see W11-A3 report for the renderer.ts patch).
+   */
+  static renderDecals(): void {
+    if (Draw.batch === null || decalStates.length === 0) return;
+    for (const d of decalStates) {
+      Draw.z(Layer.scorch);
+      Draw.mixcol(d.color, d.color.a);
+      Draw.alpha(1 - Mathf.curve(d.time / d.lifetime, 0.98));
+      Draw.rect(d.region, d.x, d.y, d.rotation);
+      Draw.reset();
+    }
+  }
+
+  /** Set by the renderer once it owns the decal draw pass (see renderDecals). */
+  static decalPassHooked = false;
+
   /**
    * Registered by the renderer wave; receives (intensity, duration).
-   * Distance falloff to the camera is applied by the handler once a camera
-   * exists (Java Effect.shake uses Core.camera.position).
+   * Distance falloff (Java Effect.shake, Effect.java L201-208) is applied in
+   * shake() below when `cameraPosition` is registered; the handler gets the
+   * already-scaled intensity like Java's private shake(intensity, duration).
    */
   static shakeHandler: ((intensity: number, duration: number, x?: number, y?: number) => void) | null = null;
 
+  /** Camera position provider for shake distance falloff (Effect.java L203-207). */
+  static cameraPosition: (() => { x: number; y: number } | null) | null = null;
+
+  /** Java: Effect.java L201-208 shake — distance falloff from the camera. */
   static shake(intensity: number, duration: number, x?: number, y?: number): void {
     if (Effect.shakeHandler === null) return;
+    if (x !== undefined && y !== undefined && Effect.cameraPosition !== null) {
+      const cam = Effect.cameraPosition();
+      if (cam == null) return; // Java: Core.camera == null
+      let distance = Mathf.dst(cam.x, cam.y, x, y);
+      if (distance < 1) distance = 1;
+      // Java: shakeFalloff = 10000f (Effect.java L21)
+      intensity = Mathf.clamp(1 / ((distance * distance) / 10000)) * intensity;
+    }
     Effect.shakeHandler(intensity, duration, x, y);
   }
 }
@@ -844,6 +1016,27 @@ export function setEffectsEnabled(v: boolean): void { effectsEnabled = v; }
 const states: LiveEffectState[] = [];
 let nextEffectId = 1;
 const container = new EffectContainer();
+
+// W11-A3: Decal entities (Java mindustry/entities/comp/DecalComp.java —
+// pooled entity with x/y/rotation/lifetime/color/region, drawn at Layer.scorch)
+interface DecalState {
+  x: number;
+  y: number;
+  rotation: number;
+  lifetime: number;
+  time: number;
+  color: Color;
+  region: string;
+}
+const decalStates: DecalState[] = [];
+/** No Java cap (pooled entities); web port guards unbounded growth instead. */
+const maxDecals = 600;
+
+/** Java: Floor.hasSurface (world/blocks/environment/Floor.java L323-325). */
+function floorHasSurface(tile: { floor: { isLiquid?: boolean; solid?: boolean } }): boolean {
+  const f = tile.floor;
+  return f.isLiquid !== true && f.solid !== true;
+}
 
 function isPoscLike(data: any): boolean {
   return (
@@ -882,10 +1075,10 @@ export const Drawf = {
     Draw.color();
   },
 
-  /** Drawf.squareShadow. */
+  /** Java: Drawf.java L354-358 squareShadow — square-shadow region, rad*xscl/yscl. */
   squareShadow(x: number, y: number, rad: number, alpha = 1): void {
     Draw.color(0, 0, 0, 0.4 * alpha);
-    Fill.rect(x, y, rad * Draw.xscl, rad * Draw.yscl);
+    Draw.rect('square-shadow', x, y, rad * Draw.xscl, rad * Draw.yscl);
     Draw.color();
   },
 
@@ -896,6 +1089,199 @@ export const Drawf = {
     Draw.color();
   },
 };
+
+// ===========================================================================
+// W11-A3: mindustry.graphics.Trail — 1:1 port (Java: graphics/Trail.java, 147 lines)
+// ===========================================================================
+
+/** Angles.angleRad (Java: Angles.java L62-64) — radians, arc arg order. */
+function angleRad(x1: number, y1: number, x2: number, y2: number): number {
+  return Math.atan2(y2 - y1, x2 - x1);
+}
+
+/** Java: arc/math/Mathf.java L624-628 curveMargin(f, marginLeft, marginRight). */
+function curveMargin(f: number, marginLeft: number, marginRight: number): number {
+  if (f < marginLeft) return (f / marginLeft) * 0.5;
+  if (f > 1 - marginRight) return ((f - 1 + marginRight) / marginRight) * 0.5 + 0.5;
+  return 0.5;
+}
+
+/**
+ * Java: mindustry/graphics/Trail.java — ring buffer of (x, y, w) points drawn
+ * as a quad-strip. Used by unit engine trails; Fx.trailFade fades one out.
+ * `points` is a flat FloatSeq ([x0,y0,w0, x1,y1,w1, ...]).
+ */
+export class Trail {
+  length: number;
+  protected points: number[] = [];
+  protected lastX = -1;
+  protected lastY = -1;
+  protected lastAngle = -1;
+  protected counter = 0;
+  protected lastW = 0;
+
+  constructor(length: number) {
+    this.length = length;
+    this.points = new Array(length * 3).fill(0);
+    this.points.length = 0; // capacity only, like FloatSeq(length*3)
+  }
+
+  copy(): Trail {
+    // Java: Trail.java L22-27
+    const out = new Trail(this.length);
+    out.points.push(...this.points);
+    out.lastX = this.lastX;
+    out.lastY = this.lastY;
+    out.lastAngle = this.lastAngle;
+    return out;
+  }
+
+  width(): number { return this.lastW; } // Java L29-31
+
+  clear(): void { this.points.length = 0; } // Java L33-35
+
+  size(): number { return Math.trunc(this.points.length / 3); } // Java L37-39
+
+  drawCap(color: Color, width: number): void {
+    // Java: Trail.java L41-53
+    if (this.points.length > 0) {
+      Draw.color(color);
+      const items = this.points;
+      const i = items.length - 3;
+      const x1 = items[i], y1 = items[i + 1], w1 = items[i + 2];
+      const w = w1 * width / Math.trunc(items.length / 3) * (i / 3) * 2;
+      if (w1 <= 0.001) return;
+      Draw.rect('hcircle', x1, y1, w, w, -(180 / Math.PI) * this.lastAngle + 180);
+      Draw.reset();
+    }
+  }
+
+  draw(color: Color, width: number): void {
+    // Java: Trail.java L55-101
+    Draw.color(color);
+    const items = this.points;
+    let lastAngle = this.lastAngle;
+    const size = width / Math.trunc(items.length / 3);
+
+    for (let i = 0; i < items.length; i += 3) {
+      let x1 = items[i], y1 = items[i + 1], w1 = items[i + 2];
+      let x2: number, y2: number, w2: number;
+
+      // last position is always lastX/Y/W
+      if (i < items.length - 3) {
+        x2 = items[i + 3];
+        y2 = items[i + 4];
+        w2 = items[i + 5];
+
+        if (i === 0 && items.length >= (this.length - 1) * 3) {
+          x1 = Mathf.lerp(x1, x2, this.counter);
+          y1 = Mathf.lerp(y1, y2, this.counter);
+          w1 = Mathf.lerp(w1, w2, this.counter);
+        }
+      } else {
+        x2 = this.lastX;
+        y2 = this.lastY;
+        w2 = this.lastW;
+      }
+
+      const z2 = -angleRad(x1, y1, x2, y2);
+      // end of the trail (i = 0) has the same angle as the next
+      const z1 = i === 0 ? z2 : lastAngle;
+      if (w1 <= 0.001 || w2 <= 0.001) continue;
+
+      const
+        cx = Math.sin(z1) * (i / 3) * size * w1,
+        cy = Math.cos(z1) * (i / 3) * size * w1,
+        nx = Math.sin(z2) * (i / 3 + 1) * size * w2,
+        ny = Math.cos(z2) * (i / 3 + 1) * size * w2;
+
+      Fill.quad(
+        x1 - cx, y1 - cy,
+        x1 + cx, y1 + cy,
+        x2 + nx, y2 + ny,
+        x2 - nx, y2 - ny,
+      );
+
+      lastAngle = z2;
+    }
+
+    Draw.reset();
+  }
+
+  /** Removes the last point from the trail at intervals. Java: Trail.java L103-110. */
+  shorten(): void {
+    const count = Math.trunc(this.counter += Time.delta);
+    this.counter -= count;
+
+    if (count > 0 && this.points.length > 0) {
+      this.points.splice(0, Math.min(count * 3, this.points.length));
+    }
+  }
+
+  /** Adds a new point to the trail at intervals. Java: Trail.java L112-147. */
+  update(x: number, y: number, width = 1): void {
+    const count = Math.trunc(this.counter += Time.delta);
+    this.counter -= count;
+
+    if (count > 0) {
+      const toRemove = this.points.length + (count - 1 - this.length) * 3;
+      if (toRemove > 0 && this.points.length > 0) {
+        this.points.splice(0, Math.min(toRemove, this.points.length));
+      }
+
+      // if lastX is -1, this trail has never updated, so only add one point
+      if (count === 1 || this.lastX === -1) {
+        this.points.push(x, y, width);
+      } else {
+        for (let i = 0; i < count; i++) {
+          const f = (i + 1) / count;
+          this.points.push(Mathf.lerp(this.lastX, x, f), Mathf.lerp(this.lastY, y, f), Mathf.lerp(this.lastW, width, f));
+        }
+      }
+    }
+
+    // update last position regardless, so it joins at the origin
+    this.lastAngle = -angleRad(x, y, this.lastX, this.lastY);
+    this.lastX = x;
+    this.lastY = y;
+    this.lastW = width;
+  }
+}
+
+/** Fx.trailFade data guard — Trail or Trail-like object. */
+function isTrailLike(d: any): d is Trail {
+  return d != null && typeof d === 'object' &&
+    typeof (d as Trail).length === 'number' &&
+    typeof (d as Trail).shorten === 'function' &&
+    typeof (d as Trail).draw === 'function' &&
+    typeof (d as Trail).drawCap === 'function';
+}
+
+// ===========================================================================
+// W11-A3: bubble regions (Java Renderer.java L51: TextureRegion[16] bubbles;
+// L108: bubbles[i] = atlas.find("bubble-" + i)) — lazy so boot order is free.
+// ===========================================================================
+let bubbleNames: string[] | null = null;
+function bubbles(): string[] {
+  if (bubbleNames === null) {
+    bubbleNames = [];
+    for (let i = 0; i < 16; i++) bubbleNames.push(`bubble-${i}`);
+  }
+  return bubbleNames;
+}
+
+/**
+ * Java: UnitType.drawSoftShadow (type/UnitType.java L1672-1678) — soft dark
+ * ellipse under a unit. `size` = max(region.width, region.height) * scl.
+ */
+function drawSoftShadow(x: number, y: number, rotation: number, alpha: number, size: number, square: boolean): void {
+  Draw.color(0, 0, 0, 0.4 * alpha);
+  const rad = 1.6;
+  // Java softShadowRegion: squareShape ? "square-shadow" : hitSize<=10|linear ? "particle" : "circle-shadow"
+  const region = square ? 'square-shadow' : size <= 10 ? 'particle' : 'circle-shadow';
+  Draw.rect(region, x, y, size * rad * Draw.xscl, size * rad * Draw.yscl, rotation - 90);
+  Draw.color();
+}
 
 // ===========================================================================
 // Fx — port of mindustry.content.Fx (simple Draw-based effects)
@@ -932,8 +1318,19 @@ export const Fx = {
   // -----------------------------------------------------------------------
   none: new Effect(0, 0, null),
 
-  // trailFade: DEVIGATION (needs Trail) — no-op fallback
-  trailFade: new Effect(400, null),
+  // Java: Fx.java L43-53 trailFade (data: Trail)
+  trailFade: new Effect(400, (e) => {
+    const trail = e.data;
+    if (!isTrailLike(trail)) return;
+    // lifetime is how many frames it takes to fade out the trail
+    e.lifetime = trail.length * 1.4;
+
+    if (!state.isPaused) {
+      trail.shorten();
+    }
+    trail.drawCap(e.color, e.rotation);
+    trail.draw(e.color, e.rotation);
+  }),
 
   blockCrash: new Effect(90, (e) => {
     const block = e.data;
@@ -1197,8 +1594,35 @@ export const Fx = {
     });
   }),
 
-  // payloadDeposit: DEVIGATION (needs YeetData + payload blocks) — no-op fallback
-  payloadDeposit: new Effect(30, null),
+  // Java: Fx.java L295-309 payloadDeposit (data: YeetData {target, item})
+  payloadDeposit: new Effect(30, (e) => {
+    const data = e.data;
+    if (data == null || data.target == null || data.item == null) return;
+    // Java: Tmp.v1.set(e.x, e.y).lerp(data.target, e.finpow())
+    const t = e.finpow();
+    const x = Mathf.lerp(e.x, posX(data.target), t);
+    const y = Mathf.lerp(e.y, posY(data.target), t);
+
+    // Java scl(f): Draw.xscl = Draw.yscl = f (Draw.java L107-109); the next
+    // Draw.reset() (Effect.render) restores 1 like Java
+    const sclv = e.fout(Interp.pow3Out) * 1.05;
+    Draw.xscl = sclv;
+    Draw.yscl = sclv;
+    const item = data.item as { size?: number; fullIcon?: string; icon?: () => string; squareShape?: boolean; softShadowScl?: number };
+    if (typeof item.size === 'number') {
+      // Block payload — Drawf.squareShadow (Drawf.java L354-358)
+      Drawf.squareShadow(x, y, item.size * tilesize * 1.85, 1);
+    } else {
+      // UnitType payload — UnitType.drawSoftShadow (UnitType.java L1672-1678)
+      const icon = contentIcon(item as never);
+      const reg = Core.atlas?.opt(icon);
+      const size = Math.max(reg?.width ?? 8, reg?.height ?? 8) * (item.softShadowScl ?? 1);
+      drawSoftShadow(e.x, e.y, e.rotation, 1, size, item.squareShape === true);
+    }
+
+    Draw.mixcol(Pal.accent, e.fin());
+    Draw.rect(contentIcon(item as never), x, y, typeof item.size === 'number' ? 0 : e.rotation - 90);
+  }).setLayer(Layer.flyingUnitLow - 5),
 
   select: new Effect(23, (e) => {
     Draw.color(Pal.accent);
@@ -2047,8 +2471,15 @@ export const Fx = {
     });
   }),
 
-  // airBubble: DEVIGATION (needs renderer.bubbles regions) — no-op fallback
-  airBubble: new Effect(100, null).setLayer(Layer.flyingUnitLow + 1),
+  // Java: Fx.java L1156-1160 airBubble (bubbles: Renderer.java L51/L108 —
+  // TextureRegion[16], bubbles[i] = atlas.find("bubble-" + i))
+  airBubble: new Effect(100, (e) => {
+    randLenVectors(e.id, 1, e.fin() * 12, (x, y) => {
+      const regs = bubbles();
+      const idx = Math.min(Math.trunc(regs.length * curveMargin(e.fin(), 0.11, 0.06)), regs.length - 1);
+      Draw.rect(regs[idx], e.x + x, e.y + y);
+    });
+  }).setLayer(Layer.flyingUnitLow + 1),
 
   flakExplosion: new Effect(20, (e) => {
     Draw.color(Pal.bulletYellow);
@@ -3719,8 +4150,34 @@ export const Fx = {
     Lines.poly(e.x, e.y, 6, e.rotation + e.fin());
   }).setFollowParent(true),
 
-  // arcShieldBreak: DEVIGATION (needs ShieldArcAbility geometry) — no-op fallback
-  arcShieldBreak: new Effect(40, null).setFollowParent(true),
+  // Java: Fx.java L2818-2836 arcShieldBreak (data: Unit; abilities hold a
+  // ShieldArcAbility — structural duck-type, no class import: cycle)
+  arcShieldBreak: new Effect(40, (e) => {
+    Lines.stroke(3 * e.fout(), e.color);
+    const u = e.data;
+    if (u != null && Array.isArray(u.abilities) && typeof u.rotation === 'number') {
+      // Structs.find(u.abilities, a -> a instanceof ShieldArcAbility)
+      const ab = u.abilities.find((a: any) =>
+        a != null && typeof a === 'object' &&
+        typeof a.angle === 'number' && typeof a.width === 'number' &&
+        typeof a.radius === 'number' && typeof a.x === 'number' && typeof a.y === 'number');
+      if (ab != null) {
+        const angleOffset = typeof ab.angleOffset === 'number' ? ab.angleOffset : 0;
+        Tmp.v1.set(ab.x, ab.y).rotate(u.rotation - 90).addv(u as never);
+        const pos = Tmp.v1;
+        Lines.arc(pos.x, pos.y, ab.radius + ab.width / 2, ab.angle / 360, u.rotation + angleOffset - ab.angle / 2);
+        Lines.arc(pos.x, pos.y, ab.radius - ab.width / 2, ab.angle / 360, u.rotation + angleOffset - ab.angle / 2);
+        for (const i of SIGNS) {
+          const
+            px = pos.x + trnsx(u.rotation + angleOffset - (ab.angle / 2) * i, ab.radius + ab.width / 2),
+            py = pos.y + trnsy(u.rotation + angleOffset - (ab.angle / 2) * i, ab.radius + ab.width / 2),
+            px1 = pos.x + trnsx(u.rotation + angleOffset - (ab.angle / 2) * i, ab.radius - ab.width / 2),
+            py1 = pos.y + trnsy(u.rotation + angleOffset - (ab.angle / 2) * i, ab.radius - ab.width / 2);
+          Lines.line(px, py, px1, py1);
+        }
+      }
+    }
+  }).setFollowParent(true),
 
   coreLandDust: new Effect(100, (e) => {
     Draw.color(e.color, e.fout(0.1));
@@ -3834,8 +4291,29 @@ export const Fx = {
     Lines.endLine();
   }).setFollowParent(false).setRotWithParent(false),
 
-  // legDestroy: DEVIGATION (needs LegDestroyData + region lines) — no-op fallback
-  legDestroy: new Effect(90, 100, null).setLayer(Layer.groundUnit + 5),
+  // Java: Fx.java L2945-2958 legDestroy (data: LegDestroyData {a, b, region}).
+  // Legs are not simulated yet, so nothing passes that data — the guard makes
+  // it a no-op until the leg system exists (body is 1:1 from this point on).
+  legDestroy: new Effect(90, 100, (e) => {
+    const data = e.data;
+    if (data == null || data.a == null || data.b == null || data.region == null) return;
+    fxRand.setSeed(seedOf(e.id));
+
+    e.lifetime = fxRand.random(70, 130);
+
+    const reg = typeof data.region === 'string' ? Core.atlas?.opt(data.region) : data.region;
+    if (reg == null) return;
+    const regW = reg.width ?? 8;
+    const regH = reg.height ?? 8;
+
+    vtrns(Tmp.v1, fxRand.random(360), fxRand.random(regW / 8) * e.finpow());
+    const ox = Tmp.v1.x, oy = Tmp.v1.y;
+
+    Draw.alpha(e.foutpowdown());
+
+    Lines.stroke(regH * Draw.scl);
+    Lines.lineRegion(reg, data.a.x + ox, data.a.y + oy, data.b.x + ox, data.b.y + oy, false);
+  }).setLayer(Layer.groundUnit + 5),
 
   debugLine: new Effect(90, 1000000000000, (e) => {
     const vec = e.data;
@@ -3896,14 +4374,64 @@ function lerpVec(v: Vec2, to: Vec2, t: number, interp: InterpFn): void {
   v.y = Mathf.lerp(v.y, to.y, interp(t));
 }
 
-/** Mathf.curve(f, offset): 0 below offset, smoothstep to 1 at 1. */
+/** Java: arc/math/Mathf.java L599-605 curve(f, offset) — LINEAR ramp (not smoothstep). */
 function curve(f: number, offset: number): number {
   if (f < offset) return 0;
-  const t = (f - offset) / (1 - offset);
-  return t * t * (3 - 2 * t);
+  return (f - offset) / (1 - offset);
 }
 
 /** Java Renderer.animateShields flag (default true; renderer wave can change). */
 export const FxFlags = {
   animateShields: true,
+};
+
+// Wire building.ts's rubble-decal hook (leaf world/building-hooks.ts — see its
+// header for the module-eval cycle rationale). Java: Effect.rubble
+// (mindustry/entities/Effect.java L268-272) — building destroy leaves rubble.
+// Safe at module eval: this module never imports world/building.ts.
+BuildingFxHooks.rubble = (x, y, size) => {
+  Effect.rubble(x, y, size);
+};
+
+// Wire building.ts's destroy-sound hooks (leaf world/building-hooks.ts).
+// Java: BuildingComp.onDestroyed L1525-1543 — playDestroySound() + the
+// conditional content sounds (raw, unscaled values):
+//   explosiveness > 40 → blockExplodeExplosive[Alt] (50/50, RandomSound),
+//   else flammability > 5 → blockExplodeFlammable;
+//   power > 30000 → blockExplodeElectricBig, else power > 2000 → blockExplodeElectric.
+// (The dynamicExplosion half of onDestroyed is wired in entities/fires.ts —
+// this module must NOT statically import ./damage, that edge reorders the
+// module graph and TDZ-crashes boot; fires.ts already imports damage.ts.)
+BuildingFxHooks.destroySounds = (block, x, y, flammability, explosiveness, power) => {
+  BuildingFxHooks.playDestroySound(block, x, y);
+
+  if (explosiveness > 40) {
+    playSound(Math.random() < 0.5 ? 'blockExplodeExplosive' : 'blockExplodeExplosiveAlt',
+      x, y, block.destroySoundVolume, Mathf.random(block.destroyPitchMin, block.destroyPitchMax));
+  } else if (flammability > 5) {
+    playSound('blockExplodeFlammable',
+      x, y, block.destroySoundVolume, Mathf.random(block.destroyPitchMin, block.destroyPitchMax));
+  }
+
+  if (power > 30000) {
+    playSound('blockExplodeElectricBig',
+      x, y, block.destroySoundVolume, Mathf.random(block.destroyPitchMin, block.destroyPitchMax));
+  } else if (power > 2000) {
+    playSound('blockExplodeElectric',
+      x, y, block.destroySoundVolume, Mathf.random(block.destroyPitchMin, block.destroyPitchMax));
+  }
+};
+
+// Java: BuildingComp.playDestroySound (L1543) — block.destroySound.at(tile,
+// random(destroyPitchMin, destroyPitchMax), destroySoundVolume). Block.init
+// (world/block.ts L1394-1395) resolves the size defaults blockExplode3 / 2 / 1
+// (Block.java L1347-1353) and WallBlock.init the 2x2 blockExplodeWall override
+// (Wall.java L73-74); the 1/2-size defaults are arc RandomSounds with the Alt
+// variant (RandomSound.java — random pick per play).
+BuildingFxHooks.playDestroySound = (block, x, y) => {
+  let snd = block.destroySound;
+  if (snd === 'blockExplode1' || snd === 'blockExplode2') {
+    if (Math.random() < 0.5) snd += 'Alt';
+  }
+  playSound(snd, x, y, block.destroySoundVolume, Mathf.random(block.destroyPitchMin, block.destroyPitchMax));
 };

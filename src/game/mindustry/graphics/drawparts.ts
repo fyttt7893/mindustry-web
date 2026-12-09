@@ -303,6 +303,31 @@ export function flushHeatGlows(): void {
   Draw.z(pz);
 }
 
+/**
+ * Flush only the queued heat glows with z < upTo (stable z order), keeping
+ * the rest for the later full flushes. The renderer calls this at the
+ * Layer.groundUnit boundary: turret PART heat glows are queued during the
+ * blocks pass at turretHeatLayer 50.1 (or 49.8 — smite/malign spines) and
+ * must draw UNDER ground units (Layer.groundUnit=60) and unit shadows (59)
+ * like Java's sorted batch, instead of after the whole ground-unit pass
+ * (W13-A2 P4).
+ */
+export function flushHeatGlowsBelow(upTo: number): void {
+  if (heatGlowQueue.length === 0) return;
+  let any = false;
+  for (let i = 0; i < heatGlowQueue.length; i++) any ||= heatGlowQueue[i].z < upTo;
+  if (!any) return;
+  const run: HeatGlowEntry[] = [];
+  const keep: HeatGlowEntry[] = [];
+  for (const e of heatGlowQueue) (e.z < upTo ? run : keep).push(e);
+  run.sort((a, b) => a.z - b.z || a.seq - b.seq);
+  const pz = Draw.z();
+  for (let i = 0; i < run.length; i++) run[i].run();
+  heatGlowQueue.length = 0;
+  for (let i = 0; i < keep.length; i++) heatGlowQueue.push(keep[i]);
+  Draw.z(pz);
+}
+
 /** GL enums for arc Blending.additive (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA). */
 const GL_SRC_ALPHA = 0x0302, GL_ONE = 0x0001, GL_ONE_MINUS_SRC_ALPHA = 0x0303;
 
@@ -387,7 +412,9 @@ export class RegionPart extends DrawPart {
   layer = -1;
   layerOffset = 0;
   heatLayerOffset = 1;
-  turretHeatLayer = Layer.turretHeat;
+  /** Java float field (RegionPart.java L41) — smite/malign spines override it
+   *  with Layer.turret - 0.2f (Blocks.java L5878/L5894/L6228). */
+  turretHeatLayer: number = Layer.turretHeat;
   outlineLayerOffset = -0.001;
   // note that origin DOES NOT AFFECT child parts
   x = 0; y = 0; xScl = 1; yScl = 1; rotation = 0; originX = 0; originY = 0;

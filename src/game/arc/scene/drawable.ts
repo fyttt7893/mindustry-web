@@ -11,6 +11,7 @@ import { Color } from '../graphics/color';
 import { TextureRegion, AtlasRegion } from '../graphics/region';
 import { Draw, Fill } from '../graphics/batch';
 import type { SpriteBatch } from '../graphics/batch';
+import { Scl } from '../util/math';
 
 const tmpColor = new Color();
 
@@ -354,12 +355,28 @@ export class NinePatchDrawable extends BaseDrawable {
   }
 }
 
-/** arc.scene.style.ScaledNinePatchDrawable — UI-scaled nine patch (Scl.scl(1) = 1 in this port). */
+/**
+ * arc.scene.style.ScaledNinePatchDrawable — nine patch scaled by Scl at draw
+ * time and in its inset getters. Java ctor L7/L14: `this.scale =
+ * Scl.scl(multiplier)` — on Android dpr 3 that is 2, on desktop 1; this
+ * port's Scl is the same Java value divided by dpr (core/vars.ts +
+ * ui/mobileui.ts applyMobileScl, W15-P2 CSS-space bridge), so the on-screen
+ * border (split × scale) matches vanilla exactly: dpr 3 → 12 × 2/3 = 8 CSS
+ * px = Java's 12 × 2 = 24 physical px. Every atlas ninepatch drawable goes
+ * through this class in Java (arc TextureAtlas.drawable L240:
+ * `new ScaledNinePatchDrawable(patch, drawableScale)`) — that missing wrapper
+ * is why the port's mobile button borders/insets were dpr× too wide (W18
+ * item 4 mid-word wraps) before W18-B1 wired atlasDrawable through here.
+ */
 export class ScaledNinePatchDrawable extends NinePatchDrawable {
-  constructor(patch: NinePatch, public scale = 1) {
+  /** arc `scale` field — Scl.scl(multiplier), captured at construction. */
+  readonly scale: number;
+
+  constructor(patch: NinePatch, multiplier = 1) {
     super(patch);
-    this.setMinWidth(patch.getTotalWidth() * scale);
-    this.setMinHeight(patch.getTotalHeight() * scale);
+    this.scale = Scl.sclx(multiplier);
+    this.setMinWidth(patch.getTotalWidth() * this.scale);
+    this.setMinHeight(patch.getTotalHeight() * this.scale);
   }
 
   /** arc ScaledNinePatchDrawable.draw — patch scaled by `scale` into the box. */

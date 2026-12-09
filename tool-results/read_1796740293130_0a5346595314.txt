@@ -1,0 +1,969 @@
+     1→/**
+     2→ * legs.ts — LegsComp + MechComp runtime and UnitType.drawLegs/drawMech.
+     3→ *
+     4→ * Port of the legged-unit system (spider legs with inverse kinematics) and
+     5→ * the mech walk animation (two strutting legs + base rotation), which Java
+     6→ * defines as entity components merged into the generated Unit class.
+     7→ *
+     8→ * SOURCES (Java v159.7):
+     9→ *  - mindustry/entities/comp/LegsComp.java (whole file, 261 LOC) — leg state
+    10→ *    (legs, totalLength, moveSpace, baseRotation, lastDeepFloor,
+    11→ *    curMoveOffset), resetLegs, update (the per-frame IK walk), legOffset /
+    12→ *    legAngle / defaultLegAngle, solidity @Replace (legsSolid), drownFloor
+    13→ *    @Replace, destroy (leg explode effects, @MethodPriority(-1)).
+    14→ *  - mindustry/entities/comp/MechComp.java (whole file, 115 LOC) — baseRotation
+    15→ *    (@SyncField), walkTime/walkExtension/walked, update (walk animation +
+    16→ *    step effects), drownFloor @Replace (d8 deep check), rotateMove @Replace,
+    17→ *    moveAt/approach walked marking (the port reuses the physics.ts walked
+    18→ *    flag set from Unit.moveAt/approach — W10-C3 hooks).
+    19→ *  - mindustry/entities/Leg.java (whole file) — the Leg data class.
+    20→ *  - mindustry/graphics/InverseKinematics.java (whole file) — 2-segment IK
+    21→ *    solver used for leg joints.
+    22→ *  - mindustry/type/UnitType.java drawLegs L1823-1898, drawMech L1937-1976,
+    23→ *    mech sway L1499-1509 (exported for the renderer wave), applyColor
+    24→ *    L1998-2006, shadowTX/TY L44.
+    25→ *  - mindustry/entities/EntityCollisions.java L133-136 legsSolid.
+    26→ *  - mindustry/content/UnitTypes.java L34-45 — the @EntityDef component
+    27→ *    groups: Mechc = mace, dagger, crawler, fortress, scepter, reign, vela,
+    28→ *    nova, pulsar, quasar; Legsc = corvus, atrax, merui, cleroi, anthicus,
+    29→ *    tecta, collaris, spiroct, arkyid, toxipid.
+    30→ *
+    31→ * COMPONENT MAPPING (same pattern as entities/physics.ts TankComp/CrawlComp):
+    32→ * per-unit transient state lives in WeakMaps keyed by the Unit; `entityComponents`
+    33→ * markers on UnitType play the role of Java's `instanceof Legsc/Mechc`.
+    34→ *
+    35→ * DEVIATIONS (documented):
+    36→ *  - DRAW PASS: Java draws legs inside UnitType.draw at z-0.02 per unit
+    37→ *    (interleaved with bodies by the globally z-sorted batch). This port draws
+    38→ *    them in a PRE-PASS (renderer.ts calls drawGroundLegsPass() after
+    39→ *    unitrenderer.drawUnder(), before drawGround()): all legs under all
+    40→ *    bodies. For every vanilla unit this is pixel-identical: legs sit at
+    41→ *    groundLayer + hitSize/4000 - 0.02 and bodies at +hitSize/4000, and no
+    42→ *    two ground units' hitSizes differ by more than 80px (the threshold for
+    43→ *    cross-unit interleaving). The exact per-unit interleave for unitrenderer
+    44→ *    is in the W17-R3 report (CROSS-TASK REQUEST, A6).
+    45→ *  - Mech BODY sway (UnitType.java L1503-1509 — unit.trns() before the body
+    46→ *    draw, restored after) is exported as mechSwayOffset() but NOT applied to
+    47→ *    the body: the body draw lives in graphics/unitrenderer.ts (A6-owned).
+    48→ *    Without it mechs bob by 0px instead of ±mechSideSway/frontSway px.
+    49→ *  - Region fields: Java UnitType.load resolves leg/joint/foot/base regions
+    50→ *    once; here they resolve lazily from Core.atlas on first draw. The
+    51→ *    extracted sprites.aatls lacks some regions (vela-*, mace-base,
+    52→ *    nova-base, scepter-leg, reign-leg, crawler-base, atrax-leg, arkyid-joint
+    53→ *    /-base, merui-leg, tecta-leg …) — every draw is null-gated like Java's
+    54→ *    region.found() checks, so missing art degrades exactly like a missing
+    55→ *    sprite, never crashes.
+    56→ *  - MechComp.update `walked || net.client() || isRemote()`: no MP in this
+    57→ *    port — walked alone (same singleplayer behavior).
+    58→ *  - Java LegsComp.destroy spawns Damage.dynamicExplosion per leg joint; the
+    59→ *    port passes the same arguments through the ported Damage.dynamicExplosion
+    60→ *    (damage.ts) and Fx.legDestroy (already ported, effects.ts L4294, waiting
+    61→ *    for exactly the data payload this file produces).
+    62→ */
+    63→import { Vec2, Mathf } from '../../arc/util/math';
+    64→import { Time } from '../../arc/util/time';
+    65→import { Draw, Lines } from '../../arc/graphics/batch';
+    66→import { Color } from '../../arc/graphics/color';
+    67→import { Core } from '../../core';
+    68→import { world } from '../world/world';
+    69→import { Vars } from '../core/vars';
+    70→import { state } from '../core/state';
+    71→import { Groups, Angles2 } from './groups';
+    72→import { Damage } from './damage';
+    73→import { Effect, Fx, Drawf, Pal } from './effects';
+    74→import type { Effect as EffectT } from './effects';
+    75→import { playSound, runEffect } from '../world/blocks/behavior-bridge';
+    76→import { consumeUnitWalked, deconstructFinish } from './physics';
+    77→import { Layer } from '../graphics/layer';
+    78→import type { AtlasRegion } from '../../arc/graphics/region';
+    79→import type { FloorBlock, Tile } from '../world/tile';
+    80→import { airBlock } from '../world/tile';
+    81→import type { UnitType } from '../content/units';
+    82→import type { Unit } from './unit';
+    83→
+    84→// ---------------------------------------------------------------------------
+    85→// InverseKinematics (Java: mindustry/graphics/InverseKinematics.java)
+    86→// ---------------------------------------------------------------------------
+    87→
+    88→/** Java static temps (InverseKinematics.java L7-8) — same single-thread use. */
+    89→const ikMat1 = [new Vec2(), new Vec2()];
+    90→const ikMat2 = [new Vec2(), new Vec2()];
+    91→const ikTemp = new Vec2(), ikAt1 = new Vec2();
+    92→
+    93→function vd(a: Vec2, b: Vec2): number { return a.x * b.x + a.y * b.y; }
+    94→
+    95→/**
+    96→ * 2-segment IK: position of the joint between (0,0) and `end` such that
+    97→ * (0,0)→result == lengthA and result→end == lengthB. `side` picks which of
+    98→ * the two solutions via a rotated attractor.
+    99→ * Java: InverseKinematics.java L10-13 (side overload) → L28-40 (core solve).
+   100→ * Returns whether IK succeeded (dist > 0 && dist < lengthA).
+   101→ */
+   102→export function solveIk(lengthA: number, lengthB: number, end: Vec2, side: boolean, result: Vec2): boolean {
+   103→  // Java L11: at1.set(end).rotate(side ? 1 : -1).setLength(lengthA + lengthB).add(end.x/2, end.y/2)
+   104→  ikAt1.setv(end).rotate(side ? 1 : -1);
+   105→  const al = ikAt1.len();
+   106→  if (al !== 0) { const s = (lengthA + lengthB) / al; ikAt1.x *= s; ikAt1.y *= s; }
+   107→  ikAt1.add(end.x / 2, end.y / 2);
+   108→  return solveIkAttracted(lengthA, lengthB, end, ikAt1, result);
+   109→}
+   110→
+   111→/** Java: InverseKinematics.java L28-40. */
+   112→function solveIkAttracted(lengthA: number, lengthB: number, end: Vec2, attractor: Vec2, result: Vec2): boolean {
+   113→  const axis = ikMat2[0].setv(end).nor();
+   114→  // Java L30: mat2[1].set(attractor).sub(temp2.set(axis).scl(attractor.dot(axis))).nor()
+   115→  const d = vd(attractor, axis);
+   116→  ikMat2[1].set(attractor.x - axis.x * d, attractor.y - axis.y * d).nor();
+   117→  ikMat1[0].set(ikMat2[0].x, ikMat2[1].x);
+   118→  ikMat1[1].set(ikMat2[0].y, ikMat2[1].y);
+   119→  result.set(vd(ikMat2[0], end), vd(ikMat2[1], end));
+   120→  const len = result.len();
+   121→  // Java L35: dist = max(0, min(lengthA, (len + (lenA²-lenB²)/len)/2))
+   122→  const dist = Math.max(0, Math.min(lengthA, (len + (lengthA * lengthA - lengthB * lengthB) / len) / 2));
+   123→  const src = ikTemp.set(dist, Mathf.sqrt(lengthA * lengthA - dist * dist));
+   124→  result.set(vd(ikMat1[0], src), vd(ikMat1[1], src));
+   125→  return dist > 0 && dist < lengthA;
+   126→}
+   127→
+   128→// ---------------------------------------------------------------------------
+   129→// Leg (Java: mindustry/entities/Leg.java)
+   130→// ---------------------------------------------------------------------------
+   131→
+   132→/** Java Leg.java L5-10 — joint (knee) + base (foot) positions + anim state. */
+   133→export class Leg {
+   134→  joint = new Vec2();
+   135→  base = new Vec2();
+   136→  group = 0;
+   137→  moving = false;
+   138→  stage = 0;
+   139→}
+   140→
+   141→// ---------------------------------------------------------------------------
+   142→// arc Vec2 helpers this file needs (arc/math/geom/Vec2.java)
+   143→// ---------------------------------------------------------------------------
+   144→
+   145→/** arc Vec2.clampLength L263-271. */
+   146→function vClampLength(v: Vec2, min: number, max: number): void {
+   147→  const l2 = v.len2();
+   148→  if (l2 >= max * max) vLimit(v, max);
+   149→  else if (l2 <= min * min) vSetLength(v, min);
+   150→}
+   151→
+   152→/** arc Vec2.limit → limit2 L274-285. */
+   153→function vLimit(v: Vec2, limit: number): void {
+   154→  const l2 = v.len2();
+   155→  if (l2 > limit * limit) { const s = limit / Math.sqrt(l2); v.x *= s; v.y *= s; }
+   156→}
+   157→
+   158→/** arc Vec2.setLength → setLength2 (0-vector / equal-length no-op). */
+   159→function vSetLength(v: Vec2, len: number): void {
+   160→  const l2 = v.len2();
+   161→  if (l2 === 0 || l2 === len * len) return;
+   162→  const s = len / Math.sqrt(l2);
+   163→  v.x *= s; v.y *= s;
+   164→}
+   165→
+   166→/** arc Vec2.lerpDelta L547-552 — progress × Time.delta, clamped. */
+   167→function vLerpDelta(v: Vec2, tx: number, ty: number, alpha: number): void {
+   168→  const a = Mathf.clamp(alpha * Time.delta);
+   169→  const inv = 1 - a;
+   170→  v.x = v.x * inv + tx * a;
+   171→  v.y = v.y * inv + ty * a;
+   172→}
+   173→
+   174→/** arc Vec2.lerp (plain, not delta-scaled). */
+   175→function vLerp(v: Vec2, tx: number, ty: number, t: number): void {
+   176→  const inv = 1 - t;
+   177→  v.x = v.x * inv + tx * t;
+   178→  v.y = v.y * inv + ty * t;
+   179→}
+   180→
+   181→/** arc Vec2.trns (L40-46) — set(x, y).rotate(angle). */
+   182→function vTrns(v: Vec2, angle: number, x: number, y: number): Vec2 {
+   183→  return v.set(x, y).rotate(angle);
+   184→}
+   185→
+   186→/** arc Mathf.slerp (Mathf.java L455-458) — smallest-delta angle lerp, [0,360). */
+   187→export function slerp(from: number, to: number, progress: number): number {
+   188→  const delta = ((to - from + 360 + 180) % 360) - 180;
+   189→  return (from + delta * progress + 360) % 360;
+   190→}
+   191→
+   192→// ---------------------------------------------------------------------------
+   193→// Component identity + per-unit state (WeakMaps, physics.ts pattern)
+   194→// ---------------------------------------------------------------------------
+   195→
+   196→/** Java `unit instanceof Legsc` (UnitTypes.java @EntityDef groups). */
+   197→export function isLegsUnit(type: UnitType): boolean {
+   198→  return type.entityComponents.includes('Legsc');
+   199→}
+   200→
+   201→/** Java `unit instanceof Mechc`. */
+   202→export function isMechUnit(type: UnitType): boolean {
+   203→  return type.entityComponents.includes('Mechc');
+   204→}
+   205→
+   206→/** LegsComp transients (LegsComp.java L31-36). */
+   207→interface LegsState {
+   208→  legs: Leg[];
+   209→  totalLength: number;
+   210→  moveSpace: number;
+   211→  baseRotation: number;
+   212→  lastDeepFloor: FloorBlock | null;
+   213→  curMoveOffset: Vec2;
+   214→}
+   215→
+   216→/** MechComp transients (MechComp.java L19-21) + UnitComp.lastDrownFloor. */
+   217→interface MechState {
+   218→  baseRotation: number;
+   219→  walkTime: number;
+   220→  walkExtension: number;
+   221→  lastDrownFloor: FloorBlock | null;
+   222→}
+   223→
+   224→const legsStates = new WeakMap<Unit, LegsState>();
+   225→const mechStates = new WeakMap<Unit, MechState>();
+   226→
+   227→function legsState(unit: Unit): LegsState {
+   228→  let s = legsStates.get(unit);
+   229→  if (s === undefined) {
+   230→    s = { legs: [], totalLength: 0, moveSpace: 0, baseRotation: unit.rotation, lastDeepFloor: null, curMoveOffset: new Vec2() };
+   231→    legsStates.set(unit, s);
+   232→  }
+   233→  return s;
+   234→}
+   235→
+   236→function mechState(unit: Unit): MechState {
+   237→  let s = mechStates.get(unit);
+   238→  if (s === undefined) {
+   239→    s = { baseRotation: unit.rotation, walkTime: 0, walkExtension: 0, lastDrownFloor: null };
+   240→    mechStates.set(unit, s);
+   241→  }
+   242→  return s;
+   243→}
+   244→
+   245→/** Per-frame dispatcher called from Unit.update (entities/unit.ts W17-R3 hook). */
+   246→export function updateLegsAndMech(unit: Unit): void {
+   247→  if (isLegsUnit(unit.type)) updateLegs(unit);
+   248→  else if (isMechUnit(unit.type)) updateMech(unit);
+   249→}
+   250→
+   251→// ---------------------------------------------------------------------------
+   252→// LegsComp — offsets / angles (LegsComp.java L236-259)
+   253→// ---------------------------------------------------------------------------
+   254→
+   255→/** LegsComp.java L236-247 — outwards offset of leg `index`'s hip. */
+   256→function legOffset(unit: Unit, out: Vec2, index: number): Vec2 {
+   257→  const type = unit.type;
+   258→  const ls = legsState(unit);
+   259→  vTrns(out, defaultLegAngle(unit, index), type.legBaseOffset, 0);
+   260→
+   261→  if (type.legStraightness > 0) {
+   262→    // Java: straightVec.trns(defaultLegAngle(index) - baseRotation, legBaseOffset);
+   263→    //       straightVec.y = sign(y) * legBaseOffset * legStraightLength; rotate(baseRotation);
+   264→    //       out.lerp(straightVec, baseLegStraightness);
+   265→    vTrns(straightVec, defaultLegAngle(unit, index) - ls.baseRotation, type.legBaseOffset, 0);
+   266→    straightVec.y = (straightVec.y < 0 ? -1 : 1) * type.legBaseOffset * type.legStraightLength;
+   267→    straightVec.rotate(ls.baseRotation);
+   268→    vLerp(out, straightVec.x, straightVec.y, type.baseLegStraightness);
+   269→  }
+   270→  return out;
+   271→}
+   272→
+   273→/** LegsComp.java L250-255. */
+   274→function legAngle(unit: Unit, index: number): number {
+   275→  const type = unit.type;
+   276→  const ls = legsState(unit);
+   277→  if (type.legStraightness > 0) {
+   278→    return slerp(defaultLegAngle(unit, index), (index >= ls.legs.length / 2 ? -90 : 90) + ls.baseRotation, type.legStraightness);
+   279→  }
+   280→  return defaultLegAngle(unit, index);
+   281→}
+   282→
+   283→/** LegsComp.java L257-259. */
+   284→function defaultLegAngle(unit: Unit, index: number): number {
+   285→  const ls = legsState(unit);
+   286→  return ls.baseRotation + 360 / ls.legs.length * index + (360 / ls.legs.length / 2);
+   287→}
+   288→
+   289→// ---------------------------------------------------------------------------
+   290→// LegsComp — resetLegs (LegsComp.java L85-110)
+   291→// ---------------------------------------------------------------------------
+   292→
+   293→/** LegsComp.resetLegs() (L85-87) — default leg length. */
+   294→export function resetLegs(unit: Unit): void {
+   295→  resetLegsLength(unit, unit.type.legLength);
+   296→}
+   297→
+   298→/** LegsComp.resetLegs(legLength) (L89-110). Also LegsComp.add (L51-53). */
+   299→export function resetLegsLength(unit: Unit, legLength: number): void {
+   300→  const type = unit.type;
+   301→  const ls = legsState(unit);
+   302→
+   303→  if (type.lockLegBase) ls.baseRotation = unit.rotation;
+   304→
+   305→  // Java L92: this.legs = new Leg[count] — the array is sized BEFORE the
+   306→  // loop because legAngle()/defaultLegAngle() read legs.length.
+   307→  const legs: Leg[] = new Array(type.legCount);
+   308→  ls.legs = legs;
+   309→
+   310→  for (let i = 0; i < type.legCount; i++) {
+   311→    const l = new Leg();
+   312→    const dstRot = legAngle(unit, i);
+   313→    // Java: baseOffset = legOffset(Tmp.v5, i).add(x, y)
+   314→    legOffset(unit, tmpV5, i);
+   315→    const bx = tmpV5.x + unit.x, by = tmpV5.y + unit.y;
+   316→    // Java: l.joint.trns(dstRot, legLength/2).add(baseOffset)
+   317→    l.joint.set(Angles2.trnsx(dstRot, legLength / 2) + bx, Angles2.trnsy(dstRot, legLength / 2) + by);
+   318→    l.base.set(Angles2.trnsx(dstRot, legLength) + bx, Angles2.trnsy(dstRot, legLength) + by);
+   319→    legs[i] = l;
+   320→  }
+   321→  ls.totalLength = Mathf.random(100);
+   322→}
+   323→
+   324→// ---------------------------------------------------------------------------
+   325→// LegsComp — update (LegsComp.java L112-234)
+   326→// ---------------------------------------------------------------------------
+   327→
+   328→/**
+   329→ * The per-frame leg walk. Called from Unit.update (W17-R3 hook, after
+   330→ * updatePhysics so deltaX/deltaY reflect this frame's movement — Java merges
+   331→ * this into the generated update() where HitboxComp deltas are equivalent).
+   332→ */
+   333→export function updateLegs(unit: Unit): void {
+   334→  const type = unit.type;
+   335→  const ls = legsState(unit);
+   336→
+   337→  const dx = unit.deltaX(), dy = unit.deltaY();
+   338→
+   339→  // Java L114-116 — NOTE: raw rotateSpeed per frame (arc Angles.moveToward
+   340→  // is NOT delta-scaled; verbatim).
+   341→  if (Mathf.dst(dx, dy) > 0.001) {
+   342→    ls.baseRotation = Angles2.moveToward(ls.baseRotation, Mathf.angleDeg(dx, dy), type.rotateSpeed);
+   343→  }
+   344→
+   345→  if (type.lockLegBase) {
+   346→    ls.baseRotation = unit.rotation;
+   347→  }
+   348→
+   349→  const legLength = type.legLength;
+   350→
+   351→  // set up initial leg positions (L125-127) — also covers LegsComp.add().
+   352→  if (ls.legs.length !== type.legCount) {
+   353→    resetLegs(unit);
+   354→  }
+   355→
+   356→  const moveSpeed = type.legSpeed;
+   357→  const div = Math.max(Math.floor(ls.legs.length / type.legGroupSize), 2);
+   358→  ls.moveSpace = legLength / 1.6 / (div / 2) * type.legMoveSpace;
+   359→  // Java L133 — TODO in vanilla too: should move legs even when still.
+   360→  ls.totalLength += type.legContinuousMove
+   361→    ? type.speed * unit.speedMultiplier * Time.delta
+   362→    : Mathf.dst(dx, dy);
+   363→
+   364→  const trns = ls.moveSpace * 0.85 * type.legForwardScl;
+   365→
+   366→  // Java L138-141 — rotation + smoothed offset vector.
+   367→  const moving = Math.abs(unit.vel.x) >= 0.01 || Math.abs(unit.vel.y) >= 0.01; // VelComp.moving L57-59
+   368→  let mx = 0, my = 0;
+   369→  if (moving) {
+   370→    const ang = Mathf.angleDeg(dx, dy);
+   371→    mx = Angles2.trnsx(ang, trns);
+   372→    my = Angles2.trnsy(ang, trns);
+   373→  }
+   374→  // make it smooth, not jumpy (curMoveOffset.lerpDelta(moveOffset, 0.1f))
+   375→  vLerpDelta(ls.curMoveOffset, mx, my, 0.1);
+   376→
+   377→  ls.lastDeepFloor = null;
+   378→  let deeps = 0;
+   379→
+   380→  for (let i = 0; i < ls.legs.length; i++) {
+   381→    const dstRot = legAngle(unit, i);
+   382→    legOffset(unit, tmpV5, i);
+   383→    const baseOffX = tmpV5.x + unit.x, baseOffY = tmpV5.y + unit.y;
+   384→    const l = ls.legs[i];
+   385→
+   386→    // Java L151-153 — limit twice (TODO comment in vanilla too).
+   387→    l.joint.x -= baseOffX; l.joint.y -= baseOffY;
+   388→    vClampLength(l.joint, type.legMinLength * legLength / 2, type.legMaxLength * legLength / 2);
+   389→    l.joint.x += baseOffX; l.joint.y += baseOffY;
+   390→    l.base.x -= baseOffX; l.base.y -= baseOffY;
+   391→    vClampLength(l.base, type.legMinLength * legLength, type.legMaxLength * legLength);
+   392→    l.base.x += baseOffX; l.base.y += baseOffY;
+   393→
+   394→    const stageF = (ls.totalLength + i * type.legPairOffset) / ls.moveSpace;
+   395→    const stage = Math.floor(stageF);
+   396→    const group = ((stage % div) + div) % div; // Java int mod stays non-negative here (stage ≥ 0)
+   397→    const move = i % div === group;
+   398→    let side = i < ls.legs.length / 2;
+   399→    // back legs have reversed directions
+   400→    const backLeg = Math.abs((i + 0.5) - ls.legs.length / 2) <= 0.501;
+   401→    if (backLeg && type.flipBackLegs) side = !side;
+   402→    if (type.flipLegSide) side = !side;
+   403→
+   404→    l.moving = move;
+   405→    l.stage = moving ? stageF % 1 : Mathf.lerpDelta(l.stage, 0, 0.1);
+   406→
+   407→    const tile = world.tileWorld(l.base.x, l.base.y);
+   408→    // Java: Color floorColor = tile == null ? Color.clear : tile.getFloorColor()
+   409→    // (the Color cTor from packed int — reused instance; Effect.at copies).
+   410→    const floorColor = tile === null ? Color.clear : floorColorTmp.setInt(tile.getFloorColor());
+   411→    const floor = tile === null ? (airBlock() as unknown as FloorBlock) : (tile.floor as FloorBlock);
+   412→    // Java: floor.walkSound (Floor.java L198-200 — stepWater default when
+   413→    // liquid; the port's floor data carries content overrides only).
+   414→    const walkSoundFloor = floor as unknown as { walkSound?: string | null; walkSoundVolume?: number };
+   415→
+   416→    if (floor.isDeep?.() === true) {
+   417→      deeps++;
+   418→      ls.lastDeepFloor = floor;
+   419→    }
+   420→
+   421→    if (l.group !== group) {
+   422→      // create effect when transitioning to a group it can't move in (L180-203)
+   423→      if (!move && (moving || !type.legContinuousMove) && i % div === l.group) {
+   424→        // Java: !headless && !inFogTo(player.team()) gates ONLY the visuals.
+   425→        if (!unit.inFogTo(Vars.player.team)) {
+   426→          if (floor.isLiquid) {
+   427→            // Java: floor.walkEffect (Floor.java L194-195: Fx.ripple when
+   428→            // liquid, no vanilla override) + floor.walkSound (L198-200:
+   429→            // stepWater default; the port's floor data carries overrides).
+   430→            runEffect('ripple', l.base.x, l.base.y, type.rippleScale, tile?.getFloorColor());
+   431→            playSound(walkSoundFloor.walkSound ?? 'stepWater', unit.x, unit.y, walkSoundFloor.walkSoundVolume ?? 0.1, 1);
+   432→          } else {
+   433→            Fx.unitLandSmall.at(l.base.x, l.base.y, type.rippleScale, floorColor);
+   434→            playSound(
+   435→              type.stepSound, l.base.x, l.base.y, type.stepSoundVolume,
+   436→              type.stepSoundPitch + Mathf.range(type.stepSoundPitchRange),
+   437→            );
+   438→          }
+   439→
+   440→          // shake when legs contact ground
+   441→          if (type.stepShake > 0) {
+   442→            Effect.shake(type.stepShake, type.stepShake, l.base.x, l.base.y);
+   443→          }
+   444→        }
+   445→
+   446→        if (type.legSplashDamage > 0 && !unit.disarmed) {
+   447→          Damage.damage(
+   448→            unit.team, l.base.x, l.base.y, type.legSplashRange,
+   449→            type.legSplashDamage * state.rules.unitDamage(unit.team), false, true,
+   450→          );
+   451→          if (tile !== null && tile.block.unitMoveBreakable) {
+   452→            deconstructFinish(tile, tile.block, unit);
+   453→          }
+   454→        }
+   455→      }
+   456→
+   457→      l.group = group;
+   458→    }
+   459→
+   460→    // leg destination (L209)
+   461→    legOffset(unit, tmpV1, i);
+   462→    const legDestX = Angles2.trnsx(dstRot, legLength * type.legLengthScl) + baseOffX + ls.curMoveOffset.x;
+   463→    const legDestY = Angles2.trnsy(dstRot, legLength * type.legLengthScl) + baseOffY + ls.curMoveOffset.y;
+   464→    // join destination (L211-214): IK on (base - baseOffset)
+   465→    ikEnd.set(l.base.x - baseOffX, l.base.y - baseOffY);
+   466→    solveIk(legLength / 2, legLength / 2, ikEnd, side, tmpV2);
+   467→    const jointDestX = tmpV2.x + baseOffX, jointDestY = tmpV2.y + baseOffY;
+   468→    // Java L214: Tmp.v6.set(baseOffset).lerp(l.base, 0.5f) — unused downstream.
+   469→
+   470→    if (move) {
+   471→      const moveFract = stageF % 1;
+   472→      vLerpDelta(l.base, legDestX, legDestY, moveFract);
+   473→      vLerpDelta(l.joint, jointDestX, jointDestY, moveFract / 2);
+   474→    }
+   475→
+   476→    vLerpDelta(l.joint, jointDestX, jointDestY, moveSpeed / 4);
+   477→
+   478→    // limit again after updating (L226-227)
+   479→    l.joint.x -= baseOffX; l.joint.y -= baseOffY;
+   480→    vClampLength(l.joint, type.legMinLength * legLength / 2, type.legMaxLength * legLength / 2);
+   481→    l.joint.x += baseOffX; l.joint.y += baseOffY;
+   482→    l.base.x -= baseOffX; l.base.y -= baseOffY;
+   483→    vClampLength(l.base, type.legMinLength * legLength, type.legMaxLength * legLength);
+   484→    l.base.x += baseOffX; l.base.y += baseOffY;
+   485→  }
+   486→
+   487→  // when at least 1 leg is touching land, it can't drown (L231-233)
+   488→  if (deeps !== ls.legs.length || (unit.floorOn() as unknown as FloorBlock).isDeep?.() !== true) {
+   489→    ls.lastDeepFloor = null;
+   490→  }
+   491→}
+   492→
+   493→// ---------------------------------------------------------------------------
+   494→// LegsComp — drownFloor / solidity / destroy @Replaces
+   495→// ---------------------------------------------------------------------------
+   496→
+   497→/** LegsComp.drownFloor @Replace (L44-48) — the tracked deep floor. */
+   498→export function legsDrownFloor(unit: Unit): FloorBlock | null {
+   499→  const s = legsStates.get(unit);
+   500→  return s === undefined ? null : s.lastDeepFloor;
+   501→}
+   502→
+   503→/**
+   504→ * LegsComp.solidity @Replace (L38-42): allowLegStep units collide via
+   505→ * EntityCollisions.legsSolid — `tile == null || tile.legSolid()` — letting
+   506→ * them walk over staticDarkness<2 props. Consumed by Unit.solidAt (W17-R3
+   507→ * hook). (CrawlComp.solidity L29-32 is the same predicate — covered, since
+   508→ * init() derives allowLegStep from the 'Crawlc' marker too.)
+   509→ */
+   510→export function legsUseLegSolid(unit: Unit): boolean {
+   511→  return unit.type.allowLegStep;
+   512→}
+   513→
+   514→export function legsSolidAt(x: number, y: number): boolean {
+   515→  const tile = world.tile(Math.floor(x / Vars.tilesize), Math.floor(y / Vars.tilesize));
+   516→  return tile === null || tile.legSolid();
+   517→}
+   518→
+   519→/**
+   520→ * LegsComp.destroy @MethodPriority(-1) (L60-83) — leg explode effects, fired
+   521→ * BEFORE the body explosion (Unit.destroy W17-R3 hook).
+   522→ */
+   523→export function legsDestroyEffects(unit: Unit): void {
+   524→  if (!unit.added) return; // Java: !isAdded() → return (headless n/a in port)
+   525→
+   526→  const type = unit.type;
+   527→  const ls = legsStates.get(unit);
+   528→  if (ls === undefined || ls.legs.length === 0) return;
+   529→
+   530→  const legRegion = legRegions(unit).leg;
+   531→  // Java L65: legExplodeRad = type.legRegion.height / 4f / 1.45f
+   532→  const legExplodeRad = (legRegion?.height ?? 8) / 4 / 1.45;
+   533→
+   534→  const deathFx = fxOf(type.deathExplosionEffect);
+   535→
+   536→  // create effects for legs being destroyed
+   537→  for (let i = 0; i < ls.legs.length; i++) {
+   538→    const l = ls.legs[i];
+   539→
+   540→    legOffset(unit, tmpV1, i);
+   541→    const baseX = tmpV1.x + unit.x, baseY = tmpV1.y + unit.y;
+   542→
+   543→    // Java L73: Tmp.v2.set(l.base).sub(l.joint).inv().setLength(legExtension)
+   544→    const exX = l.joint.x - l.base.x, exY = l.joint.y - l.base.y; // .sub(joint).inv()
+   545→    const el = Math.sqrt(exX * exX + exY * exY);
+   546→    if (el !== 0) { const s = type.legExtension / el; tmpV2.set(exX * s, exY * s); } else tmpV2.set(0, 0);
+   547→
+   548→    // Java L75-77: dynamicExplosion at base, joint and foot (no damage
+   549→    // contents — 0/0/0 — radius legExplodeRad, damage=rules.damageExplosions,
+   550→    // fire=false, team, deathExplosionEffect).
+   551→    for (const p of [{ x: baseX, y: baseY }, { x: l.joint.x, y: l.joint.y }, { x: l.base.x, y: l.base.y }]) {
+   552→      Damage.dynamicExplosion(
+   553→        p.x, p.y, 0, 0, 0, legExplodeRad,
+   554→        state.rules.damageExplosions, false, unit.team,
+   555→        deathFx ?? undefined,
+   556→      );
+   557→    }
+   558→
+   559→    // Java L79-80 — Fx.legDestroy with {a, b, region} payloads (the port's
+   560→    // effect, effects.ts L4294, takes region by NAME string).
+   561→    Fx.legDestroy.at(baseX, baseY, 0, { a: { x: baseX, y: baseY }, b: { x: l.joint.x, y: l.joint.y }, region: `${type.name}-leg` });
+   562→    Fx.legDestroy.at(l.joint.x, l.joint.y, 0, { a: { x: l.joint.x + tmpV2.x, y: l.joint.y + tmpV2.y }, b: { x: l.base.x, y: l.base.y }, region: `${type.name}-leg-base` });
+   563→  }
+   564→}
+   565→
+   566→// ---------------------------------------------------------------------------
+   567→// MechComp (MechComp.java)
+   568→// ---------------------------------------------------------------------------
+   569→
+   570→/** MechComp.update (L24-58). Called from Unit.update (W17-R3 hook). */
+   571→export function updateMech(unit: Unit): void {
+   572→  const type = unit.type;
+   573→  const ms = mechState(unit);
+   574→
+   575→  // trigger animation only when walking manually (L26-31; no MP in port:
+   576→  // net.client()/isRemote() dropped, singleplayer-identical)
+   577→  if (consumeUnitWalked(unit)) {
+   578→    const dx = unit.deltaX(), dy = unit.deltaY();
+   579→    const len = Mathf.len(dx, dy);
+   580→    const deltaAngle = Mathf.angleDeg(dx, dy);
+   581→    // Java L28: baseRotation moves toward the movement direction, speed
+   582→    // baseRotateSpeed scaled by how close to full speed the mech is.
+   583→    ms.baseRotation = Angles2.moveToward(
+   584→      ms.baseRotation, deltaAngle,
+   585→      type.baseRotateSpeed * Mathf.clamp(len / type.speed / Time.delta) * Time.delta,
+   586→    );
+   587→    ms.walkTime += len;
+   588→  }
+   589→
+   590→  // update mech effects (L33-57)
+   591→  const extend = mechWalkExtendRaw(unit);
+   592→  const base = mechWalkExtend(unit, true);
+   593→  const extendScl = base % 1;
+   594→
+   595→  const lastExtend = ms.walkExtension;
+   596→
+   597→  if (extendScl < lastExtend && base % 2 > 1 && !unit.isFlying() && !unit.inFogTo(Vars.player.team)) {
+   598→    const side = -(extend < 0 ? -1 : 1); // Java: -Mathf.sign(extend) (Mathf.java L198-200)
+   599→    const width = unit.hitSize / 2 * side, length = type.mechStride * 1.35;
+   600→
+   601→    const cx = unit.x + Angles2.trnsx(ms.baseRotation, length, width);
+   602→    const cy = unit.y + Angles2.trnsy(ms.baseRotation, length, width);
+   603→
+   604→    if (type.stepShake > 0) {
+   605→      Effect.shake(type.stepShake, type.stepShake, cx, cy);
+   606→    }
+   607→
+   608→    if (type.mechStepParticles) {
+   609→      Effect.floorDust(cx, cy, unit.hitSize / 8);
+   610→    }
+   611→    playSound(type.stepSound, cx, cy, type.stepSoundVolume, type.stepSoundPitch + Mathf.range(0.1));
+   612→  }
+   613→
+   614→  ms.walkExtension = extendScl;
+   615→
+   616→  // UnitComp.updateDrowning stores drownFloor() for the draw tint — for mechs
+   617→  // that's the @Replace below (UnitComp.java L630-634 / MechComp.java L62-73).
+   618→  ms.lastDrownFloor = mechDrownFloor(unit);
+   619→}
+   620→
+   621→/** MechComp.walkExtend(scaled) (L75-87). */
+   622→export function mechWalkExtend(unit: Unit, scaled: boolean): number {
+   623→  const type = unit.type;
+   624→  const ms = mechState(unit);
+   625→
+   626→  // now ranges from -maxExtension to maxExtension*3
+   627→  let raw = ms.walkTime % (type.mechStride * 4);
+   628→
+   629→  if (scaled) return raw / type.mechStride;
+   630→
+   631→  if (raw > type.mechStride * 3) raw = raw - type.mechStride * 4;
+   632→  else if (raw > type.mechStride * 2) raw = type.mechStride * 2 - raw;
+   633→  else if (raw > type.mechStride) raw = type.mechStride * 2 - raw;
+   634→
+   635→  return raw;
+   636→}
+   637→
+   638→function mechWalkExtendRaw(unit: Unit): number {
+   639→  return mechWalkExtend(unit, false);
+   640→}
+   641→
+   642→/** MechComp.rotateMove @Replace (L89-98) — mechs rotate their BASE. */
+   643→export function mechRotateMove(unit: Unit, vec: Vec2): void {
+   644→  const ms = mechState(unit);
+   645→  const len = Math.sqrt(vec.x * vec.x + vec.y * vec.y);
+   646→  unit.moveAt(new Vec2(Angles2.trnsx(ms.baseRotation, len), Angles2.trnsy(ms.baseRotation, len)));
+   647→
+   648→  if (vec.x !== 0 || vec.y !== 0) {
+   649→    ms.baseRotation = Angles2.moveToward(ms.baseRotation, Mathf.angleDeg(vec.x, vec.y), unit.type.rotateSpeed * Math.max(Time.delta, 1));
+   650→  }
+   651→}
+   652→
+   653→/**
+   654→ * MechComp.drownFloor @Replace (L60-73): large mechs (hitSize ≥ 12) only
+   655→ * drown when ALL 8 neighboring floors are deep.
+   656→ */
+   657→export function mechDrownFloor(unit: Unit): FloorBlock | null {
+   658→  if (unit.hitSize >= 12 && unit.canDrown()) {
+   659→    const d8 = [
+   660→      [-1, -1], [0, -1], [1, -1],
+   661→      [-1, 0], [1, 0],
+   662→      [-1, 1], [0, 1], [1, 1],
+   663→    ];
+   664→    for (const p of d8) {
+   665→      const f = world.floorWorld(unit.x + p[0] * Vars.tilesize, unit.y + p[1] * Vars.tilesize) as unknown as FloorBlock;
+   666→      if (f.isDeep?.() !== true) {
+   667→        return null;
+   668→      }
+   669→    }
+   670→  }
+   671→  return unit.floorOn() as unknown as FloorBlock;
+   672→}
+   673→
+   674→/** MechComp.baseRotation getter (for draw). */
+   675→export function mechBaseRotation(unit: Unit): number {
+   676→  const s = mechStates.get(unit);
+   677→  return s === undefined ? unit.rotation : s.baseRotation;
+   678→}
+   679→
+   680→/** LegsComp.baseRotation getter (for draw). */
+   681→export function legsBaseRotation(unit: Unit): number {
+   682→  const s = legsStates.get(unit);
+   683→  return s === undefined ? unit.rotation : s.baseRotation;
+   684→}
+   685→
+   686→/**
+   687→ * Mech body sway (UnitType.java L1503-1509): the side+front walk sway offset
+   688→ * Java applies via unit.trns() before drawing the body and reverts after
+   689→ * (L1597-1599). NOT applied by this file (body draw is A6's unitrenderer);
+   690→ * exported so the renderer wave can wire it 1:1.
+   691→ */
+   692→export function mechSwayOffset(unit: Unit, out: Vec2): Vec2 {
+   693→  const type = unit.type;
+   694→  const ms = mechState(unit);
+   695→  const we = mechWalkExtend(unit, true);
+   696→  // Java L1503: legOffset.trns(baseRotation, 0, lerp(sin(we, 2/π, 1)*mechSideSway, 0, elevation))
+   697→  const side = Mathf.lerp(Mathf.sin(we, 2 / Mathf.PI, 1) * type.mechSideSway, 0, unit.elevation);
+   698→  vTrns(out, ms.baseRotation, 0, side);
+   699→  // Java L1505: legOffset.add(Tmp.v1.trns(baseRotation + 90, 0, lerp(sin(we, 1/π, 1)*mechFrontSway, 0, elevation)))
+   700→  const front = Mathf.lerp(Mathf.sin(we, 1 / Mathf.PI, 1) * type.mechFrontSway, 0, unit.elevation);
+   701→  out.add(Angles2.trnsx(ms.baseRotation + 90, 0, front), Angles2.trnsy(ms.baseRotation + 90, 0, front));
+   702→  return out;
+   703→}
+   704→
+   705→// ---------------------------------------------------------------------------
+   706→// UnitType.drawLegs (L1823-1898) / drawMech (L1937-1976)
+   707→// ---------------------------------------------------------------------------
+   708→
+   709→/** Java UnitType shadowTX/TY (L44). */
+   710→const SHADOW_TX = -12, SHADOW_TY = -13;
+   711→
+   712→/** Lazy per-type region bundle (Java UnitType.load L1153-1169). */
+   713→interface LegRegions {
+   714→  leg: AtlasRegion | null;               // name + "-leg"
+   715→  joint: AtlasRegion | null;             // name + "-joint"
+   716→  baseJoint: AtlasRegion | null;         // name + "-joint-base"
+   717→  foot: AtlasRegion | null;              // name + "-foot"
+   718→  legBase: AtlasRegion | null;           // name + "-leg-base", fallback "-leg"
+   719→  base: AtlasRegion | null;              // name + "-base"
+   720→}
+   721→
+   722→const regionCache = new WeakMap<UnitType, LegRegions>();
+   723→
+   724→function legRegions(unit: Unit): LegRegions {
+   725→  let r = regionCache.get(unit.type);
+   726→  if (r === undefined) {
+   727→    const atlas = Core.atlas;
+   728→    const n = unit.type.name;
+   729→    r = {
+   730→      leg: atlas === null ? null : atlas.opt(`${n}-leg`),
+   731→      joint: atlas === null ? null : atlas.opt(`${n}-joint`),
+   732→      baseJoint: atlas === null ? null : atlas.opt(`${n}-joint-base`),
+   733→      foot: atlas === null ? null : atlas.opt(`${n}-foot`),
+   734→      legBase: atlas === null ? null : (atlas.opt(`${n}-leg-base`) ?? atlas.opt(`${n}-leg`)),
+   735→      base: atlas === null ? null : atlas.opt(`${n}-base`),
+   736→    };
+   737→    regionCache.set(unit.type, r);
+   738→  }
+   739→  return r;
+   740→}
+   741→
+   742→/** Draw scratch vectors (Java Tmp.v1/v5, legOffset field). */
+   743→const tmpV1 = new Vec2(), tmpV2 = new Vec2(), tmpV5 = new Vec2();
+   744→const straightVec = new Vec2();
+   745→const ikEnd = new Vec2();
+   746→const mixColor = new Color();
+   747→const tmpColor = new Color();
+   748→const floorColorTmp = new Color();
+   749→
+   750→/** Java UnitType.applyColor (L1998-2006) — hit/heal flash mix. */
+   751→function applyColor(unit: Unit): void {
+   752→  Draw.color();
+   753→  mixColor.set(1, 1, 1, 1);
+   754→  let mixA = unit.hitTime;
+   755→  if (unit.type.healFlash) {
+   756→    mixColor.set(1, 1, 1, 1).lerp(unit.type.healColor, Mathf.clamp(unit.healTime - unit.hitTime));
+   757→    mixA = Math.max(unit.hitTime, unit.type.healFlash ? Mathf.clamp(unit.healTime) : 0);
+   758→  }
+   759→  Draw.mixcol(mixColor, Mathf.clamp(mixA, 0, 1));
+   760→}
+   761→
+   762→/**
+   763→ * UnitType.drawLegs (L1823-1898) — the full leg draw: foot shadows, front-
+   764→ * first interleaved legs (textured Lines for the segments), joints, base
+   765→ * joints and the hip base sprite, all at the unit's z - 0.02.
+   766→ */
+   767→export function drawLegs(unit: Unit): void {
+   768→  const type = unit.type;
+   769→  // creating getter: a spawn-frame unit (update not run yet) draws with the
+   770→  // defaults — empty legs array (all loops skip, baseRegion still draws) and
+   771→  // baseRotation = rotation — exactly Java's fresh LegsComp state.
+   772→  const ls = legsState(unit);
+   773→
+   774→  const regions = legRegions(unit);
+   775→  applyColor(unit);
+   776→  tmpColor.setc(Draw.getMixColor());
+   777→
+   778→  const legs = ls.legs;
+   779→
+   780→  const ssize = (regions.foot?.width ?? 0) * Draw.scl * 1.5;
+   781→  const rotation = ls.baseRotation;
+   782→  const invDrown = 1 - unit.drownTime;
+   783→
+   784→  // Java z: groundLayer + clamp(hitSize/4000, 0, 0.01) - 0.02 (L1483 + L1497)
+   785→  const z = type.groundLayer + Mathf.clamp(type.hitSize / 4000, 0, 0.01) - 0.02;
+   786→  Draw.z(z);
+   787→
+   788→  if (regions.foot !== null) {
+   789→    for (const leg of legs) {
+   790→      Drawf.shadow(leg.base.x, leg.base.y, ssize, invDrown);
+   791→    }
+   792→  }
+   793→
+   794→  // legs are drawn front first (L1843-1844 index interleave)
+   795→  for (let j = legs.length - 1; j >= 0; j--) {
+   796→    const jh = Math.floor(j / 2);
+   797→    const i = j % 2 === 0 ? jh : legs.length - 1 - jh;
+   798→    const leg = legs[i];
+   799→    const flip = i >= legs.length / 2;
+   800→    const flips = flip ? 1 : -1; // Java Mathf.sign(boolean) (Mathf.java L203-205)
+   801→
+   802→    legOffset(unit, tmpV1, i);
+   803→    const px = tmpV1.x + unit.x, py = tmpV1.y + unit.y;
+   804→
+   805→    // Java L1849: Tmp.v1.set(leg.base).sub(leg.joint).inv().setLength(legExtension)
+   806→    const exX = leg.joint.x - leg.base.x, exY = leg.joint.y - leg.base.y;
+   807→    const el = Math.sqrt(exX * exX + exY * exY);
+   808→    const exLen = el !== 0 ? type.legExtension / el : 0;
+   809→    const exDx = exX * exLen, exDy = exY * exLen;
+   810→
+   811→    if (regions.foot !== null && leg.moving && type.shadowElevation > 0) {
+   812→      const scl = type.shadowElevation * invDrown;
+   813→      const elev = Mathf.slope(1 - leg.stage) * scl;
+   814→      Draw.color(Pal.shadow);
+   815→      Draw.rect(regions.foot, leg.base.x + SHADOW_TX * elev, leg.base.y + SHADOW_TY * elev, Angles2.angle(px, py, leg.base.x, leg.base.y));
+   816→      Draw.color();
+   817→    }
+   818→
+   819→    Draw.mixcol(tmpColor, tmpColor.a);
+   820→
+   821→    if (regions.foot !== null) {
+   822→      Draw.rect(regions.foot, leg.base.x, leg.base.y, Angles2.angle(px, py, leg.base.x, leg.base.y));
+   823→    }
+   824→
+   825→    // Java legRegion.scl() == region.scale(1) * Draw.scl
+   826→    const rscl = Draw.scl;
+   827→    if (regions.legBase !== null && regions.leg !== null) {
+   828→      if (type.legBaseUnder) {
+   829→        Lines.stroke(regions.legBase.height * rscl * flips);
+   830→        Lines.lineRegion(regions.legBase, leg.joint.x + exDx, leg.joint.y + exDy, leg.base.x, leg.base.y, false);
+   831→
+   832→        Lines.stroke(regions.leg.height * rscl * flips);
+   833→        Lines.lineRegion(regions.leg, px, py, leg.joint.x, leg.joint.y, false);
+   834→      } else {
+   835→        Lines.stroke(regions.leg.height * rscl * flips);
+   836→        Lines.lineRegion(regions.leg, px, py, leg.joint.x, leg.joint.y, false);
+   837→
+   838→        Lines.stroke(regions.legBase.height * rscl * flips);
+   839→        Lines.lineRegion(regions.legBase, leg.joint.x + exDx, leg.joint.y + exDy, leg.base.x, leg.base.y, false);
+   840→      }
+   841→    }
+   842→
+   843→    if (regions.joint !== null) {
+   844→      Draw.rect(regions.joint, leg.joint.x, leg.joint.y);
+   845→    }
+   846→  }
+   847→
+   848→  // base joints are drawn after everything else (L1885-1891)
+   849→  if (regions.baseJoint !== null) {
+   850→    for (let j = legs.length - 1; j >= 0; j--) {
+   851→      const jh = Math.floor(j / 2);
+   852→      legOffset(unit, tmpV1, j % 2 === 0 ? jh : legs.length - 1 - jh);
+   853→      Draw.rect(regions.baseJoint, tmpV1.x + unit.x, tmpV1.y + unit.y, rotation);
+   854→    }
+   855→  }
+   856→
+   857→  if (regions.base !== null) {
+   858→    Draw.rect(regions.base, unit.x, unit.y, rotation - 90);
+   859→  }
+   860→
+   861→  Draw.reset();
+   862→}
+   863→
+   864→/**
+   865→ * UnitType.drawMech (L1937-1976) — the two strut legs (mirrored legRegion
+   866→ * quads with walk extension squash) + baseRegion, at the unit's z - 0.02.
+   867→ */
+   868→export function drawMech(unit: Unit): void {
+   869→  const type = unit.type;
+   870→  const regions = legRegions(unit);
+   871→  // creating getter — spawn-frame mechs draw with walkTime 0 / baseRotation
+   872→  // = rotation, like Java's fresh MechComp transients.
+   873→  const ms = mechState(unit);
+   874→
+   875→  Draw.reset();
+   876→
+   877→  const e = unit.elevation;
+   878→
+   879→  const sin = Mathf.lerp(Mathf.sin(mechWalkExtend(unit, true), 2 / Mathf.PI, 1), 0, e);
+   880→  const extension = Mathf.lerp(mechWalkExtend(unit, false), 0, e);
+   881→  const boostTrns = e * 2;
+   882→
+   883→  const floor = unit.isFlying()
+   884→    ? (airBlock() as unknown as FloorBlock)
+   885→    : (unit.floorOn() as unknown as FloorBlock);
+   886→
+   887→  if (floor.isLiquid) {
+   888→    Draw.colorLerp(Color.white, floor.mapColor, 0.5);
+   889→  }
+   890→
+   891→  // Java z (L1483/L1497): groundLayer + clamp(hitSize/4000, 0, 0.01) - 0.02
+   892→  const z = type.groundLayer + Mathf.clamp(type.hitSize / 4000, 0, 0.01) - 0.02;
+   893→  Draw.z(z);
+   894→
+   895→  if (regions.leg !== null) {
+   896→    for (const i of [-1, 1]) { // Java Mathf.signs
+   897→      Draw.mixcol(
+   898→        tmpColor.setc(type.mechLegColor).lerp(Color.white, Mathf.clamp(unit.hitTime)),
+   899→        Math.max(Math.max(0, i * extension / type.mechStride), unit.hitTime),
+   900→      );
+   901→
+   902→      Draw.rect(
+   903→        regions.leg,
+   904→        unit.x + Angles2.trnsx(ms.baseRotation, extension * i - boostTrns, -boostTrns * i),
+   905→        unit.y + Angles2.trnsy(ms.baseRotation, extension * i - boostTrns, -boostTrns * i),
+   906→        regions.leg.width * Draw.scl * i,
+   907→        regions.leg.height * Draw.scl * (1 - Math.max(-sin * i, 0) * 0.5),
+   908→        ms.baseRotation - 90 + 35 * i * e,
+   909→      );
+   910→    }
+   911→  }
+   912→
+   913→  Draw.mixcol(Color.white, unit.hitTime);
+   914→
+   915→  if (ms.lastDrownFloor !== null) {
+   916→    Draw.colorLerp(Color.white, tmpColor.setc(ms.lastDrownFloor.mapColor).mulFloat(0.83), unit.drownTime * 0.9);
+   917→  } else {
+   918→    Draw.color(Color.white);
+   919→  }
+   920→
+   921→  if (regions.base !== null) {
+   922→    Draw.rect(regions.base, unit.x, unit.y, ms.baseRotation - 90);
+   923→  }
+   924→
+   925→  Draw.mixcol(null);
+   926→}
+   927→
+   928→// ---------------------------------------------------------------------------
+   929→// Renderer pre-pass (see DEVIATIONS — the legs draw before all unit bodies)
+   930→// ---------------------------------------------------------------------------
+   931→
+   932→/**
+   933→ * Draws legs (Legsc) and mech legs/base (Mechc) for every visible ground
+   934→ * unit. Called from graphics/renderer.ts right AFTER unitrenderer.drawUnder()
+   935→ * (unit shadows — Java draws those at z-1, so under the legs) and BEFORE
+   936→ * unitrenderer.drawGround() (bodies). Population + y-sort mirror drawGround.
+   937→ */
+   938→export function drawGroundLegsPass(): void {
+   939→  if (Draw.batch === null || Core.atlas === null) return;
+   940→
+   941→  const units: Unit[] = [];
+   942→  for (const unit of Groups.unit.all) {
+   943→    if (!unit.added || unit.isFlying()) continue;
+   944→    if (!isLegsUnit(unit.type) && !isMechUnit(unit.type)) continue;
+   945→    units.push(unit);
+   946→  }
+   947→  units.sort((a, b) => a.y - b.y || a.id - b.id);
+   948→
+   949→  for (const unit of units) {
+   950→    // Java: legs draw inside UnitType.draw, behind its inFogTo gate (L1468).
+   951→    if (unit.inFogTo(Vars.player.team)) continue;
+   952→    if (isLegsUnit(unit.type)) drawLegs(unit);
+   953→    else drawMech(unit);
+   954→  }
+   955→
+   956→  Draw.z(Layer.groundUnit);
+   957→  Draw.reset();
+   958→}
+   959→
+   960→// ---------------------------------------------------------------------------
+   961→// helpers
+   962→// ---------------------------------------------------------------------------
+   963→
+   964→/** Resolves an Effect by Fx registry name (same helper as entities/unit.ts). */
+   965→function fxOf(name: string): EffectT | null {
+   966→  const fx = (Fx as unknown as Record<string, unknown>)[name];
+   967→  return fx instanceof Effect ? fx : null;
+   968→}
+   969→
