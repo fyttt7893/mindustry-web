@@ -202,6 +202,10 @@ export interface TurretStats {
   minRange?: number;
   /** Extra lifetime fraction for artillery shells (Turret.scaleLifetimeOffset). */
   scaleLifetimeOffset?: number;
+  /** Whether to lead moving targets by bullet speed (Turret.predictTarget,
+   *  default true — Turret.java L105; scathe sets false, Blocks.java L5215:
+   *  its missiles home, prediction double-leads them). */
+  predictTarget?: boolean;
 }
 
 /** TractorBeamTurret fields (TractorBeamTurret.java L24-26 — parallax). */
@@ -1070,7 +1074,8 @@ export class TurretBuild extends BehaviorBuild {
    * (a building) never moves, so only the target's velocity counts. The
    * `accurateDelay && !moveWhileCharging` charge-time offset stays 0 —
    * shoot.firstShotDelay is not modeled (see file docs). `predictTarget`
-   * defaults true and no vanilla turret disables it.
+   * defaults true; scathe disables it (Blocks.java L5215 — homing missiles
+   * must aim at the CURRENT position, not the predicted one).
    */
   protected targetPosition(): void {
     const pos = this.target;
@@ -1078,7 +1083,8 @@ export class TurretBuild extends BehaviorBuild {
     const bullet = this.peekAmmo();
     if (bullet == null) return;
 
-    if (bullet.speed >= 0.01) {
+    // Java: if(predictTarget && bullet.speed >= 0.01f) (Turret.java L464).
+    if (st<TurretStats>(this.block).predictTarget !== false && bullet.speed >= 0.01) {
       const to = Predict.interceptOffset(this, pos, 0, 0, bullet.speed);
       this.targetPosX = to.x;
       this.targetPosY = to.y;

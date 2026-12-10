@@ -216,7 +216,11 @@ class MenuFragment {
         const logo = Core.atlas?.find('logo');
         if (logo == null) return;
         const width = Core.graphics?.width ?? 0;
-        const height = Core.graphics?.height ?? 0;
+        // Java MenuFragment.java L113: height = graphics.getHeight() - Core.scene.marginTop
+        // (top safe-area margin). W18-A3 T20, lost in the 12-09 window, restored by
+        // W19-R1 (B4 handoff). marginTop stays 0 until the insets writer (W18-A3 T19)
+        // lands, so this is presently a no-op — kept for 1:1 with the desktop layout.
+        const height = (Core.graphics?.height ?? 0) - (Core.scene?.marginTop ?? 0);
         const logoscl = Scl.sclx(1);
         const logow = Math.min(logo.width * logoscl, width - Scl.sclx(20));
         const logoh = logow * (logo.height / logo.width);

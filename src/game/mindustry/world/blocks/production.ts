@@ -647,25 +647,23 @@ function drawPlaceText(text: string, block: Block, x: number, y: number, valid: 
 const placeTextLayout = new GlyphLayout();
 
 /**
- * Java physical-space Scl.scl(1f) = port CSS-space Scl.scl × dpr — the same
- * factor the Font ctor uses to size its raster (font.ts ctor `sclJava`; arc
- * Scl.java L20-34 mobile branch, core/vars.ts L466-468 sets port
- * Scl.scl = JavaScl/dpr). The port's font layout metrics are Java-physical/dpr
- * AND the world camera is CSS-space (Java physical px / dpr), so in-world text
- * needs the NUMERIC Java scale: Block.java L542 `1f/4f/Scl.scl(1f)`,
- * WorldLabelComp.java L77. Dividing by CSS-space Scl.scl alone (0.667 at dpr3)
- * — or by 1 — leaves mobile world text 1.5-3× too large (#13). Desktop:
- * Scl.scl is 1 and density is ignored (arc Scl.java L29) → 1 (unchanged).
- * Local copy (font.ts is A8-owned; W19-B2 F2 suggested exporting javaScl from
- * there — keep in sync if that lands).
+ * Java Block.drawPlaceText scale divisor — see drawPlaceTextColored below.
+ * NOTE (W19-D1, deviating from the W19-B2 F2 hand-off note): the divisor is
+ * the port's CSS-space `Scl.scl`, NOT `Scl.scl × dpr` (font.ts's sclJava).
+ * Derivation (the port's font layout metrics are Java-physical/dpr — font.ts
+ * measureMetrics L812 `s = 1/rasterScale`, glyph width/height likewise L994):
+ *   Java:  quad_world = metrics_phys × (1/4/Scl_java) and
+ *          Scl_java = camerascale_java/4 → scale = 1/camerascale_java, i.e.
+ *          the world text renders at EXACTLY the UI on-screen size (Scl
+ *          compensation — 25 physical px cap on a dpr3 phone).
+ *   Port:  same invariant needs scale = 1/camerascale_css = 1/(4×Scl.scl)
+ *          = 1/4/Scl.scl — the metrics are ALREADY ÷dpr, so dividing by
+ *          sclJava (=Scl.scl×dpr) would cancel the dpr twice and render the
+ *          text 3× too small at dpr3 (B2's F2 table assumed port metrics =
+ *          Java physical values; its own §1 row 2/6 shows they are /dpr).
+ * Desktop: Scl.scl = 1 (arc Scl.java L29 ignores density) → 1/4/1, the
+ * pre-fix value, byte-identical.
  */
-function javaScl(): number {
-  if ((globalThis as { __mindustryMobile__?: boolean }).__mindustryMobile__ !== true) return Scl.scl;
-  const dpr = typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0
-    ? window.devicePixelRatio
-    : 1;
-  return Scl.scl * dpr;
-}
 
 /**
  * Java Block.drawPlaceText (world/Block.java L535-565): draws a quarter-scale
@@ -679,11 +677,12 @@ function drawPlaceTextColored(text: string, block: Block, x: number, y: number, 
   const layout = placeTextLayout;
   const ints = font.usesIntegerPositions();
   font.setUseIntegerPositions(false);
-  // Java: 1f / 4f / Scl.scl(1f) (Block.java L542) — Scl.scl(1) is the
-  // PHYSICAL-space factor (mobile dpr3 → 2), so the divisor is javaScl()
-  // (= Scl.scl × dpr = the Font ctor's sclJava), NOT 1 and NOT the CSS-space
-  // Scl.scl (W19-B2 F2; #13 mobile world text 2× too large). Desktop: 1.
-  font.data.setScale(1 / 4 / javaScl());
+  // Java: 1f / 4f / Scl.scl(1f) (Block.java L542) — with the port's CSS-space
+  // Scl.scl, NOT the physical sclJava (see the divisor note above: port glyph
+  // metrics are already ÷dpr, so the scale must equal 1/camerascale_css —
+  // the world text then renders at the UI on-screen size, exactly like Java;
+  // pre-fix ÷1 was 1.5× too small at dpr3). Desktop: 1/4/1 (unchanged).
+  font.data.setScale(1 / 4 / Scl.scl);
   try {
     layout.setText(font, text);
 

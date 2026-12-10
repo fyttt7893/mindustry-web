@@ -122,18 +122,30 @@ function nearbyEnemies(team: Team | null, x: number, y: number, squareSize: numb
 
 // Integration wiring (behavior-bridge header): expose Groups.unit to the
 // block-behavior families. Identical to what the integration wave registers.
-registerUnitQuery((team, x, y, range, pred) => {
-  const out: unknown[] = [];
-  if (team !== null) {
-    Groups.unit.nearbyEnemies(team, x, y, range * 2, (u) => {
-      if (pred(u as never)) out.push(u);
-    });
-  } else {
-    Groups.unit.each((u) => {
-      if (pred(u as never)) out.push(u);
-    });
-  }
-  return out as never;
+//
+// W19-D1 EMERGENCY BOOT FIX #2 (damage.ts is C1-owned — cross-ownership edit
+// documented in agent-ctx/W19-D1.md): deferred past module-graph evaluation
+// for the same reason as effects.ts's registerEffectRunner — the import
+// cycle (content/statuses → behavior-bridge → building → world → generators
+// → waves → entities/*) can evaluate this module while behavior-bridge.ts is
+// still mid-eval, and the assignment to its `let unitQuery` (L165) threw
+// "Cannot access 'unitQuery' before initialization" ([boot] failed, gen
+// chunk). queryUnits' default returns [] until then; nothing queries units
+// during boot.
+queueMicrotask(() => {
+  registerUnitQuery((team, x, y, range, pred) => {
+    const out: unknown[] = [];
+    if (team !== null) {
+      Groups.unit.nearbyEnemies(team, x, y, range * 2, (u) => {
+        if (pred(u as never)) out.push(u);
+      });
+    } else {
+      Groups.unit.each((u) => {
+        if (pred(u as never)) out.push(u);
+      });
+    }
+    return out as never;
+  });
 });
 
 /**

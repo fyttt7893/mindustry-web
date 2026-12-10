@@ -42,3 +42,13 @@
 - Harness 1（agent-ctx/tmp/w19a9-unitcap.ts，headless bun）：12/12 PASS——content 8/16/24、size 3/4/5、register/unregister 增减、WorldLoadEvent 清零重建、默认 rules（unitCap=0,variable=true,defaultTeam=sharded）、effective cap=8、canCreate 0<8。
 - Harness 2（agent-ctx/tmp/w19a9-gzload.ts）：真实 groundZero.msav 经 MapIO/SaveIO 端到端加载（fetch shim → :3000）——61 builds、1 sharded core=core-shard(mod=8,size=3)、dataUnitCap=8、**effectiveCap=8** ✔。Java 依据：Units.java L119-125、Blocks.java L3138、Rules.java L75/L157（unitCapVariable=true/unitCap=0 默认，GZ 地图 rules 无此二键——w19a9-maprules 探针证实 4 图均无）。
 - #16 待浏览器确认 factory bar 显示（hud.ts 归 A4 只读；数据层已证正确）。
+
+## Round 7 — R3 接手（19:21）
+- 接手代理 W19-R3。A9 所有权文件 mtime 全部 ≤15:30:56（>3h 无更新），接管安全。
+- 浏览器锁 owner=W19-A5 epoch 1839s 前（>1200s）→ 稍后按协议强制接管。
+- 计划：#24/#21 静态完整性 grep → live 验证 #16 factory bar + #21 编辑器 → 巡检 7 断点 → lint → 最终报告。
+
+## Round 8 — R3 live 验证环境战况（19:31）
+- 巡检期间重大发现（写入 W19-R3-巡检.md 详述）：watchdog.sh（W19-OPS2，17:31 起）在可用内存 <800MB 时 pkill chrome——18:31-19:31 共 23 次，这就是 A3/A5 等"等浏览器锁"停滞的直接原因；dev server 被 OOM 杀 7 次由 watchdog 自动重启（18:46:57 / 19:29:21 / 19:30:13）。本轮 R3 的首个会话也被 19:26:41 pkill 击杀。
+- A3 的 go6.sh + s1/s2.json（18:53-54）证明 A10 的 lazy-boot 后游戏 CAN boot 到菜单且 __game 可用（scene 树含 Play/Database/Editor/... 按钮），A10 回归论存疑，改为"环境性 OOM 主因 + 待复测"。
+- 复测策略：无并发 chrome + 内存 >1.4GB 窗口内一次性连续流会话（server-side wait，无 bash sleep 空档）。

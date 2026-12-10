@@ -86,6 +86,14 @@ import { Element } from '@/game/arc/scene/element';
 import { CoreBuild } from '@/game/mindustry/world/blocks/storage';
 import { randLenVectorsFin } from '@/game/mindustry/entities/effects';
 import type { Liquid, Planet, SectorPreset } from '@/game/mindustry/type/types';
+// W19-G1 (F2 handoff, urgent): UnlockableContent.emoji() = Fonts.getUnicodeStr(name)
+// (UnlockableContent.java L209-211) — the port's icons.ts getUnicodeStr is the
+// established equivalent (same mapping as mapobjectives.ts L79-81 /
+// dialogs-info.ts L168-170). The port's UnlockableContent class has NO emoji()
+// method, so calling r.emoji() on sectorResources() entries threw
+// `TypeError: r.emoji is not a function` (console-proven by W19-F2), killing
+// the whole "Resources:" line of the campaign land announce.
+import { getUnicodeStr } from '@/game/mindustry/ui/icons';
 
 // ===========================================================================
 // LaunchAnimator — Java mindustry/world/blocks/LaunchAnimator.java L8-25
@@ -657,13 +665,20 @@ function currentSectorName(): string {
  * floor/overlay/wall drops and liquids (darkness >= 3 skipped; port
  * getDarkness only covers border darkness) → the "Resources:" announce line.
  */
-function sectorResources(): { emoji(): string }[] {
-  const out: { emoji(): string }[] = [];
+/** The content surface sectorResources() collects (Content base: id/type/name). */
+interface ResourceContent {
+  name: string;
+  type: ContentType;
+  id: number;
+}
+
+function sectorResources(): ResourceContent[] {
+  const out: ResourceContent[] = [];
   const seen = new Set<unknown>();
   const add = (c: unknown) => {
     if (c !== null && c !== undefined && !seen.has(c)) {
       seen.add(c);
-      out.push(c as { emoji(): string });
+      out.push(c as ResourceContent);
     }
   };
   for (const tile of world.tiles) {
@@ -682,7 +697,7 @@ function sectorResources(): { emoji(): string }[] {
   //   (Content::getContentType), comparingInt(c -> c.id))) — items before
   //   liquids, then by content id (ContentType ordinal order matches: item 0,
   //   block 1, mech 2, bullet 3, liquid 4, ...).
-  const res = out as unknown as Array<{ type: ContentType; id: number; emoji(): string }>;
+  const res = out;
   res.sort((a, b) => (a.type !== b.type ? a.type - b.type : a.id - b.id));
   return out;
 }
@@ -695,7 +710,10 @@ function sectorLandAnnounce(): string {
   const resources = sectorResources();
   let text = `[accent]${currentSectorName()}\n`;
   if (resources.length > 0) {
-    text += `[lightgray]${bundleGet('sectors.resources', 'Resources:')}[white] ${resources.map((r) => r.emoji()).join(' ')}`;
+    // Java: resources.toString(" ", UnlockableContent::emoji) — each entry
+    // rendered as its icon glyph (emoji() = Fonts.getUnicodeStr(name),
+    // UnlockableContent.java L209-211; port: icons.ts getUnicodeStr).
+    text += `[lightgray]${bundleGet('sectors.resources', 'Resources:')}[white] ${resources.map((r) => getUnicodeStr(r.name)).join(' ')}`;
   }
   return text;
 }

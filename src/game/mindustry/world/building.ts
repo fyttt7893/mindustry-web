@@ -602,8 +602,18 @@ export class Building {
   }
 
   relativeToEdge(other: Tile): number {
-    const facing = Edges.getFacingEdge(this.block!, this.tile!.x, this.tile!.y, other);
-    return this.tile!.relativeTo(facing.x, facing.y);
+    // Java BuildingComp.relativeToEdge (L547-549):
+    //   relativeTo(Edges.getFacingEdge(other, tile)) — the FACING EDGE is on
+    //   OTHER's block (Edges.getFacingEdge(Tile,Tile) — Edges.java L57-60 —
+    //   clamps the FIRST arg's multiblock bounds toward the second), and
+    //   relativeTo(Tile) → relativeTo(tile.x, tile.y) → tile.absoluteRelativeTo
+    //   (BuildingComp.java L551-553 — the multiblock-aware float variant, NOT
+    //   the strict adjacent-only Tile.relativeTo). The old port computed THIS
+    //   block's edge with the strict variant, which for every 1×1 block
+    //   resolved to its own tile → constant -1 (W19-A4; W19-B1 audit §5
+    //   handoff. distribution.ts keeps its identical local relativeToEdgeOf).
+    const facing = Edges.getFacingEdge(other.block, other.x, other.y, this.tile!);
+    return this.tile!.absoluteRelativeTo(facing.x, facing.y);
   }
 
   /** Multiblock front. */

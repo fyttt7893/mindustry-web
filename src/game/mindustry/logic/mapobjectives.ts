@@ -104,6 +104,9 @@ export const WorldLabelFlags = {
  * arc Scl.java L29 ignores density there — and headless/SSR). Same source
  * as font.ts rasterScaleDpr; core/vars.ts L466-468 sets port Scl.scl =
  * JavaScl/dpr on mobile, so Java-space values = CSS-space × dprFactor().
+ * Used ONLY for Vars.renderer.camerascale (a physical-space external value —
+ * Java WorldLabelComp.java L103-107 `0.2f*camerascale+0.05f`); the font-metric
+ * Scl term needs NO conversion (see the worldLabelDrawAt comment below).
  */
 function dprFactor(): number {
   if ((globalThis as { __mindustryMobile__?: boolean }).__mindustryMobile__ !== true) return 1;
@@ -111,16 +114,6 @@ function dprFactor(): number {
     return window.devicePixelRatio;
   }
   return 1;
-}
-
-/**
- * Java physical-space Scl.scl(1f) = port CSS-space Scl.scl × dpr — the same
- * factor the Font ctor uses to size its raster (font.ts ctor `sclJava`).
- * WorldLabelComp.java L77 `Scl.scl(1f)`. Local copy (font.ts is A8-owned;
- * keep in sync with production.ts / buildblock.ts — W19-B2 F2).
- */
-function javaScl(): number {
-  return Scl.scl * dprFactor();
 }
 
 /**
@@ -147,47 +140,62 @@ export function worldLabelDrawAt(
   font.setUseIntegerPositions(false);
   // Numbers below are obtained by the method of guessing and comparing
   // results to regular labels (WorldLabelComp.java L103-107).
+  //
+  // W19-D1 (deviating from the W19-B2 F2 hand-off note on the Scl term):
+  // Java `0.25f*fontSize/Scl.scl(1f)` uses the PHYSICAL-space Scl, but the
+  // port's glyph metrics are already Java-physical/dpr (font.ts
+  // measureMetrics L812), so the 1:1 Scl term is the port's CSS-space Scl.scl
+  // (as this line already had). camerascale, however, IS an external
+  // physical-space value (Java camerascale = port × dpr) and the autoscale
+  // branch was missing the ×dprFactor() conversion — at dpr3 it divided by
+  // 0.583 instead of Java's 1.65 (~2.8× too large). Desktop: both factors 1.
   const autoscale = (flags & WorldLabelFlags.autoscale) !== 0;
-  font.setScale(0.25 * fontSize / Scl.scl / (autoscale ? 0.2 * camerascale() + 0.05 : 1));
-  layout.setText(font, text);
+  font.setScale(0.25 * fontSize / Scl.scl / (autoscale ? 0.2 * camerascale() * dprFactor() + 0.05 : 1));
+  try {
+    layout.setText(font, text);
 
-  const border = (flags & WorldLabelFlags.background) !== 0 ? 1 : 0;
+    const border = (flags & WorldLabelFlags.background) !== 0 ? 1 : 0;
 
-  // Java Align.isBottom/isTop/isLeft/isRight checks (align defaults center).
-  if ((align & Align.bottom) !== 0) {
-    y += layout.height + border * 1.5;
-  } else if ((align & Align.top) !== 0) {
-    y -= border * 1.5;
-  } else {
-    y += layout.height / 2;
+    // Java Align.isBottom/isTop/isLeft/isRight checks (align defaults center).
+    if ((align & Align.bottom) !== 0) {
+      y += layout.height + border * 1.5;
+    } else if ((align & Align.top) !== 0) {
+      y -= border * 1.5;
+    } else {
+      y += layout.height / 2;
+    }
+
+    if ((align & Align.left) !== 0) {
+      x += layout.width / 2 + border;
+    } else if ((align & Align.right) !== 0) {
+      x -= layout.width / 2 + border;
+    }
+
+    if ((flags & WorldLabelFlags.background) !== 0) {
+      Draw.color(0, 0, 0, 0.3);
+      Fill.rect(x, y - layout.height / 2, layout.width + 2, layout.height + 3);
+      Draw.color();
+    }
+
+    const tx = (lineAlign & Align.left) !== 0 ? -layout.width * 0.5
+      : (lineAlign & Align.right) !== 0 ? layout.width * 0.5 : 0;
+
+    // W14-A4: world-space (y-up) text draw — Font.draw here is the port's
+    // y-down UI variant and would render the label vertically mirrored
+    // (upside-down glyphs/icons + reversed line order); drawWorld is the
+    // arc-exact y-up emit (Java: one y-up Font.draw everywhere).
+    font.drawWorld(text, x + tx, y, Color.white, lineAlign, 0);
+  } finally {
+    // Restore tail (WorldLabelComp.java L128-131) — MUST run even when the
+    // lazy rasterizer throws mid-layout: Font.setScale is RELATIVE, so a
+    // leaked scale would render every later text of this font at the wrong
+    // size ("text disappears, icons stay" — W19-B2 F3; the port's render
+    // loop swallows per-callback exceptions, unlike Java).
+    Draw.reset();
+    font.setScale(1);
+    font.setUseIntegerPositions(ints);
+    Draw.z(z);
   }
-
-  if ((align & Align.left) !== 0) {
-    x += layout.width / 2 + border;
-  } else if ((align & Align.right) !== 0) {
-    x -= layout.width / 2 + border;
-  }
-
-  if ((flags & WorldLabelFlags.background) !== 0) {
-    Draw.color(0, 0, 0, 0.3);
-    Fill.rect(x, y - layout.height / 2, layout.width + 2, layout.height + 3);
-    Draw.color();
-  }
-
-  const tx = (lineAlign & Align.left) !== 0 ? -layout.width * 0.5
-    : (lineAlign & Align.right) !== 0 ? layout.width * 0.5 : 0;
-
-  // W14-A4: world-space (y-up) text draw — Font.draw here is the port's
-  // y-down UI variant and would render the label vertically mirrored
-  // (upside-down glyphs/icons + reversed line order); drawWorld is the
-  // arc-exact y-up emit (Java: one y-up Font.draw everywhere).
-  font.drawWorld(text, x + tx, y, Color.white, lineAlign, 0);
-
-  Draw.reset();
-  font.setScale(1);
-  font.setUseIntegerPositions(ints);
-
-  Draw.z(z);
 }
 
 /** Vars.renderer.camerascale — resolved through the global __game hook to

@@ -293,6 +293,32 @@ function rasterScaleDpr(): number {
   return 1;
 }
 
+/**
+ * The Java PHYSICAL-space Scl factor = port Scl.scl (CSS px) × dpr (desktop
+ * always 1 — arc Scl.java L29 ignores density there). Converts a port
+ * CSS-space quantity into the Java physical-pixel space, e.g.
+ * `camerascale() * dprFactor()` in mapobjectives.ts is `javaScl`-style
+ * conversion applied to the camera scale (Java camerascale = port × dpr).
+ *
+ * ⚠ W19-S2 ADJUDICATION (supersedes the W19-B2 §6-1 hand-off note, which was
+ * refuted by W19-D1 and re-verified by W19-S2): do NOT use javaScl() as the
+ * world-text Scl divisor. Java's `Scl.scl(1f)` at world-text sites
+ * (Block.java L542, WorldLabelComp.java L77, Drawf.java L41) must be ported
+ * as the plain CSS-space `Scl.scl`, because this port's glyph layout metrics
+ * are ALREADY Java-physical/dpr (measureMetrics: s = 1/rasterScale). Equal
+ * world quads require sx = s_java × dpr = 1/(4×Scl.scl_css) = 1/4/Scl.scl;
+ * dividing by javaScl() instead would cancel the dpr twice → 3× too small at
+ * dpr3 (and it would break Java's invariant that world text renders at the
+ * UI on-screen size: 1/4/Scl_java = 1/camerascale_java, since camerascale =
+ * 4×Scl). Canonical sites: production.ts drawPlaceTextColored,
+ * buildblock.ts ConstructBuild.drawSelect, mapobjectives.ts worldLabelDrawAt
+ * (all `÷Scl.scl`; mapobjectives' autoscale camerascale term alone takes the
+ * ×dpr Java-space conversion).
+ */
+export function javaScl(v = 1): number {
+  return v * Scl.scl * rasterScaleDpr();
+}
+
 export interface FontOptions {
   /** baked outline width in px, PRE-Scl (Java raw parameter — the ctor applies
    *  Scl.scl(2f) in PHYSICAL px for the Mindustry outline font per Fonts.java
@@ -872,7 +898,19 @@ export class Font {
   /** arc Font.usesIntegerPositions. */
   usesIntegerPositions(): boolean { return this.integer; }
 
-  /** arc Font.setScale — affects metrics and drawing. */
+  /**
+   * arc Font.setScale — affects metrics and drawing.
+   *
+   * WARNING (W19-A8, B2 §6-2): this is a RELATIVE accumulator
+   * (FontData.setScale multiplies the metrics by old/new ratio — arc
+   * FontData.java L168-182), NOT an absolute assignment. Every caller that
+   * scales for one draw must restore with `setScale(1)` in a `try/finally`:
+   * unlike Java (where a thrown exception kills the visible frame), this
+   * port's render loop swallows per-callback exceptions
+   * (blockrenderer.ts L210 isolation), so an un-restored scale silently
+   * leaves the font at ~1% size — every later text of that font "disappears"
+   * while icons (atlas regions, not glyphs) stay visible (B2 F3).
+   */
   setScale(scale: number): this {
     this.data.setScale(scale, scale);
     return this;

@@ -537,6 +537,9 @@ class InputHandlerImpl {
 
   /** Called after a world load (control.begin): reset input + spawn player. */
   begin(): void {
+    // W19-A5 (A7 handoff): lazy player-builder-probe registration — see
+    // registerPlayerBuilderProbe() near the end of this file.
+    registerPlayerBuilderProbe();
     Vars.player.team = state.rules.defaultTeam;
     this.block = null;
     this.mode = PlaceMode.none;
@@ -674,6 +677,10 @@ class InputHandlerImpl {
   // -- per-frame update (ClientLauncher: input.update()) ----------------------
 
   update(): void {
+    // W19-A5 (A7 handoff): lazy player-builder-probe registration (runs before
+    // the first unit update so BuilderComp-side queries never see a missing
+    // probe) — see registerPlayerBuilderProbe() near the end of this file.
+    registerPlayerBuilderProbe();
     this.updateState();
 
     // Java InputHandler.java:949 — the deposit cooldown counts down every frame
@@ -4528,8 +4535,12 @@ class InputHandlerImpl {
       const all = [...this.plans, ...this.selectPlans];
       for (const plan of this.plans) {
         if (plan.progress > 0.01 || plan.breaking) continue;
+        // Java L1468-1469: the queue pass calls drawPlanConfigTop directly with
+        // the fixed WHITE mixcol (no valid tint — drawOverPlan is not used
+        // here); the list is allRenderPlansConfig = queue + select (L886).
+        // W19-A5 (#12): dispatching to all blocks now (was power-node only).
         Draw.mixcol(Color.white, 0.24 + Mathf.absin(Time.globalTime, 6, 0.28));
-        drawPowerNodePlanConfigTop(plan, all);
+        this.drawPlanConfigTop(plan, all);
         Draw.reset();
       }
     }
@@ -4591,13 +4602,13 @@ class InputHandlerImpl {
           this.validPlace(plan.x, plan.y, plan.block!, plan.rotation), { plan, list: lineGhostPlans });
       }
 
-      // Java DesktopInput L199 → drawOverPlan (L1839-1845): config overlays
-      // for line plans, valid/invalid tinted. W12-A3c P4b.
+      // Java DesktopInput L199 → drawOverPlan (L1838-1844): config overlays
+      // for line plans, valid/invalid tinted; the list is allSelectLines =
+      // select + line (L885). W12-A3c P4b → W19-A5: full block dispatch (#12
+      // drag bridge-chain preview).
       for (const plan of this.linePlans) {
         const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
-        Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-        drawPowerNodePlanConfigTop(plan, this.linePlans);
-        Draw.reset();
+        this.drawOverPlan(plan, [...this.selectPlans, ...this.linePlans], valid);
       }
     }
 
@@ -4655,12 +4666,11 @@ class InputHandlerImpl {
     }
 
     // Java DesktopInput L177-187: schematic plans draw the over-config pass
-    // too. W12-A3c P4c.
+    // too (drawOverPlan → drawPlanConfigTop, list = allSelectLines).
+    // W12-A3c P4c → W19-A5: full block dispatch.
     for (const plan of this.selectPlans) {
       const valid = this.validPlace(plan.x, plan.y, plan.block!, plan.rotation);
-      Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
-      drawPowerNodePlanConfigTop(plan, [...this.selectPlans, ...this.linePlans]);
-      Draw.reset();
+      this.drawOverPlan(plan, [...this.selectPlans, ...this.linePlans], valid);
     }
 
     // Java OverlayRenderer.draw L153-157: the config-selected building draws its
@@ -4910,12 +4920,23 @@ class InputHandlerImpl {
     // placed block would — getTiling over the plan list (directionals) + the
     // world (worldContext), including the scl flips. Replaces the old fixed
     // straight-sprite approximation (W15-P1).
+    // W19-F1 (#14/#31, A2 handoff): the W19-A2 drawAutotilerPlanRegion
+    // dispatch also handles duct-bridge (DirectionBridge.java L55-58,
+    // P2-10), duct-unloader (DirectionalUnloader.java L65-69, P1-3) and the
+    // stack conveyors (StackConveyor.java L90-103, P2-8) — without the names
+    // here those ghosts fell through to the generic rotated-fullIcon path
+    // (duct-bridge/stack-conveyor ghost rendered rotated base+merged icon =
+    // the "weird preview"). These were "inert until the inputhandler
+    // isAutotiler name list adds these (A5)" — now added.
     {
       const gname = block.name;
       const isAutotiler = gname === 'duct' || gname === 'armored-duct' ||
         gname === 'conveyor' || gname === 'titanium-conveyor' || gname === 'armored-conveyor' ||
         gname === 'conduit' || gname === 'plated-conduit' || gname === 'reinforced-conduit' ||
-        gname === 'duct-router';
+        gname === 'duct-router' ||
+        // W19-F1: A2 P2-10 duct-bridge, P1-3 duct-unloader, P2-8 stack conveyors
+        gname === 'duct-bridge' || gname === 'duct-unloader' ||
+        gname === 'plastanium-conveyor' || gname === 'surge-conveyor';
       if (isAutotiler) {
         // Java Block.drawPlan (Block.java L830-838): reset, pulsing mixcol, alpha 1.
         Draw.reset();
@@ -4970,6 +4991,189 @@ class InputHandlerImpl {
 
     Draw.color(!valid ? Pal.remove : Pal.accent);
     Draw.rect(region, offsetx, offsety, region.width * Draw.scl, region.height * Draw.scl, rotation * 90 - 90);
+    Draw.reset();
+  }
+
+  /**
+   * Java InputHandler.drawOverPlan(plan, valid) (InputHandler.java
+   * L1838-1844): the pulsing mixcol wrapper around the virtual
+   * `plan.block.drawPlanConfigTop(plan, list)` (Block.java — base empty;
+   * overrides: PowerNode.java L326-352, ItemBridge.java L82-93,
+   * DirectionBridge.java L73-82). W19-A5 (#12, B1 §6 handoff): the
+   * drag-line CHAIN PREVIEW — the visual half the port was missing. Dragging
+   * a conveyor/duct line over an obstacle turns the gap ends into bridge
+   * plans (Placement.calculateBridges, ported above); this pass draws the
+   * bridge span between the two linked ghost plans while the line is still
+   * held, like vanilla.
+   */
+  drawOverPlan(plan: BuildPlan, list: readonly BuildPlan[], valid: boolean): void {
+    // (No breaking guard: Java's drawOverPlan has none — the per-block
+    // drawPlanConfigTop overrides no-op naturally for breaking plans, e.g.
+    // ItemBridge's Point2 config check; the queue pass above skips breaking
+    // itself, Java L1465.)
+    Draw.reset();
+    Draw.mixcol(!valid ? Pal.breakInvalid : Color.white, (!valid ? 0.4 : 0.24) + Mathf.absin(Time.globalTime, 6, 0.28));
+    Draw.alpha(1);
+    this.drawPlanConfigTop(plan, list);
+    Draw.reset();
+  }
+
+  /**
+   * The virtual `Block.drawPlanConfigTop` dispatch (Java: every drawOverPlan
+   * call site). The port's block classes do not carry the override yet (B1
+   * P1-4/P2-10 hand the block-side hooks to A2), so the dispatch is: ① a
+   * duck-typed per-block hook (lights up automatically once distribution.ts
+   * adds it), else ② the port substitutes below — PowerNode (W12-A3c) and,
+   * W19-A5, the two bridge families.
+   */
+  private drawPlanConfigTop(plan: BuildPlan, list: readonly BuildPlan[]): void {
+    const block = plan.block;
+    if (block === null) return;
+    const hook = (block as { drawPlanConfigTop?: (plan: BuildPlan, list: readonly BuildPlan[]) => void }).drawPlanConfigTop;
+    if (typeof hook === 'function') {
+      hook.call(block, plan, list);
+      return;
+    }
+    if (block instanceof PowerNodeBlock) {
+      drawPowerNodePlanConfigTop(plan, list);
+    } else if (block instanceof DirectionBridgeBlock) {
+      this.drawDirectionBridgePlanConfigTop(plan, list);
+    } else if (block instanceof ItemBridgeBlock) {
+      this.drawItemBridgePlanConfigTop(plan, list);
+    }
+  }
+
+  /**
+   * ItemBridge.drawPlanConfigTop (ItemBridge.java L82-93): when the plan
+   * carries a relative Point2 link config (set by calculateBridges / the
+   * ItemBridge handlePlacementLine pass) that is axis-aligned and in range,
+   * find the other ghost plan at the link target (planFinder L79: same
+   * block, different plan, exact tile) and draw the bridge span to it.
+   */
+  private drawItemBridgePlanConfigTop(plan: BuildPlan, list: readonly BuildPlan[]): void {
+    const cfg = plan.config;
+    if (!(cfg instanceof Point2)) return;
+    const block = plan.block as ItemBridgeBlock;
+    const range = block.range > 0 ? block.range : 4; // Java: set per-block in Blocks.java
+    // Java L83: |p.x| <= range && |p.y| <= range && (p.x == 0 || p.y == 0)
+    if (!(Math.abs(cfg.x) <= range && Math.abs(cfg.y) <= range && (cfg.x === 0 || cfg.y === 0))) return;
+
+    const fx = plan.x + cfg.x;
+    const fy = plan.y + cfg.y;
+    let other: BuildPlan | null = null;
+    for (const p of list) {
+      // Java planFinder (L79): other.block == currentPlan.block && currentPlan != other
+      // && currentFindX == other.x && currentFindY == other.y
+      if (p !== plan && p.x === fx && p.y === fy && p.block === plan.block) {
+        other = p;
+        break;
+      }
+    }
+    if (other !== null) {
+      this.drawItemBridgePlanBridge(plan, other.x * tilesize + (other.block?.offset ?? 0), other.y * tilesize + (other.block?.offset ?? 0));
+    }
+  }
+
+  /**
+   * ItemBridge.drawBridge (ItemBridge.java L95-114) — the GHOST variant:
+   * textured bridge span inset half a tile at both ends + the direction
+   * arrow at the midpoint (flip 0). The port has no textured Lines, but the
+   * span is axis-aligned (positionsValid), so it is a stretched quad — the
+   * same approach as the placed-bridge draw (distribution.ts ItemBridgeBuild).
+   */
+  private drawItemBridgePlanBridge(plan: BuildPlan, ox: number, oy: number): void {
+    if (Mathf.zero(renderer.bridgeOpacity)) return; // Java L96
+    const block = plan.block as ItemBridgeBlock;
+    const px = plan.x * tilesize + block.offset;
+    const py = plan.y * tilesize + block.offset;
+
+    Draw.alpha(renderer.bridgeOpacity);
+    // Java L101: Tmp.v1.set(ox, oy).sub(drawx, drawy).setLength(tilesize/2) —
+    // axis-aligned → the sign step of the span direction.
+    const dx = Mathf.signum(ox - px);
+    const dy = Mathf.signum(oy - py);
+    const x1 = px + dx * (tilesize / 2), y1 = py + dy * (tilesize / 2);
+    const x2 = ox - dx * (tilesize / 2), y2 = oy - dy * (tilesize / 2);
+    const width = block.bridgeWidth > 0 ? block.bridgeWidth : 6.5; // Java L38 default
+    const bridge = findRegion(`${block.name}-bridge`);
+    if (bridge !== null) {
+      Draw.rect(bridge, (x1 + x2) / 2, (y1 + y2) / 2, Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1)), width, Angles2.angle(px, py, ox, oy));
+    } else {
+      Lines.stroke(width);
+      Lines.line(x1, y1, x2, y2);
+    }
+
+    // Java L111-112: arrow at the span midpoint, rotated to the span angle (+flip 0)
+    const arrow = findRegion(`${block.name}-arrow`);
+    if (arrow !== null) {
+      Draw.rect(arrow, (px + ox) / 2, (py + oy) / 2, Angles2.angle(px, py, ox, oy));
+    }
+    Draw.reset();
+  }
+
+  /**
+   * DirectionBridge.drawPlanConfigTop (DirectionBridge.java L73-82): duct
+   * bridges auto-link by rotation (no config), so the preview scans the plan
+   * list for the NEAREST same-block ghost in the plan's rotation direction
+   * (planFinder L61-70: offset clamped to ±1 equals d4(rotation), distance
+   * <= range, keep the closest) and draws the duct bridge span to it.
+   */
+  private drawDirectionBridgePlanConfigTop(plan: BuildPlan, list: readonly BuildPlan[]): void {
+    const block = plan.block as DirectionBridgeBlock;
+    const range = block.range > 0 ? block.range : 4; // Java DirectionBridge.java L31 default 4
+    let otherPlan: BuildPlan | null = null;
+    let otherDst = range;
+    for (const other of list) {
+      if (other.block !== block || other === plan) continue;
+      // Java L62: clamp(other.x - currentPlan.x, -1, 1) == d4x(rotation) && …y…
+      if (Mathf.clamp(other.x - plan.x, -1, 1) === Geometry.d4xi(plan.rotation) &&
+          Mathf.clamp(other.y - plan.y, -1, 1) === Geometry.d4yi(plan.rotation)) {
+        const dst = Math.max(Math.abs(other.x - plan.x), Math.abs(other.y - plan.y));
+        if (dst <= otherDst) {
+          otherPlan = other;
+          otherDst = dst;
+        }
+      }
+    }
+    if (otherPlan !== null) {
+      this.drawDirectionBridgePlanBridge(block, plan.rotation,
+        plan.x * tilesize + block.offset, plan.y * tilesize + block.offset,
+        otherPlan.x * tilesize + (otherPlan.block?.offset ?? 0), otherPlan.y * tilesize + (otherPlan.block?.offset ?? 0));
+    }
+  }
+
+  /**
+   * DirectionBridge.drawBridge (DirectionBridge.java L166-196) — the GHOST
+   * variant of DirectionBridgeBuild.drawBridge (distribution.ts): span +
+   * bottom tint + the direction arrows, all under bridgeOpacity.
+   */
+  private drawDirectionBridgePlanBridge(block: Block, rotation: number, x1: number, y1: number, x2: number, y2: number): void {
+    Draw.alpha(renderer.bridgeOpacity);
+    const angle = Angles2.angle(x1, y1, x2, y2);
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    const len = Math.max(Math.abs(x1 - x2), Math.abs(y1 - y2)) - block.size * tilesize;
+
+    const bridge = findRegion(`${block.name}-bridge`);
+    if (bridge !== null) Draw.rect(bridge, cx, cy, len, bridge.height * Draw.scl, angle);
+
+    const bridgeBot = findRegion(`${block.name}-bridge-bottom`);
+    if (bridgeBot !== null) {
+      Draw.color(0.4, 0.4, 0.4, 0.4 * renderer.bridgeOpacity);
+      Draw.rect(bridgeBot, cx, cy, len, bridgeBot.height * Draw.scl, angle);
+      Draw.reset();
+      Draw.alpha(renderer.bridgeOpacity);
+    }
+
+    // Java L188-193: arrows under Lod.l1 — active at every normal zoom level
+    // (the placed-draw twin in distribution.ts draws them unconditionally too).
+    const arrow = findRegion(`${block.name}-arrow`);
+    if (arrow !== null) {
+      for (let i = 6; i <= len + block.size * tilesize - 5; i += 5) {
+        Draw.rect(arrow, x1 + Geometry.d4xi(rotation) * i, y1 + Geometry.d4yi(rotation) * i, angle);
+      }
+    }
+
     Draw.reset();
   }
 
@@ -5584,26 +5788,41 @@ const playerPlanView = (p: BuildPlan): BuildPlanView => {
   return { x: p.x, y: p.y, breaking: p.breaking, size, drawx: p.x * tilesize + off, drawy: p.y * tilesize + off };
 };
 
-setPlayerBuilderProbe({
-  // Java BuilderComp.activelyBuilding (L301-310) via playerActivelyBuilding.
-  activelyBuilding: (unit): boolean => impl.playerUnit() === unit && impl.playerActivelyBuilding(),
-  // Java updateBuildLogic L148-153: the plan WORKED this frame (the active
-  // site's plan) — lastActive/buildAlpha=1 snapshot material.
-  workedPlan: (unit): BuildPlanView | null => {
-    if (impl.playerUnit() !== unit) return null;
-    const site = impl.activeSite;
-    return site !== null && site.isValid() && site.plan !== null ? playerPlanView(site.plan) : null;
-  },
-  // Java buildPlan() (L312-314) — the queue head; the port prefers the active
-  // site's plan (the port does not rotate the queue like Java L134-145).
-  currentPlan: (unit): BuildPlanView | null => {
-    if (impl.playerUnit() !== unit) return null;
-    const site = impl.activeSite;
-    if (site !== null && site.isValid() && site.plan !== null) return playerPlanView(site.plan);
-    const head = impl.plans[0];
-    return head != null ? playerPlanView(head) : null;
-  },
-});
+// W19-A5 (A7 handoff, TDZ cycle cure): this registration used to run at
+// MODULE SCOPE, i.e. during inputhandler.ts's own evaluation — which, in the
+// unit.ts → world → generators → blocks → defense → inputhandler.ts import
+// cycle, can execute while unit.ts is still mid-evaluation (A7 band-aided the
+// resulting "Cannot access 'playerBuilderProbe' before initialization" crash
+// by declaring the unit.ts binding a bare `var`). Registering LAZILY at first
+// begin()/update() — both only ever run from the launcher frame loop, long
+// after every module body has finished — removes the dependency on module
+// evaluation order entirely (the definitive fix; unit.ts's `var` stays as a
+// harmless belt-and-suspenders).
+let playerBuilderProbeRegistered = false;
+const registerPlayerBuilderProbe = (): void => {
+  if (playerBuilderProbeRegistered) return;
+  playerBuilderProbeRegistered = true;
+  setPlayerBuilderProbe({
+    // Java BuilderComp.activelyBuilding (L301-310) via playerActivelyBuilding.
+    activelyBuilding: (unit): boolean => impl.playerUnit() === unit && impl.playerActivelyBuilding(),
+    // Java updateBuildLogic L148-153: the plan WORKED this frame (the active
+    // site's plan) — lastActive/buildAlpha=1 snapshot material.
+    workedPlan: (unit): BuildPlanView | null => {
+      if (impl.playerUnit() !== unit) return null;
+      const site = impl.activeSite;
+      return site !== null && site.isValid() && site.plan !== null ? playerPlanView(site.plan) : null;
+    },
+    // Java buildPlan() (L312-314) — the queue head; the port prefers the active
+    // site's plan (the port does not rotate the queue like Java L134-145).
+    currentPlan: (unit): BuildPlanView | null => {
+      if (impl.playerUnit() !== unit) return null;
+      const site = impl.activeSite;
+      if (site !== null && site.isValid() && site.plan !== null) return playerPlanView(site.plan);
+      const head = impl.plans[0];
+      return head != null ? playerPlanView(head) : null;
+    },
+  });
+};
 
 /**
  * The control singleton. The UI calls pickBlock/isPlacing/cancelPlace/

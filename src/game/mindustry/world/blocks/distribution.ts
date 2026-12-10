@@ -39,7 +39,14 @@ import type { Item } from '../../type/types';
 import { Liquid } from '../../type/types';
 import { Layer } from '../../graphics/layer';
 import { renderer } from '../../graphics/renderer';
+import { Drawf } from '../../graphics/drawf';
+import { Pal } from '../../entities/effects';
+import type { Unit } from '../../entities/unit';
 import { drawTiledFrames } from './drawers';
+// W19-A2 P1-3: Java DirectionalUnloader.updateTile L97 excludes CoreBuild /
+// linked StorageBuild — value import (instanceof); storage.ts does NOT import
+// distribution.ts (verified), so no cycle.
+import { CoreBuild, StorageBuild } from './storage';
 import {
   Timers,
   angleTo,
@@ -65,6 +72,8 @@ export interface ConveyorStats {
   /** tiles per tick — Conveyor.speed (Java default 0; Blocks.java sets 0.046 etc.). */
   speed?: number;
   displayedSpeed?: number;
+  /** Conveyor.pushUnits (Conveyor.java L66, default true) — unitOn gate. */
+  pushUnits?: boolean;
 }
 
 /** Router.java / Junction.java fields. */
@@ -173,6 +182,39 @@ function unpackTimeItem(value: bigint): { data: number; id: number; time: number
     id: Number((value >> 16n) & 0xffffn),
     time: bitsFloat(Number((value >> 32n) & 0xffffffffn)),
   };
+}
+
+/**
+ * BuildingComp.drawItemSelection (BuildingComp.java L1255-1263) — the item
+ * icon row above a selected/hovered block. Shared by Sorter/DuctRouter/
+ * DirectionalUnloader drawSelect (Sorter.java L90-93, DuctRouter.java L95-98,
+ * DirectionalUnloader.java L139-142); ItemSource/LiquidSource keep their
+ * inline copies (W17-A11).
+ */
+function drawItemSelectionAt(build: Building, item: Item | null): void {
+  if (item === null || build.block === null) return;
+  const dx = build.x - (build.block.size * tilesize) / 2;
+  const dy = build.y + (build.block.size * tilesize) / 2;
+  const h = 24 / 4; // iconSmall / 4 — Vars.java L139: iconSmall = 8*3
+  const region = findRegion(item.icon());
+  if (region === null) return;
+  const s = h * (region.width / region.height); // fullIcon.ratio()
+  Draw.mixcol(Color.darkGray, 1);
+  Draw.rect(region, dx, dy - 1, s, h);
+  Draw.reset();
+  Draw.rect(region, dx, dy, s, h);
+}
+
+/**
+ * Drawf.select (Drawf.java L418-424) — the 3px gray + 1px color square
+ * outline used by ItemBridge.drawConfigure (ItemBridge.java L270/278).
+ */
+function drawfSelectLocal(x: number, y: number, radius: number, color: Color): void {
+  Lines.stroke(3, Pal.gray);
+  Lines.square(x, y, radius + 1);
+  Lines.stroke(1, color);
+  Lines.square(x, y, radius);
+  Draw.reset();
 }
 
 // ===========================================================================
@@ -538,6 +580,54 @@ export class ConveyorBuild extends BehaviorBuild {
       }
     }
   }
+
+  overwrote(previous: Building[]): void {
+    // Java ConveyorBuild.overwrote (Conveyor.java L192-204): upgrading a
+    // conveyor (→ titanium/armored) keeps its in-flight items, positions and
+    // clog state instead of dropping everything on the floor.
+    if (previous.length > 0 && previous[0] instanceof ConveyorBuild) {
+      const build = previous[0];
+      this.ids = build.ids.slice();
+      this.xs = build.xs.slice();
+      this.ys = build.ys.slice();
+      this.len = build.len;
+      this.clogHeat = build.clogHeat;
+      this.lastInserted = build.lastInserted;
+      this.mid = build.mid;
+      this.minitem = build.minitem;
+      this.items!.addModule(build.items!);
+    }
+  }
+
+  unitOn(unit: Unit): void {
+    // Java ConveyorBuild.unitOn (Conveyor.java L227-251): push grounded units
+    // along the belt. Invoked from the unit update pass (UnitComp.java
+    // L816-820) — the port's entities/unit.ts call site is still pending
+    // wiring (see the W19-A2 report handover); the body matches Java 1:1.
+    const pushUnits = st<ConveyorStats>(this.block).pushUnits !== false;
+    if (!pushUnits || this.clogHeat > 0.5 || !this.enabled) return;
+
+    this.noSleep();
+
+    const mspeed = this.speed * tilesize * 55;
+    const centerSpeed = 0.1;
+    const centerDstScl = 3;
+    const tx = Geometry.d4xi(this.rotation), ty = Geometry.d4yi(this.rotation);
+
+    let centerx = 0, centery = 0;
+
+    if (Math.abs(tx) > Math.abs(ty)) {
+      centery = Mathf.clamp((this.y - unit.y) / centerDstScl, -centerSpeed, centerSpeed);
+      if (Math.abs(this.y - unit.y) < 1) centery = 0;
+    } else {
+      centerx = Mathf.clamp((this.x - unit.x) / centerDstScl, -centerSpeed, centerSpeed);
+      if (Math.abs(this.x - unit.x) < 1) centerx = 0;
+    }
+
+    if (this.len * itemSpace < 0.9) {
+      unit.impulse((tx * mspeed + centerx) * this.delta(), (ty * mspeed + centery) * this.delta());
+    }
+  }
 }
 
 // ===========================================================================
@@ -548,6 +638,25 @@ export class ConveyorBuild extends BehaviorBuild {
  * instances (duct-router is its own Block family in Java and neither a Router
  * nor instantTransfer, so routers pass into it instantly). */
 const routerFamilyNames = new Set(['router', 'distributor']);
+
+/**
+ * Java Router.getTileTarget isControlled (Router.java L101): `unit != null &&
+ * isControlled()` (ControlBlock + BlockUnitc). The port has no ControlBlock
+ * yet (#17 command mode), so this duck-types the hooks — stays null until
+ * that wave exposes unit()/isPlayer() on RouterBuild (cf. Building.blockUnit).
+ */
+interface RouterControlledUnit {
+  aimX(): number;
+  aimY(): number;
+  isShooting(): boolean;
+}
+function routerControlledUnit(build: Building): RouterControlledUnit | null {
+  const unitOf = (build as unknown as { unit?: () => unknown }).unit;
+  if (typeof unitOf !== 'function') return null;
+  const u = unitOf.call(build) as (RouterControlledUnit & { isPlayer?: () => boolean }) | null;
+  if (u === null || typeof u.isPlayer !== 'function' || !u.isPlayer()) return null;
+  return typeof u.aimX === 'function' && typeof u.aimY === 'function' && typeof u.isShooting === 'function' ? u : null;
+}
 
 export class RouterBuild extends BehaviorBuild {
   lastItem: Item | null = null;
@@ -605,6 +714,23 @@ export class RouterBuild extends BehaviorBuild {
   }
 
   getTileTarget(item: Item, from: Tile | null, set: boolean): Building | null {
+    // Java Router.getTileTarget (Router.java L100-117) — the controlled-unit
+    // branch first: while player/logic controlled, the aim direction (rounded
+    // to 4) picks the output while shooting. Inert until #17's ControlBlock
+    // wave lands (duck-typed, see routerControlledUnit).
+    const cu = routerControlledUnit(this);
+    if (cu !== null) {
+      const angle = Mathf.mod(Math.trunc((angleTo(this.x, this.y, cu.aimX(), cu.aimY()) + 45) / 90), 4);
+      if (cu.isShooting()) {
+        this.rotation = angle;
+        const other = this.nearbyRot(angle);
+        if (other !== null && other.acceptItem(this, item)) {
+          return other;
+        }
+      }
+      return null;
+    }
+
     const counter = this.rotation;
     for (let i = 0; i < this.proximity.length; i++) {
       const other = this.proximity[(i + counter) % this.proximity.length];
@@ -802,7 +928,10 @@ export class SorterBuild extends BehaviorBuild {
   }
 
   isSame(other: Building | null): boolean {
-    return other !== null && other.block!.name.includes('sorter');
+    // Java SorterBuild.isSame (Sorter.java L107-109): other.block.instantTransfer
+    // — sorters AND overflow/underflow gates (blocks-def sets the flag on all
+    // three; the old name-regex missed the two gates entirely).
+    return other !== null && other.block!.instantTransfer;
   }
 
   getTileTarget(item: Item, source: Building, flip: boolean): Building | null {
@@ -819,8 +948,11 @@ export class SorterBuild extends BehaviorBuild {
     } else {
       const a = this.nearbyRot(Mathf.mod(dir - 1, 4));
       const b = this.nearbyRot(Mathf.mod(dir + 1, 4));
-      const ac = a !== null && !this.isSame(a) && this.instantTransferOf(a) && a.acceptItem(this, item);
-      const bc = b !== null && !this.isSame(b) && this.instantTransferOf(b) && b.acceptItem(this, item);
+      // Java Sorter.getTileTarget (Sorter.java L125-128):
+      // !(a.block.instantTransfer && source.block.instantTransfer) — the
+      // prevent-3-chains guard for instant pairs.
+      const ac = a !== null && !(a.block!.instantTransfer && source.block!.instantTransfer) && a.acceptItem(this, item);
+      const bc = b !== null && !(b.block!.instantTransfer && source.block!.instantTransfer) && b.acceptItem(this, item);
 
       if (ac && !bc) {
         to = a;
@@ -837,10 +969,9 @@ export class SorterBuild extends BehaviorBuild {
     return to;
   }
 
-  /** Sorter/overflow-gate instantTransfer check (block flag on our side: name heuristics). */
-  protected instantTransferOf(_other: Building): boolean {
-    // Java: other.block.instantTransfer (sorters + gates); keep true to allow flow
-    return true;
+  drawSelect(): void {
+    // Java SorterBuild.drawSelect (Sorter.java L90-93) → drawItemSelection.
+    drawItemSelectionAt(this, this.sortItem);
   }
 
   config(): Item | null {
@@ -906,15 +1037,18 @@ export class OverflowGateBuild extends BehaviorBuild {
     const from = relativeToEdgeOf(this, src.tile!);
     if (from === -1) return null;
     let to = this.nearbyRot((from + 2) % 4);
-    const fromInst = this.instantTransferOf(src);
-    const canForward = to !== null && to.team === this.team && !fromInst && to.acceptItem(this, item);
+    // Java OverflowGate.getTileTarget (OverflowGate.java L56-57): fromInst =
+    // src.block.instantTransfer; both-instant pairs cannot forward/side-dump.
+    const fromInst = src.block!.instantTransfer;
+    const canForward = to !== null && to.team === this.team && !(fromInst && to.block!.instantTransfer) && to.acceptItem(this, item);
     const inv = this.invert === this.enabled;
 
     if (!canForward || inv) {
       const a = this.nearbyRot(Mathf.mod(from - 1, 4));
       const b = this.nearbyRot(Mathf.mod(from + 1, 4));
-      const ac = a !== null && !fromInst && a.team === this.team && a.acceptItem(this, item);
-      const bc = b !== null && !fromInst && b.team === this.team && b.acceptItem(this, item);
+      // Java L63-64: !(fromInst && a.block.instantTransfer).
+      const ac = a !== null && !(fromInst && a.block!.instantTransfer) && a.team === this.team && a.acceptItem(this, item);
+      const bc = b !== null && !(fromInst && b.block!.instantTransfer) && b.team === this.team && b.acceptItem(this, item);
 
       if (!ac && !bc) {
         return inv && canForward ? to : null;
@@ -931,10 +1065,6 @@ export class OverflowGateBuild extends BehaviorBuild {
     }
 
     return to;
-  }
-
-  protected instantTransferOf(_other: Building): boolean {
-    return false;
   }
 
   version(): number {
@@ -1431,6 +1561,97 @@ function drawDuctRouterPlanRegion(plan: AutotilerPlan): void {
   if (top !== null) Draw.rect(top, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
 }
 
+/** DirectionBridge.drawPlanRegion (DirectionBridge.java L55-58): base + dir ghost. */
+function drawDirectionBridgePlanRegion(plan: AutotilerPlan): void {
+  const base = cachedRegion(plan.block.name);
+  if (base !== null) Draw.rect(base, planDrawX(plan), planDrawY(plan));
+  const dir = cachedRegion(`${plan.block.name}-dir`);
+  if (dir !== null) Draw.rect(dir, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+}
+
+/** Java `otherblock instanceof StackConveyor` (a transport2 import would
+ *  cycle — transport2 imports distribution; name duck-type like the other
+ *  family sets). */
+const stackConveyorNames = new Set(['plastanium-conveyor', 'surge-conveyor']);
+
+/** Autotiler.notLookingAt (Autotiler.java L205-207). */
+function notLookingAt(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+): boolean {
+  return !(blockRotatedOutputAt(otherblock, otherx, othery) && atFacing(otherx, othery, otherrot, tile.x, tile.y));
+}
+
+/** StackConveyor states (StackConveyor.java L25; local duplicate of
+ *  transport2 L106-108 stateMove/stateLoad/stateUnload — no reverse import). */
+const stackStateMove = 0;
+const stackStateLoad = 1;
+const stackStateUnload = 2;
+
+/** StackConveyor.blends (StackConveyor.java L71-87) — state-dependent. */
+function stackConveyorBlends(
+  tile: Tile, rotation: number,
+  otherx: number, othery: number, otherrot: number, otherblock: Block,
+  outputRouter: boolean,
+): boolean {
+  // Java L72: tile.build instanceof StackConveyorBuild — the tile's EXISTING
+  // build (what sits at the ghost position); duck-typed state field.
+  const own = world.build(tile.x, tile.y);
+  const state = own !== null && stackConveyorNames.has(own.block!.name)
+    ? (own as unknown as { state: number }).state : -1;
+  if (state === stackStateLoad) {
+    // standard conveyor mode (Java L74-75)
+    return otherblock.outputsItems() && lookingAtEither(tile, rotation, otherx, othery, otherrot, otherblock);
+  } else if (state === stackStateUnload && !outputRouter) {
+    // router mode (Java L76-83)
+    const nb = world.build(otherx, othery);
+    const nbState = nb !== null && stackConveyorNames.has(nb.block!.name)
+      ? (nb as unknown as { state: number }).state : -1;
+    return otherblock.acceptsItems &&
+      (!otherblock.noSideBlend || lookingAtEither(tile, rotation, otherx, othery, otherrot, otherblock)) &&
+      (notLookingAt(tile, rotation, otherx, othery, otherrot, otherblock) ||
+        (stackConveyorNames.has(otherblock.name) && atFacing(otherx, othery, otherrot, tile.x, tile.y))) &&
+      !(nbState === stackStateUnload) &&
+      !(nbState === stackStateMove && !atFacing(otherx, othery, otherrot, tile.x, tile.y));
+  }
+  // Java L86: the fallback (tile.build not a stack conveyor — e.g. ghosts).
+  return otherblock.outputsItems() &&
+    blendsArmoredBase(tile, rotation, otherx, othery, otherrot, otherblock) &&
+    stackConveyorNames.has(otherblock.name);
+}
+
+/** StackConveyor.drawPlanRegion (StackConveyor.java L90-103): regions[0] +
+ *  edge for every un-blended side (bits[3], the plain blend mask). */
+function drawStackConveyorPlanRegion(plan: AutotilerPlan, list: readonly AutotilerPlan[]): void {
+  // StackConveyor.outputRouter (L39, default true; surge-conveyor: false)
+  const outputRouter = st<{ outputRouter?: boolean }>(plan.block).outputRouter !== false;
+  const bits = getPlanTiling(plan, list, (tile, rotation, ox, oy, orot, oblock) =>
+    stackConveyorBlends(tile, rotation, ox, oy, orot, oblock, outputRouter));
+  if (bits === null) return;
+
+  const region = cachedRegion(`${plan.block.name}-0`);
+  if (region !== null) Draw.rect(region, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+
+  const edge = cachedRegion(`${plan.block.name}-edge`);
+  if (edge !== null) {
+    for (let i = 0; i < 4; i++) {
+      if ((bits[3] & (1 << i)) === 0) {
+        Draw.rect(edge, planDrawX(plan), planDrawY(plan), (plan.rotation - i) * 90);
+      }
+    }
+  }
+}
+
+/** DirectionalUnloader.drawPlanRegion (DirectionalUnloader.java L65-69):
+ *  base + rotated top (the L68 drawPlanConfig dispatch comes from the
+ *  inputhandler saveConfig hook instead — see drawAutotilerPlanRegion). */
+function drawDuctUnloaderPlanRegion(plan: AutotilerPlan): void {
+  const base = cachedRegion(plan.block.name);
+  if (base !== null) Draw.rect(base, planDrawX(plan), planDrawY(plan));
+  const top = cachedRegion(`${plan.block.name}-top`);
+  if (top !== null) Draw.rect(top, planDrawX(plan), planDrawY(plan), plan.rotation * 90);
+}
+
 /** Java blocks that override drawPlanRegion in this port's families
  * (Duct: duct/armored-duct; Conveyor: conveyor/titanium/armored;
  * Conduit: conduit/plated/reinforced; DuctRouter). Returns false when the
@@ -1441,6 +1662,15 @@ export function drawAutotilerPlanRegion(plan: AutotilerPlan, list: readonly Auto
   if (name === 'conveyor' || name === 'titanium-conveyor' || name === 'armored-conveyor') { drawConveyorPlanRegion(plan, list); return true; }
   if (name === 'conduit' || name === 'plated-conduit' || name === 'reinforced-conduit') { drawConduitPlanRegion(plan, list); return true; }
   if (name === 'duct-router') { drawDuctRouterPlanRegion(plan); return true; }
+  // W19-A2 P2-10 (DirectionBridge.java L55-58): duct-bridge ghost.
+  if (name === 'duct-bridge') { drawDirectionBridgePlanRegion(plan); return true; }
+  // W19-A2 P1-3 (DirectionalUnloader.java L65-69): base + rotated top ghost;
+  // the L68 drawPlanConfig dispatch is delivered by inputhandler's saveConfig
+  // hook (block.drawPlanConfig, apply.ts wiring).
+  if (name === 'duct-unloader') { drawDuctUnloaderPlanRegion(plan); return true; }
+  // W19-A2 P2-8 (StackConveyor.java L90-103): plastanium/surge conveyor ghosts
+  // — inert until the inputhandler isAutotiler name list adds these (A5).
+  if (name === 'plastanium-conveyor' || name === 'surge-conveyor') { drawStackConveyorPlanRegion(plan, list); return true; }
   return false;
 }
 
@@ -1866,6 +2096,42 @@ export class DirectionBridgeBuild extends BehaviorBuild {
     if (link !== null) {
       Draw.z(Layer.power - 1);
       this.drawBridge(this.rotation, this.x, this.y, link.x, link.y, null);
+    }
+  }
+
+  drawSelect(): void {
+    // Java DirectionBridgeBuild.drawSelect (DirectionBridge.java L228-249):
+    // drawPlace(..., line=false) — the forward output link — plus the
+    // occupied[] incoming-bridge links per side.
+    const found = this.findLink();
+    const dx = Geometry.d4xi(this.rotation), dy = Geometry.d4yi(this.rotation);
+
+    if (found !== null) {
+      const length = Math.max(Math.abs(found.tileX - this.tileX), Math.abs(found.tileY - this.tileY));
+      Drawf.dashLine(Pal.placing,
+        this.x + dx * (tilesize / 2 + 2),
+        this.y + dy * (tilesize / 2 + 2),
+        this.x + dx * length * tilesize,
+        this.y + dy * length * tilesize);
+      Drawf.square(found.x, found.y, 2);
+    }
+
+    // draw incoming bridges (Java L231-248)
+    for (let dir = 0; dir < 4; dir++) {
+      if (dir !== this.rotation) {
+        const idx = (dir + 2) % 4;
+        const inc = this.occupied[idx];
+        if (inc !== null && inc.isValid()) {
+          const cdx = Geometry.d4xi(dir), cdy = Geometry.d4yi(dir);
+          const length = Math.max(Math.abs(inc.tileX - this.tileX), Math.abs(inc.tileY - this.tileY));
+          Drawf.dashLine(Pal.place,
+            inc.x - cdx * (tilesize / 2 + 2),
+            inc.y - cdy * (tilesize / 2 + 2),
+            inc.x - cdx * length * tilesize,
+            inc.y - cdy * length * tilesize);
+          Drawf.square(inc.x, inc.y, 2, 45, Pal.place);
+        }
+      }
     }
   }
 
@@ -2358,14 +2624,116 @@ export class ItemBridgeBuild extends BehaviorBuild {
           return false;
         }
       }
+      return true;
     }
-    return true;
+
+    // Java ItemBridgeBuild.checkDump (ItemBridge.java L488-491): with a
+    // valid link, do not dump toward the link's side (rel != rel2).
+    const rel = this.relativeTo(other!.x, other!.y);
+    const rel2 = this.relativeTo(to.tileX, to.tileY);
+    return rel !== rel2;
   }
 
   shouldConsume(): boolean {
     // Java ItemBridgeBuild.shouldConsume (ItemBridge.java L495-497) — bridges
     // (phase-conveyor/phase-conduit) only draw power with a valid link.
     return this.hadValidLink && this.enabled;
+  }
+
+  drawSelect(): void {
+    // Java ItemBridgeBuild.drawSelect (ItemBridge.java L223-231): the active
+    // link line + one per incoming bridge.
+    const linkTile = world.tile(this.link);
+    if (this.linkValid(this.tile, linkTile)) {
+      this.drawInput(linkTile!);
+    }
+    for (const pos of this.incoming) {
+      const t = world.tile(pos);
+      if (t !== null) this.drawInput(t);
+    }
+    Draw.reset();
+  }
+
+  protected drawInput(other: Tile): void {
+    // Java ItemBridgeBuild.drawInput (ItemBridge.java L233-266) — the animated
+    // input link (gray background pass, then the colored pass with the
+    // traveling arrow).
+    if (!this.linkValid(this.tile, other, false)) return;
+    const linked = other.pos() === this.link;
+
+    // Tmp.v2.trns(tile.angleTo(other), 2f)
+    const ang = angleTo(this.tile!.worldx(), this.tile!.worldy(), other.worldx(), other.worldy());
+    const v2x = Math.cos((ang * Math.PI) / 180) * 2;
+    const v2y = Math.sin((ang * Math.PI) / 180) * 2;
+    const tx = this.tile!.drawx(), ty = this.tile!.drawy();
+    const ox = other.drawx(), oy = other.drawy();
+    const alpha = Math.abs((linked ? 100 : 0) - (Time.time * 2) % 100) / 100;
+    const x = Mathf.lerp(ox, tx, alpha);
+    const y = Mathf.lerp(oy, ty, alpha);
+
+    const otherLink = linked ? other : this.tile!;
+    const rel = (linked ? this.tile! : other).absoluteRelativeTo(otherLink.x, otherLink.y);
+
+    // draw "background"
+    Draw.color(Pal.gray);
+    Lines.stroke(2.5);
+    Lines.squareRot(ox, oy, 2, 45);
+    Lines.stroke(2.5);
+    Lines.line(tx + v2x, ty + v2y, ox - v2x, oy - v2y);
+
+    const color = linked ? Pal.place : Pal.accent;
+
+    // draw foreground colors
+    Draw.color(color);
+    Lines.stroke(1);
+    Lines.line(tx + v2x, ty + v2y, ox - v2x, oy - v2y);
+
+    Lines.squareRot(ox, oy, 2, 45);
+    Draw.mixcol(color, 1);
+    Draw.color();
+    const arrow = cachedRegion(`${this.block.name}-arrow`);
+    if (arrow !== null) Draw.rect(arrow, x, y, rel * 90);
+    Draw.mixcol(null);
+  }
+
+  drawConfigure(): void {
+    // Java ItemBridgeBuild.drawConfigure (ItemBridge.java L269-283): every
+    // linkable tile in range gets a select square (pulsing when unlinked).
+    drawfSelectLocal(this.x, this.y, (this.block.size * tilesize) / 2 + 2, Pal.accent);
+
+    for (let i = 1; i <= this.range; i++) {
+      for (let j = 0; j < 4; j++) {
+        const other = this.tile!.nearby(Geometry.d4xi(j) * i, Geometry.d4yi(j) * i);
+        if (other !== null && this.linkValid(this.tile, other)) {
+          const linked = other.pos() === this.link;
+
+          drawfSelectLocal(other.drawx(), other.drawy(),
+            (other.block!.size * tilesize) / 2 + 2 + (linked ? 0 : Mathf.absin(Time.time, 4, 1)),
+            linked ? Pal.place : Pal.breakInvalid);
+        }
+      }
+    }
+  }
+
+  onConfigureBuildTapped(other: Building): boolean {
+    // Java ItemBridgeBuild.onConfigureBuildTapped (ItemBridge.java L286-303):
+    // reverse connection when the other bridge links here; toggle the link
+    // when linkValid (returning false skips the config UI).
+    if (other instanceof ItemBridgeBuild && other.link === this.pos()) {
+      this.configure(other.pos());
+      other.configure(-1);
+      return true;
+    }
+
+    if (this.linkValid(this.tile, other.tile)) {
+      if (this.link === other.pos()) {
+        this.configure(-1);
+      } else {
+        this.configure(other.pos());
+      }
+      return false;
+    }
+    return true;
   }
 
   draw(): void {
@@ -2530,18 +2898,41 @@ export class ItemBuffer {
 }
 
 /**
+ * BufferedItemBridge.java fields (L12-14) — read through st() (blocks.ts
+ * overrides both for bridge-conveyor: speed 74, bufferCapacity 14).
+ */
+export interface BufferedItemBridgeStats {
+  /** BufferedItemBridge.speed (Java class default 40; Blocks.java L2111: 74). */
+  speed?: number;
+  /** BufferedItemBridge.bufferCapacity (Java default 50; Blocks.java L2111: 14). */
+  bufferCapacity?: number;
+}
+
+/**
  * BufferedItemBridge.BufferedItemBridgeBuild (bridge-conveyor) — ItemBridge
- * fields plus an ItemBuffer of `bufferCapacity` (50) TimeItem entries.
+ * fields plus an ItemBuffer of `bufferCapacity` TimeItem entries.
  */
 export class BufferedItemBridgeBuild extends ItemBridgeBuild {
-  buffer = new ItemBuffer(50);
+  /** Java L33: new ItemBuffer(bufferCapacity) — sized from the block stat
+   * (bridge-conveyor: 14, Blocks.java L2111/blocks.ts L2567); the old 50
+   * hardcode made the buffer 3.5x too large. Lazy like JunctionBuild._buffer
+   * (block is unset during field initialization). */
+  protected _buffer: ItemBuffer | null = null;
+
+  get buffer(): ItemBuffer {
+    if (this._buffer === null) this._buffer = new ItemBuffer(st<BufferedItemBridgeStats>(this.block).bufferCapacity ?? 50);
+    return this._buffer;
+  }
 
   updateTransport(other: Building): void {
     if (this.buffer.accepts() && this.items!.total > 0) {
       this.buffer.accept(this.items!.take()!);
     }
 
-    const item = this.buffer.poll(40 / this.timeScaleValue());
+    // Java L41: buffer.poll(speed / timeScale) — BufferedItemBridge.speed
+    // (bridge-conveyor: 74, Blocks.java L2111/blocks.ts L2565); the old 40
+    // hardcode ran the bridge ~1.85x too slow.
+    const item = this.buffer.poll((st<BufferedItemBridgeStats>(this.block).speed ?? 40) / this.timeScaleValue());
     if (this.timer(Timers.dump, 4 / this.timeScaleValue()) && item !== null && other.acceptItem(this, item)) {
       this.moved = true;
       other.handleItem(this, item);
@@ -2698,6 +3089,12 @@ export class DuctRouterBuild extends BehaviorBuild {
     }
   }
 
+  drawSelect(): void {
+    // Java DuctRouterBuild.drawSelect (DuctRouter.java L95-98) →
+    // drawItemSelection.
+    drawItemSelectionAt(this, this.sortItem);
+  }
+
   version(): number {
     return 1;
   }
@@ -2819,9 +3216,85 @@ export class DirectionalUnloaderBuild extends BehaviorBuild {
   unloadItem: Item | null = null;
   /** rotates through same-item targets (persisted). */
   offset = 0;
+  /** Java unloadTimer (DirectionalUnloader.java L88) — rate accumulator. */
+  unloadTimer = 0;
 
   get speed(): number {
+    // Java DirectionalUnloader.speed (L25, default 1; blocks.ts: 4).
     return st<{ speed?: number }>(this.block).speed ?? 1;
+  }
+
+  get allowCoreUnload(): boolean {
+    // Java DirectionalUnloader.allowCoreUnload (L26, default false) — a BLOCK
+    // field, never the rules (Unloader.java uses rules; this one does not).
+    return st<{ allowCoreUnload?: boolean }>(this.block).allowCoreUnload === true;
+  }
+
+  updateTile(): void {
+    // Java DirectionalUnloaderBuild.updateTile (DirectionalUnloader.java
+    // L93-120): rate-limited forward-only unloading with item rotation.
+    this.unloadTimer += this.edelta();
+    if (this.unloadTimer >= this.speed) {
+      const front = this.front();
+      const back = this.back();
+
+      if (
+        front !== null && back !== null && back.items !== null &&
+        front.team === this.team && back.team === this.team && back.canUnload() &&
+        (this.allowCoreUnload || !(back instanceof CoreBuild || (back instanceof StorageBuild && back.linkedCore !== null)))
+      ) {
+        if (this.unloadItem === null) {
+          // rotate through all item types, starting at `offset` (Java L98-110)
+          const itemc = content.count(ContentType.item);
+          for (let i = 0; i < itemc; i++) {
+            const item = content.get<Item>(ContentType.item, (i + this.offset) % itemc);
+            if (item !== null && back.items.has(item) && front.acceptItem(this, item)) {
+              front.handleItem(this, item);
+              back.items.remove(item, 1);
+              back.itemTaken(item);
+              this.offset = item.id + 1;
+              break;
+            }
+          }
+        } else if (back.items.has(this.unloadItem) && front.acceptItem(this, this.unloadItem)) {
+          // Java L111-115: the configured item, when present.
+          front.handleItem(this, this.unloadItem);
+          back.items.remove(this.unloadItem, 1);
+          back.itemTaken(this.unloadItem);
+        }
+      }
+
+      this.unloadTimer %= this.speed;
+    }
+  }
+
+  draw(): void {
+    // Java DirectionalUnloaderBuild.draw (DirectionalUnloader.java
+    // L123-136): base + rotated top, then the colored center when
+    // configured, else the rotated arrow.
+    if (!canDraw()) return;
+    const region = cachedRegion(this.block.name);
+    if (region !== null) Draw.rect(region, this.x, this.y);
+
+    const top = cachedRegion(`${this.block.name}-top`);
+    if (top !== null) Draw.rect(top, this.x, this.y, this.rotdeg());
+
+    if (this.unloadItem !== null) {
+      Draw.color(this.unloadItem.color);
+      // Java @Load("@-center", fallback "unloader-center") (L21)
+      const center = cachedRegion(`${this.block.name}-center`) ?? cachedRegion('unloader-center');
+      if (center !== null) Draw.rect(center, this.x, this.y);
+      Draw.color();
+    } else {
+      const arrow = cachedRegion(`${this.block.name}-arrow`);
+      if (arrow !== null) Draw.rect(arrow, this.x, this.y, this.rotdeg());
+    }
+  }
+
+  drawSelect(): void {
+    // Java DirectionalUnloaderBuild.drawSelect (L139-142) →
+    // drawItemSelection.
+    drawItemSelectionAt(this, this.unloadItem);
   }
 
   config(): Item | null {
@@ -3027,6 +3500,14 @@ export class LiquidRouterBuild extends LiquidBlockBuild {
   updateTile(): void {
     // Java LiquidRouterBuild.updateTile (LiquidRouter.java L25-27)
     this.dumpLiquid(this.liquids!.current());
+  }
+
+  acceptLiquid(_source: Building, liquid: Liquid): boolean {
+    // Java LiquidRouterBuild.acceptLiquid (LiquidRouter.java L40-43) — no
+    // consumer involved: accept the same liquid or when nearly empty. The
+    // base (building.ts L1386 `hasLiquids && consumesLiquid`) made every
+    // liquid router/container/tank reject ALL input (they have no consumer).
+    return this.liquids!.current() === liquid || this.liquids!.currentAmount() < 0.2;
   }
 
   draw(): void {
@@ -3245,7 +3726,9 @@ export class LiquidSourceBuild extends BehaviorBuild {
 /** ItemVoid — deletes everything. */
 export class ItemVoidBuild extends BehaviorBuild {
   acceptItem(_source: Building, _item: Item): boolean {
-    return true;
+    // Java ItemVoidBuild.acceptItem (ItemVoid.java L33): enabled — a
+    // logic-disabled void stops consuming.
+    return this.enabled;
   }
 
   handleItem(_source: Building, _item: Item): void {
@@ -3278,23 +3761,31 @@ interface PlanConfigPlan {
 }
 
 /**
- * Block.drawPlanConfigCenter (Block.java L889-902): the placement ghost's
- * config overlay — the "cross" placeholder when unconfigured, else the
- * "center" region tinted with the content color at the current ghost alpha
- * (Draw.color(color, alpha), arc Draw L252-258).
+ * Block.drawPlanConfigCenter (Block.java L889-902), 4-arg form — the
+ * placement ghost's config overlay: the `region` sprite tinted with the
+ * content color at the ghost alpha; null config shows the "cross"
+ * placeholder only when cross=true.
  */
-function drawPlanConfigCenter(plan: PlanConfigPlan, config: unknown): void {
+function drawPlanConfigCenterRegion(plan: PlanConfigPlan, config: unknown, region: string, cross: boolean): void {
   const drawx = plan.x * tilesize + plan.block.offset;
   const drawy = plan.y * tilesize + plan.block.offset;
   if (config === null || config === undefined) {
-    Draw.rect('cross', drawx, drawy);
+    if (cross) {
+      Draw.rect('cross', drawx, drawy);
+    }
     return;
   }
   const color = (config as { color?: Color }).color;
   if (color === undefined) return;
   Draw.color(color, Draw.getColorAlpha());
-  Draw.rect('center', drawx, drawy);
+  Draw.rect(region, drawx, drawy);
   Draw.color();
+}
+
+/** Block.drawPlanConfigCenter 3-arg (Block.java L904-905): region + cross=true
+ *  — the ItemSource/LiquidSource/Sorter form. */
+function drawPlanConfigCenter(plan: PlanConfigPlan, config: unknown): void {
+  drawPlanConfigCenterRegion(plan, config, 'center', true);
 }
 
 /** Java ItemSource.drawPlanConfig (ItemSource.java L57-59). */
@@ -3305,6 +3796,13 @@ export function itemSourceDrawPlanConfig(plan: PlanConfigPlan): void {
 /** Java LiquidSource.drawPlanConfig (LiquidSource.java L49-51). */
 export function liquidSourceDrawPlanConfig(plan: PlanConfigPlan): void {
   drawPlanConfigCenter(plan, plan.config);
+}
+
+/** Java DirectionalUnloader.drawPlanConfig (DirectionalUnloader.java L72-74):
+ *  drawPlanConfigCenter(plan, plan.config, "duct-unloader-center") — the
+ *  3-arg Block form (cross=false: null config draws nothing). */
+export function directionalUnloaderDrawPlanConfig(plan: PlanConfigPlan): void {
+  drawPlanConfigCenterRegion(plan, plan.config, 'duct-unloader-center', false);
 }
 
 /** Config handler: liquid source. */

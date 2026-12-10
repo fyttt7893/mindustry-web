@@ -13,8 +13,35 @@ import { Mathf } from '../../arc/util/math';
 import { content } from '../core/content';
 import { state } from '../core/state';
 import { Events, Trigger } from '../core/events';
-import { runEffect } from '../world/blocks/behavior-bridge';
 import { StatusEffect } from '../type/types';
+
+// W19-D1 EMERGENCY BOOT FIX #3 (statuses.ts is C1-owned — cross-ownership
+// edit documented in agent-ctx/W19-D1.md): this file MUST NOT statically
+// import behavior-bridge. The C1 step-4 static import flipped the chunk
+// eval order — the content chunk now enters the cycle
+//   statuses → behavior-bridge → building → world → generators →
+//   content/blocks → world/blocks/* (whose `class X extends BehaviorBuild`
+// evaluates at module scope!)
+// while behavior-bridge.ts is still mid-evaluation → TDZ crash
+// "Cannot access 'BehaviorBuild' before initialization" ([boot] failed,
+// every session since 17:20). The bridge is resolved lazily instead: these
+// affinity callbacks only fire in-game, long after the module graph is
+// complete, so a dynamic import on first use is always safe (module cached;
+// only the very first burning transition drops one cosmetic FX puff).
+let runEffectFn: ((name: string, x: number, y: number) => void) | null = null;
+let runEffectResolving = false;
+function runEffectLazy(name: string, x: number, y: number): void {
+  if (runEffectFn !== null) {
+    runEffectFn(name, x, y);
+    return;
+  }
+  if (!runEffectResolving) {
+    runEffectResolving = true;
+    void import('../world/blocks/behavior-bridge').then((m) => {
+      runEffectFn = m.runEffect;
+    });
+  }
+}
 
 function hex(h: string): Color { return new Color().setHex(h); }
 
@@ -182,7 +209,7 @@ export const StatusEffects = {
     burning.affinity(tarred, (unit, result, time) => {
       unit.damagePierce(burning.transitionDamage);
       // Java StatusEffects.java L57-58: Fx.burning.at(unit.x + Mathf.range(unit.bounds() / 2f), ...)
-      runEffect('burning', unit.x + Mathf.range(unit.bounds() / 2), unit.y + Mathf.range(unit.bounds() / 2));
+      runEffectLazy('burning', unit.x + Mathf.range(unit.bounds() / 2), unit.y + Mathf.range(unit.bounds() / 2));
       result.set(burning, Math.min(time + result.time, 300));
     });
 
@@ -212,7 +239,7 @@ export const StatusEffects = {
     melting.affinity(tarred, (unit, result, time) => {
       unit.damagePierce(8);
       // Java StatusEffects.java L131-132: Fx.burning.at(unit.x + Mathf.range(unit.bounds() / 2f), ...)
-      runEffect('burning', unit.x + Mathf.range(unit.bounds() / 2), unit.y + Mathf.range(unit.bounds() / 2));
+      runEffectLazy('burning', unit.x + Mathf.range(unit.bounds() / 2), unit.y + Mathf.range(unit.bounds() / 2));
       result.set(melting, Math.min(time + result.time, 200));
     });
 

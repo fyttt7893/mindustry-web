@@ -25,8 +25,8 @@
  *    player is breaking it" check (Java L107-116) and the onlyAssist
  *    closest-player search (Java L171-185) find nothing (single local player
  *    whose plans are inputhandler-owned, not unit-owned). Rebuild plans work.
- *  - PrebuildAI (fallback for prebuildAi teams) is not ported — the fallback
- *    is FlyingAI/GroundAI (PrebuildAI is a wave-AI base builder, gap G14).
+ *  - PrebuildAI (the prebuildAi-rule fallback, Java L242-246) is wired since
+ *    W19-R2 (was "not ported" gap G14 — the file existed but was orphaned).
  */
 import { Time } from '@/game/arc/util/time';
 import { state } from '@/game/mindustry/core/state';
@@ -41,6 +41,9 @@ import {
 } from '@/game/mindustry/ai/plans';
 import { FlyingAI } from '@/game/mindustry/ai/types/flying-ai';
 import { GroundAI } from '@/game/mindustry/ai/types/ground-ai';
+// W19-R2 wiring (W18-A6 10:53 lost, rebuilt): the prebuildAi-rule fallback
+// (Java BuilderAI.java L242-246 `return new PrebuildAI()`).
+import { PrebuildAI } from '@/game/mindustry/ai/types/prebuild-ai';
 import { UnitStances } from '@/game/mindustry/ai/types/command-ai';
 import type { CommandAI } from '@/game/mindustry/ai/types/command-ai';
 import type { BlockPlan } from '@/game/mindustry/core/teams';
@@ -274,11 +277,12 @@ export class BuilderAI extends AIController {
     return found;
   }
 
-  /** Java BuilderAI.fallback (L241-246) — PrebuildAI not ported (G14). */
+  /** Java BuilderAI.fallback (L241-246) — prebuildAi teams get the
+   *  base-building wave AI (PrebuildAI, wired W19-R2; the generic combat
+   *  fallback runs for everyone else). */
   override fallbackController(): AIController | null {
     if (this.u.team.isAI() && this.u.team.rules().prebuildAi) {
-      // PrebuildAI (base-building wave AI) is unported — the generic combat
-      // fallback runs instead.
+      return new PrebuildAI();
     }
     return this.u.type.flying ? new FlyingAI() : new GroundAI();
   }

@@ -27,3 +27,21 @@
 - [ ] 定方案（最小化首帧模块集 / 静态 splash 动画化 / 两者）
 - [ ] 实现 + 验证 + lint
 - [ ] W19-A10.md 最终报告
+
+## ─── R1 接手（19:25 UTC）───
+- 断点考古（progress 15:31 之后本代理其实动过代码但没写 progress；B4 16:38 审计时也误判"A10 正改 mainmenu.ts"）：
+  - 15:53 4ebe319：loadrenderer.ts +74/-4 —— 解耦 ui/ui 静态 import（原先 loader 静态图
+    拽整个 ~25MB 游戏包）：本地 buildTechFont()（fetch 44KB tech.ttf→FontFace→registerFontFace
+    →Font('mindustry-tech',18)→data.down*=1.5）+ preloadTechFont()/techFont 字段；
+    bbe3b61 15:54 修 Font import 形态。
+  - 15:55 ae7a5b5：launcher.ts +109/-42 —— lazy boot 全套：重模块（renderer/maps/research/
+    ui/ui/content 系）改为 boot 阶段内 dynamic import（对齐 Java ClientLauncher.setup() 的
+    AssetManager 模型：下载时间变成对应 asset 的加载时间，loader 同时在动画）。
+  - 17:10 bf25227：A7 紧急修复 A10 的解构 bug（BootRefs 需保命名空间，refs.renderer.renderer）。
+- 即"最小化首帧模块集"方案已落地，但 **live 验证从未做过**（A8 15:28 锁→A10 15:31 停写）。
+- Java ground truth 复核（R1）：/tmp/mindustry-ref v159.7 全仓仅
+  core/src/mindustry/graphics/LoadRenderer.java（524 行 tech screen）；简报里
+  "core/…/core/LoadRenderer.java 黑底+logo+三段式进度条"不存在（dispatcher 旧版记忆），
+  以 graphics/LoadRenderer.java 为准 —— port 已 1:1（1914 行）。
+- R1 剩余：①静态审查管线完整性 ②mainmenu marginTop（B4 移交 W18-A3 T20）③节流刷新
+  时序 live 验证（静态 splash 时长 + canvas loader 首帧/tech 面板/进度动画）④lint+报告。

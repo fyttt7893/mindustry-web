@@ -51,3 +51,16 @@ Task ID: W19-A8 | 问题号: #19 #20
 - 双击 → sel="world" ✓
 - Ctrl+A → hiddenSel=0-21 但 arc sel="" ← **根因确认** (无 select 事件回灌)
 
+
+## R2 接手（19:35）
+
+- 断点安全检查：widgets.ts mtime 15:48 / element.ts 15:39 / font.ts 14:46 —— 全部 >30min 无更新，安全。
+- 验证前人（A8 round1）修复全部在位：hiddenComposing/hiddenSelectSyncInstalled (L1432-34)、
+  hasInputDialog/openOsInputDialog (L1506-1677)、select 事件回灌 (L1730+)、ctrl+a→selectAll (L1814-19)、
+  isMobileApp 导入 (L12)。**代码无需补，只欠 live 验证。**
+- 【实现 B2 §6-1 移交】font.ts L296-310：导出 `javaScl(v=1) = v * Scl.scl * rasterScaleDpr()`
+  （Java 物理空间 Scl 因子；B2 F2 世界文本过大的修复助手）。消费方在 production/buildblock/
+  mapobjectives（非本所有权，写移交）。
+- 【实现 B2 §6-2 移交】font.ts L891-903：Font.setScale 文档警告（相对累乘 + port 吞异常语义 →
+  调用方必须 try/finally 恢复，B2 F3"文字消失"路径）。
+- 下一步：lint → 浏览器 live 验证 #19（Ctrl+A 高亮/shift+arrows）+ #20（mobile OS bar）→ 报告。

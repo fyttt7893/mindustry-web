@@ -83,8 +83,12 @@ import { DrillBuild, PumpBuild, SolidPumpBuild, WallCrafterBuild, GenericCrafter
 import { PowerNodeBuild, BeamNodeBuild, GeneratorBuild, ConsumeGeneratorBuild, NuclearReactorBuild, PowerSourceBuild } from '@/game/mindustry/world/blocks/powerblocks';
 import { ForceProjectorBuild, OverdriveProjectorBuild } from '@/game/mindustry/world/blocks/defense';
 import type { ForceProjectorStats, OverdriveProjectorStats } from '@/game/mindustry/world/blocks/defense';
-import { HeatProducerBuild, HeatConductorBuild, HeatCrafterBuild } from '@/game/mindustry/world/blocks/heat';
-import type { HeatProducerStats, HeatConductorStats } from '@/game/mindustry/world/blocks/heat';
+import { HeatProducerBuild, HeatConductorBuild, HeatCrafterBuild, HeaterGeneratorBuild, VariableReactorBuild } from '@/game/mindustry/world/blocks/heat';
+import type { HeatProducerStats, HeatConductorStats, VariableReactorStats } from '@/game/mindustry/world/blocks/heat';
+// W19-A4 (item 10): ImpactReactor/PowerDiode setBars — power2.ts imports no
+// UI module (hud → power2 → powerblocks/behavior-bridge only), so the edge
+// stays acyclic.
+import { ImpactReactorBuild, PowerDiodeBuild } from '@/game/mindustry/world/blocks/power2';
 // W18-A4 (item 10): DirectionalUnloaderBuild (removeBar items) added to the
 // distribution import; TurretBuild (heat bar) + PayloadDeconstructorBuild
 // (progress bar) below.
@@ -323,6 +327,9 @@ class Bar extends Element {
   private outlineRadius = 0;
   private readonly blinkColor = new Color();
   private readonly outlineColor = new Color();
+  /** Scratch label color (Java Bar.java L129: font.setColor(1,1,1,1), then
+   * the cache draw multiplies parentAlpha — L132). */
+  private static readonly labelColor = new Color();
   private label = '';
 
   constructor(
@@ -400,8 +407,13 @@ class Bar extends Element {
     const font = Styles.outlineLabel.font;
     if (font != null && this.label.length > 0) {
       const width = font.getWidth(this.label);
+      // Java Bar.java L129-132: font.setColor(1,1,1,1) → cache.addText →
+      // font.getCache().draw(parentAlpha) — the bar text alpha MULTIPLIES
+      // parentAlpha. The old port drew pure white, so labels stayed
+      // full-bright inside translucent/fading panels (W19-A4; B2 audit F4).
+      Bar.labelColor.set(1, 1, 1, this.parentAlpha);
       font.draw(this.label, this.x + this.width / 2 - width / 2,
-        this.y + this.height / 2 - font.capHeight / 2 + 1, Color.white);
+        this.y + this.height / 2 - font.capHeight / 2 + 1, Bar.labelColor);
     }
   }
 }
@@ -1708,6 +1720,9 @@ const PalPower = new Color().setHex('#fbad67');
 // (NuclearReactor/HeatProducer/HeatConductor/HeatCrafter/AttributeCrafter
 // efficiency) — Pal.java L54.
 const PalLightOrange = new Color().setHex('#f68021');
+// W19-A4 (item 10): Java Pal.sap (Pal.java L16, 665c9f) — VariableReactor
+// "instability" bar (flux-reactor).
+const PalSap = new Color().setHex('#665c9f');
 
 /** Java Units.getCap (Units.java L119-125) — unit cap for the team, MAX for the
  * wave team (non-pvp or campaign) / disabled caps. */
@@ -2851,6 +2866,20 @@ class PlacementFragment {
       addPowerBalanceBars(() => bn.power?.graph ?? null);
     }
 
+    // PowerDiode.setBars (PowerDiode.java L30-34): +back ("bar.input") and
+    // +front ("bar.output") — the battery fraction of the power graph on
+    // each side (PowerDiode.bar(Building) L44-45 → the port's
+    // PowerDiodeBuild.sideBarFraction; builds are wired via blocks.ts
+    // buildType — power2.ts). W19-A4 (item 10): diode previously showed
+    // only the health bar.
+    if (build instanceof PowerDiodeBuild) {
+      const pd = build;
+      addBar('back', () => new Bar(() => bundleGet('bar.input'), () => PalPowerBar,
+        () => pd.sideBarFraction(pd.back())));
+      addBar('front', () => new Bar(() => bundleGet('bar.output'), () => PalPowerBar,
+        () => pd.sideBarFraction(pd.front())));
+    }
+
     // PowerGenerator.setBars (PowerGenerator.java L71-81): hasPower &&
     // outputsPower → replaces "power" with the OUTPUT bar. All generator
     // builds dispatch through GeneratorBuild (Consume/Thermal/Solar/Nuclear…
@@ -2876,6 +2905,46 @@ class PlacementFragment {
       if (build instanceof NuclearReactorBuild) {
         const nr = build;
         addBar('heat', () => new Bar(() => bundleGet('bar.heat'), () => PalLightOrange, () => nr.heat));
+      }
+      // ImpactReactor.setBars (ImpactReactor.java L45-48): REPLACES "power"
+      // with the NET output bar (production − own draw, clamped ≥ 0) — Java
+      // runs PowerGenerator.setBars first, then addBar replaces the gross
+      // output bar in place (Block.java L667-671). W19-A4 (item 10):
+      // impact-reactor previously showed the gross output only.
+      if (build instanceof ImpactReactorBuild) {
+        const gen = build;
+        addBar('power', () => new Bar(
+          // Java: Strings.fixed(max(getPowerProduction() - (consPower ==
+          // null ? 0f : consPower.usage), 0f) * 60f * timeScale(), 1)
+          () => bundleFormat('bar.poweroutput',
+            [(Math.max(gen.getPowerProduction() - (block.consPower?.usage ?? 0), 0)
+              * 60 * gen.timeScaleValue()).toFixed(1)]),
+          () => PalPowerBar,
+          () => gen.productionEfficiency));
+      }
+      // HeaterGenerator.setBars (HeaterGenerator.java L39-42): +heat
+      // (entity.heat / heatOutput) — neoplasia-reactor (heat.ts build,
+      // pinHeatBuild wiring). W19-A4 (item 10).
+      if (build instanceof HeaterGeneratorBuild) {
+        const hg = build;
+        const heatOutput = st<HeatProducerStats>(block).heatOutput ?? 10;
+        addBar('heat', () => new Bar(() => bundleGet('bar.heat'), () => PalLightOrange,
+          () => hg.heatv / heatOutput));
+      }
+      // VariableReactor.setBars (VariableReactor.java L54-59): +instability
+      // (bar.instability, Pal.sap) then +heat (bar.heatpercent,
+      // heat / maxHeat) — flux-reactor (heat.ts build, pinHeatBuild
+      // wiring). W19-A4 (item 10).
+      if (build instanceof VariableReactorBuild) {
+        const vr = build;
+        const maxHeat = st<VariableReactorStats>(block).maxHeat ?? 100;
+        addBar('instability', () => new Bar(() => bundleGet('bar.instability'),
+          () => PalSap, () => vr.instability));
+        addBar('heat', () => new Bar(
+          () => bundleFormat('bar.heatpercent',
+            [String(Math.trunc(vr.heatv)),
+              String(Math.trunc(Mathf.clamp(vr.heatv / maxHeat) * 100))]),
+          () => PalLightOrange, () => vr.heatv / maxHeat));
       }
     }
 

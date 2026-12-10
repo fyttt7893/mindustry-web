@@ -612,7 +612,10 @@ export class StackConveyorBuild extends BehaviorBuild {
 
     // L181-183: when the glow region exists, the stack renders just above it
     const stackZ = glowRegion !== null ? Layer.blockAdditive + 0.01 : Layer.block;
-    const stackRot = Mathf.lerp(a, b, interpSmooth(Mathf.clamp(this.cooldown * 2, 0, 1)));
+    // Java StackConveyor.java L186: Interp.smooth.apply(1f - Mathf.clamp(cooldown*2, 0, 1))
+    // — the missing `1 -` inverted the crater's rotation timing (turned the
+    // wrong way / at the wrong time during the 2-tick cooldown window).
+    const stackRot = Mathf.lerp(a, b, interpSmooth(1 - Mathf.clamp(this.cooldown * 2, 0, 1)));
     // Java draws lastItem.fullIcon; this port's atlas ships the item world
     // sprite as 'item-<name>' (Item.icon()) — bare '<name>' regions don't exist.
     const itemRegion = this.lastItem !== null ? findRegion(this.lastItem.icon()) : null;

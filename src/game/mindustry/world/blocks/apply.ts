@@ -94,6 +94,8 @@ import {
   itemSourceDrawPlanConfig,
   liquidSourceConfig,
   liquidSourceDrawPlanConfig,
+  // W19-A2 P1-3: DirectionalUnloader config + ghost (DirectionalUnloader.java L48-55/L72-74).
+  directionalUnloaderDrawPlanConfig,
   sorterConfig,
 } from './distribution';
 import {
@@ -633,7 +635,20 @@ export function applyBlockBehaviors(): void {
       b.configClear((build) => unloaderConfig(build, null));
     }
   }
-  attach('unloader', 'duct-unloader', () => new DirectionalUnloaderBuild(), { update: true, hasItems: true });
+  {
+    const b = attach('unloader', 'duct-unloader', () => new DirectionalUnloaderBuild(), { update: true, hasItems: true });
+    if (b !== null) {
+      // W19-A2 P1-3 (apply-level wiring, declared in W19-A2-PROGRESS): Java
+      // DirectionalUnloader ctor L48-55 — config(Item) sets unloadItem,
+      // configClear nulls it; without these the ItemSelection grid's
+      // configure() dispatched to nothing. L72-74 drawPlanConfig = the
+      // ghost's center tint (inputhandler.ts L4715 saveConfig duck-typed
+      // hook, same wiring as item-source/liquid-source).
+      b.config('Item', directionalUnloaderConfig);
+      b.configClear((build) => directionalUnloaderConfig(build, null));
+      (b as Block & { drawPlanConfig?: unknown }).drawPlanConfig = directionalUnloaderDrawPlanConfig;
+    }
+  }
 
   // ---------------------------------------------------------------------
   // units — factories, reconstructors
@@ -811,7 +826,9 @@ export function applyBlockBehaviors(): void {
   gap('sublimate', 'ContinuousLiquidTurret continuous beam bookkeeping simplified (LiquidTurret spray behavior)');
   gap('lustre', 'ContinuousTurret continuous beam bookkeeping simplified (burst behavior)');
   gap('parallax', 'TractorBeamTurret pull force simplified');
-  gap('duct-unloader', 'DirectionalUnloader forward-only unload behavior simplified (save IO exact: s(item), s(offset))');
+  // W19-A2 P1-3: duct-unloader gap row removed — DirectionalUnloaderBuild now
+  // carries the full Java behavior (updateTile L93-120 / draw L123-136 /
+  // drawSelect L139-142 / config L48-55) in distribution.ts.
   gap('regen-projector', 'RegenProjector continuous heal approximated by MendProjectorBuild behavior');
 
   // ---------------------------------------------------------------------
@@ -902,6 +919,11 @@ class LiquidVoidBehavior extends LiquidRouterBuild {
 
 function unloaderConfig(build: Building, value: unknown): void {
   (build as UnloaderBuild).sortItem = (value as Item) ?? null;
+}
+
+/** Java DirectionalUnloader config(Item)/configClear (DirectionalUnloader.java L48-55). */
+function directionalUnloaderConfig(build: Building, value: unknown): void {
+  (build as DirectionalUnloaderBuild).unloadItem = (value as Item) ?? null;
 }
 
 /** Java PowerNode config(Integer) — link/unlink with graph reflow. */

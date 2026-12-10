@@ -4355,13 +4355,31 @@ Effect.none = Fx.none;
 // ===========================================================================
 // bridge wiring — block behaviors run effects by NAME (behavior-bridge)
 // ===========================================================================
-
-registerEffectRunner((name, x, y, rotation, color) => {
-  const fx = (Fx as Record<string, unknown>)[name];
-  if (fx instanceof Effect) {
-    const c = color !== undefined ? new Color().rgba8888(color >>> 0) : undefined;
-    fx.at(x, y, rotation ?? 0, c as any);
-  }
+//
+// W19-D1 EMERGENCY BOOT FIX (effects.ts is C1-owned — cross-ownership edit
+// documented in agent-ctx/W19-D1.md; C1 finished at 17:21 and boot has been
+// dead for every later browser session, blocking the whole wave's
+// verification): this registration MUST NOT run at module-eval time.
+// Since content/statuses.ts statically imports behavior-bridge (C1 step-4
+// patch), the content chunk can enter the cycle
+//   statuses → behavior-bridge → building → world → generators → waves →
+//   effects (this module)
+// while behavior-bridge.ts is still mid-evaluation — its `let effectRunner`
+// (behavior-bridge.ts L315) is in the TDZ then, and the assignment inside
+// registerEffectRunner throws "Cannot access 'effectRunner' before
+// initialization" ([boot] failed — observed 18:0x, rc_game_mindustry_content
+// chunk). Deferring one microtask lands the registration after the whole
+// module graph has evaluated; runEffect's default is a no-op until then, and
+// nothing calls runEffect during boot (block behaviors only tick in-game), so
+// the wiring is live before first use either way.
+queueMicrotask(() => {
+  registerEffectRunner((name, x, y, rotation, color) => {
+    const fx = (Fx as Record<string, unknown>)[name];
+    if (fx instanceof Effect) {
+      const c = color !== undefined ? new Color().rgba8888(color >>> 0) : undefined;
+      fx.at(x, y, rotation ?? 0, c as any);
+    }
+  });
 });
 
 // ===========================================================================
