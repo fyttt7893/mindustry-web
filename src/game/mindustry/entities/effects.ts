@@ -3854,6 +3854,16 @@ export const Fx = {
     });
   }),
 
+  // Java v160.8 Fx.java L2521-2526: unit mining particles — fired per mined
+  // item by MinerComp (v160.8 MinerComp.java L92, Fx.unitMine.at(tile, 0,
+  // item.color); the unit.ts call site is R1's — see W20R-R7 handover).
+  unitMine: new Effect(30, (e) => {
+    Draw.colorLerp(e.color, Pal.stoneGray, e.finpowdown());
+    randLenVectors(e.id, 4, e.fin() * 6, (x, y) => {
+      Fill.squareRot(e.x + x, e.y + y, e.fout() * 1.3 + 0.4, 45);
+    });
+  }),
+
   producesmoke: new Effect(12, (e) => {
     randLenVectors(e.id, 8, 4 + e.fin() * 18, (x, y) => {
       Draw.colorLerp(Color.white, Pal.accent, e.fin());
@@ -4141,13 +4151,15 @@ export const Fx = {
   shieldBreak: new Effect(40, (e) => {
     Draw.color(e.color);
     Lines.stroke(3 * e.fout());
-    // ForceFieldAbility branch (sides/rotation fields), else hexagon
-    if (e.data != null && typeof e.data.sides === 'number') {
-      Lines.poly(e.x, e.y, e.data.sides, e.rotation + e.fin(), e.data.rotation ?? 0);
-      return;
-    }
-
-    Lines.poly(e.x, e.y, 6, e.rotation + e.fin());
+    // Java v160.8 Fx.java L2818-2822: data may be the ForceProjector BLOCK
+    // (sides + shieldRotation — new in v160.8) or a ForceFieldAbility
+    // (sides + rotation); duck-typed (no class import — content cycle).
+    // Fallback 6 sides / 6 rotation offset is Java verbatim (incl. its 6).
+    const d = e.data as { sides?: number; shieldRotation?: number; rotation?: number } | null | undefined;
+    const sides = typeof d?.sides === 'number' ? d.sides : 6;
+    const polyRot = typeof d?.shieldRotation === 'number' ? d.shieldRotation
+      : typeof d?.rotation === 'number' ? d.rotation : 6;
+    Lines.poly(e.x, e.y, sides, e.rotation + e.fin(), polyRot);
   }).setFollowParent(true),
 
   // Java: Fx.java L2818-2836 arcShieldBreak (data: Unit; abilities hold a

@@ -235,6 +235,25 @@ export function flushStaticZ(upTo: number): void {
   }
 }
 
+/**
+ * W20-F2 (R9-15): puddle draw hook, called from draw() at the exact Java
+ * sorted-batch position. Java PuddleComp.draw (PuddleComp.java L127-131) is
+ * `Draw.z(Layer.debris - 1)` — a Drawc entity in the globally z-sorted batch,
+ * i.e. AFTER the scorch decals (Layer.scorch=10) and BEFORE the debris FX
+ * (Layer.debris=20) / shadow texture (29) / every block (30): puddles are
+ * "liquid on the ground" and never cover walls, units or bullets. The old
+ * registration point (renderer.drawOverlays = Layer.overlayUI 120) painted
+ * every puddle over the whole world. entities/puddles.ts registers itself
+ * here at boot (callback pattern — no import cycle: this module must not
+ * import puddles.ts, which imports renderer.ts → this module).
+ */
+let puddleDrawHook: (() => void) | null = null;
+
+/** Register/replace the puddle pass callback (entities/puddles.ts, R9-15). */
+export function setPuddleDrawHook(fn: (() => void) | null): void {
+  puddleDrawHook = fn;
+}
+
 /** whether Building.draw is overridden by a behavior class. */
 function hasDrawOverride(build: Building): boolean {
   return build.draw !== Building.prototype.draw;
@@ -2801,6 +2820,19 @@ class BlockRendererImpl {
     // pass in renderer.draw — over walls/blocks/darkness).
     Effect.renderDecals();
     Effect.decalPassHooked = true;
+    // W20-F2 (R9-15): puddle entities (Java PuddleComp.draw L127-131,
+    // Draw.z(Layer.debris - 1) = 19) draw in the sorted batch between the
+    // scorch decals (10, drawn just above) and the debris FX (20, below) —
+    // under the shadow texture (29), walls and every block. Drawn directly
+    // here (same batch, quads in submission order) so the puddle circles
+    // precede the debris-FX quads in the very next call.
+    if (puddleDrawHook !== null) {
+      try {
+        puddleDrawHook();
+      } catch (err) {
+        console.error('puddleDrawHook', err);
+      }
+    }
     // W14-A8 report patch (exact debris position): debris FX (Layer.debris=20
     // — unitDrop/unitLand/unitDust/unitPickup/crawlDust/ripple/…) draw in the
     // globally z-sorted batch between the scorch decals (10) and the shadow

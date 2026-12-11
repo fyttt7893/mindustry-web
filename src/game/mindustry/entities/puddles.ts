@@ -19,7 +19,11 @@
  *    Puddle.update() from Trigger.afterGameUpdate (same frame, after the
  *    unit/building/bullet passes).
  *  - Liquid.drawPuddle draws at Layer.debris-1 in Java; drawn from the
- *    renderer.drawOverlays hook here (post-flying-unit — above Java's layer).
+ *    blockrenderer draw() puddle hook here (W20-F2/R9-15) — after the scorch
+ *    decals (10), before the debris FX (20)/shadow texture (29)/blocks (30),
+ *    the exact Java sorted-batch position. CellLiquid cell sub-layers
+ *    (blockOver 35 on solid tiles) still draw at this single hook point —
+ *    the non-sorted batch has no boundary between 19 and 35 (documented).
  *  - Building.puddleOn(puddle) is not ported: the Java base implementation is
  *    empty and no vanilla block overrides it (verified rg puddleOn).
  *  - Liquid particle/effect names are resolved through the Fx registry
@@ -39,11 +43,15 @@ import { Groups } from '@/game/mindustry/entities/groups';
 import { ArcRand, Effect, Fx } from '@/game/mindustry/entities/effects';
 import { Bullets } from '@/game/mindustry/entities/bullets';
 import { Fires } from '@/game/mindustry/entities/fires';
-import { renderer } from '@/game/mindustry/graphics/renderer';
 import { CellLiquid } from '@/game/mindustry/type/types';
 import type { Liquid, StatusEffect } from '@/game/mindustry/type/types';
 import { Liquids } from '@/game/mindustry/content/liquids';
 import { BuildingFxHooks } from '@/game/mindustry/world/building-hooks';
+// W20-F2 (R9-15): puddles draw from the blockrenderer pass (Layer.debris-1
+// position), not renderer.drawOverlays (Layer.overlayUI 120). Hook pattern —
+// blockrenderer must not import this module (puddles → renderer →
+// blockrenderer would cycle); registration below is runtime (ClientLoad).
+import { setPuddleDrawHook } from '@/game/mindustry/graphics/blockrenderer';
 
 /** Java Puddles.maxLiquid (L16). */
 export const maxLiquid = 70;
@@ -241,7 +249,11 @@ export class Puddle {
   /** Java Liquid.drawPuddle (L124-149) + CellLiquid.drawPuddle (L102-124). */
   draw(): void {
     if (this.liquid == null || this.tile == null) return;
-    Draw.z(20 - 1); // Layer.debris - 1 (z hint — see deviations)
+    // Layer.debris - 1 (Java PuddleComp.draw L127-128). Tracked no-op on this
+    // batch (arc batch z() parity); the REAL layer is the call site — the
+    // blockrenderer draw() hook, between the scorch decals (10) and the
+    // debris FX (20) — see the deviations header (W20-F2/R9-15).
+    Draw.z(20 - 1);
     drawPuddleLiquid(this);
     if (this.liquid instanceof CellLiquid) {
       drawCellPuddle(this, this.liquid);
@@ -588,8 +600,15 @@ function clearPuddles(): void {
 Events.run(Trigger.afterGameUpdate, updatePuddles);
 Events.on(ResetEvent, clearPuddles);
 Events.on(WorldLoadEvent, clearPuddles);
+// W20-F2 (R9-15): register the puddle pass on the blockrenderer draw() hook —
+// the exact Java position (PuddleComp.java L127-131 Draw.z(Layer.debris-1)=19,
+// a Drawc entity in the globally z-sorted batch: over floors(0)/decals(10),
+// under debris FX(20)/shadows(29)/blocks(30)/units(60)/bullets(100)). Was:
+// renderer.drawOverlays (Layer.overlayUI 120) — painted puddles over walls,
+// units and bullets. Registration is runtime (ClientLoad) so the import graph
+// stays acyclic (blockrenderer has no edge into this module).
 Events.on(ClientLoadEvent, () => {
-  renderer.drawOverlays.push(drawPuddles);
+  setPuddleDrawHook(drawPuddles);
 });
 
 // Wire building.ts's liquid-leak hook (leaf world/building-hooks.ts — see its

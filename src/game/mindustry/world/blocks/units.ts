@@ -1067,7 +1067,11 @@ export class UnitAssemblerBuild extends PayloadBlockBuild {
   drawSelect(): void {
     super.drawSelect();
     for (const mod of this.modules) {
-      Drawf.selected(mod.x, mod.y, mod.block!, Pal.accent);
+      // Java: Drawf.selected(module, Pal.accent) unwraps the Building to its
+      // TILE coords (Drawf.java L330-336: selected(tile.x, tile.y, block, c);
+      // the int overload L338-348 multiplies by tilesize) — the port's
+      // selected() is the tile form, so pass tileX/tileY, NOT world x/y.
+      Drawf.selected(mod.tileX, mod.tileY, mod.block!, Pal.accent);
     }
 
     const rect = this.getRect(new Rect(), this.x, this.y, this.rotation);
@@ -1636,7 +1640,9 @@ export class UnitAssemblerModuleBuild extends PayloadBlockBuild {
   /** Java drawSelect (L115-120). */
   drawSelect(): void {
     if (this.link !== null) {
-      Drawf.selected(this.link.x, this.link.y, this.link.block!, Pal.accent);
+      // Java: Drawf.selected(link, Pal.accent) — Building unwrap to TILE
+      // coords (Drawf.java L330-336; the port's selected() is the tile form).
+      Drawf.selected(this.link.tileX, this.link.tileY, this.link.block!, Pal.accent);
     }
   }
 

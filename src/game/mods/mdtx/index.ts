@@ -24,6 +24,12 @@
  *   waveinfo.ts     WaveInfoDisplay.java + ArcWaveSpawner.java — wave preview
  *   spawnshow.ts    ArcSpawnerShow.java   — spawn-point drop-zone inspector
  *   mouseinfo.ts    RenderExt.java L333-  — cursor coordinate label
+ *   renderext.ts    RenderExt.java + ArcUnits.java — unitHide/noBulletShow/
+ *                    blockRenderLevel/drawBars/unitHealthBar render filters
+ *   radar.ts        ArcRadar.java         — the arc world radar
+ *   minimapext.ts   patch 0031            — minimap spawns + camera bounds
+ *   coreitems.ts    NewCoreItemsDisplay.java — core items/units/power/plans
+ *   shiftreplace.ts patch 0062            — shift-drag conveyor replacement
  *   tooltable.ts    NewToolTable.kt       — the floating toggle bar (UI hub)
  */
 import { UI } from '@/game/mindustry/ui/ui';
@@ -33,6 +39,11 @@ import { initDamagePopup } from './damagepopup';
 import { initWaveInfo } from './waveinfo';
 import { initSpawnShow } from './spawnshow';
 import { initMouseInfo } from './mouseinfo';
+import { initRenderExt } from './renderext';
+import { initRadar } from './radar';
+import { initMinimapExt } from './minimapext';
+import { initCoreItems } from './coreitems';
+import { initShiftReplace } from './shiftreplace';
 import { initToolTable } from './tooltable';
 
 let activated = false;
@@ -50,6 +61,13 @@ export function activate(): void {
   initWaveInfo();
   initSpawnShow();
   initMouseInfo();
+  // batch 2: render filters (Hooks.java RenderExt.init) before the overlays
+  // that draw on top (ArcRadar), then the panels
+  initRenderExt();
+  initRadar();
+  initMinimapExt();
+  initCoreItems();
+  initShiftReplace();
   initToolTable();
 
   // MindustryX shows a client banner on load (VarsX "MDTX 已启用")

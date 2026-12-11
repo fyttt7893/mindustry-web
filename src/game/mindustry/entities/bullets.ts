@@ -214,7 +214,9 @@ function killOwner(o: BulletOwner): void {
 export interface LightningHitter {
   team: Team;
   damageMultiplier(): number;
-  type: { collidesAir: boolean; collidesGround: boolean };
+  type: { collidesAir: boolean; collidesGround: boolean; pierceCap?: number };
+  /** Bullet.owner — passed to the per-step lightning bullets in v160.8. */
+  owner?: BulletOwner | null;
 }
 
 /** Java Lightning.hitRange / maxChain. */
@@ -255,9 +257,12 @@ export function createLightningBolt(
   let rot = rotation;
 
   for (let i = 0; i < length / 2; i++) {
-    // Java: hitCreate.create(null, team, x, y, rotation, damage * mult, 1, 1, hitter)
+    // Java v160.8 Lightning.java L50-51: the per-step damage bullet now carries
+    // the HITTER'S OWNER (kill/stat credit follows the original shooter) and
+    // data=null (v159.7 passed owner=null, data=hitter).
     if (hitCreate != null) {
-      hitCreate.createFull(null, null, team, bx, by, rot, damage * mult, 1, 1, hitter, -1, -1, null);
+      const lightningOwner = hitter != null ? (hitter.owner ?? null) : null;
+      hitCreate.createFull(lightningOwner, lightningOwner, team, bx, by, rot, damage * mult, 1, 1, null, -1, -1, null);
     }
     lines.push(new Vec2(bx + lightningRange(3), by + lightningRange(3)));
 
@@ -281,6 +286,12 @@ export function createLightningBolt(
       if (snapped) break;
     }
 
+    // Java v160.8 Lightning.java L83-85: a piercing source bullet's pierceCap
+    // also caps the lightning chain (arc/lightning weapons with pierceCap).
+    if (hitter != null && (hitter.type.pierceCap ?? -1) > 0 && hit.size >= (hitter.type.pierceCap ?? -1)) {
+      break;
+    }
+
     // chain to the furthest enemy in a hitRange-square (Geometry.findFurthest)
     let furthest: Unit | null = null;
     let furthestDst = -1;
@@ -299,7 +310,10 @@ export function createLightningBolt(
       }
     }
 
-    if (furthest !== null) {
+    // Java v160.8 Lightning.java L89: the furthest unit must also be within
+    // hitRange*2 of the bolt head — large units whose hitbox merely overlaps
+    // the search square no longer get chained to from far away.
+    if (furthest !== null && furthest.within(bx, by, LightningHitRange * 2)) {
       hit.add(furthest.id);
       bx = furthest.x;
       by = furthest.y;
@@ -356,6 +370,9 @@ export abstract class BulletType extends Content {
   removeAfterPierce = true;
   /** For piercing lasers, setting this to true makes it get absorbed by plastanium walls. */
   laserAbsorb = true;
+  /** Whether this bullet is considered a laser bullet and thus absorbed by
+   *  plastanium walls (Java: BulletType.java L68, v160.8 — e.g. LaserBoltBulletType). */
+  laserBullet = false;
   /** Life fraction at which this bullet has the best range/damage/etc. */
   optimalLifeFract = 0;
 
@@ -402,6 +419,13 @@ export abstract class BulletType extends Content {
   status: StatusEffect | null = null;
   /** Intensity of applied status effect in terms of duration. */
   statusDuration = 60 * 8;
+  /** Turret only. Function for choosing which unit to target. Overrides turret
+   *  sorting (Java: BulletType.java L125, v160.8 — UnitSorts.closest default;
+   *  consumed by Turret.findEnemy, see W20R-R7 handover for turrets.ts). */
+  unitSort: string = 'closest';
+  /** Chance for this bullet to apply its status effect (Java: BulletType.java
+   *  L127, v160.8 — 1 = always). */
+  statusChance = 1;
   /** Turret only. If false, blocks will not be targeted. */
   targetBlocks = true;
   /** Turret only. If false, missiles will not be targeted. */
@@ -829,7 +853,8 @@ export abstract class BulletType extends Content {
         this.collidesAir, this.collidesGround, this.scaledSplashDamage, b, this.armorMultiplier);
 
       if (this.status != null && this.status !== StatusEffects.none) {
-        Damage.status(b.team, x, y, this.splashDamageRadius, this.status, this.statusDuration, this.collidesAir, this.collidesGround);
+        // Java v160.8 BulletType.java L611: Damage.status(..., statusChance)
+        Damage.status(b.team, x, y, this.splashDamageRadius, this.status, this.statusDuration, this.collidesAir, this.collidesGround, this.statusChance);
       }
 
       // Java L606-609: makeFire bullets ignite every enemy building in the
@@ -903,18 +928,26 @@ export abstract class BulletType extends Content {
         entity.damage(damage);
       }
 
-      // knockback (Java: direction * knockback * 80 / mass)
-      if (this.knockback !== 0) {
+      // knockback (Java v160.8 BulletType.java L513-519: direction * knockback
+      // * 80 * unit.type.knockbackMultiplier — skipped entirely when the unit's
+      // knockbackMultiplier is <= 0; v159.7 had no multiplier; cast for
+      // duck-typed test units whose type may predate the field)
+      const kbMult = (entity.type as { knockbackMultiplier?: number }).knockbackMultiplier ?? 1;
+      if (this.knockback !== 0 && kbMult > 0) {
         if (this.impact) {
           const ang = b.rotationValue() + (this.knockback < 0 ? 180 : 0);
-          entity.impulse(Angles2.trnsx(ang, this.knockback * 80), Angles2.trnsy(ang, this.knockback * 80));
+          entity.impulse(Angles2.trnsx(ang, this.knockback * 80 * kbMult), Angles2.trnsy(ang, this.knockback * 80 * kbMult));
         } else {
           const kx = entity.x - b.x, ky = entity.y - b.y;
           const kl = Math.sqrt(kx * kx + ky * ky) || 1;
-          entity.impulse((kx / kl) * this.knockback * 80, (ky / kl) * this.knockback * 80);
+          entity.impulse((kx / kl) * this.knockback * 80 * kbMult, (ky / kl) * this.knockback * 80 * kbMult);
         }
       }
-      entity.apply(this.status, this.statusDuration);
+      // Java v160.8 BulletType.java L521-523: status application is gated by
+      // Mathf.chance(statusChance) (default 1 → always).
+      if (Math.random() < this.statusChance) {
+        entity.apply(this.status, this.statusDuration);
+      }
 
       const ev = new UnitDamageEvent();
       ev.unit = entity;
@@ -1396,6 +1429,9 @@ export class LaserBoltBulletType extends BasicBulletType {
     this.despawnEffect = 'hitLaser';
     this.hittable = false;
     this.reflectable = false;
+    // Java v160.8 LaserBoltBulletType.java L19: laserBullet = true —
+    // absorbable by plastanium walls (checked in Bullet.tileRaycast).
+    this.laserBullet = true;
     this.lightColor = Pal.heal.cpy();
     this.lightOpacity = 0.6;
     // Java re-declares width/height for the line drawing (field shadowing); the
@@ -1494,9 +1530,12 @@ export class LiquidBulletType extends BulletType {
     if (tile != null) Puddles.deposit(tile, this.liquid, this.puddleSize);
 
     // Java: cold non-flammable liquids put out fires where they land, plus
-    // the 4 neighboring tiles (hit L99-108: Geometry.d4 * tilesize)
+    // the 4 neighboring tiles (hit L99-108: Geometry.d4 * tilesize).
+    // v160.8 LiquidBulletType.java L99: intensity scales with the liquid's
+    // heatCapacity (water 0.4 → unchanged; cryofluid 0.9 extinguishes 2.25×;
+    // v159.7 ignored heatCapacity)
     if (this.liquid.temperature <= 0.5 && this.liquid.flammability < 0.3) {
-      const intensity = 400 * this.puddleSize / 6;
+      const intensity = 400 * (this.liquid.heatCapacity / 0.4) * (this.puddleSize / 6);
       if (tile != null) Fires.extinguish(tile, intensity);
       for (const p of D4) {
         Fires.extinguish(world.tileWorld(x + p.x * Vars.tilesize, y + p.y * Vars.tilesize), intensity);
@@ -1657,6 +1696,16 @@ export class RailBulletType extends BulletType {
   override handlePierce(b: Bullet, initialHealth: number, x: number, y: number): void {
     const sub = Math.max(initialHealth * this.pierceDamageFactor, 0);
 
+    // Java v160.8 RailBulletType.java L40-44: units pass their CENTER as the
+    // hit position; project it onto the rail line so effects/stop distance
+    // (fdata) line up with the beam. Angles.trnsx(-rot, dx, dy) is arc's
+    // rotate-vector overload = dx·cos(rot) + dy·sin(rot) (the projection onto
+    // the beam direction) — NOT Angles2.trnsx's 2-arg semantics.
+    const rotRad = b.rotationValue() * Math.PI / 180;
+    const dist = Math.max((x - b.x) * Math.cos(rotRad) + (y - b.y) * Math.sin(rotRad), 0);
+    x = b.x + Math.cos(rotRad) * dist;
+    y = b.y + Math.sin(rotRad) * dist;
+
     if (b.damage <= 0) {
       b.fdata = Math.min(b.fdata, Angles2.dst(b.x, b.y, x, y));
       return;
@@ -1784,7 +1833,11 @@ export class EmpBulletType extends BasicBulletType {
           if (other.team !== b.team && other.hittable() && Angles2.within(x, y, other.x, other.y, this.radius)) {
             fireEffect(this.hitPowerEffect, other.x, other.y, Angles2.angle(x, y, other.x, other.y), this.hitColor);
             other.damage(b.damage * this.unitDamageScl);
-            other.apply(this.status, this.statusDuration);
+            // Java v160.8 EmpBulletType.java L61-63: status gated by
+            // Mathf.chance(statusChance) (default 1 → always).
+            if (Math.random() < this.statusChance) {
+              other.apply(this.status, this.statusDuration);
+            }
           }
         }
       }
@@ -1921,6 +1974,37 @@ function raycastRect(x1: number, y1: number, x2: number, y2: number, rx: number,
   return { x: x1 + dx * tMin, y: y1 + dy * tMin };
 }
 
+/**
+ * World.raycastEachNoDiagonal (Java v160.8 World.java L563-581): a
+ * Bresenham walk that NEVER steps diagonally — when the error term is in the
+ * middle band it commits to a single x-OR-y step instead of the diagonal
+ * double-step of World.raycastEach. Used by Damage.collideLine (v160.8
+ * Damage.java L266) so laser/beam damage can no longer pass between two
+ * diagonally-adjacent walls. Implemented locally (world/world.ts is outside
+ * this wave's file ownership — see W20R-R7 handover).
+ */
+function raycastEachNoDiagonalWorld(x0: number, y0: number, x1: number, y1: number, cons: (x: number, y: number) => boolean | void): void {
+  let startX = World.toTile(x0), startY = World.toTile(y0);
+  const endX = World.toTile(x1), endY = World.toTile(y1);
+  const xDist = Math.abs(endX - startX);
+  const yDist = -Math.abs(endY - startY);
+  const xStep = startX < endX ? 1 : -1;
+  const yStep = startY < endY ? 1 : -1;
+  let error = xDist + yDist;
+
+  for (;;) {
+    if (cons(startX, startY) || (startX === endX && startY === endY)) break;
+
+    if (2 * error - yDist > xDist - 2 * error) {
+      error += yDist;
+      startX += xStep;
+    } else {
+      error += xDist;
+      startY += yStep;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Damage (mindustry.entities.Damage — subset used by bullets)
 // ---------------------------------------------------------------------------
@@ -2033,11 +2117,14 @@ export const Damage = {
     Damage.damage(team, x, y, radius, damage);
   },
 
-  /** Applies a status effect to all enemy units in a range (Damage.status). */
-  status(team: Team, x: number, y: number, radius: number, effect: StatusEffect, duration: number, air = true, ground = true): void {
+  /** Applies a status effect to all enemy units in a range (Damage.java L471-483,
+   *  v160.8 — chance param gates each application; default 1 = always). */
+  status(team: Team, x: number, y: number, radius: number, effect: StatusEffect, duration: number, air = true, ground = true, chance = 1): void {
     for (const unit of Groups.unit.all.slice()) {
       if (unit.team === team || !unit.checkTarget(air, ground) || !unit.hittable() || !Angles2.within(x, y, unit.x, unit.y, radius)) continue;
-      unit.apply(effect, duration);
+      if (Math.random() < chance) {
+        unit.apply(effect, duration);
+      }
     }
   },
 
@@ -2155,7 +2242,9 @@ export const Damage = {
     const collidedBlocks = new Set<number>();
 
     if (type.collidesGround && type.collidesTiles) {
-      World.raycastEachWorld(x, y, x2, y2, (cx, cy) => {
+      // Java v160.8 Damage.java L266: raycastEachWorld → raycastEachNoDiagonalWorld
+      // — beams no longer leak through diagonal wall corners.
+      raycastEachNoDiagonalWorld(x, y, x2, y2, (cx, cy) => {
         const tile = world.build(cx, cy);
         const blocks = tile != null && tile.collide(bullet) && bullet.checkUnderBuild(tile, cx * Vars.tilesize, cy * Vars.tilesize)
           && ((tile.team !== team && tile.collide(bullet)) || type.testCollision(bullet, tile))
@@ -2521,6 +2610,15 @@ export class Bullet {
 
         this.type.hitTile(this, build, x * Vars.tilesize, y * Vars.tilesize, health, true);
         if (doRemove) {
+          this.remove();
+          return;
+        }
+
+        // Java v160.8 BulletComp.java L295-299: laser bullets (LaserBoltBulletType
+        // — laserBullet=true) are absorbed by plastanium walls even when they
+        // pierce buildings (hitTile already ran, so the wall takes the hit).
+        if (this.type.laserBullet && build.absorbLasers()) {
+          this.hit = true;
           this.remove();
           return;
         }

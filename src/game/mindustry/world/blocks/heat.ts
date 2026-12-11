@@ -40,6 +40,7 @@ import { state } from '@/game/mindustry/core/state';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Building } from '../building';
 import type { Block } from '../block';
+import { BlockStatus } from '../block';
 import { HeatConductorBlock } from '../../content/blocks-def';
 import { Damage } from '../../entities/damage';
 import { Layer, drawZ } from '../../graphics/layer';
@@ -538,6 +539,14 @@ export class HeatCrafterBuild extends GenericCrafterBuild implements HeatConsume
   shouldConsume(): boolean {
     // Java L56-58: no crafting without any heat
     return ((this.cstats.heatRequirement ?? 10) <= 0 || this.heatv > 0) && super.shouldConsume();
+  }
+
+  override status(): BlockStatus {
+    // Java v160.8 HeatCrafter.java L56-59: a heat-requiring crafter with no
+    // heat shows the noInput status light (W20-R7 — HeatCrafter is R7's task
+    // domain; heat.ts itself is otherwise untouched).
+    if ((this.cstats.heatRequirement ?? 10) > 0 && this.heatv <= 0 && this.enabled) return BlockStatus.noInput;
+    return super.status();
   }
 
   heatRequirement(): number {

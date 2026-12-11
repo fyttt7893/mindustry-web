@@ -1,0 +1,2002 @@
+     1→/**
+     2→ * units.ts — 1:1 port of mindustry.world.blocks.units (v159.7):
+     3→ *   UnitBlock.java     — UnitBuild base (progress/time/speedScl, spawned())
+     4→ *   UnitFactory.java   — ground/air/naval factories + Erekir tank/ship/mech
+     5→ *                        fabricators
+     6→ *   Reconstructor.java — Serpulo additive/multi/exp/tetrative reconstructors +
+     7→ *                        Erekir tank/ship/mech/prime refabricators
+     8→ * (RepairTower/RepairTurret — the other Java files in world/blocks/units/ —
+     9→ * live in defense.ts since W11.)
+    10→ *
+    11→ * Factories produce UnitPayloads that ride the shared PayloadBlockBuild state
+    12→ * machine (payloads.ts, W10-B2: moveOutPayload → front dump/move) and spawn
+    13→ * through UnitPayload.dump() (unit.add()) — same path as every other payload
+    14→ * producer in the game.
+    15→ *
+    16→ * Port deviations (all cited inline):
+    17→ *  - plans/upgrades carry unit content NAME strings (content-wave decision);
+    18→ *    resolved through content.getByName at runtime.
+    19→ *  - the unit command system (commandPos/UnitCommand config, Java
+    20→ *    UnitFactory.java L64-81/L424-430, Reconstructor L50-51/L337-343) is not
+    21→ *    ported; write/read still round-trip the Vec2/command slots so the save
+    22→ *    layout stays byte-compatible.
+    23→ *  - capacities[] (Java initCapacities — per-item max = stack.amount*2) is
+    24→ *    computed lazily per block (WeakMap) instead of at Block.init().
+    25→ *  - Drawf.construct for units is the canonical CPU quad evaluation of
+    26→ *    unitbuild.frag in graphics/drawf.ts (W17-A10 construct region — the
+    27→ *    port has no runtime shader pipeline); the W15-F5 local copy drew raw
+    28→ *    region pixels (4× too big, R9-15) and was removed.
+    29→ */
+    30→import { Mathf, Vec2, Rect } from '@/game/arc/util/math';
+    31→import { Time } from '@/game/arc/util/time';
+    32→import { Reads, Writes } from '@/game/arc/util/io';
+    33→import { Color } from '@/game/arc/graphics/color';
+    34→import { Draw, Lines, Fill } from '@/game/arc/graphics/batch';
+    35→import { content, ContentType } from '@/game/mindustry/core/content';
+    36→import type { UnlockableContent } from '@/game/mindustry/core/content';
+    37→import { state } from '@/game/mindustry/core/state';
+    38→import { Events, Trigger, UnitCreateEvent, WorldLoadBeginEvent } from '@/game/mindustry/core/events';
+    39→import { Vars } from '@/game/mindustry/core/vars';
+    40→import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
+    41→import { Drawf } from '@/game/mindustry/graphics/drawf'; // W17-A10: canonical Drawf.construct
+    42→import { Effect, Fx, Pal } from '@/game/mindustry/entities/effects';
+    43→import { Groups } from '@/game/mindustry/entities/groups';
+    44→import { LAccess } from '@/game/mindustry/logic/logic';
+    45→import type { LAccessE } from '@/game/mindustry/logic/logic';
+    46→import type { ContentLike } from '@/game/mindustry/logic/logic';
+    47→import { contentUnlockedNow } from '@/game/mindustry/game/research';
+    48→import type { UnitType } from '@/game/mindustry/content/units';
+    49→import { UnitTypes } from '@/game/mindustry/content/units';
+    50→import type { Unit } from '../../entities/unit';
+    51→import { Building } from '../building';
+    52→import { Consume, ConsumeItems, BlockStatus } from '../block';
+    53→import type { Block } from '../block';
+    54→import { ItemStack } from '../../type/types';
+    55→import type { Item } from '../../type/types';
+    56→import { Geometry, Tile } from '../tile';
+    57→import { world } from '../world';
+    58→import {
+    59→  PayloadBlockBuild,
+    60→  PayloadSeq,
+    61→  PayloadLoaderBuild,
+    62→  PayloadUnloaderBuild,
+    63→  ConstructorBuild,
+    64→  UnitPayload,
+    65→  BuildPayload,
+    66→  canCreateUnit,
+    67→  constructorConfig,
+    68→  constructorConfigClear,
+    69→  payloadTimerLoad,
+    70→  ConsumePowerDynamic,
+    71→  findFactoryRegion,
+    72→  type Payload,
+    73→  type PayloadAcceptor,
+    74→  type PayloadBlockStats,
+    75→  type ConstructorStats,
+    76→  type PayloadLoaderStats,
+    77→} from './payloads';
+    78→import { AssemblerAI, assignSpawnAI, getUnitAI } from '@/game/mindustry/ai';
+    79→import type { AssemblerUnitPlan } from '../../content/blocks-def';
+    80→import {
+    81→  angleTo,
+    82→  approachDelta,
+    83→  canDraw,
+    84→  consumeBuilderOf,
+    85→  ensureTimers,
+    86→  findRegion,
+    87→  playSound,
+    88→  st,
+    89→  trnsx,
+    90→  trnsy,
+    91→  BehaviorBuild,
+    92→} from './behavior-bridge';
+    93→
+    94→const tilesize = Vars.tilesize;
+    95→
+    96→// ===========================================================================
+    97→// stats (blocks-def.ts UnitFactoryBlock / ReconstructorBlock carriers)
+    98→// ===========================================================================
+    99→
+   100→/** UnitFactory.UnitPlan. */
+   101→export interface UnitPlanDef {
+   102→  /** unit content name, e.g. 'dagger' */
+   103→  unit: string;
+   104→  /** build time in ticks */
+   105→  time: number;
+   106→  requirements: ItemStack[];
+   107→}
+   108→
+   109→export interface UnitFactoryStats {
+   110→  plans?: UnitPlanDef[];
+   111→  createSound?: string;
+   112→  createSoundVolume?: number;
+   113→}
+   114→
+   115→export interface ReconstructorStats {
+   116→  constructTime?: number;
+   117→  /** [fromTypeName, toTypeName] pairs */
+   118→  upgrades?: [string, string][];
+   119→  createSound?: string;
+   120→  createSoundVolume?: number;
+   121→}
+   122→
+   123→// ===========================================================================
+   124→// helpers
+   125→// ===========================================================================
+   126→
+   127→/** content.getByName(ContentType.unit, name) — null when unknown. */
+   128→function unitTypeByName(name: string): UnitType | null {
+   129→  return content.getByName(ContentType.unit, name) as UnitType | null;
+   130→}
+   131→
+   132→/** Java UnlockableContent.isBanned() → Rules.isBannedUnit (name-keyed here). */
+   133→function unitBanned(type: UnitType | null): boolean {
+   134→  return type !== null && state.rules.isBannedUnit(type.name);
+   135→}
+   136→
+   137→/**
+   138→ * Java UnitFactory.initCapacities L99-107 / Reconstructor.initCapacities
+   139→ * L138-150: per-item capacity = max(stack.amount * 2) over every plan (factory)
+   140→ * or the ConsumeItems consumer (reconstructor); itemCapacity = max(10, that).
+   141→ * Computed once per block (Java does it in init()/afterPatch()).
+   142→ */
+   143→const capacityCache = new WeakMap<Block, Map<Item, number>>();
+   144→
+   145→function capacitiesOf(block: Block, stacksList: ItemStack[][]): Map<Item, number> {
+   146→  let caps = capacityCache.get(block);
+   147→  if (caps === undefined) {
+   148→    caps = new Map();
+   149→    let itemCapacity = 10; // Java: unit factories can't control their own capacity
+   150→    for (const stacks of stacksList) {
+   151→      for (const stack of stacks) {
+   152→        caps.set(stack.item, Math.max(caps.get(stack.item) ?? 0, stack.amount * 2));
+   153→        itemCapacity = Math.max(itemCapacity, stack.amount * 2);
+   154→      }
+   155→    }
+   156→    // Java also assigns block.itemCapacity here (L101/L140) — the "items" bar
+   157→    // and LAccess.itemCapacity read it.
+   158→    block.itemCapacity = itemCapacity;
+   159→    capacityCache.set(block, caps);
+   160→  }
+   161→  return caps;
+   162→}
+   163→
+   164→/** Java UnitFactory plans → requirements lists. */
+   165→function factoryCapacities(block: Block): Map<Item, number> {
+   166→  return capacitiesOf(block, (st<UnitFactoryStats>(block).plans ?? []).map((p) => p.requirements));
+   167→}
+   168→
+   169→/** Java Reconstructor.findConsumer(ConsumeItems).items → requirements list. */
+   170→function reconCapacities(block: Block): Map<Item, number> {
+   171→  // Java Reconstructor.initCapacities L141: `ConsumeItems cons = findConsumer(...)`
+   172→  // — searches both the live consumers and the pre-init builder.
+   173→  const lists: ItemStack[][] = [];
+   174→  const fromConsumers = block.consumers.find((c) => (c as { items?: ItemStack[] }).items != null);
+   175→  if (fromConsumers != null) lists.push((fromConsumers as unknown as { items: ItemStack[] }).items);
+   176→  const builder = (block as unknown as { consumeBuilder?: Array<{ items?: ItemStack[] }> }).consumeBuilder;
+   177→  if (builder !== undefined) {
+   178→    for (const c of builder) if (c.items != null) lists.push(c.items);
+   179→  }
+   180→  return capacitiesOf(block, lists);
+   181→}
+   182→
+   183→/**
+   184→ * BuildingComp.drawItemSelection — BuildingComp.java L1255-1263: the content's
+   185→ * fullIcon at the block's top-left corner, dark-gray shadow pass then main
+   186→ * pass. (UnitFactoryBuild.drawSelect L246-251 uses it with the plan's unit.)
+   187→ */
+   188→function drawItemSelection(build: Building, selection: UnlockableContent | null): void {
+   189→  if (selection == null || build.block == null) return;
+   190→  const region = findRegion(selection.icon());
+   191→  if (region === null) return;
+   192→  const dx = build.x - (build.block.size * tilesize) / 2;
+   193→  const dy = build.y + (build.block.size * tilesize) / 2;
+   194→  const h = 24 / 4, s = h * (region.width / region.height); // iconSmall/4, ratio()
+   195→  Draw.mixcol(Color.darkGray, 1);
+   196→  Draw.rect(region, dx, dy - 1, s, h);
+   197→  Draw.reset();
+   198→  Draw.rect(region, dx, dy, s, h);
+   199→}
+   200→
+   201→// ===========================================================================
+   202→// UnitBlock.UnitBuild — UnitBlock.java L26-40
+   203→// ===========================================================================
+   204→
+   205→/**
+   206→ * Base of UnitFactoryBuild/ReconstructorBuild (Java UnitBuild extends
+   207→ * PayloadBlockBuild&lt;UnitPayload&gt;). Fields `progress, time, speedScl`
+   208→ * (progress renamed progressv — Building.progress() is a method in the port).
+   209→ */
+   210→export class UnitBuild extends PayloadBlockBuild {
+   211→  progressv = 0;
+   212→  time = 0;
+   213→  speedScl = 0;
+   214→
+   215→  /** Java UnitBuild.spawned L29-32. */
+   216→  spawned(): void {
+   217→    this.progressv = 0;
+   218→    this.payload = null;
+   219→  }
+   220→
+   221→  /**
+   222→   * Java UnitBuild.dumpPayload L34-39: `if(payload.dump()){ Call.unitBlockSpawn(tile); }`
+   223→   * — the remote resolves to build.spawned() (no net in this port: direct call).
+   224→   * Replaces the base translate-forward/rollback body entirely.
+   225→   */
+   226→  dumpPayload(): void {
+   227→    if (this.payload !== null && this.payload.dump()) {
+   228→      this.spawned();
+   229→    }
+   230→  }
+   231→}
+   232→
+   233→// ===========================================================================
+   234→// UnitFactory — UnitFactory.java
+   235→// ===========================================================================
+   236→
+   237→export class UnitFactoryBuild extends UnitBuild {
+   238→  /** Java UnitFactoryBuild.commandPos (x part; null-able — see commandSet). */
+   239→  commandX = 0;
+   240→  /** Java UnitFactoryBuild.commandPos (y part). */
+   241→  commandY = 0;
+   242→  /** commandPos != null (commands not ported — save round-trip only). */
+   243→  commandSet = false;
+   244→  currentPlan = -1;
+   245→
+   246→  get plans(): UnitPlanDef[] {
+   247→    return st<UnitFactoryStats>(this.block).plans ?? [];
+   248→  }
+   249→
+   250→  /** The resolved UnitType of a plan (null when the content name is unknown). */
+   251→  planUnit(index: number): UnitType | null {
+   252→    const plan = this.plans[index];
+   253→    return plan == null ? null : unitTypeByName(plan.unit);
+   254→  }
+   255→
+   256→  /** Java UnitFactoryBuild.unit() L468-470. */
+   257→  unit(): UnitType | null {
+   258→    return this.currentPlan === -1 ? null : this.planUnit(this.currentPlan);
+   259→  }
+   260→
+   261→  /** Java UnitFactoryBuild.fraction L226-228. */
+   262→  fraction(): number {
+   263→    return this.currentPlan === -1 ? 0 : this.progressv / (this.plans[this.currentPlan]?.time ?? 1);
+   264→  }
+   265→
+   266→  /**
+   267→   * Java UnitFactoryBuild.created L238-243: auto-set to the first plan whose
+   268→   * unit is unlocked ("it's better than nothing").
+   269→   */
+   270→  created(): void {
+   271→    if (this.currentPlan === -1) {
+   272→      this.currentPlan = this.plans.findIndex((p) => {
+   273→        const u = unitTypeByName(p.unit);
+   274→        return u !== null && contentUnlockedNow(u);
+   275→      });
+   276→    }
+   277→    // Java initCapacities (init()) — per-item capacity + block.itemCapacity
+   278→    // (max(10, stack.amount*2)); warmed on placement so bars/senses read it.
+   279→    factoryCapacities(this.block);
+   280→  }
+   281→
+   282→  /** Java UnitFactoryBuild.drawSelect L246-251. */
+   283→  drawSelect(): void {
+   284→    // super.drawSelect() — Java BuildingComp.drawSelect L1242-1253 is
+   285→    // block.drawOverlay (empty default) + the inactiveUnitFactory activation
+   286→    // countdown (only under rules.unitActivationDelay — default 0, never shown).
+   287→    if (this.plans.length > 1 && this.currentPlan !== -1 && this.currentPlan < this.plans.length) {
+   288→      drawItemSelection(this, this.planUnit(this.currentPlan));
+   289→    }
+   290→  }
+   291→
+   292→  /**
+   293→   * Java UnitFactoryBuild.updateTile L392-443 (verbatim).
+   294→   */
+   295→  updateTile(): void {
+   296→    if (!this.block.configurable) {
+   297→      this.currentPlan = 0;
+   298→    }
+   299→
+   300→    if (this.currentPlan < 0 || this.currentPlan >= this.plans.length) {
+   301→      this.currentPlan = -1;
+   302→    }
+   303→
+   304→    if (this.efficiency > 0 && this.currentPlan !== -1) {
+   305→      this.time += this.edelta() * this.speedScl * state.rules.unitBuildSpeed(this.team);
+   306→      this.progressv += this.edelta() * state.rules.unitBuildSpeed(this.team);
+   307→      this.speedScl = Mathf.lerpDelta(this.speedScl, 1, 0.05);
+   308→    } else {
+   309→      this.speedScl = Mathf.lerpDelta(this.speedScl, 0, 0.05);
+   310→    }
+   311→
+   312→    this.moveOutPayload();
+   313→
+   314→    if (this.currentPlan !== -1 && this.payload === null) {
+   315→      const plan = this.plans[this.currentPlan];
+   316→      const planUnit = this.planUnit(this.currentPlan);
+   317→
+   318→      // make sure to reset plan when the unit got banned after placement
+   319→      // (Java L415-418; unknown unit types resolve null — same reset)
+   320→      if (planUnit === null || unitBanned(planUnit)) {
+   321→        this.currentPlan = -1;
+   322→        return;
+   323→      }
+   324→
+   325→      if (this.progressv >= plan.time) {
+   326→        this.progressv %= 1;
+   327→
+   328→        // Java L423-430: create + commandPos/default command assignment —
+   329→        // the command system is not ported (see header).
+   330→        const unit = planUnit.create(this.team);
+   331→
+   332→        // Java L432: createSound.at(this, 1f + Mathf.range(0.06f), createSoundVolume)
+   333→        const stats = st<UnitFactoryStats>(this.block);
+   334→        playSound(stats.createSound ?? 'unitCreate', this.x, this.y,
+   335→          stats.createSoundVolume ?? 1, 1 + Mathf.range(0.06));
+   336→        this.payload = new UnitPayload(unit);
+   337→        this.payVector.zero();
+   338→        this.consume();
+   339→        Events.fire(new UnitCreateEvent(unit, this, null));
+   340→      }
+   341→
+   342→      this.progressv = Mathf.clamp(this.progressv, 0, plan.time);
+   343→    } else {
+   344→      this.progressv = 0;
+   345→    }
+   346→  }
+   347→
+   348→  /** Java UnitFactoryBuild.shouldConsume L446-449. */
+   349→  shouldConsume(): boolean {
+   350→    if (this.currentPlan === -1) return false;
+   351→    return this.enabled && this.payload === null && this.team.activateUnitFactories();
+   352→  }
+   353→
+   354→  /** Java UnitFactoryBuild.status L452-455. */
+   355→  status(): BlockStatus {
+   356→    if (!this.team.activateUnitFactories()) return BlockStatus.inactiveUnitFactory;
+   357→    return super.status();
+   358→  }
+   359→
+   360→  /** Java UnitFactoryBuild.getMaximumAccepted L458-460. */
+   361→  getMaximumAccepted(item: Item): number {
+   362→    return Math.round((factoryCapacities(this.block).get(item) ?? 0) * state.rules.unitCost(this.team));
+   363→  }
+   364→
+   365→  /** Java UnitFactoryBuild.acceptItem L463-466. */
+   366→  acceptItem(_source: Building, item: Item): boolean {
+   367→    return this.currentPlan !== -1
+   368→      && this.items!.get(item) < this.getMaximumAccepted(item)
+   369→      && this.plans[this.currentPlan].requirements.some((stack) => stack.item === item);
+   370→  }
+   371→
+   372→  /** Java UnitFactoryBuild.sense L269-274. */
+   373→  sense(sensor: LAccessE): number {
+   374→    if (sensor === LAccess.progress) return Mathf.clamp(this.fraction());
+   375→    if (sensor === LAccess.itemCapacity) {
+   376→      return Math.round(this.block.itemCapacity * state.rules.unitCost(this.team));
+   377→    }
+   378→    return super.sense(sensor);
+   379→  }
+   380→
+   381→  /** Java UnitFactoryBuild.senseObject L264-267. */
+   382→  senseObject(sensor: LAccessE): unknown {
+   383→    if (sensor === LAccess.config) return this.unit();
+   384→    return super.senseObject(sensor);
+   385→  }
+   386→
+   387→  /** Java UnitFactoryBuild.config L367-369. */
+   388→  config(): number {
+   389→    return this.currentPlan;
+   390→  }
+   391→
+   392→  /** Java UnitFactoryBuild.draw L372-389 (verbatim region chain). */
+   393→  draw(): void {
+   394→    if (!canDraw()) return;
+   395→    // region (block's own sprite, unrotated)
+   396→    const region = findRegion(this.block.region);
+   397→    if (region !== null) Draw.rect(region, this.x, this.y);
+   398→    // outRegion (PayloadBlock.load: findFactoryRegion("-out")), rotated
+   399→    const out = findFactoryRegion(this.block, '-out');
+   400→    if (out !== null) Draw.rect(out, this.x, this.y, this.rotdeg());
+   401→
+   402→    if (this.currentPlan !== -1) {
+   403→      const plan = this.plans[this.currentPlan];
+   404→      const unit = this.planUnit(this.currentPlan);
+   405→      if (unit != null) {
+   406→        const preview = findRegion(unit.icon()); // Java fullIcon (loadIcon chain)
+   407→        if (preview !== null) {
+   408→          // Java L378: Draw.draw(Layer.blockOver, () -> Drawf.construct(this,
+   409→          //   plan.unit, rotdeg() - 90f, progress / plan.time, speedScl, time))
+   410→          // → the (t, region, rotation, ...) Building form: Pal.accent + scan
+   411→          // line, size default block.size*tilesize - 4 (Drawf.java L582-584).
+   412→          const rotation = this.rotdeg() - 90;
+   413→          const progress = this.progressv / plan.time;
+   414→          const speedScl = this.speedScl;
+   415→          const time = this.time;
+   416→          drawZ(Layer.blockOver, () =>
+   417→            Drawf.construct(this, preview, rotation, progress, speedScl, time));
+   418→        }
+   419→      }
+   420→    }
+   421→
+   422→    Draw.z(Layer.blockOver);
+   423→
+   424→    this.payRotation = this.rotdeg();
+   425→    this.drawPayload();
+   426→
+   427→    Draw.z(Layer.blockOver + 0.1);
+   428→
+   429→    const top = findFactoryRegion(this.block, '-top');
+   430→    if (top !== null) Draw.rect(top, this.x, this.y);
+   431→  }
+   432→
+   433→  /** Java UnitFactoryBuild.version L472-475. */
+   434→  version(): number {
+   435→    return 3;
+   436→  }
+   437→
+   438→  /**
+   439→   * Java UnitFactoryBuild.write L477-484: super (PayloadBlockBuild — payVector,
+   440→   * payRotation, payload) + f(progress) + s(currentPlan) + writeVecNullable +
+   441→   * writeCommand.
+   442→   */
+   443→  write(write: Writes): void {
+   444→    super.write(write);
+   445→    write.f(this.progressv);
+   446→    write.s(this.currentPlan);
+   447→    write.f(this.commandSet ? this.commandX : Number.NaN);
+   448→    write.f(this.commandSet ? this.commandY : Number.NaN);
+   449→    write.b(255); // TypeIO.writeCommand(null)
+   450→  }
+   451→
+   452→  /** Java UnitFactoryBuild.read L486-498. */
+   453→  read(read: Reads, revision: number): void {
+   454→    super.read(read, revision);
+   455→    this.progressv = read.f();
+   456→    this.currentPlan = read.s();
+   457→    if (revision >= 2) {
+   458→      // TypeIO.readVecNullable: two floats (NaN = null)
+   459→      const x = read.f();
+   460→      const y = read.f();
+   461→      if (!Number.isNaN(x) && !Number.isNaN(y)) {
+   462→        this.commandX = x;
+   463→        this.commandY = y;
+   464→        this.commandSet = true;
+   465→      }
+   466→    }
+   467→    if (revision >= 3) {
+   468→      read.b(); // command id (255 = null; commands not tracked in this port)
+   469→    }
+   470→  }
+   471→}
+   472→
+   473→/** Java UnitFactory config(Integer) L58-67. */
+   474→export function unitFactoryConfig(build: Building, value: unknown): void {
+   475→  const b = build as UnitFactoryBuild;
+   476→  const i = value as number;
+   477→  if (b.currentPlan === i) return;
+   478→  const plans = st<UnitFactoryStats>(b.block).plans ?? [];
+   479→  b.currentPlan = i < 0 || i >= plans.length ? -1 : i;
+   480→  b.progressv = 0;
+   481→}
+   482→
+   483→// ===========================================================================
+   484→// Reconstructor — Reconstructor.java
+   485→// ===========================================================================
+   486→
+   487→export class ReconstructorBuild extends UnitBuild {
+   488→  /** Java ReconstructorBuild.commandPos (x part). */
+   489→  commandX = 0;
+   490→  /** Java ReconstructorBuild.commandPos (y part). */
+   491→  commandY = 0;
+   492→  /** commandPos != null (commands not ported — save round-trip only). */
+   493→  commandSet = false;
+   494→  constructing = false;
+   495→
+   496→  get constructTime(): number {
+   497→    return st<ReconstructorStats>(this.block).constructTime ?? 60 * 2;
+   498→  }
+   499→
+   500→  get upgrades(): [string, string][] {
+   501→    return st<ReconstructorStats>(this.block).upgrades ?? [];
+   502→  }
+   503→
+   504→  /** Java ReconstructorBuild.fraction L168-170. */
+   505→  fraction(): number {
+   506→    return this.progressv / this.constructTime;
+   507→  }
+   508→
+   509→  /** Java initCapacities (init()) warm-up — see factoryCapacities. */
+   510→  created(): void {
+   511→    reconCapacities(this.block);
+   512→  }
+   513→
+   514→  /** Java ReconstructorBuild.upgrade L393-396. */
+   515→  upgrade(type: UnitType): UnitType | null {
+   516→    for (const [from, to] of this.upgrades) {
+   517→      if (from === type.name) return unitTypeByName(to);
+   518→    }
+   519→    return null;
+   520→  }
+   521→
+   522→  /** Java ReconstructorBuild.hasUpgrade L388-391. */
+   523→  hasUpgrade(type: UnitType): boolean {
+   524→    const t = this.upgrade(type);
+   525→    return t !== null && (contentUnlockedNow(t) || this.team.isAI()) && !unitBanned(type);
+   526→  }
+   527→
+   528→  /** Java ReconstructorBuild.constructing L384-386. */
+   529→  constructingUnit(): boolean {
+   530→    return this.payload instanceof UnitPayload && this.hasUpgrade(this.payload.unit.type);
+   531→  }
+   532→
+   533→  /** Java ReconstructorBuild.unit L377-382. */
+   534→  unit(): UnitType | null {
+   535→    if (!(this.payload instanceof UnitPayload)) return null;
+   536→    const t = this.upgrade(this.payload.unit.type);
+   537→    return t !== null && (contentUnlockedNow(t) || this.team.isAI()) ? t : null;
+   538→  }
+   539→
+   540→  /** Java ReconstructorBuild.acceptUnitPayload L183-185. */
+   541→  acceptUnitPayload(unit: Unit): boolean {
+   542→    return this.hasUpgrade(unit.type) && !unitBanned(this.upgrade(unit.type));
+   543→  }
+   544→
+   545→  /**
+   546→   * Java ReconstructorBuild.acceptPayload L233-257 (verbatim; the not-researched
+   547→   * overlay flash uses the icon regions 'icon-tree'/'icon-cancel' — font glyphs
+   548→   * in vanilla, absent from this port's atlas, so the overlay draws nothing).
+   549→   */
+   550→  acceptPayload(source: Building | null, payload: unknown): boolean {
+   551→    if (!(this.payload === null
+   552→      && (this.enabled || source === this)
+   553→      && this.relativeTo(source!) !== this.rotation
+   554→      && payload instanceof UnitPayload)) {
+   555→      return false;
+   556→    }
+   557→
+   558→    const upgraded = this.upgrade(payload.unit.type);
+   559→
+   560→    if (upgraded !== null) {
+   561→      if (!contentUnlockedNow(upgraded) && !this.team.isAI()) {
+   562→        // flash "not researched"
+   563→        payload.showOverlay('icon-tree');
+   564→        Events.fireTrigger(Trigger.cannotUpgrade);
+   565→      }
+   566→
+   567→      if (unitBanned(upgraded)) {
+   568→        // flash an X, meaning 'banned'
+   569→        payload.showOverlay('icon-cancel');
+   570→      }
+   571→    }
+   572→
+   573→    return upgraded !== null && (this.team.isAI() || contentUnlockedNow(upgraded)) && !unitBanned(upgraded);
+   574→  }
+   575→
+   576→  /** Java ReconstructorBuild.status L260-263. */
+   577→  status(): BlockStatus {
+   578→    if (!this.team.activateUnitFactories()) return BlockStatus.inactiveUnitFactory;
+   579→    return super.status();
+   580→  }
+   581→
+   582→  /** Java ReconstructorBuild.getMaximumAccepted L266-268. */
+   583→  getMaximumAccepted(item: Item): number {
+   584→    return Math.round((reconCapacities(this.block).get(item) ?? 0) * state.rules.unitCost(this.team));
+   585→  }
+   586→
+   587→  /** Java ReconstructorBuild.overwrote L271-275. */
+   588→  overwrote(previous: Building[]): void {
+   589→    const first = previous[0];
+   590→    if (first != null && first.block === this.block && first.items != null && this.items != null) {
+   591→      this.items.addModule(first.items);
+   592→    }
+   593→  }
+   594→
+   595→  /** Java ReconstructorBuild.sense L361-365. */
+   596→  sense(sensor: LAccessE): number {
+   597→    if (sensor === LAccess.progress) return Mathf.clamp(this.fraction());
+   598→    if (sensor === LAccess.itemCapacity) {
+   599→      return Math.round(this.block.itemCapacity * state.rules.unitCost(this.team));
+   600→    }
+   601→    return super.sense(sensor);
+   602→  }
+   603→
+   604→  /** Java ReconstructorBuild.senseObject L311-314. */
+   605→  senseObject(sensor: LAccessE): unknown {
+   606→    if (sensor === LAccess.config) return this.unit();
+   607→    return super.senseObject(sensor);
+   608→  }
+   609→
+   610→  /** Java ReconstructorBuild.updateTile L317-358 (verbatim). */
+   611→  updateTile(): void {
+   612→    // cache value to prevent repeated calls and multithreading issues
+   613→    this.constructing = this.constructingUnit();
+   614→    let valid = false;
+   615→
+   616→    if (this.payload !== null) {
+   617→      // check if offloading
+   618→      if (!(this.payload instanceof UnitPayload) || !this.hasUpgrade(this.payload.unit.type)) {
+   619→        this.moveOutPayload();
+   620→      } else { // update progress
+   621→        if (this.moveInPayload()) {
+   622→          if (this.efficiency > 0) {
+   623→            valid = true;
+   624→            this.progressv += this.edelta() * state.rules.unitBuildSpeed(this.team);
+   625→          }
+   626→
+   627→          // upgrade the unit
+   628→          if (this.progressv >= this.constructTime) {
+   629→            const unitPayload = this.payload as UnitPayload;
+   630→            const upgraded = this.upgrade(unitPayload.unit.type);
+   631→            if (upgraded !== null) {
+   632→              unitPayload.unit = upgraded.create(unitPayload.unit.team);
+   633→            }
+   634→
+   635→            // Java L337-343: commandPos/command assignment — command system
+   636→            // not ported (see header).
+   637→
+   638→            const stats = st<ReconstructorStats>(this.block);
+   639→            playSound(stats.createSound ?? 'unitCreate', this.x, this.y,
+   640→              stats.createSoundVolume ?? 1, 1 + Mathf.range(0.06));
+   641→            this.progressv %= 1;
+   642→            Effect.shake(2, 3, this.x, this.y);
+   643→            Fx.producesmoke.at(this.x, this.y);
+   644→            this.consume();
+   645→            Events.fire(new UnitCreateEvent(unitPayload.unit, this, null));
+   646→          }
+   647→        }
+   648→      }
+   649→    }
+   650→
+   651→    this.speedScl = Mathf.lerpDelta(this.speedScl, valid ? 1 : 0, 0.05);
+   652→    this.time += this.edelta() * this.speedScl * state.rules.unitBuildSpeed(this.team);
+   653→  }
+   654→
+   655→  /** Java ReconstructorBuild.shouldConsume L368-370. */
+   656→  shouldConsume(): boolean {
+   657→    return this.constructing && this.enabled && this.team.activateUnitFactories();
+   658→  }
+   659→
+   660→  /** Java ReconstructorBuild.config L373-375 — the UnitCommand (not ported). */
+   661→  config(): unknown {
+   662→    return null;
+   663→  }
+   664→
+   665→  /** Java ReconstructorBuild.draw L278-308 (verbatim region chain). */
+   666→  draw(): void {
+   667→    if (!canDraw()) return;
+   668→    const region = findRegion(this.block.region);
+   669→    if (region !== null) Draw.rect(region, this.x, this.y);
+   670→
+   671→    // draw input
+   672→    const inRegion = findFactoryRegion(this.block, '-in');
+   673→    if (inRegion !== null) {
+   674→      let fallback = true;
+   675→      for (let i = 0; i < 4; i++) {
+   676→        if (this.blends(i) && i !== this.rotation) {
+   677→          Draw.rect(inRegion, this.x, this.y, (i * 90) - 180);
+   678→          fallback = false;
+   679→        }
+   680→      }
+   681→      if (fallback) Draw.rect(inRegion, this.x, this.y, this.rotation * 90);
+   682→    }
+   683→
+   684→    const out = findFactoryRegion(this.block, '-out');
+   685→    if (out !== null) Draw.rect(out, this.x, this.y, this.rotdeg());
+   686→
+   687→    if (this.constructing && this.hasArrived() && this.payload instanceof UnitPayload) {
+   688→      const unitPayload = this.payload;
+   689→      const upgraded = this.upgrade(unitPayload.unit.type);
+   690→      const progress = this.progressv / this.constructTime;
+   691→      const speedScl = this.speedScl;
+   692→      const time = this.time;
+   693→      const x = this.x, y = this.y;
+   694→      const rotation = unitPayload.rotation() - 90;
+   695→      drawZ(Layer.blockOver, () => {
+   696→        // Java L295-297: the OLD unit fading out under the preview
+   697→        Draw.alpha(1 - progress);
+   698→        const full = findRegion(unitPayload.unit.type.icon()); // fullIcon
+   699→        if (full !== null) Draw.rect(full, x, y, rotation);
+   700→        Draw.reset();
+   701→        // Java L298: Drawf.construct(this, upgrade(...), payload.rotation() - 90f,
+   702→        //   progress / constructTime, speedScl, time) — Building form
+   703→        if (upgraded !== null) {
+   704→          const preview = findRegion(upgraded.icon());
+   705→          if (preview !== null) {
+   706→            Drawf.construct(this, preview, rotation, progress, speedScl, time);
+   707→          }
+   708→        }
+   709→      });
+   710→    } else {
+   711→      Draw.z(Layer.blockOver);
+   712→
+   713→      this.drawPayload();
+   714→    }
+   715→
+   716→    Draw.z(Layer.blockOver + 0.1);
+   717→
+   718→    const top = findFactoryRegion(this.block, '-top');
+   719→    if (top !== null) Draw.rect(top, this.x, this.y);
+   720→  }
+   721→
+   722→  /** Java ReconstructorBuild.version L398-401. */
+   723→  version(): number {
+   724→    return 3;
+   725→  }
+   726→
+   727→  /**
+   728→   * Java ReconstructorBuild.write L403-410: super (PayloadBlockBuild) +
+   729→   * f(progress) + writeVecNullable + writeCommand.
+   730→   */
+   731→  write(write: Writes): void {
+   732→    super.write(write);
+   733→    write.f(this.progressv);
+   734→    write.f(this.commandSet ? this.commandX : Number.NaN);
+   735→    write.f(this.commandSet ? this.commandY : Number.NaN);
+   736→    write.b(255); // TypeIO.writeCommand(null)
+   737→  }
+   738→
+   739→  /** Java ReconstructorBuild.read L412-427. */
+   740→  read(read: Reads, revision: number): void {
+   741→    super.read(read, revision);
+   742→    if (revision >= 1) {
+   743→      this.progressv = read.f();
+   744→    }
+   745→    if (revision >= 2) {
+   746→      const x = read.f();
+   747→      const y = read.f();
+   748→      if (!Number.isNaN(x) && !Number.isNaN(y)) {
+   749→        this.commandX = x;
+   750→        this.commandY = y;
+   751→        this.commandSet = true;
+   752→      }
+   753→    }
+   754→    if (revision >= 3) {
+   755→      read.b(); // command id
+   756→    }
+   757→  }
+   758→}
+   759→
+   760→// ===========================================================================
+   761→// ConsumeItemDynamic port — plan-based item requirements (factories + recons)
+   762→// ===========================================================================
+   763→
+   764→/** Java ConsumeItemDynamic(getter) for UnitFactory plans / Reconstructor upgrades. */
+   765→export class ConsumeItemPlans extends Consume {
+   766→  /** Java Consume.multiplier (Floatf&lt;Building&gt;) — the lead-owned base lacks the field. */
+   767→  multiplier: (build: Building) => number = () => 1;
+   768→
+   769→  constructor(private getItems: (build: Building) => ItemStack[]) {
+   770→    super();
+   771→  }
+   772→
+   773→  apply(block: Block): void {
+   774→    block.hasItems = true;
+   775→    block.acceptsItems = true;
+   776→  }
+   777→
+   778→  trigger(build: Building): void {
+   779→    for (const stack of this.getItems(build)) {
+   780→      build.items!.remove(stack.item, Math.round(stack.amount * this.multiplier(build)));
+   781→    }
+   782→  }
+   783→
+   784→  efficiency(build: Building): number {
+   785→    const items = this.getItems(build);
+   786→    return build.consumeTriggerValid() || build.items!.hasStacksScaled(items, this.multiplier(build)) ? 1 : 0;
+   787→  }
+   788→}
+   789→
+   790→// ===========================================================================
+   791→// W20-A6 — UnitAssembler + UnitAssemblerModule + UnitCargoLoader +
+   792→// UnitCargoUnloadPoint (the Erekir payload economy back half)
+   793→// ===========================================================================
+   794→
+   795→/** UnitAssembler stats shape (blocks-def.ts UnitAssemblerBlock carriers;
+   796→ *  drone fields are Java block defaults — UnitAssembler.java L45-55 — the
+   797→ *  stat carrier does not define them). */
+   798→export interface UnitAssemblerStats extends PayloadBlockStats {
+   799→  plans?: AssemblerUnitPlan[];
+   800→  areaSize?: number;
+   801→  /** Java droneType (UnitType) — content name here; default 'assembly-drone'. */
+   802→  droneType?: string;
+   803→  /** Java dronesCreated = 4 (L48). */
+   804→  dronesCreated?: number;
+   805→  /** Java droneConstructTime = 60f*4f (L49). */
+   806→  droneConstructTime?: number;
+   807→  createSound?: string;
+   808→  createSoundVolume?: number;
+   809→}
+   810→
+   811→/** A resolved mindustry.type.PayloadStack (item content + amount). */
+   812→interface ResolvedPayloadStack {
+   813→  item: UnlockableContent;
+   814→  amount: number;
+   815→}
+   816→
+   817→/** Resolve a plan's PayloadStack name records to content (cached per build
+   818→ *  by current tier — the plan set never changes at runtime). */
+   819→const assemblerStackCache = new WeakMap<Building, { tier: number; stacks: ResolvedPayloadStack[] }>();
+   820→
+   821→function resolvePlanStacks(build: Building): ResolvedPayloadStack[] {
+   822→  const b = build as UnitAssemblerBuild;
+   823→  const plan = b.plan();
+   824→  const cached = assemblerStackCache.get(build);
+   825→  if (cached !== undefined && cached.tier === b.currentTier) return cached.stacks;
+   826→
+   827→  const stacks: ResolvedPayloadStack[] = [];
+   828→  if (plan != null) {
+   829→    for (const stack of plan.requirements) {
+   830→      if (stack.block !== undefined) {
+   831→        const block = content.getByName<Block>(ContentType.block, stack.block);
+   832→        if (block != null) stacks.push({ item: block, amount: stack.amount });
+   833→      } else if (stack.unit !== undefined) {
+   834→        const unit = content.getByName<UnitType>(ContentType.unit, stack.unit);
+   835→        if (unit != null) stacks.push({ item: unit, amount: stack.amount });
+   836→      }
+   837→    }
+   838→  }
+   839→  assemblerStackCache.set(build, { tier: b.currentTier, stacks });
+   840→  return stacks;
+   841→}
+   842→
+   843→/**
+   844→ * ConsumePayloadDynamic — mindustry/world/consumers/ConsumePayloadDynamic.java
+   845→ * (whole class): efficiency/trigger over the building's PayloadSeq vs the
+   846→ * current plan's PayloadStacks (UnitAssembler.init L158 registers it).
+   847→ */
+   848→export class ConsumePayloadDynamic extends Consume {
+   849→  constructor(private getStacks: (build: Building) => ResolvedPayloadStack[]) {
+   850→    super();
+   851→  }
+   852→
+   853→  efficiency(build: Building): number {
+   854→    const mult = this.multiplier(build);
+   855→    // PayloadSeqLike (building.ts) carries only total/get — the real
+   856→    // PayloadSeq (payloads.ts) provides contains/remove; every payload-
+   857→    // economy block implements getPayloads() returning a PayloadSeq.
+   858→    const seq = build.getPayloads() as PayloadSeq | null;
+   859→    if (seq === null) return 0;
+   860→    for (const stack of this.getStacks(build)) {
+   861→      if (!seq.contains(stack.item, Math.round(stack.amount * mult))) {
+   862→        return 0;
+   863→      }
+   864→    }
+   865→    return 1;
+   866→  }
+   867→
+   868→  trigger(build: Building): void {
+   869→    const mult = this.multiplier(build);
+   870→    const seq = build.getPayloads() as PayloadSeq | null;
+   871→    if (seq === null) return;
+   872→    for (const stack of this.getStacks(build)) {
+   873→      seq.remove(stack.item, Math.round(stack.amount * mult));
+   874→    }
+   875→  }
+   876→}
+   877→
+   878→/** YeetData — UnitAssembler.java L292-301 (the payloadDeposit effect data). */
+   879→interface YeetData {
+   880→  target: { x: number; y: number };
+   881→  item: UnlockableContent;
+   882→}
+   883→
+   884→/** Units.anyEntities(x, y, w, h, filter) — Units.java L430-443 (square). */
+   885→function anyEntities(x: number, y: number, size: number, filter: (u: Unit) => boolean): boolean {
+   886→  const hw = size / 2;
+   887→  for (const u of Groups.unit.all) {
+   888→    if (u.x >= x - hw && u.x <= x + hw && u.y >= y - hw && u.y <= y + hw && filter(u)) return true;
+   889→  }
+   890→  return false;
+   891→}
+   892→
+   893→/** Groups.unit.getByID — port: linear scan (entityio.ts findUnitById). */
+   894→function unitById(id: number): Unit | null {
+   895→  for (const u of Groups.unit.all) {
+   896→    if (u.id === id) return u;
+   897→  }
+   898→  return null;
+   899→}
+   900→
+   901→/** BuildingTetherComp duck-type (entities/unit.ts is A1-owned — the tether is
+   902→ *  attached as an instance property by the spawning block, consumed by
+   903→ *  CargoAI/AssemblerAI holders; despawn on tether loss is driven from the
+   904→ *  block's onRemoved, matching BuildingTetherComp.update's net effect). */
+   905→interface TetheredUnit {
+   906→  tetherBuilding?: () => Building | null;
+   907→}
+   908→
+   909→/** Drawf.dashRectBasic — Drawf.java L268-273 (via dashLineBasic L245-247:
+   910→ *  segments = max(|dx|,|dy|)/tilesize*2, Lines.dashLine). */
+   911→function dashLineBasic(x1: number, y1: number, x2: number, y2: number): void {
+   912→  const segments = Math.trunc(Math.max(Math.abs(x1 - x2), Math.abs(y1 - y2)) / tilesize * 2);
+   913→  Lines.dashLine(x1, y1, x2, y2, segments);
+   914→}
+   915→
+   916→function dashRectBasic(x: number, y: number, width: number, height: number): void {
+   917→  dashLineBasic(x, y, x + width, y);
+   918→  dashLineBasic(x + width, y, x + width, y + height);
+   919→  dashLineBasic(x + width, y + height, x, y + height);
+   920→  dashLineBasic(x, y + height, x, y);
+   921→}
+   922→
+   923→function dashSquareBasic(x: number, y: number, size: number): void {
+   924→  dashRectBasic(x - size / 2, y - size / 2, size, size);
+   925→}
+   926→
+   927→// ===========================================================================
+   928→// UnitAssemblerBuild — UnitAssembler.java L315-786 (UnitAssemblerBuild)
+   929→// ===========================================================================
+   930→
+   931→/** UnitAssembler.java L315+. */
+   932→export class UnitAssemblerBuild extends PayloadBlockBuild {
+   933→  /** Java readUnits (IntSeq) — unit ids to resolve on the first update. */
+   934→  readUnits: number[] = [];
+   935→  /** Java commandPos (Vec2 @Nullable) — command system not ported (save round-trip). */
+   936→  commandX = 0;
+   937→  commandY = 0;
+   938→  commandSet = false;
+   939→  /** Java units (Seq&lt;Unit&gt;) — the assembly drones. */
+   940→  units: Unit[] = [];
+   941→  /** Java modules (Seq&lt;UnitAssemblerModuleBuild&gt;). */
+   942→  modules: UnitAssemblerModuleBuild[] = [];
+   943→  /** Java blocks (PayloadSeq) — the consumed payload inventory. */
+   944→  blocks = new PayloadSeq();
+   945→  progressv = 0;
+   946→  /** Java field warmup (UnitAssembler.java L47 region) — renamed warmupv:
+   947→   *  Building.warmup() is a *method* in the port (UnitBuild renamed its
+   948→   *  progress the same way, see L203-211). No warmup() override in Java
+   949→   *  either — external warmup() calls stay at the base 0, 1:1. */
+   950→  warmupv = 0;
+   951→  droneWarmup = 0;
+   952→  powerWarmup = 0;
+   953→  sameTypeWarmup = 0;
+   954→  invalidWarmup = 0;
+   955→  currentTier = 0;
+   956→  lastTier = -2;
+   957→  wasOccupied = false;
+   958→  droneProgress = 0;
+   959→  totalDroneProgress = 0;
+   960→
+   961→  get assemblerStats(): UnitAssemblerStats {
+   962→    return st<UnitAssemblerStats>(this.block);
+   963→  }
+   964→
+   965→  get areaSize(): number {
+   966→    return this.assemblerStats.areaSize ?? 11;
+   967→  }
+   968→
+   969→  get dronesCreated(): number {
+   970→    return this.assemblerStats.dronesCreated ?? 4;
+   971→  }
+   972→
+   973→  get droneConstructTime(): number {
+   974→    return this.assemblerStats.droneConstructTime ?? 60 * 4;
+   975→  }
+   976→
+   977→  get droneType(): UnitType {
+   978→    const name = this.assemblerStats.droneType ?? 'assembly-drone';
+   979→    return content.getByName<UnitType>(ContentType.unit, name) ?? UnitTypes.assemblyDrone;
+   980→  }
+   981→
+   982→  /** Java getUnitSpawn (L332-336). */
+   983→  getUnitSpawn(): Vec2 {
+   984→    const len = tilesize * (this.areaSize + this.block.size) / 2;
+   985→    return new Vec2(
+   986→      this.x + Geometry.d4xi(this.rotation) * len,
+   987→      this.y + Geometry.d4yi(this.rotation) * len,
+   988→    );
+   989→  }
+   990→
+   991→  /** Java getRect (L76-84, static form) — the construction-area rect. */
+   992→  getRect(rect: Rect, x: number, y: number, rotation: number): Rect {
+   993→    const s = this.areaSize * tilesize;
+   994→    rect.set(x - s / 2, y - s / 2, s, s);
+   995→    const len = tilesize * (this.areaSize + this.block.size) / 2;
+   996→    rect.x += Geometry.d4xi(rotation) * len;
+   997→    rect.y += Geometry.d4yi(rotation) * len;
+   998→    return rect;
+   999→  }
+  1000→
+  1001→  /** Java moduleFits (L338-351). */
+  1002→  moduleFits(other: Block, ox: number, oy: number, rotation: number): boolean {
+  1003→    const dx = ox + Geometry.d4xi(rotation) * (other.size / 2 + 0.5) * tilesize;
+  1004→    const dy = oy + Geometry.d4yi(rotation) * (other.size / 2 + 0.5) * tilesize;
+  1005→
+  1006→    const spawn = this.getUnitSpawn();
+  1007→
+  1008→    if (Tile.relativeToFloat(ox, oy, spawn.x, spawn.y) !== rotation) {
+  1009→      return false;
+  1010→    }
+  1011→
+  1012→    const dst = Math.max(Math.abs(dx - spawn.x), Math.abs(dy - spawn.y));
+  1013→    return Mathf.equal(dst, tilesize * this.areaSize / 2 - tilesize / 2);
+  1014→  }
+  1015→
+  1016→  /** Java updateModules (L353-356). */
+  1017→  updateModules(build: UnitAssemblerModuleBuild): void {
+  1018→    if (!this.modules.includes(build)) this.modules.push(build);
+  1019→    this.checkTier();
+  1020→  }
+  1021→
+  1022→  /** Java removeModule (L358-361). */
+  1023→  removeModule(build: UnitAssemblerModuleBuild): void {
+  1024→    const i = this.modules.indexOf(build);
+  1025→    if (i !== -1) this.modules.splice(i, 1);
+  1026→    this.checkTier();
+  1027→  }
+  1028→
+  1029→  /** Java checkTier (L363-377) — modules sorted by tier, contiguous raise. */
+  1030→  checkTier(): void {
+  1031→    this.modules.sort((a, b) => a.tierOf() - b.tierOf());
+  1032→    let max = 0;
+  1033→    for (const mod of this.modules) {
+  1034→      if (mod.tierOf() === max || mod.tierOf() === max + 1) {
+  1035→        max = mod.tierOf();
+  1036→      } else {
+  1037→        //tier gap, TODO warning?
+  1038→        break;
+  1039→      }
+  1040→    }
+  1041→    this.currentTier = max;
+  1042→  }
+  1043→
+  1044→  /** Java unit() (L379-381). */
+  1045→  unit(): UnitType | null {
+  1046→    const plan = this.plan();
+  1047→    return plan === null ? null : unitTypeByName(plan.unit);
+  1048→  }
+  1049→
+  1050→  /** Java plan() (L383-386) — clamps to the module tier. */
+  1051→  plan(): AssemblerUnitPlan | null {
+  1052→    const plans = this.assemblerStats.plans ?? [];
+  1053→    if (plans.length === 0) return null;
+  1054→    return plans[Math.min(this.currentTier, plans.length - 1)];
+  1055→  }
+  1056→
+  1057→  /** Java shouldConsume (L388-392): liquid only consumed while building. */
+  1058→  shouldConsume(): boolean {
+  1059→    // Java: consPayload.efficiency(this) > 0 && consItem.efficiency(this) > 0
+  1060→    // — the payload consumer is registered on the block (applyPayloadEconomy),
+  1061→    // so it already gates `efficiency`; shouldConsume only adds the rest.
+  1062→    return this.enabled && !this.wasOccupied && canCreateUnit(this.team, this.unit()!)
+  1063→      && this.team.activateUnitFactories();
+  1064→  }
+  1065→
+  1066→  /** Java drawSelect (L394-402). */
+  1067→  drawSelect(): void {
+  1068→    super.drawSelect();
+  1069→    for (const mod of this.modules) {
+  1070→      Drawf.selected(mod.x, mod.y, mod.block!, Pal.accent);
+  1071→    }
+  1072→
+  1073→    const rect = this.getRect(new Rect(), this.x, this.y, this.rotation);
+  1074→    const color = new Color().setc(Pal.accent).lerp(Pal.remove, this.invalidWarmup);
+  1075→    // Drawf.dashRect(color, rect) — Drawf.java L253-262 (via dashLine)
+  1076→    dashRectColored(color, rect.x, rect.y, rect.width, rect.height);
+  1077→  }
+  1078→
+  1079→  /** Java updateTile (L429-533). */
+  1080→  updateTile(): void {
+  1081→    if (this.readUnits.length > 0) {
+  1082→      this.units.length = 0;
+  1083→      for (const id of this.readUnits) {
+  1084→        const unit = unitById(id);
+  1085→        if (unit != null) {
+  1086→          this.units.push(unit);
+  1087→        }
+  1088→      }
+  1089→      this.readUnits.length = 0;
+  1090→    }
+  1091→
+  1092→    if (this.lastTier !== this.currentTier) {
+  1093→      if (this.lastTier >= 0) {
+  1094→        this.progressv = 0;
+  1095→      }
+  1096→
+  1097→      this.lastTier = this.lastTier === -2 ? -1 : this.currentTier;
+  1098→    }
+  1099→
+  1100→    // prune dead drones / drones whose controller was replaced
+  1101→    this.units = this.units.filter(
+  1102→      (u) => u.added && !u.dead && getUnitAI(u) instanceof AssemblerAI,
+  1103→    );
+  1104→
+  1105→    //unsupported
+  1106→    if (!this.allowUpdate()) {
+  1107→      this.progressv = 0;
+  1108→      for (const u of this.units) u.kill();
+  1109→      this.units.length = 0;
+  1110→    }
+  1111→
+  1112→    const powerStatus = !this.enabled ? 0 : this.power === null ? 1 : this.power.status;
+  1113→    // NOTE 1:1 Java quirk (L470) — lerpDelta(powerStatus, ...) reads the
+  1114→    // CURRENT power status as the "from" value, not the warmup field.
+  1115→    this.powerWarmup = Mathf.lerpDelta(powerStatus, powerStatus > 0.0001 ? 1 : 0, 0.1);
+  1116→    this.droneWarmup = Mathf.lerpDelta(this.droneWarmup, this.units.length < this.dronesCreated ? powerStatus : 0, 0.1);
+  1117→    this.totalDroneProgress += this.droneWarmup * this.delta();
+  1118→
+  1119→    if (this.units.length < this.dronesCreated && this.enabled
+  1120→      && (this.droneProgress += this.delta() * state.rules.unitBuildSpeed(this.team) * powerStatus / this.droneConstructTime) >= 1) {
+  1121→      const unit = this.droneType.create(this.team);
+  1122→      // Java: reject units whose controller is not AssemblerAI (bad data
+  1123→      // patch/mod); the port assigns the spawn AI (UnitType.create doesn't).
+  1124→      unit.controller = assignSpawnAI(unit) ? 'ai' : 'attack';
+  1125→      if (getUnitAI(unit) instanceof AssemblerAI) {
+  1126→        // BuildingTetherComp.building(this) — instance-property tether
+  1127→        (unit as unknown as TetheredUnit).tetherBuilding = () => this;
+  1128→        // Java Unit.set(x, y) — the port's Unit exposes plain x/y fields
+  1129→        // (entities/unit.ts L386-387; no set(x,y) member exists).
+  1130→        unit.x = this.x;
+  1131→        unit.y = this.y;
+  1132→        unit.rotation = 90;
+  1133→        unit.add();
+  1134→        this.units.push(unit);
+  1135→        // Call.assemblerDroneSpawned → droneSpawned(id)
+  1136→        this.droneSpawned();
+  1137→      } else {
+  1138→        this.droneProgress = 0;
+  1139→      }
+  1140→    }
+  1141→
+  1142→    if (this.units.length >= this.dronesCreated) {
+  1143→      this.droneProgress = 0;
+  1144→    }
+  1145→
+  1146→    const spawn = this.getUnitSpawn();
+  1147→
+  1148→    if (this.moveInPayload() && !this.wasOccupied) {
+  1149→      this.yeetPayload(this.payload!);
+  1150→      this.payload = null;
+  1151→    }
+  1152→
+  1153→    // arrange units around perimeter
+  1154→    for (let i = 0; i < this.units.length; i++) {
+  1155→      const unit = this.units[i];
+  1156→      const ai = getUnitAI(unit) as AssemblerAI;
+  1157→      const angle = i * 90 + 45;
+  1158→      const len = this.areaSize / 2 * Math.SQRT2 * tilesize;
+  1159→      ai.targetPos.set(
+  1160→        trnsx(angle, len) + spawn.x,
+  1161→        trnsy(angle, len) + spawn.y,
+  1162→      );
+  1163→      ai.targetAngle = angle + 180;
+  1164→    }
+  1165→
+  1166→    this.wasOccupied = this.checkSolidAt(spawn.x, spawn.y, false);
+  1167→    const visualOccupied = this.checkSolidAt(spawn.x, spawn.y, true);
+  1168→    let inPos = 0;
+  1169→    for (const u of this.units) {
+  1170→      if ((getUnitAI(u) as AssemblerAI).inPosition()) inPos++;
+  1171→    }
+  1172→    const eff = inPos / this.dronesCreated;
+  1173→
+  1174→    this.sameTypeWarmup = Mathf.lerpDelta(this.sameTypeWarmup, this.wasOccupied && !visualOccupied ? 0 : 1, 0.1);
+  1175→    this.invalidWarmup = Mathf.lerpDelta(this.invalidWarmup, visualOccupied ? 1 : 0, 0.1);
+  1176→
+  1177→    const plan = this.plan();
+  1178→
+  1179→    //check if all requirements are met
+  1180→    if (plan !== null && !this.wasOccupied && this.efficiency > 0 && canCreateUnit(this.team, this.unit()!)) {
+  1181→      this.warmupv = Mathf.lerpDelta(this.warmupv, this.efficiency, 0.1);
+  1182→
+  1183→      if ((this.progressv += this.edelta() * state.rules.unitBuildSpeed(this.team) * eff / plan.time) >= 1) {
+  1184→        this.spawned();
+  1185→      }
+  1186→    } else {
+  1187→      this.warmupv = Mathf.lerpDelta(this.warmupv, 0, 0.1);
+  1188→    }
+  1189→  }
+  1190→
+  1191→  /** Java droneSpawned (L535-541; the @Remote resolves here — no net). */
+  1192→  droneSpawned(): void {
+  1193→    Fx.spawn.at(this.x, this.y);
+  1194→    this.droneProgress = 0;
+  1195→  }
+  1196→
+  1197→  /** Java spawned (L543-571). */
+  1198→  spawned(): void {
+  1199→    const spawn = this.getUnitSpawn();
+  1200→    this.consume();
+  1201→
+  1202→    const unit = this.unit()!.create(this.team);
+  1203→    // Java: unit.isCommandable() && commandPos != null → command position —
+  1204→    // the command system is not ported (see header).
+  1205→    unit.x = spawn.x + Mathf.range(0.001);
+  1206→    unit.y = spawn.y + Mathf.range(0.001);
+  1207→    unit.rotation = this.rotdeg();
+  1208→    const targetBuild = world.buildWorld(unit.x, unit.y);
+  1209→    //'source' is the target build instead of this building; this is because some blocks only accept things from certain angles, and this is a non-standard payload
+  1210→    const payload = new UnitPayload(unit);
+  1211→    if (targetBuild !== null && targetBuild.team === this.team
+  1212→      && (targetBuild as Building & PayloadAcceptor).acceptPayload(targetBuild, payload)) {
+  1213→      (targetBuild as Building & PayloadAcceptor).handlePayload(targetBuild, payload);
+  1214→    } else {
+  1215→      unit.add();
+  1216→      // Java: Units.notifyUnitSpawn — no net/event hook in this port
+  1217→    }
+  1218→
+  1219→    playSound(this.assemblerStats.createSound ?? 'unitCreateBig', spawn.x, spawn.y,
+  1220→      this.assemblerStats.createSoundVolume ?? 1, 1 + Mathf.range(0.06));
+  1221→
+  1222→    this.progressv = 0;
+  1223→    Fx.unitAssemble.at(spawn.x, spawn.y, this.rotdeg() - 90, this.unit()!);
+  1224→
+  1225→    this.blocks.clear();
+  1226→
+  1227→    Events.fire(new UnitCreateEvent(unit, this, null));
+  1228→  }
+  1229→
+  1230→  /** Java draw (L574-673). */
+  1231→  draw(): void {
+  1232→    if (!canDraw()) return;
+  1233→    const atlasRegions = {
+  1234→      region: findRegion(this.block.region),
+  1235→      inRegion: findFactoryRegion(this.block, '-in'),
+  1236→      sideRegion1: findRegion(`${this.block.name}-side1`),
+  1237→      sideRegion2: findRegion(`${this.block.name}-side2`),
+  1238→      topRegion: findFactoryRegion(this.block, '-top'),
+  1239→    };
+  1240→
+  1241→    if (atlasRegions.region !== null) Draw.rect(atlasRegions.region, this.x, this.y);
+  1242→
+  1243→    //draw input conveyors
+  1244→    if (atlasRegions.inRegion !== null) {
+  1245→      for (let i = 0; i < 4; i++) {
+  1246→        if (this.blends(i) && i !== this.rotation) {
+  1247→          Draw.rect(atlasRegions.inRegion, this.x, this.y, (i * 90) - 180);
+  1248→        }
+  1249→      }
+  1250→    }
+  1251→
+  1252→    const sideRegion = this.rotation >= 2 ? atlasRegions.sideRegion2 : atlasRegions.sideRegion1;
+  1253→    if (sideRegion !== null) Draw.rect(sideRegion, this.x, this.y, this.rotdeg());
+  1254→
+  1255→    Draw.z(Layer.blockOver);
+  1256→
+  1257→    this.payRotation = this.rotdeg();
+  1258→    this.drawPayload();
+  1259→
+  1260→    Draw.z(Layer.blockOver + 0.1);
+  1261→
+  1262→    if (atlasRegions.topRegion !== null) Draw.rect(atlasRegions.topRegion, this.x, this.y);
+  1263→
+  1264→    if (this.isPayload()) return;
+  1265→
+  1266→    const plan = this.plan();
+  1267→    if (plan === null) return;
+  1268→
+  1269→    //draw drone construction
+  1270→    if (this.droneWarmup > 0.001) {
+  1271→      const droneIcon = findRegion(this.droneType.icon());
+  1272→      if (droneIcon !== null) {
+  1273→        drawZ(Layer.blockOver + 0.2, () => {
+  1274→          Drawf.construct(this, droneIcon, Pal.accent, 0, this.droneProgress, this.droneWarmup, this.totalDroneProgress, 14);
+  1275→        });
+  1276→      }
+  1277→    }
+  1278→
+  1279→    const spawn = this.getUnitSpawn();
+  1280→    const sx = spawn.x, sy = spawn.y;
+  1281→
+  1282→    const unitType = this.unit();
+  1283→    if (unitType === null) return;
+  1284→
+  1285→    //draw the unit construction as outline
+  1286→    const fullIcon = findRegion(unitType.icon());
+  1287→    if (fullIcon !== null) {
+  1288→      drawZ(Layer.blockBuilding, () => {
+  1289→        Drawf.constructXY(sx, sy, fullIcon, Pal.accent, this.rotdeg() - 90,
+  1290→          Mathf.clamp(this.progressv + 0.05), this.warmupv, Time.time);
+  1291→      });
+  1292→    }
+  1293→
+  1294→    Draw.reset();
+  1295→
+  1296→    Draw.z(Layer.buildBeam);
+  1297→
+  1298→    //draw unit silhouette
+  1299→    Draw.mixcol(new Color().setc(Pal.accent).lerp(Pal.remove, this.invalidWarmup), 1);
+  1300→    Draw.alpha(Math.min(this.powerWarmup, this.sameTypeWarmup));
+  1301→    if (fullIcon !== null) Draw.rect(fullIcon, spawn.x, spawn.y, this.rotdeg() - 90);
+  1302→
+  1303→    //build beams do not draw when invalid
+  1304→    Draw.alpha(Math.min(1 - this.invalidWarmup, this.warmupv));
+  1305→
+  1306→    //draw build beams
+  1307→    for (const unit of this.units) {
+  1308→      const ai = getUnitAI(unit) as AssemblerAI;
+  1309→      if (!ai.inPosition()) continue;
+  1310→
+  1311→      const px = unit.x + trnsx(unit.rotation, unit.type.buildBeamOffset);
+  1312→      const py = unit.y + trnsy(unit.rotation, unit.type.buildBeamOffset);
+  1313→
+  1314→      Drawf.buildBeam(px, py, spawn.x, spawn.y, unitType.hitSize / 2);
+  1315→    }
+  1316→
+  1317→    //fill square in middle
+  1318→    Fill.square(spawn.x, spawn.y, unitType.hitSize / 2);
+  1319→
+  1320→    Draw.reset();
+  1321→
+  1322→    Draw.z(Layer.buildBeam);
+  1323→
+  1324→    const fulls = this.areaSize * tilesize / 2;
+  1325→
+  1326→    //draw full area
+  1327→    Lines.stroke(2, Pal.accent);
+  1328→    Draw.alpha(this.powerWarmup);
+  1329→    dashRectBasic(spawn.x - fulls, spawn.y - fulls, fulls * 2, fulls * 2);
+  1330→
+  1331→    Draw.reset();
+  1332→
+  1333→    const outSize = unitType.hitSize + 9;
+  1334→
+  1335→    if (this.invalidWarmup > 0) {
+  1336→      //draw small square for area
+  1337→      Lines.stroke(2, new Color().setc(Pal.accent).lerp(Pal.remove, this.invalidWarmup).aof(this.invalidWarmup));
+  1338→      dashSquareBasic(spawn.x, spawn.y, outSize);
+  1339→    }
+  1340→
+  1341→    Draw.reset();
+  1342→  }
+  1343→
+  1344→  /** Java checkSolid (L675-681) — renamed checkSolidAt: the port's Building
+  1345→   *  already has the no-arg BuildingComp.checkSolid(): boolean method
+  1346→   *  (building.ts L1918) and TS cannot hold same-name members; this is the
+  1347→   *  assembler's own 3-arg overload, NOT an override. */
+  1348→  checkSolidAt(x: number, y: number, same: boolean): boolean {
+  1349→    const output = this.unit();
+  1350→    if (output === null) return false;
+  1351→    const hsize = output.hitSize * 1.4;
+  1352→
+  1353→    // collisions.overlapsTile(rect, solid) — any solid tile under the
+  1354→    // hitSize-square around the spawn point
+  1355→    if (!output.flying) {
+  1356→      const hw = output.hitSize / 2;
+  1357→      const minX = Math.floor((x - hw) / tilesize), maxX = Math.floor((x + hw) / tilesize);
+  1358→      const minY = Math.floor((y - hw) / tilesize), maxY = Math.floor((y + hw) / tilesize);
+  1359→      for (let tx = minX; tx <= maxX; tx++) {
+  1360→        for (let ty = minY; ty <= maxY; ty++) {
+  1361→          if (world.solid(tx, ty)) return true;
+  1362→        }
+  1363→      }
+  1364→    }
+  1365→
+  1366→    return anyEntities(x - hsize / 2, y - hsize / 2, hsize, (u) =>
+  1367→      (!same || u.type !== output) && !u.spawnedByCore
+  1368→      && ((u.type.allowLegStep && output.allowLegStep)
+  1369→        || (output.flying && u.isFlying())
+  1370→        || (!output.flying && u.isGrounded())));
+  1371→  }
+  1372→
+  1373→  /** @return true if this block is ready to produce units — Java ready() (L684-686). */
+  1374→  ready(): boolean {
+  1375→    return this.efficiency > 0 && !this.wasOccupied;
+  1376→  }
+  1377→
+  1378→  /** Java yeetPayload (L688-695) — payload fired onto the assembly area. */
+  1379→  yeetPayload(payload: Payload): void {
+  1380→    const spawn = this.getUnitSpawn();
+  1381→    this.blocks.add(payload.content(), 1);
+  1382→    const rot = angleTo(payload.x(), payload.y(), spawn.x, spawn.y);
+  1383→    Fx.shootPayloadDriver.at(payload.x(), payload.y(), rot);
+  1384→    Fx.payloadDeposit.at(payload.x(), payload.y(), rot, { target: { x: spawn.x, y: spawn.y }, item: payload.content() } as YeetData);
+  1385→    playSound('shootPayload', this.x, this.y, 1, 1 + Mathf.range(0.1));
+  1386→  }
+  1387→
+  1388→  /** Java status (L697-701). */
+  1389→  status(): BlockStatus {
+  1390→    if (!this.team.activateUnitFactories()) return BlockStatus.inactiveUnitFactory;
+  1391→    return super.status();
+  1392→  }
+  1393→
+  1394→  /** Java sense (L703-707). */
+  1395→  sense(sensor: LAccessE): number {
+  1396→    if (sensor === LAccess.progress) return this.progressv;
+  1397→    return super.sense(sensor);
+  1398→  }
+  1399→
+  1400→  /** Java acceptUnitPayload (L709-714). */
+  1401→  acceptUnitPayload(unit: Unit): boolean {
+  1402→    const plan = this.plan();
+  1403→    if (plan === null) return false;
+  1404→    const unitCost = state.rules.unitCost(this.team);
+  1405→    return resolvePlanStacks(this).some(
+  1406→      (b) => b.item === (unit.type as unknown as UnlockableContent)
+  1407→        && this.blocks.get(unit.type) < Math.round(b.amount * unitCost),
+  1408→    );
+  1409→  }
+  1410→
+  1411→  /** Java getPayloads (L716-719). */
+  1412→  getPayloads(): PayloadSeq {
+  1413→    return this.blocks;
+  1414→  }
+  1415→
+  1416→  /** Java acceptPayload (L721-728). */
+  1417→  acceptPayload(source: Building | null, payload: Payload): boolean {
+  1418→    const plan = this.plan();
+  1419→    if (plan === null) return false;
+  1420→    const fromModule = source instanceof UnitAssemblerModuleBuild;
+  1421→    const unitCost = state.rules.unitCost(this.team);
+  1422→    if (!(this.payload === null || fromModule)) return false;
+  1423→    return resolvePlanStacks(this).some((b) => {
+  1424→      const content = payload.content();
+  1425→      const allowance = Math.round(b.amount * unitCost)
+  1426→        - (fromModule && this.payload !== null && this.payload.contentEquals(payload) ? 1 : 0);
+  1427→      return b.item === content && this.blocks.get(content) < allowance;
+  1428→    });
+  1429→  }
+  1430→
+  1431→  /** Java getMaximumAccepted (L730-733) — capacities[] from initCapacities
+  1432→   *  (itemReq-based; vanilla assembler plans carry no itemReq → 0). */
+  1433→  getMaximumAccepted(item: Item): number {
+  1434→    return Math.round((assemblerCapacitiesOf(this.block).get(item) ?? 0) * state.rules.unitCost(this.team));
+  1435→  }
+  1436→
+  1437→  /** Java acceptItem (L735-739): only plan itemReqs (none in vanilla). */
+  1438→  acceptItem(_source: Building, _item: Item): boolean {
+  1439→    return false;
+  1440→  }
+  1441→
+  1442→  /** Java getCommandPosition (L741-744) — commands not ported. */
+  1443→  getCommandPosition(): { x: number; y: number } | null {
+  1444→    return this.commandSet ? { x: this.commandX, y: this.commandY } : null;
+  1445→  }
+  1446→
+  1447→  /** Java onCommand (L746-749). */
+  1448→  onCommand(target: { x: number; y: number }): void {
+  1449→    this.commandX = target.x;
+  1450→    this.commandY = target.y;
+  1451→    this.commandSet = true;
+  1452→  }
+  1453→
+  1454→  /** Java version (L751-754). */
+  1455→  version(): number {
+  1456→    return 1;
+  1457→  }
+  1458→
+  1459→  /** Java write (L756-768). */
+  1460→  write(write: Writes): void {
+  1461→    super.write(write);
+  1462→
+  1463→    write.f(this.progressv);
+  1464→    write.b(this.units.length);
+  1465→    for (const unit of this.units) {
+  1466→      write.i(unit.id);
+  1467→    }
+  1468→
+  1469→    this.blocks.write(write);
+  1470→    // TypeIO.writeVecNullable
+  1471→    write.f(this.commandSet ? this.commandX : Number.NaN);
+  1472→    write.f(this.commandSet ? this.commandY : Number.NaN);
+  1473→  }
+  1474→
+  1475→  /** Java read (L770-785). */
+  1476→  read(read: Reads, revision: number): void {
+  1477→    super.read(read, revision);
+  1478→    this.progressv = read.f();
+  1479→    const count = read.b();
+  1480→    this.readUnits.length = 0;
+  1481→    for (let i = 0; i < count; i++) {
+  1482→      this.readUnits.push(read.i());
+  1483→    }
+  1484→
+  1485→    this.blocks.read(read);
+  1486→    if (revision >= 1) {
+  1487→      // TypeIO.readVecNullable: two floats (NaN = null)
+  1488→      const x = read.f(), y = read.f();
+  1489→      this.commandSet = Number.isFinite(x) && Number.isFinite(y);
+  1490→      this.commandX = x;
+  1491→      this.commandY = y;
+  1492→    }
+  1493→  }
+  1494→
+  1495→  /** BuildingTetherComp cleanup side — despawn drones when the assembler
+  1496→   *  goes away (Java: the drones' own BuildingTetherComp.update). */
+  1497→  onRemoved(): void {
+  1498→    super.onRemoved();
+  1499→    for (const u of this.units) {
+  1500→      if (u.added && !u.dead) {
+  1501→        Fx.unitDespawn.at(u.x, u.y, 0, u);
+  1502→        u.remove();
+  1503→      }
+  1504→    }
+  1505→    this.units.length = 0;
+  1506→  }
+  1507→}
+  1508→
+  1509→/** Java Drawf.dashRect(Color, x, y, w, h) — Drawf.java L257-262 (the
+  1510→ *  double-stroke dashLine variant L223-234). */
+  1511→function dashRectColored(color: Color, x: number, y: number, width: number, height: number): void {
+  1512→  const dashLineColored = (x1: number, y1: number, x2: number, y2: number): void => {
+  1513→    const segments = Math.trunc(Math.max(Math.abs(x1 - x2), Math.abs(y1 - y2)) / tilesize * 2);
+  1514→    Lines.stroke(3);
+  1515→    // Java: Draw.color(Pal.gray, color.a) — gray with the target alpha
+  1516→    Draw.color(Color.gray, color.a);
+  1517→    Lines.dashLine(x1, y1, x2, y2, segments);
+  1518→    Lines.stroke(1, color);
+  1519→    Lines.dashLine(x1, y1, x2, y2, segments);
+  1520→    Draw.reset();
+  1521→  };
+  1522→  dashLineColored(x, y, x + width, y);
+  1523→  dashLineColored(x + width, y, x + width, y + height);
+  1524→  dashLineColored(x + width, y + height, x, y + height);
+  1525→  dashLineColored(x, y + height, x, y);
+  1526→}
+  1527→
+  1528→/** Java UnitAssembler.initCapacities (L174-193) — per-item capacity from
+  1529→ *  plan itemReqs (vanilla: none → itemCapacity stays 10, capacities 0). */
+  1530→const assemblerCapacityCache = new WeakMap<Block, Map<Item, number>>();
+  1531→
+  1532→function assemblerCapacitiesOf(block: Block): Map<Item, number> {
+  1533→  let caps = assemblerCapacityCache.get(block);
+  1534→  if (caps === undefined) {
+  1535→    caps = new Map();
+  1536→    // Java initCapacities (L174-193) also folds plan itemReq stacks into
+  1537→    // per-item capacities — the vanilla stat rows carry no itemReq/liquidReq
+  1538→    // (blocks.ts plans = Java Blocks.java plans: payload requirements only),
+  1539→    // so itemCapacity stays 10 and no item is directly acceptable.
+  1540→    block.itemCapacity = 10;
+  1541→    assemblerCapacityCache.set(block, caps);
+  1542→  }
+  1543→  return caps;
+  1544→}
+  1545→
+  1546→// ===========================================================================
+  1547→// UnitAssemblerModuleBuild — UnitAssemblerModule.java L71-144
+  1548→// ===========================================================================
+  1549→
+  1550→/** UnitAssemblerModule stats shape (blocks-def.ts UnitAssemblerModuleBlock). */
+  1551→export interface UnitAssemblerModuleStats extends PayloadBlockStats {
+  1552→  /** Java tier = 1 (L22). */
+  1553→  tier?: number;
+  1554→}
+  1555→
+  1556→/** Java UnitAssemblerModule.getLink (L65-69) — the block-level static form
+  1557→ *  (module builds call it with their own tile). */
+  1558→function findAssemblerLink(team: import('../../core/teams').Team, x: number, y: number, rotation: number, self: Block): UnitAssemblerBuild | null {
+  1559→  for (const b of state.teams.get(team).buildings as unknown as Building[]) {
+  1560→    if (b instanceof UnitAssemblerBuild && b.moduleFits(self, x, y, rotation)) {
+  1561→      return b;
+  1562→    }
+  1563→  }
+  1564→  return null;
+  1565→}
+  1566→
+  1567→/** UnitAssemblerModule.java L71+. */
+  1568→export class UnitAssemblerModuleBuild extends PayloadBlockBuild {
+  1569→  /** Java link (@Nullable UnitAssemblerBuild). */
+  1570→  link: UnitAssemblerBuild | null = null;
+  1571→  /** Java lastChange = -2 (vs world.tileChanges). */
+  1572→  lastChange = -2;
+  1573→
+  1574→  get tier(): number {
+  1575→    return st<UnitAssemblerModuleStats>(this.block).tier ?? 1;
+  1576→  }
+  1577→
+  1578→  /** Java tier() (L85-87). */
+  1579→  tierOf(): number {
+  1580→    return this.tier;
+  1581→  }
+  1582→
+  1583→  /** Java findLink (L75-83). */
+  1584→  findLink(): void {
+  1585→    if (this.link !== null) {
+  1586→      this.link.removeModule(this);
+  1587→    }
+  1588→    this.link = findAssemblerLink(this.team,
+  1589→      this.tile!.x * tilesize + this.block.offset, this.tile!.y * tilesize + this.block.offset,
+  1590→      this.rotation, this.block);
+  1591→    if (this.link !== null) {
+  1592→      this.link.updateModules(this);
+  1593→    }
+  1594→  }
+  1595→
+  1596→  /** Java draw (L90-107) — note drawSideRegion(inRegion, x, y, i - 2) for
+  1597→   *  the input conveyors (the int-i form: rotation = i - 2, NOT i*90-180). */
+  1598→  draw(): void {
+  1599→    if (!canDraw()) return;
+  1600→    const region = findRegion(this.block.region);
+  1601→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1602→
+  1603→    //draw input conveyors
+  1604→    const inRegion = findFactoryRegion(this.block, '-in');
+  1605→    if (inRegion !== null) {
+  1606→      for (let i = 0; i < 4; i++) {
+  1607→        if (this.blends(i) && i !== this.rotation) {
+  1608→          // drawSideRegion(inRegion, x, y, i - 2) — UnitAssemblerModule.java
+  1609→          // L96: drawSideRegion rotates by (rotation * 90) of the INT param...
+  1610→          // (Java draws at `i - 2` = i*90 - 180 equivalent through the
+  1611→          // drawSideRegion helper L143-149 — the standard -180 offset)
+  1612→          Draw.rect(inRegion, this.x, this.y, (i * 90) - 180);
+  1613→        }
+  1614→      }
+  1615→    }
+  1616→
+  1617→    // drawSideRegion(rotation >= 2 ? sideRegion2 : sideRegion1, x, y, rotation)
+  1618→    const sideRegion = this.rotation >= 2
+  1619→      ? findRegion(`${this.block.name}-side2`)
+  1620→      : findRegion(`${this.block.name}-side1`);
+  1621→    if (sideRegion !== null) Draw.rect(sideRegion, this.x, this.y, this.rotdeg());
+  1622→
+  1623→    Draw.z(Layer.blockOver);
+  1624→    this.payRotation = this.rotdeg();
+  1625→    this.drawPayload();
+  1626→    Draw.z(Layer.blockOver + 0.1);
+  1627→    const top = findFactoryRegion(this.block, '-top');
+  1628→    if (top !== null) Draw.rect(top, this.x, this.y);
+  1629→  }
+  1630→
+  1631→  /** Java acceptPayload (L110-112) — delegates to the linked assembler. */
+  1632→  acceptPayload(source: Building | null, payload: Payload): boolean {
+  1633→    return this.link !== null && this.payload === null && this.link.acceptPayload(this, payload);
+  1634→  }
+  1635→
+  1636→  /** Java drawSelect (L115-120). */
+  1637→  drawSelect(): void {
+  1638→    if (this.link !== null) {
+  1639→      Drawf.selected(this.link.x, this.link.y, this.link.block!, Pal.accent);
+  1640→    }
+  1641→  }
+  1642→
+  1643→  /** Java onRemoved (L123-129). */
+  1644→  onRemoved(): void {
+  1645→    super.onRemoved();
+  1646→
+  1647→    if (this.link !== null) {
+  1648→      this.link.removeModule(this);
+  1649→    }
+  1650→  }
+  1651→
+  1652→  /** Java updateTile (L131-142). */
+  1653→  updateTile(): void {
+  1654→    if (this.lastChange !== world.tileChanges) {
+  1655→      this.lastChange = world.tileChanges;
+  1656→      this.findLink();
+  1657→    }
+  1658→
+  1659→    if (this.moveInPayload() && this.link !== null && this.payload !== null
+  1660→      && this.link.moduleFits(this.block, this.x, this.y, this.rotation)
+  1661→      && !this.link.wasOccupied && this.link.acceptPayload(this, this.payload) && this.efficiency > 0) {
+  1662→      this.link.yeetPayload(this.payload);
+  1663→      this.payload = null;
+  1664→    }
+  1665→  }
+  1666→}
+  1667→
+  1668→// ===========================================================================
+  1669→// UnitTransportSourceBuild — UnitCargoLoader.java L84-186
+  1670→// ===========================================================================
+  1671→
+  1672→/** UnitCargoLoader stats shape (blocks-def.ts UnitCargoLoaderBlock). */
+  1673→export interface UnitCargoLoaderStats {
+  1674→  unitType?: string;
+  1675→  unitBuildTime?: number;
+  1676→  polyStroke?: number;
+  1677→  polyRadius?: number;
+  1678→  polySides?: number;
+  1679→}
+  1680→
+  1681→/** Java polyRotateSpeed = 1f / polyColor = Pal.accent (L29-30). */
+  1682→const CARGO_POLY_ROTATE_SPEED = 1;
+  1683→
+  1684→/** UnitCargoLoader.java L84+ (UnitTransportSourceBuild). */
+  1685→export class UnitTransportSourceBuild extends BehaviorBuild {
+  1686→  /** Java readUnitId = -1 (unboxed on first update after save load). */
+  1687→  readUnitId = -1;
+  1688→  buildProgress = 0;
+  1689→  /** Java fields totalProgress/warmup (UnitCargoLoader.java L87-88) —
+  1690→   *  renamed with the v suffix: Building.totalProgress()/warmup() are
+  1691→   *  methods in the port (progressv precedent, units.ts L203-211). */
+  1692→  totalProgressv = 0;
+  1693→  warmupv = 0;
+  1694→  readyness = 0;
+  1695→  /** Java unit (@Nullable Unit) — the tethered manifold drone. */
+  1696→  unitv: Unit | null = null;
+  1697→
+  1698→  get unitType(): UnitType {
+  1699→    const name = st<UnitCargoLoaderStats>(this.block).unitType ?? 'manifold';
+  1700→    return content.getByName<UnitType>(ContentType.unit, name) ?? UnitTypes.manifold;
+  1701→  }
+  1702→
+  1703→  get unitBuildTime(): number {
+  1704→    return st<UnitCargoLoaderStats>(this.block).unitBuildTime ?? 60 * 8;
+  1705→  }
+  1706→
+  1707→  /** Java updateTile (L92-125). */
+  1708→  updateTile(): void {
+  1709→    //unit was lost/destroyed
+  1710→    if (this.unitv !== null && (this.unitv.dead || !this.unitv.added)) {
+  1711→      this.unitv = null;
+  1712→    }
+  1713→
+  1714→    if (this.readUnitId !== -1) {
+  1715→      this.unitv = unitById(this.readUnitId);
+  1716→      this.readUnitId = -1;
+  1717→    }
+  1718→
+  1719→    this.warmupv = approachDelta(this.warmupv, this.efficiency, 1 / 60);
+  1720→    this.readyness = approachDelta(this.readyness, this.unitv !== null ? 1 : 0, 1 / 60);
+  1721→
+  1722→    if (this.unitv === null && canCreateUnit(this.team, this.unitType)) {
+  1723→      this.buildProgress += this.edelta() / this.unitBuildTime;
+  1724→      this.totalProgressv += this.edelta();
+  1725→
+  1726→      if (this.buildProgress >= 1) {
+  1727→        const unit = this.unitType.create(this.team);
+  1728→        unit.controller = assignSpawnAI(unit) ? 'ai' : 'attack';
+  1729→        // BuildingTetherComp.building(this)
+  1730→        (unit as unknown as TetheredUnit).tetherBuilding = () => this;
+  1731→        // Java Unit.set(x, y) — the port's Unit exposes plain x/y fields
+  1732→        // (entities/unit.ts L386-387; no set(x,y) member exists).
+  1733→        unit.x = this.x;
+  1734→        unit.y = this.y;
+  1735→        unit.rotation = 90;
+  1736→        unit.add();
+  1737→        this.unitv = unit;
+  1738→        // Call.unitTetherBlockSpawned → spawned(id)
+  1739→        this.spawned();
+  1740→      }
+  1741→    }
+  1742→  }
+  1743→
+  1744→  /** Java spawned (L127-133; @Remote resolves here — no net). */
+  1745→  spawned(): void {
+  1746→    Fx.spawn.at(this.x, this.y);
+  1747→    this.buildProgress = 0;
+  1748→  }
+  1749→
+  1750→  /** Java acceptItem (L136-138). */
+  1751→  acceptItem(_source: Building, _item: Item): boolean {
+  1752→    return this.items!.total < this.block.itemCapacity;
+  1753→  }
+  1754→
+  1755→  /** Java shouldConsume (L141-143). */
+  1756→  shouldConsume(): boolean {
+  1757→    return this.unitv === null;
+  1758→  }
+  1759→
+  1760→  /** Java draw (L146-161). */
+  1761→  draw(): void {
+  1762→    if (!canDraw()) return;
+  1763→    const region = findRegion(this.block.region);
+  1764→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1765→    if (this.unitv === null) {
+  1766→      const icon = findRegion(this.unitType.icon());
+  1767→      if (icon !== null) {
+  1768→        drawZ(Layer.blockOver, () => {
+  1769→          Drawf.construct(this, icon, 0, this.buildProgress, this.warmupv, this.totalProgressv);
+  1770→        });
+  1771→      }
+  1772→    } else {
+  1773→      Draw.z(Layer.bullet - 0.01);
+  1774→      Draw.color(Pal.accent);
+  1775→      const stats = st<UnitCargoLoaderStats>(this.block);
+  1776→      Lines.stroke((stats.polyStroke ?? 1.8) * this.readyness);
+  1777→      Lines.poly(this.x, this.y, stats.polySides ?? 6, stats.polyRadius ?? 8,
+  1778→        Time.time * CARGO_POLY_ROTATE_SPEED);
+  1779→      Draw.reset();
+  1780→      Draw.z(Layer.block);
+  1781→    }
+  1782→  }
+  1783→
+  1784→  /** Java totalProgress (L164-166) — an @Override of BuildingComp's
+  1785→   *  totalProgress(); the port's Building.totalProgress() defaults to
+  1786→   *  Time.time (building.ts L1819), overridden here to the field. */
+  1787→  override totalProgress(): number {
+  1788→    return this.totalProgressv;
+  1789→  }
+  1790→
+  1791→  /** Java progress (L168-170) — @Override of BuildingComp.progress(). */
+  1792→  override progress(): number {
+  1793→    return this.buildProgress;
+  1794→  }
+  1795→
+  1796→  /** Java write (L174-178). */
+  1797→  write(write: Writes): void {
+  1798→    super.write(write);
+  1799→    write.i(this.unitv === null ? -1 : this.unitv.id);
+  1800→  }
+  1801→
+  1802→  /** Java read (L181-185). */
+  1803→  read(read: Reads, revision: number): void {
+  1804→    super.read(read, revision);
+  1805→    this.readUnitId = read.i();
+  1806→  }
+  1807→
+  1808→  /** BuildingTetherComp cleanup side — despawn the manifold when the loader
+  1809→   *  goes away (Java: the drone's own BuildingTetherComp.update). */
+  1810→  onRemoved(): void {
+  1811→    super.onRemoved();
+  1812→    if (this.unitv !== null && this.unitv.added && !this.unitv.dead) {
+  1813→      Fx.unitDespawn.at(this.unitv.x, this.unitv.y, 0, this.unitv);
+  1814→      this.unitv.remove();
+  1815→    }
+  1816→    this.unitv = null;
+  1817→  }
+  1818→}
+  1819→
+  1820→// ===========================================================================
+  1821→// UnitCargoUnloadPointBuild — UnitCargoUnloadPoint.java L37-104
+  1822→// ===========================================================================
+  1823→
+  1824→/** Java staleTimeDuration = 60f*6f (L20). */
+  1825→const CARGO_STALE_TIME = 60 * 6;
+  1826→
+  1827→/** UnitCargoUnloadPoint.java L37+. */
+  1828→export class UnitCargoUnloadPointBuild extends BehaviorBuild {
+  1829→  /** Java field item (@Nullable Item) — the configured filter. */
+  1830→  item: Item | null = null;
+  1831→  /** Java field staleTimer. */
+  1832→  staleTimer = 0;
+  1833→  /** Java field stale. */
+  1834→  stale = false;
+  1835→
+  1836→  /** Java draw (L43-51). */
+  1837→  draw(): void {
+  1838→    super.draw();
+  1839→
+  1840→    if (this.item !== null) {
+  1841→      Draw.color(this.item.color);
+  1842→      const top = findRegion(`${this.block.name}-top`);
+  1843→      if (top !== null) Draw.rect(top, this.x, this.y);
+  1844→      Draw.color();
+  1845→    }
+  1846→  }
+  1847→
+  1848→  /** Java drawSelect (L54-57) — drawItemSelection. */
+  1849→  drawSelect(): void {
+  1850→    super.drawSelect();
+  1851→    drawItemSelection(this, this.item);
+  1852→  }
+  1853→
+  1854→  /** Java updateTile (L60-74). */
+  1855→  updateTile(): void {
+  1856→    super.updateTile();
+  1857→
+  1858→    if (this.items!.total < this.block.itemCapacity) {
+  1859→      this.staleTimer = 0;
+  1860→      this.stale = false;
+  1861→    }
+  1862→
+  1863→    if (this.dumpAccumulate()) {
+  1864→      this.staleTimer = 0;
+  1865→      this.stale = false;
+  1866→    } else if (this.items!.total >= this.block.itemCapacity
+  1867→      && (this.staleTimer += Time.delta) >= CARGO_STALE_TIME) {
+  1868→      this.stale = true;
+  1869→    }
+  1870→  }
+  1871→
+  1872→  /** Java acceptStack (L77-79). */
+  1873→  acceptStack(item: Item, amount: number, _source: { team: import('../../core/teams').Team } | null): number {
+  1874→    return Math.min(this.block.itemCapacity - this.items!.total, amount);
+  1875→  }
+  1876→
+  1877→  /** Java config (L87-89). */
+  1878→  config(): unknown {
+  1879→    return this.item;
+  1880→  }
+  1881→
+  1882→  /** Java write (L92-96). */
+  1883→  write(write: Writes): void {
+  1884→    super.write(write);
+  1885→    write.s(this.item === null ? -1 : this.item.id);
+  1886→    write.bool(this.stale);
+  1887→  }
+  1888→
+  1889→  /** Java read (L99-103). */
+  1890→  read(read: Reads, revision: number): void {
+  1891→    super.read(read, revision);
+  1892→    this.item = content.get<Item>(ContentType.item, read.s()) ?? null;
+  1893→    this.stale = read.bool();
+  1894→  }
+  1895→}
+  1896→
+  1897→/** Java UnitCargoUnloadPoint config(Item)/configClear (L33-34). */
+  1898→export function cargoUnloadPointConfig(build: Building, value: unknown): void {
+  1899→  (build as UnitCargoUnloadPointBuild).item = (value as Item) ?? null;
+  1900→}
+  1901→
+  1902→/** Java UnitCargoUnloadPoint configClear (L34). */
+  1903→export function cargoUnloadPointConfigClear(build: Building): void {
+  1904→  (build as UnitCargoUnloadPointBuild).item = null;
+  1905→}
+  1906→
+  1907→// ===========================================================================
+  1908→// W20-A6 wiring — applyPayloadEconomy
+  1909→// ===========================================================================
+  1910→
+  1911→/**
+  1912→ * Java ConsumeItemDynamic for BlockProducer (BlockProducer.java ctor
+  1913→ * L39-55): the current recipe's requirements × buildCostMultiplier, ceiled
+  1914→ * (Java caches the cloned array and refreshes item/amount every call — the
+  1915→ * port allocates fresh, same semantics).
+  1916→ */
+  1917→function constructorRecipeItems(build: Building): ItemStack[] {
+  1918→  const recipe = (build as ConstructorBuild).recipev;
+  1919→  if (recipe === null) return ItemStack.empty;
+  1920→  return recipe.requirements.map(
+  1921→    (s) => new ItemStack(s.item, Math.ceil(s.amount * state.rules.buildCostMultiplier)),
+  1922→  );
+  1923→}
+  1924→
+  1925→/** Java PayloadLoader.init L77-84 — the dynamic power draw closure. */
+  1926→function makeLoaderPowerUse(base: number): (build: Building) => number {
+  1927→  return (build) => {
+  1928→    const loader = build as PayloadLoaderBuild;
+  1929→    loader.basePowerUse = base;
+  1930→    // Java: loader.shouldConsume() ? (loader.hasBattery() && !loader.exporting
+  1931→    //   ? maxPowerConsumption + basePowerUse : basePowerUse) : 0f
+  1932→    const maxPowerConsumption = 40;
+  1933→    return loader.shouldConsume()
+  1934→      ? (loader.hasBattery() && !loader.exporting ? maxPowerConsumption + base : base)
+  1935→      : 0;
+  1936→  };
+  1937→}
+  1938→
+  1939→/**
+  1940→ * Attach the W20-A6 payload-economy behaviors. Equivalent of the Java
+  1941→ * buildType wiring + per-block init() consumers, done from HERE because
+  1942→ * content/blocks.ts is read-only and apply.ts belongs to another wave:
+  1943→ *
+  1944→ *  - tank/ship/mech-assembler  → UnitAssemblerBuild (+ ConsumePayloadDynamic,
+  1945→ *    Java UnitAssembler.init L155-165 + initCapacities L174-193)
+  1946→ *  - basic-assembler-module    → UnitAssemblerModuleBuild
+  1947→ *  - constructor/large-constructor → ConstructorBuild (+ recipe ConsumeItems,
+  1948→ *    Java BlockProducer ctor L39-55 + config handlers L31-38)
+  1949→ *  - payload-loader/unloader   → PayloadLoaderBuild/PayloadUnloaderBuild
+  1950→ *    (+ ConsumePowerDynamic, Java PayloadLoader.init L77-84)
+  1951→ *  - unit-cargo-loader         → UnitTransportSourceBuild
+  1952→ *  - unit-cargo-unload-point   → UnitCargoUnloadPointBuild (+ config L33-34)
+  1953→ *
+  1954→ * Idempotent — safe to call multiple times.
+  1955→ */
+  1956→export function applyPayloadEconomy(): void {
+  1957→  // ---- UnitAssembler (tank/ship/mech) — t5 units -----------------------
+  1958→  for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler']) {
+  1959→    const b = content.getByName<Block>(ContentType.block, name);
+  1960→    if (b === null) continue;
+  1961→    b.buildType = () => new UnitAssemblerBuild();
+  1962→    ensureTimers(b, 8);
+  1963→    assemblerCapacitiesOf(b); // Java initCapacities (itemCapacity warm-up)
+  1964→    if (!consumeBuilderOf(b).some((c) => c instanceof ConsumePayloadDynamic)) {
+  1965→      b.consume(new ConsumePayloadDynamic(resolvePlanStacks));
+  1966→    }
+  1967→    // Java initCapacities L175: every consumer's multiplier = unitCost(team)
+  1968→    for (const c of consumeBuilderOf(b)) {
+  1969→      if ('multiplier' in c) {
+  1970→        (c as unknown as { multiplier: (build: Building) => number }).multiplier =
+  1971→          (build) => state.rules.unitCost(build.team);
+  1972→      }
+  1973→    }
+  1974→    b.reinitializeConsumers();
+  1975→  }
+  1976→
+  1977→  // ---- UnitAssemblerModule ---------------------------------------------
+  1978→  {
+  1979→    const b = content.getByName<Block>(ContentType.block, 'basic-assembler-module');
+  1980→    if (b !== null) {
+  1981→      b.buildType = () => new UnitAssemblerModuleBuild();
+  1982→      ensureTimers(b, 8);
+  1983→    }
+  1984→  }
+  1985→
+  1986→  // ---- Constructor (small/large) — block payloads ------------------------
+  1987→  for (const name of ['constructor', 'large-constructor']) {
+  1988→    const b = content.getByName<Block>(ContentType.block, name);
+  1989→    if (b === null) continue;
+  1990→    b.buildType = () => new ConstructorBuild();
+  1991→    b.config('Block', constructorConfig);
+  1992→    b.configClear(constructorConfigClear);
+  1993→    if (!consumeBuilderOf(b).some((c) => c instanceof ConsumeItemPlans)) {
+  1994→      b.consume(new ConsumeItemPlans(constructorRecipeItems));
+  1995→    }
+  1996→    b.reinitializeConsumers();
+  1997→  }
+  1998→
+  1999→  // ---- PayloadLoader / PayloadUnloader ----------------------------------
+  2000→  for (const name of ['payload-loader', 'payload-unloader']) {
+
+[showing lines 1-2000 of 2051; use offset=2001 with limit to continue reading]

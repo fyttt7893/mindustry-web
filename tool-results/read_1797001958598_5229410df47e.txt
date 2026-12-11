@@ -1,0 +1,859 @@
+     1→/**
+     2→ * unitrenderer.ts — unit + bullet drawing (port of the draw pieces of
+     3→ * mindustry.type.UnitType.draw / Weapon.draw / UnitEngine.draw and the
+     4→ * mindustry.entities.bullet.* draw methods).
+     5→ *
+     6→ * Java references (v159.7 @ c9686eb5):
+     7→ *   mindustry/core/src/mindustry/type/UnitType.java     (draw/drawShadow/drawSoftShadow/
+     8→ *     drawOutline/drawBody/drawCell/drawEngines/drawWeapons/applyColor/cellColor/drawShield)
+     9→ *   mindustry/core/src/mindustry/type/Weapon.java        (draw + load regions)
+    10→ *   mindustry/core/src/mindustry/entities/comp/BulletComp.java (draw)
+    11→ *   mindustry/core/src/mindustry/entities/bullet/{BasicBulletType,LaserBulletType,
+    12→ *     SapBulletType,ShrapnelBulletType}.java
+    13→ *
+    14→ * There is no UnitRenderer.java in v159.7 — Mindustry renders units through
+    15→ * `UnitComp.draw() → type.draw(unit)` with DrawPart-based rendering. This port
+    16→ * implements the equivalent fixed-function subset (Java v6-style unit draw):
+    17→ * shadow → soft shadow → outline → body → cell (team color) → engines →
+    18→ * weapons (region + recoil + heat) → items → health bar.
+    19→ *
+    20→ * Pass order (renderer.draw):
+    21→ *   drawUnder()   — unit shadows (Layer.darkness-1 per-unit, Java Draw.z(z-1))
+    22→ *   drawGround()  — grounded units at Layer.groundUnit, y-sorted (painter)
+    23→ *   drawBullets() — bullets at Layer.bullet (after ground units, before effects)
+    24→ *   drawFlying()  — flying units at Layer.flyingUnit (after effects, Java 115)
+    25→ *
+    26→ * Deviations (documented in the work report):
+    27→ *  - unit shadow region: Java generates `<name>-shadow` sprites at boot into a
+    28→ *    MultiPacker; the release atlas has none, so the `circle-shadow` region
+    29→ *    scaled to hitSize is used (visually equivalent soft blob).
+    30→ *  - legs/treads/payloads/mech swaying are not ported (the leg simulation is
+    31→ *    not part of the entities wave) — legged/tank units draw body+cell only.
+    32→ *  - DrawParts (RegionPart/FlarePart/HoverPart/ShapePart) ARE ported — see
+    33→ *    graphics/drawparts.ts; the weapon under/over passes (Weapon.java L232-281)
+    34→ *    and the unit parts pass (UnitType.java L1558-1576) live in drawWeapon/
+    35→ *    drawUnit below. RegionPart heat glows queue into drawparts' deferred
+    36→ *    z-queue (Java's globally z-sorted batch) and flush at pass end.
+    37→ *  - effects.ts Drawf is reused for shadows/triangles/lights (no-op lights).
+    38→ */
+    39→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    40→import { Core } from '@/game/core';
+    41→import type { AtlasRegion } from '@/game/arc/graphics/region';
+    42→import { Color } from '@/game/arc/graphics/color';
+    43→import { Mathf, Vec2 } from '@/game/arc/util/math';
+    44→import { Time } from '@/game/arc/util/time';
+    45→import { Log } from '@/game/arc/util/struct';
+    46→import { Groups } from '../entities/groups';
+    47→import type { Unit } from '../entities/unit';
+    48→// W17-R3 cross-task (orchestrator-applied): mech body sway — Java UnitType.java
+    49→// L1499-1509/L1597-1599 unit.trns(legOffset) around the body draw.
+    50→import { isMechUnit, mechSwayOffset } from '../entities/legs';
+    51→// W17-A6: BuildPlanView — the BuilderComp plan view consumed by the beam pass.
+    52→import type { BuildPlanView } from '../entities/unit';
+    53→import type { Bullet } from '../entities/bullets';
+    54→import {
+    55→  BasicBulletType,
+    56→  ContinuousLaserBulletType,
+    57→  Damage,
+    58→  LaserBulletType,
+    59→  SapBulletType,
+    60→  ShrapnelBulletType,
+    61→} from '../entities/bullets';
+    62→import type { BulletType } from '../entities/bullets';
+    63→import type { UnitType, Weapon, WeaponMount, UnitEngine } from '../content/units';
+    64→// W17-A6: BuildWeapon instanceof (Java type/weapons/BuildWeapon.java — the
+    65→// build beam of drawBuildBeam=false core units originates at its muzzle).
+    66→// Runtime import adds no cycle: content/units' graph never reaches this file.
+    67→import { BuildWeapon } from '../content/units';
+    68→import { Drawf } from '../entities/effects';
+    69→// graphics/drawf.ts is the canonical Drawf port (flameFront); the effects.ts
+    70→// Drawf above is the legacy minimal subset (tri/light) still used by the
+    71→// other bullet draw methods.
+    72→import { Drawf as GfxDrawf } from './drawf';
+    73→import { Vars } from '../core/vars';
+    74→import { state } from '../core/state'; // W17-A6: buildBeam range gate (BuilderComp L328)
+    75→import { Pal } from '../entities/effects'; // W17-A6: drawBuildingBeam L365 colors
+    76→import { Layer, randomSeedMax } from './layer';
+    77→import { partParams, flushHeatGlows } from './drawparts';
+    78→
+    79→// ---------------------------------------------------------------------------
+    80→// helpers
+    81→// ---------------------------------------------------------------------------
+    82→
+    83→/** Angles.trnsx(angle, x, y) — rotate a point (CCW math degrees).
+    84→ *  With a single length argument this is trnsx(angle, len) = len·cos(angle). */
+    85→function rotPointX(angle: number, x: number, y = 0): number {
+    86→  return x * Mathf.cosDeg(angle) - y * Mathf.sinDeg(angle);
+    87→}
+    88→
+    89→/** Angles.trnsy(angle, x, y). */
+    90→function rotPointY(angle: number, x: number, y = 0): number {
+    91→  return x * Mathf.sinDeg(angle) + y * Mathf.cosDeg(angle);
+    92→}
+    93→
+    94→const tmpColor = new Color();
+    95→const tmpColor2 = new Color();
+    96→// W17-R3: mech sway scratch vector (Java UnitType Tmp.v1).
+    97→const mechSwayVec = new Vec2();
+    98→
+    99→/** Java UnitType.cellColor — black → team color by health (pulsing when low). */
+   100→function cellColor(unit: Unit): Color {
+   101→  const f = Mathf.clamp(unit.maxHealth > 0 ? unit.health / unit.maxHealth : 1, 0, 1);
+   102→  return tmpColor
+   103→    .set(0, 0, 0, 1)
+   104→    .lerp(unit.team.color, Mathf.clamp(f + Mathf.absin(Time.time, Math.max(f * 5, 1), 1 - f), 0, 1));
+   105→}
+   106→
+   107→/** Java UnitType.applyColor — white hit flash / heal flash mix. */
+   108→function applyColor(unit: Unit): void {
+   109→  Draw.color();
+   110→  tmpColor2.set(1, 1, 1, 1);
+   111→  let mix = unit.hitTime;
+   112→  if (unit.healTime > 0) {
+   113→    tmpColor2.set(1, 1, 1, 1).lerp(unit.type.healColor, Mathf.clamp(unit.healTime - unit.hitTime));
+   114→    mix = Math.max(unit.hitTime, Mathf.clamp(unit.healTime));
+   115→  }
+   116→  Draw.mixcol(tmpColor2, Mathf.clamp(mix, 0, 1));
+   117→}
+   118→
+   119→/** Java UnitType.shadowTX/TY (flying shadow offset per elevation). */
+   120→const SHADOW_TX = -12;
+   121→const SHADOW_TY = -13;
+   122→/** Java Pal.shadow. */
+   123→const PAL_SHADOW = new Color(0, 0, 0, 0.22);
+   124→
+   125→// ---------------------------------------------------------------------------
+   126→// UnitRenderer implementation
+   127→// ---------------------------------------------------------------------------
+   128→
+   129→class UnitRendererImpl {
+   130→  private warnedNoAtlas = false;
+   131→  private sortedUnits: Unit[] = [];
+   132→
+   133→  private atlasReady(): boolean {
+   134→    if (Core.atlas === null || Draw.batch === null) {
+   135→      if (!this.warnedNoAtlas) {
+   136→        this.warnedNoAtlas = true;
+   137→        Log.warn('unitrenderer', 'no atlas bound — unit pass skipped');
+   138→      }
+   139→      return false;
+   140→    }
+   141→    return true;
+   142→  }
+   143→
+   144→  // ── unit shadows (before ground units) ───────────────────────────────────
+   145→
+   146→  /** Java UnitType.drawShadow (flying) / Drawf.shadow (ground soft blob). */
+   147→  drawUnder(): void {
+   148→    if (!this.atlasReady()) return;
+   149→    const atlas = Core.atlas!;
+   150→    const softShadow = atlas.opt('circle-shadow');
+   151→
+   152→    for (const unit of Groups.unit.all) {
+   153→      if (!unit.added) continue; // falling wrecks (dead-but-added) render like Java
+   154→      const type = unit.type;
+   155→
+   156→      // Java: the shadow draws INSIDE UnitType.draw (L1493-1495), behind the
+   157→      // `if(unit.inFogTo(player.team())) return;` gate (L1470) — fogged units
+   158→      // cast no shadow either (W14-FOG3 G4).
+   159→      if (unit.inFogTo(Vars.player.team)) continue;
+   160→
+   161→      if (unit.isFlying() || type.shadowElevation > 0) {
+   162→        // Java UnitType.drawShadow: full body sprite, Pal.shadow tint,
+   163→        // offset by shadowTX/TY · elevation, at min(Layer.darkness, z-1)
+   164→        const e = Mathf.clamp(unit.elevation, type.shadowElevation < 0 ? 0.2 : type.shadowElevation, 1)
+   165→          * type.shadowElevationScl;
+   166→        const region = atlas.opt(type.name);
+   167→        if (region !== null) {
+   168→          Draw.z(Math.min(Layer.darkness, Layer.groundUnit - 1));
+   169→          Draw.color(PAL_SHADOW);
+   170→          Draw.rect(region, unit.x + SHADOW_TX * e, unit.y + SHADOW_TY * e, unit.rotation - 90);
+   171→          Draw.color();
+   172→        }
+   173→      } else if (type.drawSoftShadow) {
+   174→        if (softShadow !== null) {
+   175→          Drawf.shadow(unit.x, unit.y, Math.max(unit.hitSize, 8) * 1.1);
+   176→        }
+   177→      }
+   178→    }
+   179→    Draw.color();
+   180→  }
+   181→
+   182→  // ── ground units ─────────────────────────────────────────────────────────
+   183→
+   184→  /** Grounded units, y-sorted (painter's order), at Layer.groundUnit. */
+   185→  drawGround(): void {
+   186→    if (!this.atlasReady()) return;
+   187→    this.sortedUnits.length = 0;
+   188→    for (const unit of Groups.unit.all) {
+   189→      if (!unit.added || unit.isFlying()) continue; // wrecks mid-fall have elevation>=0.09 → drawn
+   190→      this.sortedUnits.push(unit);
+   191→    }
+   192→    this.sortedUnits.sort((a, b) => a.y - b.y || a.id - b.id);
+   193→    for (const unit of this.sortedUnits) {
+   194→      this.drawUnit(unit);
+   195→    }
+   196→    // RegionPart heat glows queue at z+heatLayerOffset — Java's sorted batch
+   197→    // draws them above every same-layer body; flush keeps that order
+   198→    // (before bullets/effects, which sit above groundUnit+1 in Layer.java).
+   199→    flushHeatGlows();
+   200→  }
+   201→
+   202→  // ── flying units (after effects; Java Layer.flyingUnit) ──────────────────
+   203→
+   204→  /** Flying units at Layer.flyingUnit, y-sorted. */
+   205→  drawFlying(): void {
+   206→    if (!this.atlasReady()) return;
+   207→    this.sortedUnits.length = 0;
+   208→    for (const unit of Groups.unit.all) {
+   209→      if (!unit.added || !unit.isFlying()) continue;
+   210→      this.sortedUnits.push(unit);
+   211→    }
+   212→    this.sortedUnits.sort((a, b) => a.y - b.y || a.id - b.id);
+   213→    for (const unit of this.sortedUnits) {
+   214→      Draw.z(Layer.flyingUnit);
+   215→      this.drawUnit(unit);
+   216→    }
+   217→    // heat glows at flyingUnit+1 sort above all flying bodies (Java L146).
+   218→    flushHeatGlows();
+   219→  }
+   220→
+   221→  // ── the unit draw itself (UnitType.draw subset) ──────────────────────────
+   222→
+   223→  private drawUnit(unit: Unit): void {
+   224→    const atlas = Core.atlas!;
+   225→    const type = unit.type;
+   226→    // W17-R3: module-level scratch for the mech sway offset (Java Tmp.v1).
+   227→    
+   228→    // Java: UnitType.java L1469-1471 — `if(unit.inFogTo(Vars.player.team()))
+   229→    // return;` units in fog are NOT drawn at all (no wasVisible stickiness
+   230→    // like buildings — units move; W14-FOG3 G4). With the fog rule off
+   231→    // inFogTo is false, so behavior is unchanged (Ground Zero).
+   232→    if (unit.inFogTo(Vars.player.team)) return;
+   233→
+   234→    // Java: z = groundLayer + clamp(hitSize/4000, 0, 0.01) (ground) or flyingLayer
+   235→    const z = unit.isFlying()
+   236→      ? (type.flyingLayer > 0 ? type.flyingLayer : Layer.flyingUnit)
+   237→      : type.groundLayer + Mathf.clamp(type.hitSize / 4000, 0, 0.01);
+   238→    Draw.z(z);
+   239→
+   240→    // soft body shadow directly under the unit (Java drawSoftShadow at z-0.01):
+   241→    // region picked by shape/size, size = max(region dims)·scl·softShadowScl·1.6
+   242→    if (type.drawSoftShadow) {
+   243→      const bodyRegion = atlas.opt(type.name);
+   244→      const shadowRegion = type.squareShape
+   245→        ? atlas.opt('square-shadow')
+   246→        : (type.hitSize <= 10 ? atlas.opt('particle') : atlas.opt('circle-shadow'));
+   247→      if (bodyRegion !== null && shadowRegion !== null) {
+   248→        Draw.z(Math.min(z - 0.01, Layer.bullet - 1));
+   249→        Draw.color(0, 0, 0, 0.4);
+   250→        const size = Math.max(bodyRegion.width, bodyRegion.height) * Draw.scl * type.softShadowScl * 1.6;
+   251→        Draw.rect(shadowRegion, unit.x, unit.y, size, size, unit.rotation - 90);
+   252→        Draw.color();
+   253→        Draw.z(z);
+   254→      }
+   255→    }
+   256→
+   257→    // outline under the body (Java drawOutline, z-0.02 handled by order)
+   258→    // W17-R3: mech body sway — Java UnitType.java L1499-1509 applies the leg
+   259→    // offset (unit.trns(legOffset)) to EVERYTHING drawn for the unit body.
+   260→    const mechSway = isMechUnit(type);
+   261→    if (mechSway) {
+   262→      mechSwayOffset(unit, mechSwayVec);
+   263→      unit.x += mechSwayVec.x;
+   264→      unit.y += mechSwayVec.y;
+   265→    }
+   266→    const outline = atlas.opt(`${type.name}-outline`);
+   267→    if (outline !== null) {
+   268→      applyColor(unit);
+   269→      Draw.colorLerp(Draw.getColor(), type.outlineColor, 1);
+   270→      Draw.rect(outline, unit.x, unit.y, unit.rotation - 90);
+   271→      Draw.reset();
+   272→    }
+   273→
+   274→    // outlines of NON-top weapons, under the body (Java drawWeaponOutlines,
+   275→    // UnitType.java L1537 — alpha/beta/gamma's small-*-weapon are top=false)
+   276→    this.drawWeaponOutlines(unit, type);
+   277→
+   278→    // engine flames below the body when flying (Java drawEngines)
+   279→    if (type.engines.length > 0 && (unit.isFlying() || !type.useEngineElevation)) {
+   280→      this.drawEngines(unit, type);
+   281→    }
+   282→
+   283→    // body (Java drawBody)
+   284→    applyColor(unit);
+   285→    const body = atlas.opt(type.name);
+   286→    if (body !== null) {
+   287→      Draw.rect(body, unit.x, unit.y, unit.rotation - 90);
+   288→    }
+   289→
+   290→    // cell — team color (Java drawCell; '<name>-cell' falls back to 'power-cell')
+   291→    if (type.drawCell) {
+   292→      const cell = atlas.opt(`${type.name}-cell`) ?? atlas.opt('power-cell');
+   293→      if (cell !== null) {
+   294→        applyColor(unit);
+   295→        Draw.color(cellColor(unit));
+   296→        Draw.rect(cell, unit.x, unit.y, unit.rotation - 90);
+   297→        Draw.reset();
+   298→      }
+   299→    }
+   300→
+   301→    // weapons (Java drawWeapons — after body)
+   302→    this.drawWeapons(unit, type);
+   303→
+   304→    // carried item (Java drawItems)
+   305→    if (type.drawItems && unit.stack.amount > 0 && unit.stack.item !== null) {
+   306→      const itemRegion = atlas.opt(unit.stack.item.name);
+   307→      if (itemRegion !== null) {
+   308→        const backX = unit.x + rotPointX(unit.rotation + 180, type.itemOffsetY);
+   309→        const backY = unit.y + rotPointY(unit.rotation + 180, type.itemOffsetY);
+   310→        Draw.color();
+   311→        Draw.rect(itemRegion, backX, backY, 5, 5);
+   312→      }
+   313→    }
+   314→
+   315→    // shield bubble (Java drawShield, UnitType.java L1641-1648)
+   316→    if (unit.shieldAlpha > 0 && type.drawShields) {
+   317→      const radius = unit.hitSize * 1.3;
+   318→      tmpColor2.setc(type.shieldColor ?? unit.team.color)
+   319→        .lerp(Color.white, Mathf.clamp(unit.hitTime / 2))
+   320→        .aof(0.7 * Mathf.clamp(unit.shieldAlpha, 0, 1));
+   321→      Fill.light(unit.x, unit.y, Lines.circleVertices(radius), radius, Color.clear, tmpColor2);
+   322→      Draw.color();
+   323→    }
+   324→
+   325→    // unit-level DrawParts (Java UnitType.draw L1558-1576 — after shields,
+   326→    // before abilities; each part reads mount[weaponIndex] progress)
+   327→    if (type.parts.length > 0) {
+   328→      for (const part of type.parts) {
+   329→        const mount = unit.mounts.length > part.weaponIndex ? unit.mounts[part.weaponIndex] : null;
+   330→        if (mount != null) {
+   331→          const mountRecoil = Number.isFinite(mount.recoil) ? mount.recoil : 0;
+   332→          partParams.set(mount.warmup, mount.reload / mount.weapon.reload, mount.smoothReload,
+   333→            mount.heat, mountRecoil, mount.charge, unit.x, unit.y, unit.rotation);
+   334→        } else {
+   335→          partParams.set(0, 0, 0, 0, 0, 0, unit.x, unit.y, unit.rotation);
+   336→        }
+   337→
+   338→        // Java: unit instanceof Scaled → params.life = fin() (missiles)
+   339→        if (type.isMissile && unit.lifetime > 0) {
+   340→          partParams.life = unit.time / unit.lifetime;
+   341→        }
+   342→
+   343→        applyColor(unit);
+   344→        part.loadOnce(type.name);
+   345→        part.draw(partParams);
+   346→      }
+   347→    }
+   348→
+   349→    // NOTE: no world-space health bar — Java UnitType.draw has none; unit
+   350→    // health bars exist only in the hover/selection display TABLE (UnitComp
+   351→    // .display → type.display, a scene UI element, not a world draw).
+   352→
+   353→    // W17-R3: restore the mech sway offset (Java UnitType.java L1597-1599).
+   354→    if (mechSway) {
+   355→      unit.x -= mechSwayVec.x;
+   356→      unit.y -= mechSwayVec.y;
+   357→    }
+   358→
+   359→    Draw.reset();
+   360→    Draw.mixcol(null);
+   361→  }
+   362→
+   363→  /** Java UnitType.UnitEngine.draw — thruster circles with pulsing radius. */
+   364→  private drawEngines(unit: Unit, type: UnitType): void {
+   365→    const scale = type.useEngineElevation ? unit.elevation : 1;
+   366→    if (scale <= 0.0001) return;
+   367→    const rot = unit.rotation - 90;
+   368→    const color = type.engineColor ?? unit.team.color;
+   369→
+   370→    for (const engine of type.engines) {
+   371→      const ex = rotPointX(rot, engine.x, engine.y);
+   372→      const ey = rotPointY(rot, engine.x, engine.y);
+   373→      const rad = (engine.radius + Mathf.absin(Time.time, 2, engine.radius / 4)) * scale;
+   374→
+   375→      Draw.color(color);
+   376→      Fill.circle(unit.x + ex, unit.y + ey, rad);
+   377→      Draw.color(type.engineColorInner);
+   378→      Fill.circle(
+   379→        unit.x + ex - rotPointX(rot + engine.rotation, rad / 4),
+   380→        unit.y + ey - rotPointY(rot + engine.rotation, rad / 4),
+   381→        rad / 2,
+   382→      );
+   383→    }
+   384→    Draw.color();
+   385→  }
+   386→
+   387→  /** Shared weapon mount position (Java Weapon.draw() L217-222):
+   388→   *   rotation = unit.rotation - 90,
+   389→   *   realRecoil = pow(mount.recoil, recoilPow) * recoil,
+   390→   *   weaponRotation = rotation + (rotate ? mount.rotation : baseRotation),
+   391→   *   wx/wy = unit.x/y + trns(rotation, x, y) + trns(weaponRotation, 0, -realRecoil).
+   392→   *  NaN guards (see drawWeapon comment): recoil falls back to 0, rotation to
+   393→   *  the weapon's base rotation — the values Java starts every mount at. */
+   394→  private weaponPos(unit: Unit, weapon: Weapon, mount: WeaponMount): {
+   395→    x: number; y: number; weaponRotation: number;
+   396→  } {
+   397→    const mountRecoil = Number.isFinite(mount.recoil) ? mount.recoil : 0;
+   398→    const mountRotation = Number.isFinite(mount.rotation) ? mount.rotation : weapon.baseRotation;
+   399→
+   400→    const rotation = unit.rotation - 90;
+   401→    const realRecoil = Math.pow(mountRecoil, weapon.recoilPow) * weapon.recoil;
+   402→    const weaponRotation = rotation + (weapon.rotate ? mountRotation : weapon.baseRotation);
+   403→    return {
+   404→      x: unit.x + rotPointX(rotation, weapon.x, weapon.y)
+   405→        + rotPointX(weaponRotation, 0, -realRecoil),
+   406→      y: unit.y + rotPointY(rotation, weapon.x, weapon.y)
+   407→        + rotPointY(weaponRotation, 0, -realRecoil),
+   408→      weaponRotation,
+   409→    };
+   410→  }
+   411→
+   412→  /** Java Weapon.drawOutline — '<name>-outline' region at the mount position.
+   413→   *  Called for NON-top weapons by drawWeaponOutlines (under the body) and for
+   414→   *  top weapons inside drawWeapon (Weapon.java L228-230 + L269-283). */
+   415→  private drawWeaponOutlineRegion(
+   416→    unit: Unit, weapon: Weapon, mount: WeaponMount, outline: AtlasRegion,
+   417→  ): void {
+   418→    const p = this.weaponPos(unit, weapon, mount);
+   419→    const prevXscl = Draw.xscl;
+   420→    if (weapon.flipSprite) Draw.xscl = -Draw.xscl;
+   421→    Draw.rect(outline, p.x, p.y, p.weaponRotation);
+   422→    Draw.xscl = prevXscl;
+   423→  }
+   424→
+   425→  /** Java UnitType.drawWeaponOutlines (UnitType.java L1742-1759) — outline
+   426→   *  pass for weapons with top=false, run BEFORE engines/body so the body
+   427→   *  covers their inner half (applyColor + applyOutlineColor + per-weapon
+   428→   *  layerOffset, then Draw.reset()). */
+   429→  private drawWeaponOutlines(unit: Unit, type: UnitType): void {
+   430→    const atlas = Core.atlas!;
+   431→    let any = false;
+   432→    for (const mount of unit.mounts) {
+   433→      if (!mount.weapon.top && atlas.opt(`${mount.weapon.name}-outline`) !== null) {
+   434→        any = true;
+   435→        break;
+   436→      }
+   437→    }
+   438→    if (!any) return;
+   439→
+   440→    applyColor(unit);
+   441→    // Java applyOutlineColor: colorLerp(Draw.getColor(), outlineColor, 1)
+   442→    Draw.colorLerp(Draw.getColor(), type.outlineColor, 1);
+   443→
+   444→    for (const mount of unit.mounts) {
+   445→      const weapon = mount.weapon;
+   446→      if (weapon.top) continue;
+   447→      const outline = atlas.opt(`${weapon.name}-outline`);
+   448→      if (outline === null) continue;
+   449→
+   450→      const z = Draw.z();
+   451→      Draw.z(z + (weapon.layerOffset ?? 0));
+   452→      this.drawWeaponOutlineRegion(unit, weapon, mount, outline);
+   453→      Draw.z(z);
+   454→    }
+   455→    Draw.reset();
+   456→  }
+   457→
+   458→  /** Java Weapon.draw (region + cell + heat, recoil applied, weapon DrawParts
+   459→   *  under L232-244 / over L271-281). mount.recoil/mount.rotation NaN guards
+   460→   *  kept as legacy safety (the root cause — approachDelta without delta — was
+   461→   *  fixed in arc/util/math.ts; see W8-D2 cross-task #2). */
+   462→  private drawWeapon(unit: Unit, type: UnitType, mount: WeaponMount): void {
+   463→    const atlas = Core.atlas!;
+   464→    const weapon: Weapon = mount.weapon;
+   465→
+   466→    const z = Draw.z();
+   467→    Draw.z(z + (weapon.layerOffset ?? 0));
+   468→
+   469→    const pos = this.weaponPos(unit, weapon, mount);
+   470→    const wx = pos.x;
+   471→    const wy = pos.y;
+   472→    const weaponRotation = pos.weaponRotation;
+   473→
+   474→    if (weapon.shadow > 0) {
+   475→      Drawf.shadow(wx, wy, weapon.shadow);
+   476→    }
+   477→
+   478→    // outline under top weapons
+   479→    const outline = atlas.opt(`${weapon.name}-outline`);
+   480→    if (weapon.top && outline !== null) {
+   481→      applyColor(unit);
+   482→      Draw.colorLerp(Draw.getColor(), type.outlineColor, 1);
+   483→      Draw.rect(outline, wx, wy, weaponRotation);
+   484→      Draw.reset();
+   485→    }
+   486→
+   487→    // UNDER weapon parts (Java Weapon.draw L232-244) — drawn before the sprite
+   488→    if (weapon.parts.length > 0) {
+   489→      const mountRecoil = Number.isFinite(mount.recoil) ? mount.recoil : 0;
+   490→      partParams.set(mount.warmup, mount.reload / weapon.reload, mount.smoothReload,
+   491→        mount.heat, mountRecoil, mount.charge, wx, wy, weaponRotation + 90);
+   492→      partParams.sideMultiplier = weapon.flipSprite ? -1 : 1;
+   493→
+   494→      for (const part of weapon.parts) {
+   495→        partParams.setRecoil(part.recoilIndex >= 0 && mount.recoils != null
+   496→          ? mount.recoils[part.recoilIndex] : mountRecoil);
+   497→        if (part.under) {
+   498→          applyColor(unit);
+   499→          part.loadOnce(weapon.name);
+   500→          part.draw(partParams);
+   501→        }
+   502→      }
+   503→    }
+   504→
+   505→    // mirrored weapons flip the sprite (Java Draw.xscl *= -sign(flipSprite))
+   506→    const prevXscl = Draw.xscl;
+   507→    if (weapon.flipSprite) Draw.xscl = -Draw.xscl;
+   508→
+   509→    applyColor(unit);
+   510→    const region = atlas.opt(weapon.name);
+   511→    if (region !== null) {
+   512→      Draw.rect(region, wx, wy, weaponRotation);
+   513→    }
+   514→
+   515→    // weapon cell (team color)
+   516→    const cellRegion = atlas.opt(`${weapon.name}-cell`);
+   517→    if (cellRegion !== null) {
+   518→      Draw.color(cellColor(unit));
+   519→      Draw.rect(cellRegion, wx, wy, weaponRotation);
+   520→      Draw.color();
+   521→    }
+   522→
+   523→    // heat glow — Java Weapon.draw L261-266 draws the heat region with
+   524→    // Draw.blend(Blending.additive) = (SRC_ALPHA, ONE, ONE, ONE_MINUS_SRC_ALPHA)
+   525→    // (arc Blending.java L8), then restores normal blending.
+   526→    const heatRegion = atlas.opt(`${weapon.name}-heat`);
+   527→    if (heatRegion !== null && mount.heat > 0) {
+   528→      Draw.color(weapon.heatColor, Mathf.clamp(mount.heat, 0, 1));
+   529→      Draw.batch!.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
+   530→      Draw.rect(heatRegion, wx, wy, weaponRotation);
+   531→      Draw.batch!.blend();
+   532→      Draw.color();
+   533→    }
+   534→
+   535→    Draw.xscl = prevXscl;
+   536→
+   537→    // OVER weapon parts (Java Weapon.draw L271-281) — after the sprite + heat
+   538→    if (weapon.parts.length > 0) {
+   539→      for (const part of weapon.parts) {
+   540→        partParams.setRecoil(part.recoilIndex >= 0 && mount.recoils != null
+   541→          ? mount.recoils[part.recoilIndex] : (Number.isFinite(mount.recoil) ? mount.recoil : 0));
+   542→        if (!part.under) {
+   543→          applyColor(unit);
+   544→          part.loadOnce(weapon.name);
+   545→          part.draw(partParams);
+   546→        }
+   547→      }
+   548→    }
+   549→
+   550→    // Java Weapon.draw L283: Draw.xscl = 1f
+   551→    Draw.xscl = 1;
+   552→    Draw.z(z);
+   553→  }
+   554→
+   555→  /** Java UnitType.drawWeapons. */
+   556→  private drawWeapons(unit: Unit, type: UnitType): void {
+   557→    applyColor(unit);
+   558→    for (const mount of unit.mounts) {
+   559→      this.drawWeapon(unit, type, mount);
+   560→    }
+   561→    Draw.reset();
+   562→  }
+   563→
+   564→  // ── W17-A6: build beams (Java UnitType.draw L1473 → BuilderComp.drawBuilding) ──
+   565→
+   566→  /**
+   567→   * Java UnitType.draw L1473-1475: `if(buildSpeed > 0f) unit.drawBuilding();`
+   568→   * — every builder unit draws its build beam inside its own draw call.
+   569→   * Java's z-sorted batch places the beam at Layer.buildBeam (122), ABOVE
+   570→   * overlayUI (120) and every flying unit (115); this port's batch is
+   571→   * pass-ordered, so the whole pass runs from renderer.ts after the overlay
+   572→   * callbacks and before the z-queue flush (same layering intent). The
+   573→   * mining beam (Layer.flyingUnit+0.1) stays in the input handler's overlay
+   574→   * pass — the established pass-ordered deviation (inputhandler L4171-4184).
+   575→   */
+   576→  drawBuildBeams(): void {
+   577→    if (!this.atlasReady()) return;
+   578→    for (const unit of Groups.unit.all) {
+   579→      if (!unit.added || unit.dead) continue;
+   580→      // Java L1470: fogged units draw nothing (drawBuilding included).
+   581→      if (unit.inFogTo(Vars.player.team)) continue;
+   582→      // Java L1473: buildSpeed > 0f gate.
+   583→      if (unit.type.buildSpeed <= 0) continue;
+   584→      this.drawBuilding(unit);
+   585→    }
+   586→    Draw.reset();
+   587→  }
+   588→
+   589→  /** Java BuilderComp.drawBuilding (L317-347). */
+   590→  private drawBuilding(unit: Unit): void {
+   591→    // Java L319-320: nothing to draw while inactive with no last plan.
+   592→    const active = unit.activelyBuilding();
+   593→    if (!active && unit.lastActiveBuild == null) return;
+   594→
+   595→    // Java L324: plan = active ? buildPlan() : lastActive.
+   596→    const plan = active ? unit.buildPlan() : unit.lastActiveBuild;
+   597→    if (plan == null) return;
+   598→
+   599→    // Java L325/L328 + L356/L358: `Tile tile = plan.tile(); if(tile == null
+   600→    // || !within(plan, ...buildRange)) return;` — infinite/editor are always
+   601→    // in range (Java passes Float.MAX_VALUE).
+   602→    if (!unit.buildPlanTileValid(plan)) return;
+   603→    const range = state.isEditor || state.rules.infiniteResources
+   604→      ? Number.POSITIVE_INFINITY : unit.type.buildRange;
+   605→    if (!unit.within(plan.drawx, plan.drawy, range)) return;
+   606→
+   607→    // (Java L333-338 re-draws remote players' plans — no multiplayer units.)
+   608→
+   609→    if (unit.type.drawBuildBeam) {
+   610→      // Java L340-345: focusLen = buildBeamOffset + absin(time, 3f, 0.6f);
+   611→      // px/py = unit pos + trns(rotation, focusLen).
+   612→      const focusLen = unit.type.buildBeamOffset + Mathf.absin(Time.time, 3, 0.6);
+   613→      const px = unit.x + rotPointX(unit.rotation, focusLen);
+   614→      const py = unit.y + rotPointY(unit.rotation, focusLen);
+   615→      this.drawBuildingBeam(unit, px, py, plan, active);
+   616→    } else {
+   617→      // Java BuildWeapon.draw (type/weapons/BuildWeapon.java L48-65): when the
+   618→      // type disables the standard beam (incite, UnitTypes.java L4473), the
+   619→      // beam originates at the build weapon's muzzle instead — while
+   620→      // activelyBuilding. Muzzle: weapon pos + trns(weaponRotation, shootX,
+   621→      // shootY) (Java wx/wy + px/py).
+   622→      if (!active) return;
+   623→      for (const mount of unit.mounts) {
+   624→        if (!(mount.weapon instanceof BuildWeapon)) continue;
+   625→        const pos = this.weaponPos(unit, mount.weapon, mount);
+   626→        const px = pos.x + rotPointX(pos.weaponRotation, mount.weapon.shootX, mount.weapon.shootY);
+   627→        const py = pos.y + rotPointY(pos.weaponRotation, mount.weapon.shootX, mount.weapon.shootY);
+   628→        this.drawBuildingBeam(unit, px, py, plan, active);
+   629→        break;
+   630→      }
+   631→    }
+   632→  }
+   633→
+   634→  /** Java BuilderComp.drawBuildingBeam (L349-380). */
+   635→  private drawBuildingBeam(unit: Unit, px: number, py: number, plan: BuildPlanView, active: boolean): void {
+   636→    // Java L362: size = breaking ? (active ? tile.block().size : lastSize)
+   637→    // : plan.block.size — the breaking size is baked into BuildPlanView.size
+   638→    // while active; lastSize carries the fade.
+   639→    const size = plan.breaking ? (active ? plan.size : unit.lastBuildSize) : plan.size;
+   640→    // Java L365: Lines.stroke(1f, plan.breaking ? Pal.remove : Pal.accent).
+   641→    const color = plan.breaking ? Pal.remove : Pal.accent;
+   642→
+   643→    Lines.stroke(1, color);
+   644→    Draw.z(Layer.buildBeam); // Java L366 (tracked z-hint — the pass provides the position)
+   645→
+   646→    // Java L368: Draw.alpha(buildAlpha).
+   647→    Draw.alpha(unit.buildAlpha);
+   648→
+   649→    // Java L370-372: fading beam without a construction site on the tile
+   650→    // keeps a solid square at the plan position.
+   651→    if (!active && !unit.hasConstructSite(plan.x, plan.y)) {
+   652→      Fill.square(plan.drawx, plan.drawy, (size * Vars.tilesize) / 2);
+   653→    }
+   654→
+   655→    // Java L374: Drawf.buildBeam(px, py, tx, ty, tilesize * size / 2f).
+   656→    GfxDrawf.buildBeam(px, py, plan.drawx, plan.drawy, (Vars.tilesize * size) / 2);
+   657→
+   658→    // Java L376: Fill.square(px, py, 1.8f + absin(time, 2.2f, 1.1f),
+   659→    // rotation + 45) — the rotating focus square at the beam origin (arc
+   660→    // Fill.square 4-arg = rotated rect).
+   661→    Fill.squareRot(px, py, 1.8 + Mathf.absin(Time.time, 2.2, 1.1), unit.rotation + 45);
+   662→
+   663→    Draw.reset(); // Java L378
+   664→  }
+   665→
+   666→  // ── bullets ──────────────────────────────────────────────────────────────
+   667→
+   668→  /** All bullets at Layer.bullet (Java BulletComp.draw → type.draw(b)). */
+   669→  drawBullets(): void {
+   670→    if (!this.atlasReady()) return;
+   671→    Draw.z(Layer.bullet);
+   672→    for (const bullet of Groups.bullet.all) {
+   673→      if (!bullet.added || bullet.dead) continue;
+   674→      this.drawBullet(bullet);
+   675→    }
+   676→    Draw.reset();
+   677→    Draw.mixcol(null);
+   678→  }
+   679→
+   680→  /** BulletComp.draw dispatch. */
+   681→  private drawBullet(b: Bullet): void {
+   682→    const type = b.type as BulletType;
+   683→    if (type instanceof BasicBulletType) {
+   684→      this.drawBasicBullet(b, type);
+   685→    } else if (type instanceof LaserBulletType) {
+   686→      this.drawLaserBullet(b, type);
+   687→    } else if (type instanceof SapBulletType) {
+   688→      this.drawSapBullet(b, type);
+   689→    } else if (type instanceof ShrapnelBulletType) {
+   690→      this.drawShrapnelBullet(b, type);
+   691→    } else if (type instanceof ContinuousLaserBulletType) {
+   692→      // ContinuousLaserBulletType IS a real drawn bullet (meltdown beam) —
+   693→      // ContinuousLaserBulletType.java L44-72, not effect-driven.
+   694→      this.drawContinuousLaserBullet(b, type);
+   695→    }
+   696→    // Rail/Lightning/Fire draw through their effects; nothing here.
+   697→  }
+   698→
+   699→  /** Java BasicBulletType.draw. */
+   700→  private drawBasicBullet(b: Bullet, type: BasicBulletType): void {
+   701→    const atlas = Core.atlas!;
+   702→    const shrink = type.shrinkSlope ? b.fout() * b.fout() : b.fout();
+   703→    const height = type.height * ((1 - type.shrinkY) + type.shrinkY * shrink);
+   704→    const width = type.width * ((1 - type.shrinkX) + type.shrinkX * shrink);
+   705→    const offset = -90
+   706→      + (type.spin !== 0 ? randomSeedMax(b.id, 360) + b.time * type.spin : 0)
+   707→      + type.rotationOffset;
+   708→
+   709→    const mix = tmpColor.setc(type.mixColorFrom).lerp(type.mixColorTo, b.fin());
+   710→    Draw.mixcol(mix, mix.a);
+   711→
+   712→    const front = atlas.opt(type.sprite);
+   713→    const back = atlas.opt(type.backSprite ?? `${type.sprite}-back`);
+   714→    if (back !== null) {
+   715→      Draw.color(type.backColor);
+   716→      Draw.rect(back, b.x, b.y, width, height, b.rotationValue() + offset);
+   717→    }
+   718→    if (front !== null) {
+   719→      Draw.color(type.frontColor);
+   720→      Draw.rect(front, b.x, b.y, width, height, b.rotationValue() + offset);
+   721→    }
+   722→    Draw.reset();
+   723→    Draw.mixcol(null);
+   724→  }
+   725→
+   726→  /** Java LaserBulletType.draw (lancer beam). */
+   727→  private drawLaserBullet(b: Bullet, type: LaserBulletType): void {
+   728→    const realLength = b.fdata;
+   729→    const f = Mathf.curve(b.fin(), 0, 0.2);
+   730→    const baseLen = realLength * f;
+   731→    let cwidth = type.width;
+   732→    let compound = 1;
+   733→
+   734→    Lines.stroke(cwidth * b.fout());
+   735→    Lines.lineAngle(b.x, b.y, b.rotationValue(), baseLen);
+   736→    for (const color of type.colors) {
+   737→      Draw.color(color);
+   738→      cwidth *= type.lengthFalloff;
+   739→      Lines.stroke(cwidth * b.fout());
+   740→      Lines.lineAngleCap(b.x, b.y, b.rotationValue(), baseLen, false);
+   741→      const vx = rotPointX(b.rotationValue(), baseLen);
+   742→      const vy = rotPointY(b.rotationValue(), baseLen);
+   743→      Drawf.tri(b.x + vx, b.y + vy, Lines.getStroke(), cwidth * 2 + type.width / 2, b.rotationValue());
+   744→      Fill.circle(b.x, b.y, 1 * cwidth * b.fout());
+   745→      for (const i of [-1, 1]) {
+   746→        Drawf.tri(b.x, b.y, type.sideWidth * b.fout() * cwidth, type.sideLength * compound,
+   747→          b.rotationValue() + type.sideAngle * i);
+   748→      }
+   749→      compound *= type.lengthFalloff;
+   750→    }
+   751→    Draw.reset();
+   752→  }
+   753→
+   754→  /** Java SapBulletType.draw (laser region beam). */
+   755→  private drawSapBullet(b: Bullet, type: SapBulletType): void {
+   756→    const atlas = Core.atlas!;
+   757→    const data = b.data as { x: number; y: number } | null | undefined;
+   758→    if (data == null || typeof data.x !== 'number') return;
+   759→    const tx = data.x + (b.x - data.x) * b.fin();
+   760→    const ty = data.y + (b.y - data.y) * b.fin();
+   761→
+   762→    Draw.color(type.color);
+   763→    const laser = atlas.opt(type.sprite);
+   764→    const laserEnd = atlas.opt(`${type.sprite}-end`);
+   765→    if (laser !== null && laserEnd !== null) {
+   766→      // Java Drawf.laser(line, edge, x, y, x2, y2, width * fout())
+   767→      const scl = 8 * (type.width * b.fout()) * Draw.scl;
+   768→      const rot = Math.atan2(ty - b.y, tx - b.x) * Mathf.degRad;
+   769→      const vx = Mathf.cosDeg(rot) * scl;
+   770→      const vy = Mathf.sinDeg(rot) * scl;
+   771→      Draw.rect(laser, (b.x + tx) / 2, (b.y + ty) / 2,
+   772→        Mathf.dst(b.x, b.y, tx, ty), type.width * b.fout() * 8, rot - 90);
+   773→      Draw.rect(laserEnd, b.x + vx, b.y + vy, scl * 2, scl * 2, rot - 90);
+   774→      Draw.rect(laserEnd, tx - vx, ty - vy, scl * 2, scl * 2, rot + 90);
+   775→    } else {
+   776→      Lines.stroke(type.width * 8 * b.fout());
+   777→      Lines.line(b.x, b.y, tx, ty);
+   778→    }
+   779→    Draw.reset();
+   780→  }
+   781→
+   782→  /** Java ContinuousLaserBulletType.draw (meltdown beam) — L44-72, verbatim. */
+   783→  private drawContinuousLaserBullet(b: Bullet, type: ContinuousLaserBulletType): void {
+   784→    // Java L45: fade out over the last fadeTime ticks.
+   785→    const fout = Mathf.clamp(
+   786→      b.time > b.lifetime - type.fadeTime
+   787→        ? 1 - (b.time - (b.lifetime - type.fadeTime)) / type.fadeTime
+   788→        : 1,
+   789→    );
+   790→    const realLength = Damage.findLength(b, type.length * fout, type.laserAbsorb, type.pierceCap);
+   791→    const rot = b.rotationValue();
+   792→
+   793→    for (let i = 0; i < type.colors.length; i++) {
+   794→      Draw.color(tmpColor.setc(type.colors[i]).mulFloat(1 + Mathf.absin(Time.time, 1, 0.1)));
+   795→
+   796→      const colorFin = i / (type.colors.length - 1);
+   797→      const baseStroke = Mathf.lerp(type.strokeFrom, type.strokeTo, colorFin);
+   798→      const stroke = (type.width + Mathf.absin(Time.time, type.oscScl, type.oscMag)) * fout * baseStroke;
+   799→      const ellipseLenScl = Mathf.lerp(1 - i / type.colors.length, 1, type.pointyScaling);
+   800→
+   801→      Lines.stroke(stroke);
+   802→      Lines.lineAngleCap(b.x, b.y, rot, Math.max(0, realLength - type.frontLength), false);
+   803→
+   804→      // back ellipse
+   805→      GfxDrawf.flameFront(b.x, b.y, type.divisions, rot + 180, type.backLength, stroke / 2);
+   806→
+   807→      // front ellipse (Tmp.v1.trnsExact(rot, max(0, realLength - frontLength)))
+   808→      const vx = rotPointX(rot, Math.max(0, realLength - type.frontLength));
+   809→      const vy = rotPointY(rot, Math.max(0, realLength - type.frontLength));
+   810→      GfxDrawf.flameFront(b.x + vx, b.y + vy, type.divisions, rot, type.frontLength * ellipseLenScl, stroke / 2);
+   811→    }
+   812→
+   813→    // Java L70-73: Drawf.light beam (no light renderer — no-op) + Draw.reset().
+   814→    Draw.reset();
+   815→  }
+   816→
+   817→  /** Java ShrapnelBulletType.draw (toxopid beam). */
+   818→  private drawShrapnelBullet(b: Bullet, type: ShrapnelBulletType): void {
+   819→    const realLength = b.fdata;
+   820→    const rot = b.rotationValue();
+   821→    Draw.colorLerp(type.fromColor, type.toColor, b.fin());
+   822→    const serrations = 3;
+   823→    const serrationSpacing = 6;
+   824→    for (let i = 0; i < Math.trunc((serrations * realLength) / type.length); i++) {
+   825→      const px = rotPointX(rot, i * serrationSpacing);
+   826→      const py = rotPointY(rot, i * serrationSpacing);
+   827→      const sl = Mathf.clamp(b.fout() - 0.5) * (10 - i * 2);
+   828→      Drawf.tri(b.x + px, b.y + py, 6, sl, rot + 90);
+   829→      Drawf.tri(b.x + px, b.y + py, 6, sl, rot - 90);
+   830→    }
+   831→    Drawf.tri(b.x, b.y, type.width * b.fout(), realLength + 4, rot);
+   832→    Drawf.tri(b.x, b.y, type.width * b.fout(), 10, rot + 180);
+   833→    Draw.reset();
+   834→  }
+   835→
+   836→  // ── full pass (renderer entry) ───────────────────────────────────────────
+   837→
+   838→  /** ground units → bullets (renderer interleaves Effect.render + flying). */
+   839→  draw(): void {
+   840→    this.drawGround();
+   841→    this.drawBullets();
+   842→  }
+   843→
+   844→  /** convenience: everything except flying (for tests / simple embeds). */
+   845→  drawAll(): void {
+   846→    this.drawUnder();
+   847→    this.drawGround();
+   848→    this.drawBullets();
+   849→    this.drawFlying();
+   850→  }
+   851→}
+   852→
+   853→/** The unit renderer singleton (mindustry has no dedicated class; the Java
+   854→ *  Renderer + UnitComp.draw chain is split into renderer.ts + this module). */
+   855→export const unitrenderer = new UnitRendererImpl();
+   856→
+   857→// re-exported types for the renderer API surface
+   858→export type { Unit, Bullet, UnitType, Weapon, WeaponMount, UnitEngine, AtlasRegion };
+   859→

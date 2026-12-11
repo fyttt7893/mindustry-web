@@ -57,7 +57,7 @@ import { Fi } from '@/game/arc/files/fi';
 import { Time } from '@/game/arc/util/time';
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { Events, PlayEvent, ResetEvent, SectorCaptureEvent, Trigger } from '@/game/mindustry/core/events';
-import { parseSectorKey, saveSectorAtCapture } from '@/game/mindustry/game/research';
+import { hasSectorBase, parseSectorKey, saveSectorAtCapture } from '@/game/mindustry/game/research';
 import { SaveIO } from '@/game/mindustry/io/saveio';
 import { state } from '@/game/mindustry/core/state';
 import { Vars, appSettings } from '@/game/mindustry/core/vars';
@@ -152,11 +152,28 @@ interface ResumeStash {
 
 let pendingResume: ResumeStash | null = null;
 
-/** The content-registered preset for a sector key (dialogs.ts
- * currentSectorPresetDescription pattern; Java Sector.preset, Sector.java L34). */
-function presetForSector(key: { planet: string; id: number }): SectorPreset | null {
+/**
+ * The content-registered preset whose LAUNCH MAP FILE is `mapFi` — the exact
+ * file dialogs-campaign.ts launchSector loads for a preset sector
+ * (L1834: `maps/${planet.name}/${preset.name}.msav`; rules.sector at L1852
+ * carries the launched sector's own grid id). W20-R2c fix: the original
+ * numeric lookup (`p.sector === key.id`) compared the content presets'
+ * Java originalPosition numbers (planets.ts: groundZero=15 …) against the
+ * campaign dialog's sector grid ids (serpulo groundZero=170,
+ * Planets.java L153 startSector=170 — Java remaps preset→sector via
+ * planet data, SectorPreset.initialize L86-97 `data.presets.get(name,
+ * sector)`; the port's SectorPreset.initialize keeps the raw number, so the
+ * numeric pair never matches). Identity here must instead be the launch
+ * pair the port actually produces: the preset MAP FILE + the launched
+ * sector's rules.sector key, which is stable across re-entries of the same
+ * sector — 1:1 with Java Control.playSector L452-458, where the resume
+ * decision is `sector.save != null` on the LAUNCHED Sector object itself.
+ */
+function presetForSector(key: { planet: string; id: number }, mapFi: Fi): SectorPreset | null {
+  const path = mapFi.path();
   return (content.byType(ContentType.sector) as SectorPreset[])
-    .find((p) => p.planet !== null && p.planet.name === key.planet && p.sector === key.id) ?? null;
+    .find((p) => p.planet !== null && p.planet.name === key.planet
+      && `maps/${key.planet}/${p.name}.msav` === path) ?? null;
 }
 
 /**
@@ -177,15 +194,29 @@ export async function tryResumeSectorSave(mapFi: Fi): Promise<boolean> {
   if (state.isEditor || state.playtestingMap != null) return false;
   const key = parseSectorKey(state.rules.sector);
   if (key === null) return false;
-  const preset = presetForSector(key);
-  if (preset === null) return false; // numbered sectors do not load a map file here
-  // Only the launched sector's OWN preset map resumes (maps/<planet>/<preset>.msav
-  // — the exact file dialogs-campaign.launchSector loads). Custom games and
-  // the editor never carry rules.sector, so they can never reach this.
-  if (mapFi.path() !== `maps/${key.planet}/${preset.name}.msav`) return false;
+  // presetForSector matches BY LAUNCH MAP FILE (see its header): the call
+  // carries the same planet + the exact preset map the launch loads, so a
+  // match here means "this launch is a re-entry of a captured preset
+  // sector". Numbered sectors never call MapIO.loadMap (startGame's
+  // sectorGen path), custom games and the editor never carry rules.sector,
+  // so they can never reach this.
+  const preset = presetForSector(key, mapFi);
+  if (preset === null) return false;
 
   const fi = getSectorSaveFile(key.planet, key.id);
   if (!(await fi.exists())) return false;
+
+  // Java Control.playSector L463: `hadNoCore = !sector.info.hasCore` — a lost
+  // run's stale save (written before the cores died, so its CONTENT still has
+  // cores) must NOT resume; Java falls to playNewSector (fresh + loadout) and
+  // the slot is overwritten by the launch save. The port's meta equivalent of
+  // sector.info.hasCore is the research bank's sector-base key — deleted by
+  // bankOnRunEnd's gameOver branch (research.ts L850). W20-LEAD fix: without
+  // this gate a lost sector re-entered the pre-loss world.
+  if (!hasSectorBase(key.planet, key.id)) {
+    await deleteSectorSave(key.planet, key.id);
+    return false;
+  }
 
   try {
     // Java SaveSlot.load (Saves.java L318-328): SaveIO.load(file, context) —
@@ -248,6 +279,12 @@ export async function resumeSectorIntoWorld(planet: string, id: number): Promise
   ensureListeners();
   const fi = getSectorSaveFile(planet, id);
   if (!(await fi.exists())) return false;
+  // Java Control.playSector L463 hadNoCore gate — same as tryResumeSectorSave
+  // above: a lost run's stale save must not resume (fresh path instead).
+  if (!hasSectorBase(planet, id)) {
+    await deleteSectorSave(planet, id);
+    return false;
+  }
   // Dynamic import: core/game.ts imports io/mapio.ts which imports this module
   // — a static import would be a cycle (the dialogs.ts dynamic-import pattern).
   const { loadSave } = await import('@/game/mindustry/core/game');

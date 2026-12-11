@@ -203,6 +203,12 @@ export interface AmmoData {
   pierceBuilding?: boolean;
   /** named bullet content reference, when the ammo uses a Bullets.* entry. */
   bullet?: string;
+  /** Per-ammo unit target sort (Java: BulletType.java L125, v160.8 —
+   *  `public Sortf unitSort = UnitSorts.closest`; Turret.findEnemy prefers
+   *  ammo.unitSort over the block-level Turret.unitSort when not 'closest'
+   *  (Turret.java L643). Used by ripple silicon (closest) and titan ammo
+   *  (grouped/strongest/grouped) in Blocks.java L4019/L4702/L4741/L4820. */
+  unitSort?: 'closest' | 'strongest' | 'grouped';
 }
 
 /** ShootPattern data (Java entities.pattern.*). */
@@ -1707,6 +1713,12 @@ export class PowerGeneratorBlock extends PowerDistributorBlock {
   explosionSpeed = 0.4;
   /** Extra number of fireballs spawned from the explosion. */
   explosionFireballs = 0;
+  /** Explosion screen shake magnitude (Java: PowerGenerator.java L40 —
+   *  `explosionShake = 0f, explosionShakeDuration = 6f`; NuclearReactor's
+   *  ctor overrides to 6/16, instance overrides per block). */
+  explosionShake = 0;
+  /** Explosion screen shake duration in ticks (Java: PowerGenerator.java L40). */
+  explosionShakeDuration = 6;
 
   constructor(name: string) {
     super(name);
@@ -1778,10 +1790,6 @@ export class NuclearReactorBlock extends PowerGeneratorBlock {
   flashThreshold = 0.46;
   coolantPower = 0.5;
   fuelItem: Item | null = null;
-  explosionShake = 6;
-  explosionShakeDuration = 16;
-  explosionRadius = 19;
-  explosionDamage = 0;
 
   constructor(name: string) {
     super(name);
@@ -1794,6 +1802,15 @@ export class NuclearReactorBlock extends PowerGeneratorBlock {
     this.flags.add(BlockFlag.reactor);
     this.schematicPriority = -5;
     this.envEnabled = Env.any;
+    // Java: NuclearReactor ctor L63-71 — explosion overrides
+    // (explosionShake/Duration were previously shadow-declared here at 6/16;
+    // now inherited from PowerGenerator and set per Java ctor).
+    this.explosionShake = 6;
+    this.explosionShakeDuration = 16;
+    this.explosionRadius = 19;
+    this.explosionDamage = 1250 * 4;
+    this.explodeEffect = 'reactorExplosion';
+    this.explodeSound = 'explosionReactor';
   }
 }
 
@@ -2163,6 +2180,42 @@ export class ShockMineBlock extends Block {
     this.destructible = true;
     this.solid = false;
     this.targetable = false;
+  }
+}
+
+/** TargetDummy — sandbox DPS-testing dummy block (world/blocks/defense/
+ *  TargetDummy.java, v160.8 NEW). Data plane only: the build behavior
+ *  (tethered dummy unit spawn/pull, DPS meter bars, 5-value int[] config,
+ *  save/read of unit id) is NOT ported yet — see TargetDummyBuild in Java.
+ *  Java: unitType = UnitTypes.dummy (content/units.ts 'dummy', NoAI). */
+export class TargetDummyBlock extends Block {
+  /** Unit type spawned and tethered to this block (Java: UnitTypes.dummy).
+   *  String name — resolved against Units content by the behavior layer. */
+  unitTypeName = 'dummy';
+  /** Pull strength toward the block as a fraction of distance
+   *  (Java TargetDummy.java: pullScale = 0.33f). */
+  pullScale = 0.33;
+  /** Placeholder shown by the DPS bar when no damage recorded yet
+   *  (Java: emptyStr = "---"). */
+  emptyStr = '---';
+  /** static maxDummySize = 30f (Java L26) — hitSize clamp, tiles. */
+  maxDummySize = 30;
+  /** Java: allowedInPayloads = false (ctor L48). Field is new on Block in
+   *  v160.8 (world/Block.java backlog, unassigned); declared here so the
+   *  data is 1:1 until the base-class field lands. */
+  allowedInPayloads = false;
+
+  constructor(name: string) {
+    super(name);
+    // Java TargetDummy ctor L40-52.
+    this.update = true;
+    this.alwaysUpdateInUnits = true;
+    this.configurable = true;
+    this.logicConfigurable = true;
+    this.underBullets = true;
+    this.targetable = false;
+    this.canOverdrive = false;
+    this.saveConfig = true;
   }
 }
 

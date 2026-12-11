@@ -42,6 +42,32 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.spawner.none': ['该波次没有敌人', 'No enemies this wave'],
   // -- RenderExt.drawMouseInfo L333-342 coordinateDistance --------------------
   'mdtx.mouse.info': ['({0},{1}) 距离:{2}', '({0},{1}) dst:{2}'],
+  // -- RenderExt.java L80 ChoosePref block.renderLevel names -------------------
+  'mdtx.blockLevel.0': ['隐藏全部建筑', 'Hide all blocks'],
+  'mdtx.blockLevel.1': ['只显示建筑状态', 'Block status only'],
+  'mdtx.blockLevel.2': ['全部显示', 'Show everything'],
+  // -- NewToolTable toggle tooltips (batch 2) ----------------------------------
+  'mdtx.toolbar.unitHide': ['隐藏单位', 'Hide units'],
+  'mdtx.toolbar.noBullet': ['隐藏弹丸', 'Hide bullets'],
+  'mdtx.toolbar.blockLevel': ['建筑渲染层级', 'Block render level'],
+  'mdtx.toolbar.blockBars': ['建筑血条', 'Block health bars'],
+  'mdtx.toolbar.unitBars': ['单位血条', 'Unit health bars'],
+  'mdtx.toolbar.radar': ['雷达', 'Radar'],
+  'mdtx.toolbar.minimapExt': ['小地图增强', 'Minimap extras'],
+  'mdtx.toolbar.coreItems': ['核心资源面板', 'Core resource panel'],
+  // -- row-2 button shorts (R10c: distinct labels — upstream uses icons) -------
+  'mdtx.toolbar.short.unitHide': ['隐单', 'UnH'],
+  'mdtx.toolbar.short.noBullet': ['隐弹', 'NoB'],
+  'mdtx.toolbar.short.blockBars': ['建血', 'BHp'],
+  'mdtx.toolbar.short.unitBars': ['单血', 'UHp'],
+  'mdtx.toolbar.short.radar': ['雷达', 'Rdr'],
+  'mdtx.toolbar.short.minimapExt': ['小图', 'Map'],
+  'mdtx.toolbar.short.coreItems': ['资源', 'Res'],
+  // -- ArcRadar.java L88 ">> 雷达扫描中 <<" ------------------------------------
+  'mdtx.radar.scanning': ['>> 雷达扫描中 <<', '>> Radar scanning <<'],
+  // -- NewCoreItemsDisplay.java (bar.powerbalance / bar.powerstored semantics) --
+  'mdtx.power.balance': ['电力余额: {0}', 'Power balance: {0}'],
+  'mdtx.power.stored': ['电力储备: {0} / {1}', 'Power stored: {0} / {1}'],
   // -- generic ----------------------------------------------------------------
   'mdtx.activated': ['[accent]MindustryX[] 客户端增强已启用', '[accent]MindustryX[] client enhancements enabled'],
 };

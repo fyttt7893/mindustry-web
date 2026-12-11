@@ -107,6 +107,13 @@ export interface GenericCrafterStats {
   maxBoost?: number;
   minEfficiency?: number;
   displayEfficiency?: boolean;
+  /** AttributeCrafter.displayScaledOutput (v160.8 AttributeCrafter.java L21) —
+   *  show the yield bar. */
+  displayScaledOutput?: boolean;
+  /** AttributeCrafter.outputScale (v160.8 AttributeCrafter.java L25) — scaled
+   *  output (yield) multiplier, scales with attribute; <=0 disables
+   *  (silicon-crucible 0.15). */
+  outputScale?: number;
   scaleLiquidConsumption?: boolean;
   /** Separator */
   results?: ItemStack[];
@@ -1191,16 +1198,31 @@ function solidPumpDrawPlace(block: Block, x: number, y: number, _rotation: numbe
 }
 
 /**
- * Java AttributeCrafter.drawPlace (AttributeCrafter.java L24-33): efficiency
- * percent (base + attribute boost) above the place position.
+ * Java AttributeCrafter.drawPlace (v160.8 AttributeCrafter.java L37-50):
+ * efficiency percent (base + attribute boost) and, for scaled-yield crafters,
+ * a second yield line; above the place position. Either line hides when its
+ * multiplier is <= 0 (boostScale<=0 hides efficiency, outputScale<=0 hides
+ * yield; both hidden → no text at all). NOTE: 'bar.yield' is missing from the
+ * v159.7 asset bundle — it renders as the raw key until assets are upgraded
+ * (same visible artifact Java would show with a missing bundle key).
  */
 function attributeCrafterDrawPlace(block: Block, x: number, y: number, _rotation: number, valid: boolean): void {
   // Java super.drawPlace → Block.drawPlace — no-op in the port (see W12-A4.md).
   const ac = block as unknown as AttributeCrafter;
 
-  if (ac.displayEfficiency === false) return;
+  const showEff = ac.displayEfficiency !== false && ac.boostScale > 0;
+  const showYield = ac.displayScaledOutput !== false && (ac.outputScale ?? 0) > 0;
+  if (!showEff && !showYield) return;
 
-  drawPlaceText(bundle.get('bar.efficiency', [Math.trunc((ac.baseEfficiency + Math.min(ac.maxBoost, ac.boostScale * block.sumAttribute(ac.attribute, x, y))) * 100)]), block, x, y, valid);
+  const attrsum = block.sumAttribute(ac.attribute, x, y);
+  const text =
+    (showEff
+      ? bundle.get('bar.efficiency', [Math.trunc((ac.baseEfficiency + Math.min(ac.maxBoost, ac.boostScale * attrsum)) * 100)])
+      : '') +
+    (showYield
+      ? '\n' + bundle.get('bar.yield', [Math.trunc((1 + Math.min(ac.maxBoost, (ac.outputScale ?? 0) * attrsum)) * 100)])
+      : '');
+  drawPlaceText(text, block, x, y, valid);
 }
 
 /**
@@ -1613,7 +1635,9 @@ export class GenericCrafterBuild extends BehaviorBuild {
   shouldConsume(): boolean {
     if (this.outputItems !== null) {
       for (const output of this.outputItems) {
-        if (this.items!.get(output.item) + output.amount > this.block.itemCapacity) {
+        // Java v160.8 GenericCrafter.java L208: scaleOutput(output.amount) —
+        // scaled-yield crafters (outputScale) gate on the SCALED output count.
+        if (this.items!.get(output.item) + this.scaleOutput(output.amount) > this.block.itemCapacity) {
           return false;
         }
       }
@@ -1675,8 +1699,58 @@ export class GenericCrafterBuild extends BehaviorBuild {
   /** AttributeCrafter multiplier: baseEfficiency + boost (0 when no attribute stat). */
   attrsum = 0;
 
+  /** Java v160.8 GenericCrafterBuild.outputAccumulator (GenericCrafter.java
+   *  L191): fractional output carry per outputItems entry — crafters with a
+   *  non-integer scaled yield (e.g. silicon-crucible 8×(1+0.15·heat)) bank
+   *  fractions and emit whole items when they accumulate. Not persisted
+   *  (Java write/read never touch it). */
+  outputAccumulator: number[] | null = null;
+
+  /** Java v160.8 GenericCrafter.java L304-306 — scaleOutput hook: base class
+   *  returns the amount unchanged; the AttributeCrafterBuild override
+   *  (AttributeCrafter.java L109-111) scales by outputMultiplier() when the
+   *  block's outputScale > 0. The port merges AttributeCrafterBuild into this
+   *  class (see attrsum below), so both branches live here. */
+  scaleOutput(amount: number): number {
+    const stats = st<GenericCrafterStats>(this.block);
+    if (stats.attribute != null && (stats.outputScale ?? 0) > 0) {
+      return amount * this.outputMultiplier();
+    }
+    return amount;
+  }
+
+  /** Java v160.8 AttributeCrafter.java L95-97 — outputMultiplier(): the yield
+   *  multiplier (baseEfficiency + min(maxBoost, outputScale·attrsum) + env). */
+  outputMultiplier(): number {
+    const stats = st<GenericCrafterStats>(this.block);
+    if (stats.attribute == null) return 1;
+    return (stats.baseEfficiency ?? 1) + Math.min(stats.maxBoost ?? 1, (stats.outputScale ?? 0) * this.attrsum)
+      + state.envAttrs.get(stats.attribute);
+  }
+
   getProgressIncrease(baseTime: number): number {
-    return super.getProgressIncrease(baseTime) * this.efficiencyMultiplier();
+    const stats = st<GenericCrafterStats>(this.block);
+    // Java v159.7/v160.8 GenericCrafter.java L272-286 (gap-filled in the v160.8
+    // pass — the port previously relied on shouldConsume alone): limit progress
+    // by the maximum amount of liquid it can produce; v160.8 scales the output
+    // amount through scaleOutput.
+    if (stats.ignoreLiquidFullness === true) {
+      return super.getProgressIncrease(baseTime) * this.efficiencyMultiplier();
+    }
+
+    let scaling = 1;
+    let max = 1;
+    if (this.outputLiquids !== null) {
+      max = 0;
+      for (const s of this.outputLiquids) {
+        const value = (this.block.liquidCapacity - this.liquids!.get(s.liquid)) / (this.scaleOutput(s.amount) * this.edelta());
+        scaling = Math.min(scaling, value);
+        max = Math.max(max, value);
+      }
+    }
+
+    // when dumping excess take the maximum value instead of the minimum
+    return super.getProgressIncrease(baseTime) * (stats.dumpExtraLiquid === true ? Math.min(max, 1) : scaling) * this.efficiencyMultiplier();
   }
 
   efficiencyMultiplier(): number {
@@ -1716,8 +1790,22 @@ export class GenericCrafterBuild extends BehaviorBuild {
     this.consume();
 
     if (this.outputItems !== null) {
-      for (const output of this.outputItems) {
-        for (let i = 0; i < output.amount; i++) {
+      // Java v160.8 GenericCrafter.java L310-325: fractional-output
+      // accumulator — scale each output, floor the banked value and offload
+      // that many items (replaces the plain `for i < output.amount` loop).
+      // Instantiated here instead of created() because outputItems may change
+      // at runtime (Java comment, L312-314).
+      if (this.outputAccumulator === null || this.outputAccumulator.length !== this.outputItems.length) {
+        this.outputAccumulator = new Array<number>(this.outputItems.length).fill(0);
+      }
+      for (let i = 0; i < this.outputItems.length; i++) {
+        const output = this.outputItems[i];
+
+        this.outputAccumulator[i] += this.scaleOutput(output.amount);
+        const floored = Math.floor(this.outputAccumulator[i]);
+        this.outputAccumulator[i] -= floored;
+
+        for (let j = 0; j < floored; j++) {
           this.offload(output.item);
         }
       }
@@ -1734,7 +1822,12 @@ export class GenericCrafterBuild extends BehaviorBuild {
   dumpOutputs(): void {
     if (this.outputItems !== null && this.timer(Timers.dump, 5 / this.timeScaleValue())) {
       for (const output of this.outputItems) {
-        this.dump(output.item);
+        // Java v160.8 GenericCrafter.java L338-341: dump up to the SCALED
+        // output count per tick (>= 1), stopping at the first full output.
+        const amount = Math.max(1, Math.round(this.scaleOutput(output.amount)));
+        for (let i = 0; i < amount; i++) {
+          if (!this.dump(output.item)) break;
+        }
       }
     }
 

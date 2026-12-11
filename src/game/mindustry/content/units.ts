@@ -392,6 +392,10 @@ export class ShieldArcAbility extends Ability {
   whenShooting = true;
   chanceDeflect = 0;
   display = true;
+  /** If pushUnits is true, allow ground units to push air or air units to
+   *  push ground (Java: ShieldArcAbility.java L160-162, v160.8 new field,
+   *  default true; consumed by the pushUnits gate at L98). */
+  pushDiffLayer = true;
 }
 
 /** Regenerates a % of max health per second (neoplasm units). */

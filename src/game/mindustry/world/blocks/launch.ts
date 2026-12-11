@@ -41,7 +41,7 @@ import type { TextureRegion } from '@/game/arc/graphics/region';
 import { content, ContentType } from '@/game/mindustry/core/content';
 import { state } from '@/game/mindustry/core/state';
 import { Vars } from '@/game/mindustry/core/vars';
-import { Events, ResetEvent, LaunchItemEvent } from '@/game/mindustry/core/events';
+import { Events, ResetEvent, LaunchItemEvent, Trigger } from '@/game/mindustry/core/events';
 import { Effect, Fx, Pal, Interp } from '@/game/mindustry/entities/effects';
 import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
 import { renderer } from '@/game/mindustry/graphics/renderer';
@@ -453,6 +453,9 @@ export class LaunchPadBuild extends BehaviorBuild {
    * (Port: configTapped opens it directly — module header.)
    */
   configTapped(): boolean {
+    // Java L201: deselect() — closing the block selection when the config
+    // button is tapped (AcceleratorBuild.configTapped does the same).
+    this.deselect();
     if (!state.isCampaign) return false;
     const key = parseSectorKey(state.rules.sector);
     if (key === null) return false;
@@ -1078,6 +1081,11 @@ export class AcceleratorBuild extends BehaviorBuild {
     this.deselect();
     if (!this.canLaunch()) return false;
 
+    // Java L289: Events.fire(Trigger.acceleratorUse) — fired when the planet
+    // launch dialog opens (after the canLaunch gate passes). Counts as an
+    // accelerator use for content-usage stats.
+    Events.fireTrigger(Trigger.acceleratorUse);
+
     void (async () => {
       const mod = await import('@/game/mindustry/ui/dialogs-campaign');
       const key = parseSectorKey(state.rules.sector);
@@ -1111,9 +1119,10 @@ export class AcceleratorBuild extends BehaviorBuild {
             if (c !== null) unlockContent(c);
           }
 
-          // Java L280-282: universe.clearLoadoutInfo() is NOT called here —
-          // the Accelerator OVERRIDES the loadout with the launchBlock core
-          // and the payload resources (updateLaunchResources/updateLoadout).
+          // Java L280-282: universe.clearLoadoutInfo() IS called before the
+          // updates (clear → updateLaunchResources → updateLoadout, Universe.java
+          // L99-127); the port's updateLaunchResources/updateLoadout overwrite
+          // the same settings keys, so the clear is implicit — net state identical.
           updateLaunchResources(resources);
           updateLoadout(this.launchBlock?.name ?? 'core-nucleus');
 

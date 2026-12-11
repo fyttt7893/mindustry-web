@@ -1,0 +1,697 @@
+     1→/**
+     2→ * drawf.ts — canonical port of mindustry/graphics/Drawf.java (the subset used
+     3→ * by world blocks) + mindustry/graphics/Lod.java.
+     4→ *
+     5→ * Java sources (v159.7):
+     6→ *   mindustry/core/src/mindustry/graphics/Drawf.java
+     7→ *   mindustry/core/src/mindustry/graphics/Lod.java
+     8→ *
+     9→ * This is the SHARED home for these helpers. Previously every block file
+    10→ * carried local copies (apply.ts drawfLaser, inputhandler drawLaser,
+    11→ * transport2 circles/arrow, defense dashCircle/additive). New code MUST use
+    12→ * this module; the locals are legacy (kept to avoid cross-file churn).
+    13→ *
+    14→ * W12-A3 (power lasers) uses Drawf.laser/circles/square/dashLine/additive;
+    15→ * W12-A4 (drill placement) reuses Drawf.dashLine — keep everything GENERIC
+    16→ * (no block-specific logic in this file).
+    17→ *
+    18→ * NOTE Drawf.light: Java queues dynamic lights (renderer.lights); this port
+    19→ * has no light renderer, so the hooks are no-ops (same as the older no-op
+    20→ * hooks in entities/effects.ts Drawf.light/lightLine).
+    21→ */
+    22→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    23→import { TextureRegion } from '@/game/arc/graphics/region';
+    24→import { Color } from '@/game/arc/graphics/color';
+    25→import { Mathf } from '@/game/arc/util/math';
+    26→import { Core } from '@/game/core';
+    27→import { Vars } from '../core/vars';
+    28→import { Pal, FxFlags } from '../entities/effects';
+    29→import { Layer } from './layer';
+    30→import { renderer } from './renderer';
+    31→import type { Block } from '../world/block';
+    32→import { findRegion } from '../world/blocks/behavior-bridge'; // W14-A7: canonical region bridge (no cycle: behavior-bridge never imports drawf)
+    33→
+    34→/** Java: mindustry Vars.tilesize (8). */
+    35→const tilesize = Vars.tilesize;
+    36→
+    37→// ===========================================================================
+    38→// Lod — mindustry/graphics/Lod.java (whole file)
+    39→// ===========================================================================
+    40→
+    41→/**
+    42→ * Level-of-detail alphas for small geometry. Java updates this every frame
+    43→ * (Renderer.java L201 `Lod.update()`); this port recomputes it at each use
+    44→ * (Drawf.laser / PowerNodeBuild.setupColor) — identical values at draw time,
+    45→ * no renderer call site needed.
+    46→ *
+    47→ * Java: Lod.java L8-9 thresholds, L19-31 update(). `scale` is
+    48→ * graphics.getWidth() / camera.width = pixels per world unit (= camera zoom).
+    49→ * At the default zoom (4 px/wu) both alphas are 1; power lasers fade out when
+    50→ * zoomed out below 1.4 (alpha1, laser-end caps) / 0.8 (alpha2, whole laser)
+    51→ * px per world unit.
+    52→ */
+    53→export const Lod = {
+    54→  // Java: Lod.java L8-9 (private constants, inlined here).
+    55→  threshold1: 1.4,
+    56→  threshold2: 0.8,
+    57→  fade: 0.2,
+    58→
+    59→  disable: false,
+    60→
+    61→  l1: true,
+    62→  alpha1: 1,
+    63→
+    64→  l2: true,
+    65→  alpha2: 1,
+    66→
+    67→  /** Java Lod.update() (Lod.java L19-31). */
+    68→  update(): void {
+    69→    if (this.disable) {
+    70→      this.l1 = this.l2 = true;
+    71→      this.alpha2 = this.alpha1 = 1;
+    72→      return;
+    73→    }
+    74→    // Java: float scale = graphics.getWidth() / camera.width;
+    75→    // (uninitialized graphics/camera → division by 0 → +Infinity → alphas 1,
+    76→    // which is Java's behavior before the first Renderer.update — kept.)
+    77→    const gw = Core.graphics !== null ? Core.graphics.width : 0;
+    78→    const camWidth = renderer.camera.width;
+    79→    const scale = gw > 0 && camWidth > 0 ? gw / camWidth : Infinity;
+    80→
+    81→    this.alpha1 = Mathf.clamp((scale - this.threshold1) / this.fade);
+    82→    this.alpha2 = Mathf.clamp((scale - this.threshold2) / this.fade);
+    83→    this.l1 = this.alpha1 >= 1 / 255;
+    84→    this.l2 = this.alpha2 >= 1 / 255;
+    85→  },
+    86→};
+    87→
+    88→// ===========================================================================
+    89→// Drawf
+    90→// ===========================================================================
+    91→
+    92→/**
+    93→ * arc TextureRegion.scl() (TextureRegion.java L311-312): `scale * Draw.scl`.
+    94→ * Our TextureRegion has no `scale` field — arc's default is 1 and nothing in
+    95→ * vanilla Mindustry sets it on these sprites, so this is Draw.scl unless a
+    96→ * region explicitly carries one (mods).
+    97→ */
+    98→function regionScl(region: TextureRegion): number {
+    99→  const scale = (region as { scale?: number }).scale;
+   100→  return (scale === undefined ? 1 : scale) * Draw.scl;
+   101→}
+   102→
+   103→/** Scratch color for Drawf.square's default bg (Java Tmp.c3, Drawf.java L427). */
+   104→const squareBg = new Color();
+   105→
+   106→/**
+   107→ * Scratch vertex buffer for Drawf.flameFront (Java Drawf.points — a static
+   108→ * FloatSeq reused across calls; Drawf.java L31).
+   109→ */
+   110→const fanPoints: number[] = [];
+   111→
+   112→/**
+   113→ * Java Geometry.d8edge (arc Geometry.java L35-40), used by Drawf.selected —
+   114→ * inlined here to keep drawf.ts free of world/tile imports (same approach as
+   115→ * blockrenderer.ts L164-170 inlines d4/d8).
+   116→ */
+   117→const d8edge = [
+   118→  { x: 1, y: 1 },
+   119→  { x: -1, y: 1 },
+   120→  { x: -1, y: -1 },
+   121→  { x: 1, y: -1 },
+   122→];
+   123→
+   124→/** Full laser implementation — Java Drawf.java L521-541. */
+   125→function laserImpl(
+   126→  line: TextureRegion, start: TextureRegion, end: TextureRegion,
+   127→  x: number, y: number, x2: number, y2: number,
+   128→  scale: number, light: boolean, useLod: boolean,
+   129→): void {
+   130→  // Java L522-524:
+   131→  const scl = 8 * scale * Draw.scl;
+   132→  const rot = Mathf.angleDeg(x2 - x, y2 - y);
+   133→  const vx = Mathf.cosDeg(rot) * scl, vy = Mathf.sinDeg(rot) * scl;
+   134→  const lod = useLod ? (start.width * scale * regionScl(start) < 10 ? Lod.alpha1 : Lod.alpha2) : 1;
+   135→  const a = Draw.getColorAlpha();
+   136→
+   137→  if (a >= 1 / 255) {
+   138→    // Java L528-533: laser-end caps (start rotated +180°, end at rot).
+   139→    if (lod > 0.0001) {
+   140→      Draw.alpha(lod * a);
+   141→      Draw.rect(start, x, y, start.width * scale * regionScl(start), start.height * scale * regionScl(start), rot + 180);
+   142→      Draw.rect(end, x2, y2, end.width * scale * regionScl(end), end.height * scale * regionScl(end), rot);
+   143→      Draw.alpha(a);
+   144→    }
+   145→
+   146→    // Java L535-537: textured line (arc Lines.line(region, ..., cap=false) —
+   147→    // the region's u axis maps ACROSS the stroke, v axis (48px) is stretched
+   148→    // along the segment).
+   149→    Lines.stroke(12 * scale);
+   150→    Lines.lineRegion(line, x + vx, y + vy, x2 - vx, y2 - vy, false);
+   151→    Lines.stroke(1);
+   152→  }
+   153→
+   154→  if (light) Drawf.light(x, y, x2, y2);
+   155→}
+   156→
+   157→/** Java Drawf.laser overload chain (Drawf.java L501-541). */
+   158→export const Drawf = {
+   159→  /**
+   160→   * Drawf.laser — Java overloads:
+   161→   *   laser(line, edge, x, y, x2, y2)                                  L501
+   162→   *   laser(line, start, end, x, y, x2, y2)                            L505
+   163→   *   laser(line, edge, x, y, x2, y2, scale)                           L509
+   164→   *   laser(line, start, end, x, y, x2, y2, scale)                     L513
+   165→   *   laser(line, start, end, x, y, x2, y2, scale, light)              L517
+   166→   *   laser(line, start, end, x, y, x2, y2, scale, light, useLod)      L521 (impl)
+   167→   * A TextureRegion 3rd argument selects the start/end form; numbers do not
+   168→   * (Java dispatches on types, we dispatch on typeof).
+   169→   */
+   170→  laser(
+   171→    line: TextureRegion,
+   172→    startOrEdge: TextureRegion,
+   173→    endOrX: TextureRegion | number,
+   174→    xOrY: number, yOrX2: number, x2OrY2: number, y2OrScale?: number,
+   175→    scaleOrLight?: number | boolean, lightOrUseLod?: boolean, useLod?: boolean,
+   176→  ): void {
+   177→    Lod.update();
+   178→
+   179→    if (endOrX instanceof TextureRegion) {
+   180→      // (line, start, end, x, y, x2, y2[, scale[, light[, useLod]]])
+   181→      const x = xOrY, y = yOrX2, x2 = x2OrY2 as number, y2 = y2OrScale as number;
+   182→      const scale = typeof scaleOrLight === 'number' ? scaleOrLight : 1;
+   183→      const light = typeof scaleOrLight === 'number' ? (lightOrUseLod ?? true) : true;
+   184→      laserImpl(line, startOrEdge, endOrX, x, y, x2, y2, scale, light, useLod ?? true);
+   185→    } else {
+   186→      // (line, edge, x, y, x2, y2[, scale]) — edge caps both ends
+   187→      const x = endOrX, y = xOrY, x2 = yOrX2, y2 = x2OrY2 as number;
+   188→      const scale = y2OrScale ?? 1;
+   189→      laserImpl(line, startOrEdge, startOrEdge, x, y, x2, y2, scale, true, true);
+   190→    }
+   191→  },
+   192→
+   193→  /**
+   194→   * Drawf.light(x, y, x2, y2) — Java Drawf.java L320-323:
+   195→   * `renderer.lights.line(x, y, x2, y2, 30, Color.orange, 0.3f)`.
+   196→   * No-op: this port has no dynamic light renderer (Java guards on
+   197→   * `renderer == null` too — headless).
+   198→   */
+   199→  light(_x: number, _y: number, _x2: number, _y2: number): void { /* no lights renderer */ },
+   200→
+   201→  /**
+   202→   * Drawf.dashLine(color, x, y, x2, y2[, segments]) — Java Drawf.java
+   203→   * L223-234. Two passes: 3px gray (at color.a) then 1px color. Default
+   204→   * segments (L224): `(int)(Math.max(Math.abs(x - x2), Math.abs(y - y2)) / tilesize * 2)`.
+   205→   */
+   206→  dashLine(color: Color, x: number, y: number, x2: number, y2: number, segments?: number): void {
+   207→    const seg = segments ?? Math.trunc(Math.max(Math.abs(x - x2), Math.abs(y - y2)) / tilesize * 2);
+   208→    Lines.stroke(3);
+   209→    Draw.color(Pal.gray, color.a);
+   210→    Lines.dashLine(x, y, x2, y2, seg);
+   211→    Lines.stroke(1, color);
+   212→    Lines.dashLine(x, y, x2, y2, seg);
+   213→    Draw.reset();
+   214→  },
+   215→
+   216→  /**
+   217→   * Drawf.dashLineDst — Java Drawf.java L219-221:
+   218→   * segments = `(int)(Mathf.dst(x, y, x2, y2) / tilesize * 1.6f)`.
+   219→   */
+   220→  dashLineDst(color: Color, x: number, y: number, x2: number, y2: number): void {
+   221→    Drawf.dashLine(color, x, y, x2, y2, Math.trunc(Mathf.dst(x, y, x2, y2) / tilesize * 1.6));
+   222→  },
+   223→
+   224→  /**
+   225→   * Placement-ghost region — Java Block.getPlanRegion (Block.java L881-883):
+   226→   * `return fullIcon;`, where fullIcon is the UnlockableContent.loadIcon chain
+   227→   * (UnlockableContent.java L108-118), resolved ONCE at load:
+   228→   * `find(fullOverride, find("block-<name>-full", find("<name>-full",
+   229→   * find(name, find("block-<name>", find(name + "1"))))))`. The port resolves
+   230→   * that same chain lazily-once in Block.icon() (block.ts — W14-A7d), so this
+   231→   * is the thin cached lookup: beam-node/beam-tower/power-node family/
+   232→   * walls/junction/router fall back to their bare region names (the extracted
+   233→   * sprites.aatls ships "-full" regions only for the 256 multi-drawer blocks);
+   234→   * conveyor/duct/sorter/scrap-wall etc. keep their composed
+   235→   * `block-<name>-full`. Without the chain the ghost silently disappears for
+   236→   * every block without a "-full" atlas region (W14-A7: "beam node shows no
+   237→   * preview while placing"). (W18-A13 sweep: the old note about
+   238→   * graphene-press / reinforced-junction / reinforced-duct-router having "no
+   239→   * regions at all" was a PHANTOM — none of those names exist in vanilla
+   240→   * v159.7 Blocks.java nor in this port's content. The ONLY region-less port
+   241→   * blocks are the 5 hidden legacy ones (legacy-unit-factory ×3,
+   242→   * legacy-mech-pad, command-center), exactly like vanilla — inEditor=false,
+   243→   * never rendered.)
+   244→   */
+   245→  planRegion(block: Block): TextureRegion | null {
+   246→    return findRegion(block.icon());
+   247→  },
+   248→
+   249→  /**
+   250→   * Drawf.liquid — Java Drawf.java L384-396 (the L391-396 no-rotation
+   251→   * overload is the common form; the L384-389 rotation form funnels to the
+   252→   * same body with a rotation). Liquid fill in a block's `-liquid` region.
+   253→   */
+   254→  liquid(region: TextureRegion, x: number, y: number, alpha: number, color: Color, rotation = 0): void {
+   255→    if (alpha < 1 / 255) return;
+   256→    Draw.color(color, alpha * color.a);
+   257→    Draw.rect(region, x, y, rotation);
+   258→    Draw.color();
+   259→  },
+   260→
+   261→  /**
+   262→   * Drawf.shadow(TextureRegion, x, y, rotation) — Java Drawf.java L366-370:
+   263→   * the region tinted Pal.shadow (rgba 0,0,0,0.22 — Pal.java L63), used for
+   264→   * turret/unit drop shadows.
+   265→   */
+   266→  shadow(region: TextureRegion, x: number, y: number, rotation = 0): void {
+   267→    Draw.color(Pal.shadow);
+   268→    Draw.rect(region, x, y, rotation);
+   269→    Draw.color();
+   270→  },
+   271→
+   272→  /**
+   273→   * Drawf.flameFront — Java Drawf.java L103-124: the half-ellipse "flame
+   274→   * front" fan used by ContinuousLaserBulletType (meltdown beam caps).
+   275→   * Right-side half arc from −90° to 90°: local X = cos(rot)/width·length
+   276→   * (semi-axis `length` along the beam), local Y = sin(rot)·width (semi-axis
+   277→   * `width` across), each point rotated by `rotation` radians and offset by
+   278→   * (x, y) — Drawf.point (L126-130) via Vec2.rotateRadExact.
+   279→   *
+   280→   * `divisions = Mathf.round(divisions, 2) + 1` (L105): arc round(value, step)
+   281→   * is TRUNCATING — (int)(value/step)*step (Mathf.java L508-510), not nearest.
+   282→   *
+   283→   * Fill.poly(float[], int) (arc Fill.java L232-243) decomposes the fan into
+   284→   * quads (v0, p_i, p_i+1, p_i+2) — triangle coverage identical to a plain
+   285→   * fan (p0, p_j, p_j+1), drawn here with Fill.tri (returns early for < 3
+   286→   * points like Java `length < 2*3`).
+   287→   */
+   288→  flameFront(x: number, y: number, divisions: number, rotation: number, length: number, width: number): void {
+   289→    const div = Math.trunc(divisions / 2) * 2 + 1;
+   290→    const rad = rotation * Mathf.radiansDeg; // arc degRad = π/180 (port name radiansDeg)
+   291→    const c = Math.cos(rad), s = Math.sin(rad);
+   292→    fanPoints.length = 0;
+   293→
+   294→    // right side; half arc beginning at -90 (270) and ending at 90
+   295→    for (let i = 0; i <= div; i++) {
+   296→      const rot = -90 + (180 * i) / div;
+   297→      // Tmp.v1.trnsExact(rot, width) → (cosDeg(rot)·width, sinDeg(rot)·width)
+   298→      const vx = Mathf.cosDeg(rot) * width;
+   299→      const vy = Mathf.sinDeg(rot) * width;
+   300→      // point((v1.x)/width·length, v1.y, x, y, rotation)
+   301→      const lx = (vx / width) * length;
+   302→      fanPoints.push(lx * c - vy * s + x, lx * s + vy * c + y);
+   303→    }
+   304→
+   305→    const n = fanPoints.length / 2;
+   306→    if (n < 3) return;
+   307→    for (let i = 1; i + 1 < n; i++) {
+   308→      Fill.tri(fanPoints[0], fanPoints[1], fanPoints[i * 2], fanPoints[i * 2 + 1], fanPoints[i * 2 + 2], fanPoints[i * 2 + 3]);
+   309→    }
+   310→  },
+   311→
+   312→  /**
+   313→   * Drawf.dashCircle — Java Drawf.java L398-403: 3px Pal.gray dashed ring +
+   314→   * 1px `color` dashed ring (turret range previews, BaseTurret.drawPlace).
+   315→   */
+   316→  dashCircle(x: number, y: number, rad: number, color: Color): void {
+   317→    Lines.stroke(3, Pal.gray);
+   318→    Lines.dashCircle(x, y, rad);
+   319→    Lines.stroke(1, color);
+   320→    Lines.dashCircle(x, y, rad);
+   321→    Draw.reset();
+   322→  },
+   323→
+   324→  /**
+   325→   * Drawf.circles — Java Drawf.java L406-416: 3px Pal.gray ring + 1px
+   326→   * `color` ring (default Pal.accent).
+   327→   */
+   328→  circles(x: number, y: number, rad: number, color: Color = Pal.accent): void {
+   329→    Lines.stroke(3, Pal.gray);
+   330→    Lines.circle(x, y, rad);
+   331→    Lines.stroke(1, color);
+   332→    Lines.circle(x, y, rad);
+   333→    Draw.reset();
+   334→  },
+   335→
+   336→  /**
+   337→   * Drawf.square — Java Drawf.java L426-440 (+ the L418-428 default chain:
+   338→   * square(x,y,r) → rotation 45, Pal.accent; square(x,y,r,color) → rotation
+   339→   * 45). Draws a 3*scaling bg square at radius+1*scaling then a 1*scaling
+   340→   * color square at the same radius. `bgColor` defaults to
+   341→   * `Pal.gray.cpy().a(color.a)` (Java L427: `Pal.gray.write(Tmp.c3).a(color.a)`).
+   342→   */
+   343→  square(
+   344→    x: number, y: number, radius: number,
+   345→    rotationOrColor: number | Color = 45,
+   346→    color: Color = Pal.accent,
+   347→    bgColor?: Color,
+   348→    scaling = 1,
+   349→  ): void {
+   350→    let rotation: number;
+   351→    let col: Color;
+   352→    if (rotationOrColor instanceof Color) {
+   353→      // Java square(x, y, radius, Color) → rotation 45 (L421-423).
+   354→      rotation = 45;
+   355→      col = rotationOrColor;
+   356→    } else {
+   357→      rotation = rotationOrColor;
+   358→      col = color;
+   359→    }
+   360→    // Java L427: bgColor default `Pal.gray.write(Tmp.c3).a(color.a)` — scratch color.
+   361→    const bg = bgColor ?? squareBg.setc(Pal.gray).aof(col.a);
+   362→
+   363→    // Java uses Lines.square(x, y, rad, rot) = arc rotated-square outline.
+   364→    Lines.stroke(3 * scaling, bg);
+   365→    Lines.squareRot(x, y, radius + 1 * scaling, rotation);
+   366→    Lines.stroke(1 * scaling, col);
+   367→    Lines.squareRot(x, y, radius + 1 * scaling, rotation);
+   368→    Draw.reset();
+   369→  },
+   370→
+   371→  /**
+   372→   * Drawf.selected — Java Drawf.java L338-348: the four corner sprites of
+   373→   * "block-select", one per d8edge direction (i*90° rotations, offset
+   374→   * −max(size−1,0)/2·tilesize per axis). The L330-336 Building/Tile
+   375→   * overloads are one-line unwraps of this form.
+   376→   */
+   377→  selected(x: number, y: number, block: Block, color: Color): void {
+   378→    Draw.color(color);
+   379→    for (let i = 0; i < 4; i++) {
+   380→      const p = d8edge[i];
+   381→      const offset = -(Math.max(block.size - 1, 0) / 2) * tilesize;
+   382→      Draw.rect('block-select',
+   383→        x * tilesize + block.offset + offset * p.x,
+   384→        y * tilesize + block.offset + offset * p.y, i * 90);
+   385→    }
+   386→    Draw.reset();
+   387→  },
+   388→
+   389→  /**
+   390→   * Drawf.spinSprite — Java Drawf.java L605-613: draws a (rotationally
+   391→   * symmetric) sprite such that its lighting stays correct while rotating —
+   392→   * two passes: the sprite at r=mod(r,90), then at r−90 with alpha r/90
+   393→   * cross-faded with the current draw alpha. Used by every drill/water-
+   394→   * extractor rotator (Drill.drawSpinSprite default true).
+   395→   */
+   396→  spinSprite(region: TextureRegion, x: number, y: number, r: number): void {
+   397→    const a = Draw.getColorAlpha();
+   398→    r = Mathf.mod(r, 90);
+   399→    Draw.rect(region, x, y, r);
+   400→    Draw.alpha((r / 90) * a);
+   401→    Draw.rect(region, x, y, r - 90);
+   402→    Draw.alpha(a);
+   403→  },
+   404→
+   405→  // =========================================================================
+   406→  // W17-A6 REGION — Drawf.buildBeam (Java Drawf.java L131-158). The builder
+   407→  // beam from a unit to its target block: the four corners of the target
+   408→  // square sorted by DESCENDING angle distance from the beam direction; the
+   409→  // beam spans (unit → farthest corner) + (unit → second-farthest corner).
+   410→  // Color/stroke/alpha are set by the CALLER (BuilderComp.drawBuildingBeam
+   411→  // L365-368: Lines.stroke(1, Pal.remove|Pal.accent) + Draw.alpha(buildAlpha))
+   412→  // — this function only draws the geometry, like Java. Supersedes the legacy
+   413→  // alpha-pulsing variant in buildblock.ts drawBuildBeam (no remaining
+   414→  // callers once the inputhandler beam block moved to unitrenderer).
+   415→  // =========================================================================
+   416→
+   417→  /** Drawf.buildBeam (Drawf.java L131-158). */
+   418→  buildBeam(x: number, y: number, tx: number, ty: number, radius: number): void {
+   419→    if (Draw.batch === null) return;
+   420→    const ang = Mathf.angleDeg(tx - x, ty - y);
+   421→
+   422→    // Java L134-137: vecs[0..3] = the four corners of the target square.
+   423→    const vecs = [
+   424→      { x: tx - radius, y: ty - radius }, { x: tx + radius, y: ty - radius },
+   425→      { x: tx - radius, y: ty + radius }, { x: tx + radius, y: ty + radius },
+   426→    ];
+   427→
+   428→    // Java L139: Arrays.sort(vecs, Structs.comparingFloat(
+   429→    //   vec -> -Angles.angleDist(Angles.angle(x, y, vec.x, vec.y), ang)))
+   430→    // — ascending by NEGATIVE angle distance = descending angle distance
+   431→    // (arc Angles.angleDist, Angles.java L67-69).
+   432→    const angDist = (a: number, b: number): number => {
+   433→      const d = Math.abs(a - b) % 360;
+   434→      return d > 180 ? 360 - d : d;
+   435→    };
+   436→    vecs.sort((a, b) =>
+   437→      angDist(Mathf.angleDeg(b.x - x, b.y - y), ang) - angDist(Mathf.angleDeg(a.x - x, a.y - y), ang));
+   438→
+   439→    // Java L141: Vec2 close = Geometry.findClosest(x, y, vecs).
+   440→    let close = vecs[0];
+   441→    let bestDst = Infinity;
+   442→    for (const v of vecs) {
+   443→      const d = (v.x - x) * (v.x - x) + (v.y - y) * (v.y - y);
+   444→      if (d < bestDst) {
+   445→        bestDst = d;
+   446→        close = v;
+   447→      }
+   448→    }
+   449→
+   450→    // Java L143-145: x1/y1 = vecs[0], x2/y2 = close, x3/y3 = vecs[1].
+   451→    const x1 = vecs[0].x, y1 = vecs[0].y;
+   452→    const x3 = vecs[1].x, y3 = vecs[1].y;
+   453→
+   454→    // Java L147-157: animateShields (default true — SettingsMenuDialog.java
+   455→    // graphics.checkPref("animatedshields", true); port flag FxFlags) draws
+   456→    // the beam as FILLED TRIANGLES (the erekir core-unit beam look); the
+   457→    // false branch is two 1px lines.
+   458→    if (FxFlags.animateShields) {
+   459→      if (close !== vecs[0] && close !== vecs[1]) {
+   460→        Fill.tri(x, y, x1, y1, close.x, close.y);
+   461→        Fill.tri(x, y, x3, y3, close.x, close.y);
+   462→      } else {
+   463→        Fill.tri(x, y, x1, y1, x3, y3);
+   464→      }
+   465→    } else {
+   466→      Lines.line(x, y, x1, y1);
+   467→      Lines.line(x, y, x3, y3);
+   468→    }
+   469→  },
+   470→
+   471→  /**
+   472→   * Drawf.additive — Java Drawf.java L160-192 (the (region, color, x, y)
+   473→   * overload chain funnels into L183-192): additive-blended region draw at
+   474→   * `layer` with `Draw.color(color, alpha * color.a)`, restoring z + blend.
+   475→   * arc Blending.additive (Blending.java L8) = (Gl.srcAlpha, Gl.one,
+   476→   * Gl.one, Gl.oneMinusSrcAlpha) — the RGB factors are (SRC_ALPHA, ONE) and
+   477→   * the ALPHA-channel factors are (ONE, ONE_MINUS_SRC_ALPHA); all four are
+   478→   * passed explicitly (Batch.setBlendFunc defaults srcAlpha/dstAlpha to
+   479→   * src/dst, which would NOT match arc).
+   480→   */
+   481→  additive(region: TextureRegion, color: Color, x: number, y: number, rotation = 0, layer: number = Layer.blockAdditive): void {
+   482→    if (Draw.batch === null) return;
+   483→    const pz = Draw.z();
+   484→    Draw.z(layer);
+   485→    Draw.color(color, color.a);
+   486→    Draw.batch.setBlendFunc(0x0302, 0x0001, 0x0001, 0x0303);
+   487→    Draw.rect(region, x, y, rotation);
+   488→    Draw.batch.blend();
+   489→    Draw.color();
+   490→    Draw.z(pz);
+   491→  },
+   492→
+   493→  // =========================================================================
+   494→  // W17-A10: Drawf.construct — Java Drawf.java L556-603 (construct REGION;
+   495→  // A6 owns the buildBeam region elsewhere in this file — do not touch it).
+   496→  // The unit/block-under-construction preview: sprite revealed by `progress`
+   497→  // through the unitbuild.frag build shader, animated accent stripe bands
+   498→  // mixed in by `alpha` (= speedScl warmup), + the Pal.accent scan line.
+   499→  // =========================================================================
+   500→
+   501→  /**
+   502→   * Drawf.construct — Java Drawf.java L556-603, the Building overloads:
+   503→   *   construct(t, content, rotation, progress, alpha, time)              L556-558
+   504→   *   construct(t, region, rotation, progress, alpha, time)               L578-580
+   505→   *   construct(t, region, color, rotation, progress, alpha, time)        L582-584
+   506→   *   construct(t, region, color, rotation, progress, alpha, time, size)  L586-603
+   507→   * (the content form resolves to content.fullIcon — the port's
+   508→   * UnlockableContent.icon() IS the loadIcon-chain region name, resolved at
+   509→   * call sites). Draws the shader rect + the Pal.accent scan line; size
+   510→   * defaults to `t.block.size * tilesize - 4f` (L582-584). For the
+   511→   * (x, y, region, ...) no-scan-line forms see `constructXY` (L560-576).
+   512→   *
+   513→   * CRITICAL scale note (R9-15 root cause): the shader rect is
+   514→   * `Draw.rect(region, t.x, t.y, rotation)` → quad size `region.width *
+   515→   * region.scl()` (arc Draw.java L417-418), where region.scl() = scale *
+   516→   * Draw.scl (TextureRegion.java L311-312) and Mindustry sets
+   517→   * `Draw.scl = 1 / atlas.find("scale_marker").width` = 0.25 (Control.java
+   518→   * L330 — release atlas is packed at 4×). The sprite is drawn at NATIVE
+   519→   * WORLD size — there is NO progress-based scale in Java (no absin/grow);
+   520→   * the W15-F5 unit twin of this helper drew raw region pixels (4× too big).
+   521→   *
+   522→   * unitbuild.frag (public/assets/shaders/unitbuild.frag), CPU-evaluated per
+   523→   * texel-column band (the port has no runtime shader pipeline):
+   524→   *   c = tex; alpha = c.a; c.a *= u_progress;
+   525→   *   if(c.a > 0.01){ f = step(abs(sin(coords.x*2.0 + u_time)), 0.9);
+   526→   *                   c = mix(c, u_color, f * u_color.a); }
+   527→   *   c.a *= alpha;  gl_FragColor = c * v_color;
+   528→   * with u_color = the passed color (alpha channel = `alpha`), u_time =
+   529→   * -time/20f (Shaders.build.time assignment, Drawf.java L569/L591). The
+   530→   * per-pixel quirk orig.a²·progress collapses to `progress` for the opaque
+   531→   * unit/block full icons (approximation documented per pass below).
+   532→   */
+   533→  construct(
+   534→    t: ConstructBuilding,
+   535→    region: TextureRegion,
+   536→    colorOrRotation: Color | number,
+   537→    rotationOrProgress?: number, progressOrAlpha?: number, alphaOrTime?: number, timeOrSize?: number, maybeSize?: number,
+   538→  ): void {
+   539→    let color: Color, rotation: number, progress: number, alpha: number, time: number, size: number;
+   540→    if (colorOrRotation instanceof Color) {
+   541→      // (t, region, color, rotation, progress, alpha, time[, size]) — L582-603
+   542→      color = colorOrRotation;
+   543→      rotation = rotationOrProgress!;
+   544→      progress = progressOrAlpha!;
+   545→      alpha = alphaOrTime!;
+   546→      time = timeOrSize!;
+   547→      size = maybeSize ?? t.block.size * tilesize - 4; // L582-584 default
+   548→    } else {
+   549→      // (t, region, rotation, progress, alpha, time) — L578-580 → Pal.accent
+   550→      color = Pal.accent;
+   551→      rotation = colorOrRotation;
+   552→      progress = rotationOrProgress!;
+   553→      alpha = progressOrAlpha!;
+   554→      time = alphaOrTime!;
+   555→      size = timeOrSize ?? t.block.size * tilesize - 4;
+   556→    }
+   557→    constructImpl(t.x, t.y, region, color, rotation, progress, alpha, time, size);
+   558→  },
+   559→
+   560→  /**
+   561→   * Drawf.construct — Java Drawf.java L560-576, the (x, y, region, ...) forms
+   562→   * (NO scan line — that is only drawn by the Building overloads; callers
+   563→   * like PayloadDeconstructor.draw L79-82 draw their own Pal.remove line):
+   564→   *   construct(x, y, region, rotation, progress, alpha, time)         L560-562
+   565→   *   construct(x, y, region, color, rotation, progress, alpha, time)  L564-576
+   566→   */
+   567→  constructXY(
+   568→    x: number, y: number, region: TextureRegion,
+   569→    colorOrRotation: Color | number,
+   570→    rotationOrProgress?: number, progressOrAlpha?: number, alphaOrTime?: number, maybeTime?: number,
+   571→  ): void {
+   572→    let color: Color, rotation: number, progress: number, alpha: number, time: number;
+   573→    if (colorOrRotation instanceof Color) {
+   574→      // (x, y, region, color, rotation, progress, alpha, time) — L564-576
+   575→      color = colorOrRotation;
+   576→      rotation = rotationOrProgress!;
+   577→      progress = progressOrAlpha!;
+   578→      alpha = alphaOrTime!;
+   579→      time = maybeTime!;
+   580→    } else {
+   581→      // (x, y, region, rotation, progress, alpha, time) — L560-562 → Pal.accent
+   582→      color = Pal.accent;
+   583→      rotation = colorOrRotation;
+   584→      progress = rotationOrProgress!;
+   585→      alpha = progressOrAlpha!;
+   586→      time = alphaOrTime!;
+   587→    }
+   588→    constructImpl(x, y, region, color, rotation, progress, alpha, time, null);
+   589→  },
+   590→};
+   591→
+   592→/**
+   593→ * Structural Building stand-in for Drawf.construct's Building overloads
+   594→ * (Java L556-603 read t.x / t.y / t.block.size only).
+   595→ */
+   596→interface ConstructBuilding {
+   597→  x: number;
+   598→  y: number;
+   599→  block: Block;
+   600→}
+   601→
+   602→/**
+   603→ * Shared core of Drawf.construct (Java L564-576 / L586-603): the unitbuild.frag
+   604→ * build-shader rect, then (size != null) the Pal.accent scan line — see the
+   605→ * W17-A10 construct region doc above for the shader evaluation notes.
+   606→ */
+   607→function constructImpl(
+   608→  x: number, y: number, region: TextureRegion, color: Color,
+   609→  rotation: number, progress: number, alpha: number, time: number, size: number | null,
+   610→): void {
+   611→  const batch = Draw.batch;
+   612→  if (batch === null || region.texture === null || region.width <= 0 || region.height <= 0) return;
+   613→
+   614→  // Java L594: Draw.rect(region, t.x, t.y, rotation) — native size scaled by
+   615→  // region.scl() (the R9-15 fix: × Draw.scl = 0.25).
+   616→  const w = region.width * regionScl(region);
+   617→  const h = region.height * regionScl(region);
+   618→  const uTime = -time / 20; // Shaders.build.time (L569/L591)
+   619→
+   620→  const cos = rotation === 0 ? 1 : Mathf.cosDeg(rotation);
+   621→  const sin = rotation === 0 ? 0 : Mathf.sinDeg(rotation);
+   622→  // center-origin rotation of the native-size quad (arc Draw.rect rotation)
+   623→  const corner = (px: number, py: number): [number, number] => {
+   624→    if (rotation === 0) return [px, py];
+   625→    const dx = px - x, dy = py - y;
+   626→    return [x + cos * dx - sin * dy, y + sin * dx + cos * dy];
+   627→  };
+   628→  // draw the texel-column band [tx0, tx1] (full height) with the current
+   629→  // batch color/mixcol — same UV convention as Batch.draw (world-bottom ↔ v2)
+   630→  const uOf = (tx: number): number => region.u + (tx / region.width) * (region.u2 - region.u);
+   631→  const drawBand = (tx0: number, tx1: number): void => {
+   632→    const [ax, ay] = corner(x - w / 2 + (tx0 / region.width) * w, y - h / 2);
+   633→    const [bx, by] = corner(x - w / 2 + (tx1 / region.width) * w, y - h / 2);
+   634→    const [cx, cy] = corner(x - w / 2 + (tx1 / region.width) * w, y + h / 2);
+   635→    const [dx, dy] = corner(x - w / 2 + (tx0 / region.width) * w, y + h / 2);
+   636→    batch.quadTex(region.texture!,
+   637→      ax, ay, bx, by, cx, cy, dx, dy,
+   638→      uOf(tx0), region.v2, uOf(tx1), region.v2, uOf(tx1), region.v, uOf(tx0), region.v);
+   639→  };
+   640→
+   641→  // pass 1: reveal — frag `c.a *= u_progress` then `c.a *= alpha`; opaque
+   642→  // full icons → alpha exactly `progress` (frag L20-22 + L26)
+   643→  Draw.color(1, 1, 1, Mathf.clamp(progress));
+   644→  Draw.mixcol(null);
+   645→  drawBand(0, region.width);
+   646→
+   647→  // pass 2: stripes — frag `c = mix(c, u_color, f * u_color.a)` on the ON
+   648→  // bands of |sin(coords.x*2 + u_time)| ≤ 0.9: sprite color lerped toward
+   649→  // `color` by `alpha` (speedScl warmup; Pal.remove for deconstruction)
+   650→  if (alpha > 0.001 && progress > 0) {
+   651→    Draw.mixcol(color, Mathf.clamp(alpha));
+   652→    for (const [x0, x1] of constructStripeBands(uTime)) {
+   653→      drawBand(x0 * region.width, x1 * region.width);
+   654→    }
+   655→    Draw.mixcol(null);
+   656→  }
+   657→
+   658→  // pass 3: scan line — Java L597-600 (Building form only):
+   659→  // Lines.lineAngleCenter(x + sin(time, 20, size/2), y, 90, size) in
+   660→  // Pal.accent (NOT the passed color) at alpha = `alpha`.
+   661→  if (size !== null) {
+   662→    Draw.color(Pal.accent);
+   663→    Draw.alpha(Mathf.clamp(alpha));
+   664→    Lines.stroke(1); // arc Lines default stroke (Lines.java L12)
+   665→    Lines.lineAngleCenter(x + Mathf.sin(time, 20, size / 2), y, 90, size);
+   666→  }
+   667→
+   668→  Draw.reset();
+   669→}
+   670→
+   671→/** Math.asin(0.9) — unitbuild.frag stripe threshold (|sin| ≤ 0.9). */
+   672→const CONSTRUCT_ASIN_09 = Math.asin(0.9);
+   673→
+   674→/**
+   675→ * unitbuild.frag `f = step(abs(sin(coords.x*2.0 + u_time)), 0.9)` — the ON
+   676→ * bands in coords.x ∈ [0,1] (region-relative), where a = 2·coords.x + u_time
+   677→ * spans exactly 2 rad over the sprite. ON intervals of a: [kπ, kπ+asin(.9)] ∪
+   678→ * [kπ+π-asin(.9), (k+1)π]. Returned as coords.x bands.
+   679→ */
+   680→function constructStripeBands(uTime: number): Array<[number, number]> {
+   681→  const bands: Array<[number, number]> = [];
+   682→  const aLo = uTime, aHi = uTime + 2; // a spans exactly 2 rad over the sprite
+   683→  const kMin = Math.floor((aLo - Math.PI) / Math.PI) - 1;
+   684→  const kMax = Math.ceil(aHi / Math.PI) + 1;
+   685→  for (let k = kMin; k <= kMax; k++) {
+   686→    const intervals: Array<[number, number]> = [
+   687→      [k * Math.PI, k * Math.PI + CONSTRUCT_ASIN_09],
+   688→      [k * Math.PI + Math.PI - CONSTRUCT_ASIN_09, (k + 1) * Math.PI],
+   689→    ];
+   690→    for (const [s0, s1] of intervals) {
+   691→      const lo = Math.max(aLo, s0), hi = Math.min(aHi, s1);
+   692→      if (hi > lo) bands.push([(lo - uTime) / 2, (hi - uTime) / 2]);
+   693→    }
+   694→  }
+   695→  return bands;
+   696→}
+   697→

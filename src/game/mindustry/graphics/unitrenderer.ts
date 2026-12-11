@@ -18,10 +18,13 @@
  * weapons (region + recoil + heat) → items → health bar.
  *
  * Pass order (renderer.draw):
- *   drawUnder()   — unit shadows (Layer.darkness-1 per-unit, Java Draw.z(z-1))
- *   drawGround()  — grounded units at Layer.groundUnit, y-sorted (painter)
- *   drawBullets() — bullets at Layer.bullet (after ground units, before effects)
- *   drawFlying()  — flying units at Layer.flyingUnit (after effects, Java 115)
+ *   drawUnder()        — ground/mid-rise unit shadows (Java z≈59 = groundUnit-1)
+ *   drawGround()       — grounded units at Layer.groundUnit, y-sorted (painter)
+ *   drawBullets()      — bullets at Layer.bullet (after ground units, before effects)
+ *   drawFlying()       — flying units at Layer.flyingUnit (after effects, Java 115)
+ *   drawFlyingShadows()— high-flier shadows at the darkness layer (Java
+ *                        min(Layer.darkness, flyingLayer-1) = 80; W20-F2 R9-09 —
+ *                        called by renderer.draw after the darkness passes)
  *
  * Deviations (documented in the work report):
  *  - unit shadow region: Java generates `<name>-shadow` sprites at boot into a
@@ -38,7 +41,7 @@
  */
 import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
 import { Core } from '@/game/core';
-import type { AtlasRegion } from '@/game/arc/graphics/region';
+import type { AtlasRegion, TextureAtlas } from '@/game/arc/graphics/region';
 import { Color } from '@/game/arc/graphics/color';
 import { Mathf, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
@@ -60,12 +63,12 @@ import {
   ShrapnelBulletType,
 } from '../entities/bullets';
 import type { BulletType } from '../entities/bullets';
-import type { UnitType, Weapon, WeaponMount, UnitEngine } from '../content/units';
+import type { UnitType, Weapon, WeaponMount, UnitEngine, Ability } from '../content/units';
 // W17-A6: BuildWeapon instanceof (Java type/weapons/BuildWeapon.java — the
 // build beam of drawBuildBeam=false core units originates at its muzzle).
 // Runtime import adds no cycle: content/units' graph never reaches this file.
-import { BuildWeapon } from '../content/units';
-import { Drawf } from '../entities/effects';
+import { BuildWeapon, ForceFieldAbility, ShieldArcAbility, EnergyFieldAbility, SuppressionFieldAbility, TankUnitType } from '../content/units';
+import { Drawf, ArcRand, Fx, FxFlags, Trail } from '../entities/effects';
 // graphics/drawf.ts is the canonical Drawf port (flameFront); the effects.ts
 // Drawf above is the legacy minimal subset (tri/light) still used by the
 // other bullet draw methods.
@@ -73,7 +76,15 @@ import { Drawf as GfxDrawf } from './drawf';
 import { Vars } from '../core/vars';
 import { state } from '../core/state'; // W17-A6: buildBeam range gate (BuilderComp L328)
 import { Pal } from '../entities/effects'; // W17-A6: drawBuildingBeam L365 colors
-import { Layer, randomSeedMax } from './layer';
+import { Layer, randomSeedMax, drawZ } from './layer';
+// W20-F2 (R9-11): EnergyField draws at Layer.bullet-0.001 (99.999) — the
+// blockrenderer static z-queue (flushStaticZ(bullet+0.01) is the only queue
+// with a boundary there). blockrenderer never imports this module (no cycle).
+import { queueZDraw } from './blockrenderer';
+// W20-F2 (R9-10/11): per-tick trail + ability update dispatch (Java runs them
+// from UnitComp.update / UnitType.create; here a Trigger.afterGameUpdate hook —
+// same-tick equivalence, the puddles.ts pattern). Events is a leaf module.
+import { Events, Trigger } from '../core/events';
 import { partParams, flushHeatGlows } from './drawparts';
 
 // ---------------------------------------------------------------------------
@@ -143,6 +154,26 @@ class UnitRendererImpl {
 
   // ── unit shadows (before ground units) ───────────────────────────────────
 
+  /**
+   * Shared body-sprite shadow (Java UnitType.drawShadow — full sprite at
+   * Pal.shadow tint, offset by shadowTX/TY·e). The `zHint` Draw.z call is a
+   * tracked no-op on this batch; the REAL layer of each shadow is the pass
+   * that calls this (non-sorted batch — registration point = draw order).
+   */
+  private drawUnitShadow(unit: Unit, type: UnitType, atlas: TextureAtlas, zHint: number): void {
+    // Java UnitType.drawShadow: full body sprite, Pal.shadow tint,
+    // offset by shadowTX/TY · elevation, at min(Layer.darkness, z-1)
+    const e = Mathf.clamp(unit.elevation, type.shadowElevation < 0 ? 0.2 : type.shadowElevation, 1)
+      * type.shadowElevationScl;
+    const region = atlas.opt(type.name);
+    if (region !== null) {
+      Draw.z(zHint);
+      Draw.color(PAL_SHADOW);
+      Draw.rect(region, unit.x + SHADOW_TX * e, unit.y + SHADOW_TY * e, unit.rotation - 90);
+      Draw.color();
+    }
+  }
+
   /** Java UnitType.drawShadow (flying) / Drawf.shadow (ground soft blob). */
   drawUnder(): void {
     if (!this.atlasReady()) return;
@@ -159,22 +190,50 @@ class UnitRendererImpl {
       if (unit.inFogTo(Vars.player.team)) continue;
 
       if (unit.isFlying() || type.shadowElevation > 0) {
-        // Java UnitType.drawShadow: full body sprite, Pal.shadow tint,
-        // offset by shadowTX/TY · elevation, at min(Layer.darkness, z-1)
-        const e = Mathf.clamp(unit.elevation, type.shadowElevation < 0 ? 0.2 : type.shadowElevation, 1)
-          * type.shadowElevationScl;
-        const region = atlas.opt(type.name);
-        if (region !== null) {
-          Draw.z(Math.min(Layer.darkness, Layer.groundUnit - 1));
-          Draw.color(PAL_SHADOW);
-          Draw.rect(region, unit.x + SHADOW_TX * e, unit.y + SHADOW_TY * e, unit.rotation - 90);
-          Draw.color();
-        }
+        // Java UnitType.draw L1485-1495: the shadow draws at
+        // min(Layer.darkness, z-1) where z is the unit's own layer:
+        //   z = elevation > 0.5 || (flying && dead) ? flyingLayer(90/115)
+        //       : groundLayer + clamp(hitSize/4000, 0, 0.01)   (≈60)
+        // High fliers therefore shadow at min(80, 114) = 80 — the darkness
+        // layer — handled by drawFlyingShadows (W20-F2 R9-09). This pass
+        // keeps the ground/mid-rise (elevation ≤ 0.5, alive) shadows at
+        // ≈59, under the ground bodies (60) like Java.
+        if (unit.elevation > 0.5 || (type.flying && unit.dead)) continue;
+        this.drawUnitShadow(unit, type, atlas, Math.min(Layer.darkness, Layer.groundUnit - 1));
       } else if (type.drawSoftShadow) {
         if (softShadow !== null) {
           Drawf.shadow(unit.x, unit.y, Math.max(unit.hitSize, 8) * 1.1);
         }
       }
+    }
+    Draw.color();
+  }
+
+  /**
+   * W20-F2 (R9-09): shadows of high-flying units. Java UnitType.draw
+   * L1485-1495: `z = elevation > 0.5 || (flying && dead) ? flyingLayer : …`
+   * (flyingLayer = lowAltitude ? 90 : 115, UnitType.java L955 — both give
+   * min(Layer.darkness, z-1) = 80), so a flying unit's shadow lands ON the
+   * darkness layer (80) — by Java submission order ABOVE the darkness quad
+   * (Renderer.java L356 registers it before Groups.draw at L419) — covering
+   * ground units (60), tall blocks (69/71) and power lasers (70). The old
+   * single-pass z=59 painted every flying shadow UNDER all of those and under
+   * the darkness overlay. The renderer calls this right after the darkness
+   * passes, before the 80..100 effect sub-pass (itemTransfer 85 stays above).
+   */
+  drawFlyingShadows(): void {
+    if (!this.atlasReady()) return;
+    const atlas = Core.atlas!;
+
+    for (const unit of Groups.unit.all) {
+      if (!unit.added) continue;
+      const type = unit.type;
+      if (unit.inFogTo(Vars.player.team)) continue;
+      // shadow eligibility (Java L1492): !isPayload && (isFlying || shadowElevation > 0)
+      if (!(unit.isFlying() || type.shadowElevation > 0)) continue;
+      // the flying-layer bucket (Java L1488): elevation > 0.5 || (flying && dead)
+      if (!(unit.elevation > 0.5 || (type.flying && unit.dead))) continue;
+      this.drawUnitShadow(unit, type, atlas, Math.min(Layer.darkness, Layer.flyingUnit - 1));
     }
     Draw.color();
   }
@@ -263,6 +322,12 @@ class UnitRendererImpl {
       unit.x += mechSwayVec.x;
       unit.y += mechSwayVec.y;
     }
+    // W20-F2 (R9-12): tank treads — Java UnitType.draw L1511-1513
+    // `if(unit instanceof Tankc) drawTank(unit)` at Draw.z(z - 0.02f): under
+    // the outline/body/weapons. TankUnitType marks the Tankc component set.
+    if (type instanceof TankUnitType) {
+      this.drawTank(unit, type);
+    }
     const outline = atlas.opt(`${type.name}-outline`);
     if (outline !== null) {
       applyColor(unit);
@@ -274,6 +339,14 @@ class UnitRendererImpl {
     // outlines of NON-top weapons, under the body (Java drawWeaponOutlines,
     // UnitType.java L1537 — alpha/beta/gamma's small-*-weapon are top=false)
     this.drawWeaponOutlines(unit, type);
+
+    // W20-F2 (R9-10): engine trail — Java UnitType.java L1538-1541, drawn after
+    // the weapon outlines and BEFORE the engines (same order here):
+    // `if(trailLength > 0 && !naval && (unit.isFlying() || !useEngineElevation))
+    //  drawTrail(unit);`
+    if (type.trailLength > 0 && !type.naval && (unit.isFlying() || !type.useEngineElevation)) {
+      this.drawTrail(unit, type);
+    }
 
     // engine flames below the body when flying (Java drawEngines)
     if (type.engines.length > 0 && (unit.isFlying() || !type.useEngineElevation)) {
@@ -346,6 +419,15 @@ class UnitRendererImpl {
       }
     }
 
+    // W20-F2 (R9-11): ability draw loop — Java UnitType.java L1578-1583:
+    // `if(!isPayload){ for(Ability a : unit.abilities){ Draw.reset(); a.draw(unit); } }`
+    // — after parts, before the mech un-trns + final Draw.reset. drawUnit
+    // callers (drawGround/drawFlying) already filter !unit.added (= !isPayload).
+    for (const a of unit.abilities) {
+      Draw.reset();
+      drawAbility(a, unit);
+    }
+
     // NOTE: no world-space health bar — Java UnitType.draw has none; unit
     // health bars exist only in the hover/selection display TABLE (UnitComp
     // .display → type.display, a scene UI element, not a world draw).
@@ -358,6 +440,63 @@ class UnitRendererImpl {
 
     Draw.reset();
     Draw.mixcol(null);
+  }
+
+  /** Java UnitType.drawTank (L1804-1822) — the tread plate + animated
+   *  rolling tread rects at Draw.z(z-0.02f) (under outline/body/weapons).
+   *  W20-F2 (R9-12). The per-unit treadTime (Java Tankc transient field,
+   *  TankComp.update L120-124 `treadTime += deltaLen()` while walked) lives in
+   *  the tankTread WeakMap below (entities/unit.ts is R1's domain). */
+  private drawTank(unit: Unit, type: UnitType): void {
+    const atlas = Core.atlas!;
+    // Java L1805-1806: applyColor + the base tread plate (rotation-90).
+    applyColor(unit);
+    const treadRegion = atlas.opt(`${type.name}-treads`);
+    if (treadRegion !== null) {
+      Draw.rect(treadRegion, unit.x, unit.y, unit.rotation - 90);
+    }
+    // Java L1808: if(treadRegion.found()) — frame = (int)treadTime % treadFrames
+    if (treadRegion === null || type.treadRects.length === 0) return;
+    const s = tankTreadState(unit);
+    const frame = Math.trunc(s.treadTime) % type.treadFrames;
+    for (let i = 0; i < type.treadRects.length; i++) {
+      // Java: region = treadRegions[i][frame] — atlas.find(name + "-treads" + r + "-" + i)
+      // (UnitType.load L1161-1165); missing frames draw nothing like Java.
+      const region = atlas.opt(`${type.name}-treads${i}-${frame}`);
+      if (region === null) continue;
+      const treadRect = type.treadRects[i]!;
+      const xOffset = -(treadRect.x + treadRect.width / 2);
+      const yOffset = -(treadRect.y + treadRect.height / 2);
+      for (const side of TREAD_SIGNS) { // Java Mathf.signs = {-1, 1}
+        // Tmp.v1.set(xOffset * side, yOffset).rotate(unit.rotation - 90)
+        const wx = rotPointX(unit.rotation - 90, xOffset * side, yOffset);
+        const wy = rotPointY(unit.rotation - 90, xOffset * side, yOffset);
+        Draw.rect(region,
+          unit.x + wx / 4, unit.y + wy / 4,
+          treadRect.width / 4,
+          region.height * ((region as { scale?: number }).scale ?? 1) / 4,
+          unit.rotation - 90);
+      }
+    }
+  }
+
+  /** Java UnitType.drawTrail (L1714-1720) — lazily creates the per-unit Trail
+   *  (W20-F2/R9-10: entities/unit.ts is R1's domain — the per-unit state lives
+   *  in this module's WeakMap, updated by the afterGameUpdate hook below). */
+  private drawTrail(unit: Unit, type: UnitType): void {
+    let trail = unitTrails.get(unit);
+    if (trail === undefined) {
+      // Java: if(unit.trail == null) unit.trail = new Trail(trailLength)
+      trail = new Trail(type.trailLength);
+      unitTrails.set(unit, trail);
+    }
+    // trail.draw(trailColor == null ? unit.team.color : trailColor,
+    //   (engineSize + absin(Time.time, 2f, engineSize/4f)
+    //     * (useEngineElevation ? elevation : 1f)) * trailScl)
+    const color = type.trailColor ?? unit.team.color;
+    const width = (type.engineSize + Mathf.absin(Time.time, 2, type.engineSize / 4)
+      * (type.useEngineElevation ? unit.elevation : 1)) * type.trailScl;
+    trail.draw(color, width);
   }
 
   /** Java UnitType.UnitEngine.draw — thruster circles with pulsing radius. */
@@ -856,3 +995,379 @@ export const unitrenderer = new UnitRendererImpl();
 
 // re-exported types for the renderer API surface
 export type { Unit, Bullet, UnitType, Weapon, WeaponMount, UnitEngine, AtlasRegion };
+
+// ---------------------------------------------------------------------------
+// W20-F2 (R9-10): per-unit engine trails — Java UnitComp.update L764-771
+// ---------------------------------------------------------------------------
+// Java keeps `unit.trail` on the entity and updates it every tick from
+// UnitComp.update; entities/unit.ts is R1's exclusive file, so the per-unit
+// state lives in this WeakMap and the update runs from an afterGameUpdate
+// hook (same-tick equivalence — the puddles.ts pattern). The Trail is created
+// lazily at first DRAW (Java drawTrail L1715-1717) — see drawTrail above.
+
+const unitTrails = new WeakMap<Unit, Trail>();
+
+function updateUnitTrails(): void {
+  if (!state.isGame || state.isPaused) return;
+  for (const unit of Groups.unit.all) {
+    if (!unit.added) continue;
+    const trail = unitTrails.get(unit);
+    if (trail === undefined) continue; // no trail yet (never drawn in view)
+    const type = unit.type;
+    // Java UnitComp.java L764-771:
+    //   trail.length = type.trailLength;
+    //   scale = useEngineElevation ? elevation : 1;
+    //   offset = engineOffset/2 + engineOffset/2*scale;
+    //   cx/cy = x/y + trns(rotation + 180, offset); trail.update(cx, cy);
+    trail.length = type.trailLength;
+    const scale = type.useEngineElevation ? unit.elevation : 1;
+    const offset = type.engineOffset / 2 + (type.engineOffset / 2) * scale;
+    const cx = unit.x + rotPointX(unit.rotation + 180, offset);
+    const cy = unit.y + rotPointY(unit.rotation + 180, offset);
+    trail.update(cx, cy);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// W20-F2 (R9-12): tank treadTime — Java TankComp (TankComp.java L120-124:
+// `if(walked || net.client()){ treadTime += deltaLen(); walked = false; }`)
+// and the TankComp dust block (L36-60, behavior wave). treadTime drives the
+// drawTank frame (UnitType.drawTank L1809). entities/unit.ts is R1's domain,
+// so the per-unit state lives in this WeakMap; the update runs in the same
+// afterGameUpdate hook. Deviation (documented): Java only counts movement
+// flagged `walked` (moveAt/approach control vectors); this port accumulates
+// the per-tick position delta (any movement incl. physics knockback).
+// ---------------------------------------------------------------------------
+
+interface TreadState {
+  treadTime: number;
+  lastX: number;
+  lastY: number;
+}
+
+const tankTread = new WeakMap<Unit, TreadState>();
+
+function tankTreadState(unit: Unit): TreadState {
+  let s = tankTread.get(unit);
+  if (s === undefined) {
+    s = { treadTime: 0, lastX: unit.x, lastY: unit.y };
+    tankTread.set(unit, s);
+  }
+  return s;
+}
+
+/** Java Mathf.signs = {-1, 1} (Mathf.java) — not exported by the arc port. */
+const TREAD_SIGNS = [-1, 1];
+
+function updateTankTreads(): void {
+  if (!state.isGame || state.isPaused) return;
+  for (const unit of Groups.unit.all) {
+    if (!unit.added) continue;
+    if (!(unit.type instanceof TankUnitType)) continue;
+    const s = tankTreadState(unit);
+    // Java deltaLen() — the entity position delta for this tick.
+    const dx = unit.x - s.lastX;
+    const dy = unit.y - s.lastY;
+    s.treadTime += Math.sqrt(dx * dx + dy * dy);
+    s.lastX = unit.x;
+    s.lastY = unit.y;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// W20-F2 (R9-11): ability update + draw dispatch
+// (mindustry.entities.abilities.{ForceField,ShieldArc,EnergyField,SuppressionField}Ability)
+// ---------------------------------------------------------------------------
+// Java runs a.update(unit) from UnitComp.update and a.draw(unit) from
+// UnitType.draw L1578-1583; the JS Ability data classes (content/units.ts —
+// R6's) carry no behavior, so both run from here. Per-unit ability state
+// (Java protected INSTANCE fields — abilities are per-unit copies via
+// copyAbility, entities/unit.ts L361-365) lives in a WeakMap keyed by the
+// ability instance, initialized to the Java field defaults.
+
+interface AbilityState {
+  alpha: number;        // ForceField L45 / ShieldArc L168: 0
+  radiusScale: number;  // ForceField L44: 0
+  wasBroken: boolean;   // ForceField L46: true
+  data: number;         // ShieldArc (Ability.data, Ability.java L16): 0
+  widthScale: number;   // ShieldArc L167: 0
+  curStroke: number;    // EnergyField L41: 0
+  anyNearby: boolean;   // EnergyField L42: false
+  /** ability.created() ran (Java: UnitType.create L562 → a.created(unit)). */
+  created: boolean;
+  /** stable per-instance value — the Java Object.hashCode() role (SuppressionField draw seed). */
+  hash: number;
+}
+
+const abilityStates = new WeakMap<object, AbilityState>();
+let nextAbilityHash = 1;
+
+function stateOf(a: object): AbilityState {
+  let s = abilityStates.get(a);
+  if (s === undefined) {
+    s = { alpha: 0, radiusScale: 0, wasBroken: true, data: 0, widthScale: 0, curStroke: 0, anyNearby: false, created: false, hash: nextAbilityHash++ };
+    abilityStates.set(a, s);
+  }
+  return s;
+}
+
+function updateAbilities(): void {
+  if (!state.isGame || state.isPaused) return;
+  for (const unit of Groups.unit.all) {
+    if (!unit.added) continue;
+    for (const a of unit.abilities) {
+      if (a instanceof ForceFieldAbility) updateForceField(a, unit);
+      else if (a instanceof ShieldArcAbility) updateShieldArc(a, unit);
+      else if (a instanceof EnergyFieldAbility) updateEnergyFieldState(a, unit);
+      // SuppressionFieldAbility.update (L61-70) is Damage.applySuppression —
+      // the damage-domain behavior wave; its DRAW is state-independent.
+      // RepairField/other abilities have no Java draw and no drawn state.
+    }
+  }
+}
+
+/** Java ForceFieldAbility.update (L83-107) + created (L164-167: shield = max). */
+function updateForceField(a: ForceFieldAbility, unit: Unit): void {
+  const s = stateOf(a);
+  if (!s.created) { s.created = true; unit.shield = a.max; } // Java created()
+
+  if (unit.shield <= 0 && !s.wasBroken) {
+    // Java L84-89: negative shield → the long cooldown regen climb
+    unit.shield -= a.cooldown * a.regen;
+    Fx.shieldBreak.at(unit.x, unit.y, a.radius, unit.type.shieldColor ?? unit.team.color, a);
+    // breakSound omitted (no ability audio hook in this port).
+  }
+  s.wasBroken = unit.shield <= 0;
+
+  if (unit.shield < a.max) unit.shield += Time.delta * a.regen;
+
+  s.alpha = Math.max(s.alpha - Time.delta / 10, 0);
+
+  if (unit.shield > 0) {
+    s.radiusScale = Mathf.lerpDelta(s.radiusScale, 1, 0.06);
+    // Java L100-103: Groups.bullet.intersect absorbs enemy bullets inside the
+    // polygon (alpha = 1 flash + shield -= shieldDamage). Deferred to the
+    // abilities-behavior wave (needs Intersector.isInRegularPolygon + a bullet
+    // spatial query); the dome still depletes via direct unit damage on
+    // unit.shield (the ShieldComp.rawDamage path).
+  } else {
+    s.radiusScale = 0;
+  }
+}
+
+/** Java ShieldArcAbility.update (L173-192) + created (L195-197: data = max). */
+function updateShieldArc(a: ShieldArcAbility, unit: Unit): void {
+  const s = stateOf(a);
+  if (!s.created) { s.created = true; s.data = a.max; } // Java created()
+
+  if (s.data < a.max) s.data += Time.delta * a.regen;
+
+  const active = s.data > 0 && (unit.isShooting || !a.whenShooting);
+  s.alpha = Math.max(s.alpha - Time.delta / 10, 0);
+
+  if (active) {
+    s.widthScale = Mathf.lerpDelta(s.widthScale, 1, 0.06);
+    // Java L181-183: bullet deflect + enemy-unit push consumers — the
+    // abilities-behavior wave (draw state does not depend on them).
+  } else {
+    s.widthScale = Mathf.lerpDelta(s.widthScale, 0, 0.11);
+  }
+}
+
+/** Java EnergyFieldAbility.update (L127-171) — ONLY the curStroke line
+ *  (L129); the damage/heal cycle that sets anyNearby (L133-170) is the
+ *  abilities-behavior wave, so the outer range arcs appear once it lands. */
+function updateEnergyFieldState(_a: EnergyFieldAbility, _unit: Unit): void {
+  const s = stateOf(_a);
+  s.curStroke = Mathf.lerpDelta(s.curStroke, s.anyNearby ? 1 : 0, 0.09);
+}
+
+/** Java Ability.draw is empty — this dispatch is the full vanilla set with a
+ *  draw() (ForceField/ShieldArc/EnergyField/SuppressionField, verified against
+ *  UnitTypes.java: quasar+oct / tecta / aegires / navanax+quell+disrupt);
+ *  every other ability (RepairField on nova/poly/aegires, ...) draws nothing,
+ *  exactly like Java (Ability.java L18). */
+function drawAbility(a: Ability, unit: Unit): void {
+  if (a instanceof ForceFieldAbility) drawForceField(a, unit);
+  else if (a instanceof ShieldArcAbility) drawShieldArc(a, unit);
+  else if (a instanceof EnergyFieldAbility) drawEnergyField(a, unit);
+  else if (a instanceof SuppressionFieldAbility) drawSuppressionField(a, unit);
+}
+
+/** Java ForceFieldAbility.draw (L124-141). Layer.shields(125) via the layer.ts
+ *  z-queue: flushed before the fog — over overlayUI(120)/flying(115), under
+ *  fogOfWar(155) — the exact Java sorted slot. */
+function drawForceField(a: ForceFieldAbility, unit: Unit): void {
+  const s = stateOf(a);
+  if (unit.shield > 0) {
+    const realRad = s.radiusScale * a.radius; // Java checkRadius (L166-169)
+    const color = unit.type.shieldColor ?? unit.team.color; // shieldColor(unit) L1593-1595
+    if (FxFlags.animateShields) {
+      drawZ(Layer.shields + 0.001 * s.alpha, () => {
+        Draw.colorLerp(color, Color.white, Mathf.clamp(s.alpha)); // arc Draw.color(a, b, s)
+        Fill.poly(unit.x, unit.y, a.sides, realRad, a.rotation);
+        Draw.reset();
+      });
+    } else {
+      drawZ(Layer.shields, () => {
+        Draw.colorLerp(color, Color.white, Mathf.clamp(s.alpha));
+        Lines.stroke(1.5);
+        Draw.alpha(0.09);
+        Fill.poly(unit.x, unit.y, a.sides, a.radius, a.rotation);
+        Draw.alpha(1);
+        Lines.poly(unit.x, unit.y, a.sides, a.radius, a.rotation);
+        Draw.reset();
+      });
+    }
+  }
+}
+
+/** Java ShieldArcAbility.draw (L200-224). Layer.shields(125) via the layer.ts
+ *  z-queue (same slot as ForceField). Duck-typed fields (color/angleOffset/
+ *  drawArc/offsetRegion) use the Java defaults — the JS data class (R6) does
+ *  not declare them. */
+function drawShieldArc(a: ShieldArcAbility, unit: Unit): void {
+  const s = stateOf(a);
+  if (s.widthScale > 0.001) {
+    const d = a as unknown as { color?: Color | null; angleOffset?: number; drawArc?: boolean; offsetRegion?: boolean };
+    const angleOffset = d.angleOffset ?? 0;
+    const drawArc = d.drawArc ?? true;
+    const offsetRegion = d.offsetRegion ?? false;
+    const colorOverride = d.color ?? null;
+    drawZ(Layer.shields, () => {
+      Draw.colorLerp(colorOverride ?? unit.type.shieldColor ?? unit.team.color, Color.white, Mathf.clamp(s.alpha));
+      // Java: paramPos.set(x, y).rotate(unit.rotation - 90f).add(unit)
+      const px = rotPointX(unit.rotation - 90, a.x, a.y) + unit.x;
+      const py = rotPointY(unit.rotation - 90, a.x, a.y) + unit.y;
+
+      if (!FxFlags.animateShields) Draw.alpha(0.4);
+
+      if (a.region !== '') {
+        // Java: rp = offsetRegion ? pos : unit; Draw.yscl = widthScale;
+        // rect(region, rp.x, rp.y, rotation-90); yscl = 1 — the 6-arg rect
+        // with height × widthScale replicates yscl.
+        const rpx = offsetRegion ? px : unit.x;
+        const rpy = offsetRegion ? py : unit.y;
+        const reg = Core.atlas !== null ? Core.atlas.opt(a.region) : null;
+        if (reg !== null) {
+          Draw.rect(reg, rpx, rpy, reg.width * Draw.scl, reg.height * Draw.scl * s.widthScale, unit.rotation - 90);
+        }
+      }
+
+      if (drawArc) {
+        Lines.stroke(a.width * s.widthScale);
+        Lines.arc(px, py, a.radius, a.angle / 360, unit.rotation + angleOffset - a.angle / 2);
+      }
+      Draw.reset();
+    });
+  }
+}
+
+/** Java EnergyFieldAbility.draw (L90-125). Its layer is Layer.bullet-0.001
+ *  (99.999): the blockrenderer static z-queue — flushStaticZ(bullet+0.01) in
+ *  renderer.draw draws it between the darkness pass and the bullets, the
+ *  exact Java sorted slot (under bullets, over ground units). Duck-typed
+ *  fields (layer/blinkScl/blinkSize/effectRadius/sectorRad/rotateSpeed/
+ *  sectors/color) use the Java defaults — the JS data class (R6) does not
+ *  declare them. */
+function drawEnergyField(a: EnergyFieldAbility, unit: Unit): void {
+  const s = stateOf(a);
+  const d = a as unknown as {
+    layer?: number; blinkScl?: number; blinkSize?: number; effectRadius?: number;
+    sectorRad?: number; rotateSpeed?: number; sectors?: number; color?: Color;
+  };
+  const layer = d.layer ?? Layer.bullet - 0.001;
+  const blinkScl = d.blinkScl ?? 20;
+  const blinkSize = d.blinkSize ?? 0.1;
+  const effectRadius = d.effectRadius ?? 5;
+  const sectorRad = d.sectorRad ?? 0.14;
+  const rotateSpeed = d.rotateSpeed ?? 0.5;
+  const sectors = d.sectors ?? 5;
+  const color = d.color ?? Pal.heal;
+  queueZDraw(layer, () => {
+    Draw.color(color);
+    // Java: Tmp.v1.trns(unit.rotation - 90, x, y).add(unit.x, unit.y)
+    const rx = rotPointX(unit.rotation - 90, a.x, a.y) + unit.x;
+    const ry = rotPointY(unit.rotation - 90, a.x, a.y) + unit.y;
+    const orbRadius = effectRadius * (1 + Mathf.absin(blinkScl, blinkSize));
+    Fill.circle(rx, ry, orbRadius);
+    Draw.color();
+    Fill.circle(rx, ry, orbRadius / 2);
+
+    Lines.stroke(0.7 + Mathf.absin(blinkScl, 0.7), color);
+    for (let i = 0; i < sectors; i++) {
+      const rot = unit.rotation + (i * 360) / sectors - Time.time * rotateSpeed;
+      Lines.arc(rx, ry, orbRadius + 3, sectorRad, rot);
+    }
+
+    Lines.stroke(Lines.getStroke() * s.curStroke);
+    if (s.curStroke > 0) {
+      for (let i = 0; i < sectors; i++) {
+        const rot = unit.rotation + (i * 360) / sectors + Time.time * rotateSpeed;
+        Lines.arc(rx, ry, a.range, sectorRad, rot);
+      }
+    }
+    // Drawf.light(rx, ry, range*1.5, color, curStroke*0.8) — light renderer
+    // disabled in this port (omitted).
+    Draw.reset();
+  });
+}
+
+/** Java SuppressionFieldAbility.draw (L86-115) — aegires-adjacent orb:
+ *  navanax/quell/disrupt. Layer.effect(110) via the layer.ts z-queue — the
+ *  renderer's flyingUnit boundary flush draws it between the bullet pass and
+ *  flying bodies, under overlayUI(120), the exact Java sorted slot. */
+const supRand = new ArcRand(); // Java protected static Rand rand (L20)
+
+/** Java particleInterp (L34): Interp.circleOut.apply(Interp.slope.apply(f)) —
+ *  Interp.java L21 (slope = Mathf::slope) + L68-71 (circleOut). */
+function suppressionInterp(f: number): number {
+  const sloped = Mathf.slope(f);
+  return Math.sqrt(1 - (sloped - 1) * (sloped - 1)); // circleOut: a--; sqrt(1-a*a)
+}
+
+function drawSuppressionField(a: SuppressionFieldAbility, unit: Unit): void {
+  drawZ(a.layer, () => {
+    const rad = a.orbRadius + Mathf.absin(a.orbSinScl, a.orbSinMag);
+    // Java: Tmp.v1.set(x, y).rotate(unit.rotation - 90f).add(unit)
+    const rx = rotPointX(unit.rotation - 90, a.x, a.y) + unit.x;
+    const ry = rotPointY(unit.rotation - 90, a.x, a.y) + unit.y;
+
+    const base = Time.time / a.particleLife;
+    const s = stateOf(a);
+    supRand.setSeed(BigInt(unit.id + s.hash)); // Java: rand.setSeed(unit.id + hashCode())
+    Draw.color(a.particleColor);
+    for (let i = 0; i < a.particles; i++) {
+      // Java L98-105 — one seeding, sequential draws (bit-exact order):
+      //   fin = (rand.random(1f) + base) % 1f; fout = 1 - fin;
+      //   angle = rand.random(360f) + (Time.time/rotateScl + unit.rotation) % 360f;
+      //   len = particleLen * particleInterp.apply(fout);
+      const fin = (supRand.random(1) + base) % 1;
+      const fout = 1 - fin;
+      const angle = supRand.random(360) + ((Time.time / a.rotateScl + unit.rotation) % 360);
+      const len = a.particleLen * suppressionInterp(fout);
+      Fill.circle(
+        rx + rotPointX(angle, len),
+        ry + rotPointY(angle, len),
+        a.particleSize * Mathf.slope(fin),
+      );
+    }
+
+    Lines.stroke(2);
+    Draw.color(a.color);
+    Lines.circle(rx, ry, rad);
+
+    Draw.color(a.color);
+    Fill.circle(rx, ry, rad * a.orbMidScl);
+
+    // Java: if(active) — TODO draw range when selected (upstream TODO kept).
+    Draw.reset();
+  });
+}
+
+// per-tick driver: trails + tank treads + ability state (Java UnitComp.update / create)
+Events.run(Trigger.afterGameUpdate, () => {
+  updateUnitTrails();
+  updateTankTreads();
+  updateAbilities();
+});

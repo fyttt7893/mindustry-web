@@ -288,15 +288,17 @@ export const Damage = {
     }
   },
 
-  /** Java Damage.status — applies a status effect to enemies in range. */
+  /** Java Damage.status — applies a status effect to enemies in range.
+   *  v160.8 (Damage.java L471-483): chance param gates each application
+   *  (1 = always; passed as BulletType.statusChance by splash-status bullets). */
   status(
     team: Team | null, x: number, y: number, radius: number,
-    effect: StatusEffect, duration: number, air = true, ground = true,
+    effect: StatusEffect, duration: number, air = true, ground = true, chance = 1,
   ): void {
     nearbyEnemies(team, x, y, radius * 2, (unit) => {
       if (team !== null && unit.team === team) return;
       if (!unitCheckTarget(unit, air, ground) || !unitHittable(unit) || !unitWithin(unit, x, y, radius)) return;
-      if (typeof unit.apply === 'function') unit.apply(effect, duration);
+      if (Math.random() < chance && typeof unit.apply === 'function') unit.apply(effect, duration);
     });
   },
 

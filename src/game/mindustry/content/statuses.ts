@@ -5,6 +5,10 @@
  * overdrive, overclock, shielded, boss, shocked, blasted, corroded, disarmed,
  * invincible, dynamic.
  *
+ * v160.8 check (W20-R6, 2026-12-11): content/StatusEffects.java is byte-
+ * identical between v159.7 and v160.8 (diff = 0 lines); type/StatusEffect.java
+ * changed only a doc comment (effectChance, L42). No values to migrate.
+ *
  * The affinity/opposite wiring at the bottom of load() corresponds to the Java
  * `init(() -> ...)` blocks, which run after ALL statuses exist.
  */

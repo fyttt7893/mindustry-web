@@ -62,7 +62,7 @@ import { Time } from '@/game/arc/util/time';
 import { world } from '../world/world';
 import { state } from '../core/state';
 import { Events, ResetEvent } from '../core/events';
-import { Effect } from '../entities/effects';
+import { Effect, FxFlags } from '../entities/effects';
 import { registerRegionProvider } from '../world/blocks/behavior-bridge';
 import { Vars } from '../core/vars';
 import { blockrenderer } from './blockrenderer';
@@ -538,10 +538,22 @@ class RendererImpl {
   private applyShake(): void {
     if (this.shakeApplied || this.shakeTime <= 0) return;
     this.shakeApplied = true;
-    // Vec2.setToRandomDirection (arc): random angle, random 0..1 length
-    const ang = Math.random() * Math.PI * 2;
-    const len = Math.random() * (Mathf.random(this.shakeIntensity) * 0.75);
-    this.camShakeOffset.set(Math.cos(ang) * len, Math.sin(ang) * len);
+    // Java Renderer.java L210-211:
+    //   float intensity = shakeIntensity * (settings.getInt("screenshake", 4) / 4f) * 0.75f;
+    //   camShakeOffset.setToRandomDirection().scl(Mathf.random(intensity));
+    // The "screenshake" slider (Settings→Graphics, default 4, range 0-8 —
+    // dialogs.ts sliderPref) scales the amplitude; 0.75 is the global damp.
+    // W20-F2 (R9-01): the old form was `Math.random() * (Mathf.random(
+    // shakeIntensity) * 0.75)` — it multiplied a SECOND independent random
+    // into the length (mean amplitude ≈ half of Java's) and never read the
+    // setting, so the slider had no effect. Length is now a single uniform
+    // draw, exactly like scl(Mathf.random(intensity)).
+    const intensity = this.shakeIntensity * (settings.getInt('screenshake', 4) / 4) * 0.75;
+    // Vec2.setToRandomDirection (arc Vec2.java L591-594): unit vector at
+    // Mathf.random(0, PI2); then .scl(Mathf.random(intensity)).
+    const ang = Mathf.random(0, Mathf.PI2);
+    const len = Mathf.random(intensity);
+    this.camShakeOffset.set(Mathf.cos(ang) * len, Mathf.sin(ang) * len);
     this.camera.position.add(this.camShakeOffset.x, this.camShakeOffset.y);
   }
 
@@ -585,7 +597,10 @@ class RendererImpl {
    *                                  115..120 after flying, 120..122 after
    *                                  overlays, >=122 (shields 125) after
    *                                  flushZ — see the inline citations.
-   *   6. unitrenderer.drawUnder() — unit shadows
+   *   6. unitrenderer.drawUnder() — unit shadows (ground/mid-rise, ≈59)
+   *   6b. unitrenderer.drawFlyingShadows() — high-flier shadows (W20-F2
+   *       R9-09: Java min(Layer.darkness, flyingLayer-1) = 80, above the
+   *       darkness quad; called after drawOutOfBoundsDarkness)
    *   7. unitrenderer.drawGround()— ground units (60), y-sorted
    *   7b. blocks.drawDarkness() + drawOutOfBoundsDarkness() — the darkness
    *                                  texture + world-edge black space, both at
@@ -642,6 +657,12 @@ class RendererImpl {
     // power lasers). Writers (F5 toggle in inputhandler, Graphics slider in
     // dialogs) put the setting; this read makes every frame authoritative.
     this.laserOpacity = settings.getInt('lasersopacity', 100) / 100;
+    // W20-F2 (R9-11): Java Renderer.java L168 `animateShields = settings
+    // .getBool("animatedshields")` — per-frame sync (W17-A5 pattern) so the
+    // Settings→Graphics checkbox (dialogs.ts L1521, default true) is live for
+    // the ForceField/ShieldArc ability draws (unitrenderer.ts) like it already
+    // is for defense.ts/drawf.ts.
+    FxFlags.animateShields = settings.getBool('animatedshields', true);
 
     this.camera.update();
     if (!Number.isFinite(this.camera.position.x) || !Number.isFinite(this.camera.position.y)) {
@@ -741,6 +762,16 @@ class RendererImpl {
         this.blocks.drawDarkness();    // darkness overlay (Layer.darkness=80, Java
                                        // Renderer.java L356-358 — over ground units)
         this.drawOutOfBoundsDarkness(); // world-edge dark space (Layer.darkness)
+        // W20-F2 (R9-09): flying-unit shadows. Java UnitType.draw L1485-1495:
+        // a high flier (elevation > 0.5, or a falling dead flyer) has
+        // z = flyingLayer (90/115) → its shadow draws at
+        // min(Layer.darkness, z-1) = 80 — ON the darkness layer, above the
+        // darkness quad by submission order (Renderer.java L356 registers it
+        // before Groups.draw L419), covering ground units (60)/tall blocks
+        // (69/71)/power lasers (70). Placed after the darkness passes and
+        // before the 80..100 FX sub-pass (itemTransfer 85 stays above, Java
+        // sorted order). The old z=59 shadow was painted under all of them.
+        this.units.drawFlyingShadows();
         // FX 80..100 (flyingUnitLow-5=85 itemTransfer, airBubble=91,
         // bullet-2/-1/-0.01/-0.001 muzzle smoke + neoplasmHeal) — over the
         // darkness overlay, UNDER bullets and the z=100 tractor beams.
@@ -753,6 +784,16 @@ class RendererImpl {
         // FX 100..115 — most effects (Layer.effect=110): over bullets, under
         // flying units (the pre-W14-A8 single-pass position).
         Effect.renderRange(Layer.bullet, Layer.flyingUnit);
+        // W20-F2 (R9-11): flush the layer.ts z-queue below flyingUnit at the
+        // exact Java boundary — Layer.effect(110) ability draws (the
+        // SuppressionField orb — navanax/quell/disrupt) land between the
+        // bullet pass and the flying bodies, under overlayUI(120). Before this
+        // they stayed queued to the single late flushZUpTo(fogOfWar) and drew
+        // above the overlays. Every <115 entry (blockAdditive 31 heat glows,
+        // blockOver 35, blockBuilding 40, launch effect 110.001) now flushes
+        // strictly closer to its Java slot — none regresses (they were all
+        // drawn at the end-of-frame point above the overlays before).
+        flushZUpTo(Layer.flyingUnit);
         this.units.drawFlying();       // flying units (Layer.flyingUnit)
         // FX 115..120 — over flying units, under the overlayUI pass.
         Effect.renderRange(Layer.flyingUnit, Layer.overlayUI);

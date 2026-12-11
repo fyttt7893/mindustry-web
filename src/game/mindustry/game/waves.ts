@@ -29,7 +29,7 @@ import { Rand, Mathf, Vec2 } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { getSound } from '@/game/arc/audio/audio';
 import { content, ContentType } from '@/game/mindustry/core/content';
-import { state, SpawnGroup } from '@/game/mindustry/core/state';
+import { state, SpawnGroup, ItemStack } from '@/game/mindustry/core/state';
 import { Events, TileOverlayChangeEvent, WorldLoadEvent, UnitSpawnEvent, WaveEvent } from '@/game/mindustry/core/events';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
@@ -41,7 +41,7 @@ import { Blocks } from '@/game/mindustry/content/blocks';
 import type { UnitType } from '@/game/mindustry/content/units';
 import type { Item } from '@/game/mindustry/type/types';
 import { StatusEffects } from '@/game/mindustry/content/statuses';
-import { Groups, Angles2 } from '@/game/mindustry/entities/groups';
+import { Angles2 } from '@/game/mindustry/entities/groups';
 import type { Unit } from '@/game/mindustry/entities/unit';
 import type { StatusEffect } from '@/game/mindustry/type/types';
 import { Fx } from '@/game/mindustry/entities/effects';
@@ -86,8 +86,8 @@ export function defaultSpawns(): SpawnGroup[] {
     group('quasar', (g) => { g.begin = 82; g.spacing = 3; g.unitAmount = 4; g.unitScaling = 3; g.shieldScaling = 30; g.effect = 'overdrive'; }),
     group('pulsar', (g) => { g.begin = 41; g.spacing = 5; g.unitAmount = 1; g.unitScaling = 3; g.shields = 640; g.max = 25; }),
     group('fortress', (g) => { g.begin = 40; g.spacing = 5; g.unitAmount = 2; g.unitScaling = 2; g.max = 20; g.shieldScaling = 30; }),
-    group('nova', (g) => { g.begin = 35; g.spacing = 3; g.unitAmount = 4; g.effect = 'overdrive'; g.end = 60; }),
-    group('dagger', (g) => { g.begin = 42; g.spacing = 3; g.unitAmount = 4; g.effect = 'overdrive'; g.end = 130; g.max = 30; }),
+    group('nova', (g) => { g.begin = 35; g.spacing = 3; g.unitAmount = 4; g.effect = 'overdrive'; g.end = 60; g.items = new ItemStack('blast-compound', 60); }),
+    group('dagger', (g) => { g.begin = 42; g.spacing = 3; g.unitAmount = 4; g.effect = 'overdrive'; g.end = 130; g.max = 30; g.items = new ItemStack('pyratite', 100); }),
     group('horizon', (g) => { g.begin = 40; g.unitAmount = 2; g.spacing = 2; g.unitScaling = 2; g.shieldScaling = 20; }),
     group('flare', (g) => { g.begin = 50; g.unitAmount = 4; g.unitScaling = 3; g.spacing = 5; g.shields = 100; g.shieldScaling = 10; g.effect = 'overdrive'; g.max = 20; }),
     group('zenith', (g) => { g.begin = 50; g.unitAmount = 2; g.unitScaling = 3; g.spacing = 5; g.max = 16; g.shieldScaling = 30; }),
@@ -117,10 +117,27 @@ function randomOf(rand: Rand, arr: string[][]): string[] {
  * Waves.generate — procedural spawn layout for a difficulty in [0, 1] (port
  * of the Java algorithm, driven by our seeded Rand so maps are reproducible
  * from the map seed).
+ *
+ * Overloads mirror Java (Waves.java):
+ * - generateSpawns(difficulty) — the 1-param overload (Java L258-260): applies
+ *   the pow(difficulty, 1.12) power curve "to make starting sectors easier"
+ *   and uses a fresh Rand;
+ * - generateSpawns(difficulty, rand, ...) — the 5-param chain (Java L263+):
+ *   NO power curve. Planet generators (SerpuloPlanetGenerator.java L741) call
+ *   this form with the sector's raw difficulty. W20R-F1 D6c: the curve used
+ *   to be (incorrectly) applied inside this path as well, double-curving
+ *   every planet-generator wave table.
  */
-export function generateSpawns(difficulty: number, rand: Rand, attack = false, airOnly = false, naval = false): SpawnGroup[] {
-  // apply power curve to make starting sectors easier
-  difficulty = Math.pow(difficulty, 1.12);
+export function generateSpawns(difficulty: number): SpawnGroup[];
+export function generateSpawns(difficulty: number, rand: Rand, attack?: boolean, airOnly?: boolean, naval?: boolean): SpawnGroup[];
+export function generateSpawns(difficulty: number, rand?: Rand, attack = false, airOnly = false, naval = false): SpawnGroup[] {
+  if (rand === undefined) {
+    // Java Waves.generate(float) — 1-param overload (L258-260): curve + new Rand().
+    // The port has no unseeded Rand (Java seeds from nanoTime) — random seed.
+    return generateSpawns(Math.pow(difficulty, 1.12), new Rand(BigInt(Math.floor(Math.random() * 1e9))), attack, airOnly, naval);
+  }
+  // (W20R-F1 D6c: the power curve used to be re-applied here, double-curving
+  // every planet-generator wave table — Java's 5-param overload has no pow.)
 
   const speciesAll: string[][] = [
     ['dagger', 'mace', 'fortress', 'scepter', 'reign'],
@@ -185,7 +202,9 @@ export function generateSpawns(difficulty: number, rand: Rand, attack = false, a
 
       // extra progression that tails out, blends in
       out.push(group(curSpecies[Math.min(curTier, curSpecies.length - 1)], (g) => {
-        g.unitAmount = Math.max(1, Math.trunc(3 / scaling[ctier]));
+        // Java L331: unitAmount = 3 / (int)scaling[ctier] — INTEGER division,
+        // 0 at tier ≥ 4 (no Math.max clamp; W20R-F1 D6a).
+        g.unitAmount = Math.trunc(3 / scaling[ctier]);
         g.begin = f + next - 1;
         g.end = f + next + (rand.nextIntBound(5) + 6); // rand.random(6, 10)
         g.max = 6;
@@ -212,7 +231,9 @@ export function generateSpawns(difficulty: number, rand: Rand, attack = false, a
 
   createProgression(0);
 
-  let step = 5 + rand.nextIntBound(5);
+  // Java L358: step = 5 + rand.random(5) — arc Rand.random(int) = nextInt(max+1)
+  // (Rand.java L199-201), so the range is [5, 10] (W20R-F1 D6b).
+  let step = 5 + rand.nextIntBound(6);
 
   while (step <= cap) {
     createProgression(step);
@@ -648,19 +669,18 @@ Events.on(WaveEvent, () => {
 });
 
 /**
- * Recomputes per-team unit lists + boss lists (Java Teams.updateTeamStats via
- * Groups iteration; called by logic after entity updates).
+ * Java Teams.updateTeamStats L238-240 — the Groups.player pass: every player
+ * is re-added to its team's TeamData.players each frame (the list was cleared
+ * by Teams.updateTeamStats just before). Lives here instead of teams.ts
+ * because teams.ts cannot import Vars (vars.ts imports teams.ts — cycle);
+ * logic.update calls this immediately after state.teams.updateTeamStats().
+ * (W20R-F1 D1: the old updateTeamUnitStats unit/boss rebuild moved into
+ * Teams.updateTeamStats itself — Java's single-function structure.)
  */
-export function updateTeamUnitStats(): void {
-  const teams = state.teams;
-  for (const data of teams.present) {
-    data.units.length = 0;
-  }
-  teams.bosses.length = 0;
-
-  for (const u of Groups.unit.all) {
-    const data = state.teams.get(u.team);
-    if (!data.units.includes(u)) data.units.push(u);
-    if (u.isBoss()) teams.bosses.push(u);
+export function updateTeamPlayerStats(): void {
+  // Java Groups.player — singleplayer: the one local player.
+  const player = Vars.player;
+  if (player != null) {
+    state.teams.get(player.team).players.push(player);
   }
 }

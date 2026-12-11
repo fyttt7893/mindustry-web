@@ -38,7 +38,7 @@ import { Time } from '@/game/arc/util/time';
 import { Log } from '@/game/arc/util/struct';
 import { Mathf } from '@/game/arc/util/math';
 import { state, State, GameRules, GameStats, GameMapInfo } from '@/game/mindustry/core/state';
-import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent, WorldLoadEvent, SectorCaptureEvent } from '@/game/mindustry/core/events';
+import { Events, Trigger, ResetEvent, PlayEvent, GameOverEvent, WinEvent, LoseEvent, SaveLoadEvent, WorldLoadEvent, SectorCaptureEvent, BlockDestroyEvent, UnitCreateEvent } from '@/game/mindustry/core/events';
 import { Team } from '@/game/mindustry/core/teams';
 import { Vars } from '@/game/mindustry/core/vars';
 import { world } from '@/game/mindustry/world/world';
@@ -48,7 +48,7 @@ import { Pathfinder } from '@/game/mindustry/ai/pathfinder';
 import { PowerGraph } from '@/game/mindustry/world/power';
 import type { Building } from '@/game/mindustry/world/building';
 import { CoreBuild } from '@/game/mindustry/world/blocks/storage';
-import { waves, updateTeamUnitStats } from '@/game/mindustry/game/waves';
+import { waves, updateTeamPlayerStats } from '@/game/mindustry/game/waves';
 import { fogControl } from '@/game/mindustry/game/fogcontrol';
 import { control } from '@/game/mindustry/input/inputhandler';
 import { content, ContentType } from '@/game/mindustry/core/content';
@@ -76,6 +76,18 @@ function guarded(id: number, run: () => void): void {
   }
 }
 
+/**
+ * Resolves the current campaign sector's SectorPreset (the Java
+ * `state.rules.sector.preset` — Sectors own their preset there; the port
+ * keeps sector as a "planetName-sectorId" string, so the preset is looked up
+ * from the content table). Null outside campaigns / non-preset sectors.
+ */
+function findSectorPreset(sectorKey: ReturnType<typeof parseSectorKey> = parseSectorKey(state.rules.sector)): SectorPreset | null {
+  if (sectorKey === null) return null;
+  return (content.byType(ContentType.sector) as SectorPreset[])
+    .find((p) => p.planet !== null && p.planet.name === sectorKey.planet && p.sector === sectorKey.id) ?? null;
+}
+
 class LogicImpl {
   // -------------------------------------------------------------------------
   // main tick (Logic.update)
@@ -98,10 +110,17 @@ class LogicImpl {
       state.set(State.paused);
     }
 
-    // enemy count (Java: state.enemies = Groups.unit.count(...); clientside)
+    // enemy count (Java: Logic.java L513 — state.enemies = Groups.unit.count(
+    //   u -> u.team() == state.rules.waveTeam && u.isEnemy())). isEnemy()
+    // (UnitComp.java L427-429) is `type.isEnemy` — NOT a dead check: enemy
+    // missiles and core-spawn units (alpha/beta/gamma, MissileUnitType ctor
+    // isEnemy=false) must NOT count, while dead-but-added wrecks (still in
+    // Groups.unit until remove()) DO count, delaying the winWave capture by
+    // the fall duration exactly like vanilla. (W20R-F1 D3 — the old
+    // `!unit.dead` check miscounted both directions.)
     let enemies = 0;
     for (const unit of Groups.unit.all) {
-      if (unit.team === state.rules.waveTeam && !unit.dead) enemies++;
+      if (unit.team === state.rules.waveTeam && unit.type.isEnemy) enemies++;
     }
     state.enemies = enemies;
 
@@ -113,13 +132,16 @@ class LogicImpl {
       state.tick += Number.isFinite(delta) ? delta : 0;
       state.updateId++;
 
-      // team stats (Java: state.teams.updateTeamStats() + Groups iteration)
+      // team stats (Java: state.teams.updateTeamStats() — Teams.java L181-250).
+      // The port splits it in two: Teams.updateTeamStats does the clear phase
+      // + the Groups.unit recount (units/unitsByType/typeCounts/unitCount/
+      // bosses/present, W20R-F1 D1), and updateTeamPlayerStats does the
+      // Groups.player pass (Java L238-240) — fog sees fresh unit lists either way.
       state.teams.updateTeamStats();
-      updateTeamUnitStats();
+      updateTeamPlayerStats();
 
       // Java: Logic.java L525-527 — `if(state.rules.fog){ fogControl.update(); }`
-      // right after team stats (the port's updateTeamStats + updateTeamUnitStats
-      // pair is Java's single Teams.updateTeamStats; fog sees fresh unit lists).
+      // right after team stats.
       if (state.rules.fog) {
         fogControl.update();
       }
@@ -234,8 +256,23 @@ class LogicImpl {
           state.wave >= state.rules.winWave && !waves.isSpawning()) ||
         (state.rules.attackMode && !state.rules.waveTeam.isAlive())
       ) {
-        // no preset with attackAfterWaves exists in the port's preset table
-        this.sectorCapture();
+        // Java Logic.java L346-353 — presets with attackAfterWaves (erekir
+        // "intersect", SectorPresets.java L179-182 — the port defines it in
+        // content/planets.ts L389-392) do NOT capture outright when the win
+        // wave is cleared: the sector switches to ATTACK MODE to destroy the
+        // remaining enemy cores first, and is only captured by the
+        // `attackMode && !waveTeam.isAlive()` arm above. (W20R-F1 D2 — this
+        // branch was previously missing and intersect captured at wave 9.)
+        const preset = findSectorPreset();
+        if (preset !== null && preset.attackAfterWaves && !state.rules.attackMode) {
+          // activate attack mode to destroy cores after waves are done
+          state.rules.attackMode = true;
+          state.rules.waves = false;
+          // Call.setRules(state.rules) — NetClient.java L429-431 assigns
+          // state.rules (no-op in singleplayer beyond the mutations above).
+        } else {
+          this.sectorCapture();
+        }
       }
       return;
     }
@@ -350,8 +387,7 @@ class LogicImpl {
     let addLoadout = true;
     if (state.isCampaign && sectorKey !== null) {
       const planet = content.getByName<Planet>(ContentType.planet, sectorKey.planet);
-      const preset = (content.byType(ContentType.sector) as SectorPreset[])
-        .find((p) => p.planet !== null && p.planet.name === sectorKey.planet && p.sector === sectorKey.id) ?? null;
+      const preset = findSectorPreset(sectorKey);
       addLoadout = !(planet !== null && planet.allowLaunchLoadout) || (preset !== null && preset.addStartingItems);
     }
     // W12-F7b C7 / W13-A1 re-entry gate: a banked item storage for this
@@ -544,6 +580,43 @@ function applyCampaignOverrides(): void {
 }
 
 Events.on(WorldLoadEvent, applyCampaignOverrides);
+
+// ---------------------------------------------------------------------------
+// W20R-F1 (R8 D7): Java Logic constructor stats listeners — Logic.java
+// L202-216 (BlockDestroyEvent) and L228-234 (UnitCreateEvent). The port's
+// other stats counters are already wired (buildingsBuilt/buildingsDeconstructed
+// + placedBlockCount: buildblock.ts/plans.ts; enemyUnitsDestroyed: unit.ts;
+// coreItemCount: storage.ts; wavesLasted: gameOver below); these three were
+// missing, so the game-over panel always showed 0 for them. The Java
+// checkCampaignStats() planet-stats mirror is covered by the research bank
+// system — not ported (documented gap, see the SectorCaptureEvent note below).
+// ---------------------------------------------------------------------------
+
+// Java: Events.on(BlockDestroyEvent.class, e -> { if(e.tile.team() ==
+// state.rules.defaultTeam){ state.stats.buildingsDestroyed++; } else {
+// state.stats.destroyedBlockCount.increment(e.tile.block()); } })
+Events.on(BlockDestroyEvent, (e) => {
+  const build = (e.tile as { build?: { team: Team; block?: { name?: string } | null } | null } | null)?.build ?? null;
+  if (build == null) return;
+  if (build.team === state.rules.defaultTeam) {
+    state.stats.buildingsDestroyed++;
+  } else {
+    // "...should derelict blocks count as 'destroyed'? technically, they
+    // could be destroyed by the enemy, but that is very rare" — yes, they do.
+    const block = build.block;
+    if (block != null && block.name != null) {
+      state.stats.destroyedBlockCount[block.name] = (state.stats.destroyedBlockCount[block.name] ?? 0) + 1;
+    }
+  }
+});
+
+// Java: Events.on(UnitCreateEvent.class, e -> { if(e.unit.team ==
+// state.rules.defaultTeam){ state.stats.unitsCreated++; } })
+Events.on(UnitCreateEvent, (e) => {
+  if (e.unit.team === state.rules.defaultTeam) {
+    state.stats.unitsCreated++;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // W17-A12 (R9-24): Java Logic.java L133-166 — the SectorCaptureEvent listener.

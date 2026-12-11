@@ -42,6 +42,7 @@ import { renderer } from '../../graphics/renderer';
 import { Drawf } from '../../graphics/drawf';
 import { Pal } from '../../entities/effects';
 import type { Unit } from '../../entities/unit';
+import { state } from '@/game/mindustry/core/state';
 import { drawTiledFrames } from './drawers';
 // W19-A2 P1-3: Java DirectionalUnloader.updateTile L97 excludes CoreBuild /
 // linked StorageBuild — value import (instanceof); storage.ts does NOT import
@@ -111,6 +112,13 @@ export interface ItemBridgeStats {
   arrowPeriod?: number;
   arrowTimeScl?: number;
   bridgeWidth?: number;
+  /** ItemBridge.linkSameType (v160.8 ItemBridge.java L35) — false allows
+   *  linking with any ItemBridge block regardless of type. Default true. */
+  linkSameType?: boolean;
+  /** ItemBridge.noAcceptDisabled (v160.8 ItemBridge.java L42) — true stops
+   *  accepting items/liquids while disabled (bridge-conduit, phase-conduit).
+   *  Default false. */
+  noAcceptDisabled?: boolean;
 }
 
 /** LiquidBlock/Conduit/LiquidRouter fields. */
@@ -452,10 +460,11 @@ export class ConveyorBuild extends BehaviorBuild {
 
   draw(): void {
     if (!canDraw()) return;
-    // Java ConveyorBuild.draw (Conveyor.java L144-178):
-    // frame = enabled && clogHeat <= 0.5f ? (int)((Time.time * speed * 8f *
-    // timeScale * efficiency) % 4) : 0
-    const frame = this.enabled && this.clogHeat <= 0.5
+    // Java ConveyorBuild.draw (Conveyor.java L144-178, v160.8 L145):
+    // frame = enabled && clogHeat <= 0.5f && !state.rules.editor
+    //   ? (int)((Time.time * speed * 8f * timeScale * efficiency) % 4) : 0
+    // (v160.8 freezes belt animation in the editor)
+    const frame = this.enabled && this.clogHeat <= 0.5 && !state.rules.editor
       ? Math.trunc((Time.time * this.speed * 8 * this.timeScaleValue() * this.efficiency) % 4)
       : 0;
 
@@ -662,6 +671,12 @@ export class RouterBuild extends BehaviorBuild {
   lastItem: Item | null = null;
   lastInput: Tile | null = null;
   time = 0;
+  /** Java v160.8 Router.java L31: per-item output-position counters
+   *  (byte[] cycles = new byte[content.items().size]) — fixes
+   *  https://github.com/Anuken/Mindustry/issues/12471 (router round-robin
+   *  desynced per item type, mixing item order on multi-item belts).
+   *  Lazy sparse array keyed by item id (defaults 0 like Java's zeroed bytes). */
+  cycles: number[] = [];
 
   get speed(): number {
     return st<RouterStats>(this.block).speed ?? 8;
@@ -722,7 +737,8 @@ export class RouterBuild extends BehaviorBuild {
     if (cu !== null) {
       const angle = Mathf.mod(Math.trunc((angleTo(this.x, this.y, cu.aimX(), cu.aimY()) + 45) / 90), 4);
       if (cu.isShooting()) {
-        this.rotation = angle;
+        // Java v160.8 Router.java L112: no longer writes `rotation = angle` —
+        // the aim direction only picks the output for THIS item.
         const other = this.nearbyRot(angle);
         if (other !== null && other.acceptItem(this, item)) {
           return other;
@@ -731,10 +747,13 @@ export class RouterBuild extends BehaviorBuild {
       return null;
     }
 
-    const counter = this.rotation;
+    // Java v160.8 Router.java L121-127: the round-robin counter is PER-ITEM
+    // (cycles[item.id]) — each item type continues from its own position.
+    const id = item.id;
+    const counter = this.cycles[id] ?? 0;
     for (let i = 0; i < this.proximity.length; i++) {
       const other = this.proximity[(i + counter) % this.proximity.length];
-      if (set) this.rotation = (this.rotation + 1) % this.proximity.length;
+      if (set) this.cycles[id] = ((this.cycles[id] ?? 0) + 1) % this.proximity.length;
       if (from !== null && other.tile === from && from.block.name === 'overflow-gate') continue;
       if (other.acceptItem(this, item)) {
         return other;
@@ -1841,6 +1860,12 @@ export class DuctBuild extends BehaviorBuild {
   blending = 0;
   next: Building | null = null;
   nextc: DuctBuild | null = null;
+  /** Java v160.8 Duct.java L137: prev/backCapped/capped — end-cap state for
+   *  the new duct-cap sprite (drawn when the duct ends at nothing / a
+   *  non-item building / another team). */
+  prev: Building | null = null;
+  capped = false;
+  backCapped = false;
 
   get speed(): number {
     return st<DuctStats>(this.block).speed ?? 5;
@@ -1861,6 +1886,14 @@ export class DuctBuild extends BehaviorBuild {
     this.blending = bits[4];
     this.next = this.front();
     this.nextc = this.next instanceof DuctBuild ? this.next : null;
+
+    // Java v160.8 Duct.java L264-266: track the back building + whether either
+    // duct end is open (capped) — drives the end-cap overlay in drawDuct.
+    const nx = this.next;
+    const pv = this.back();
+    this.prev = pv;
+    this.capped = nx === null || nx.team !== this.team || !nx.block!.hasItems;
+    this.backCapped = this.blendbits === 0 && (pv === null || pv.team !== this.team || !pv.block!.hasItems);
   }
 
   updateTile(): void {
@@ -1968,6 +2001,16 @@ export class DuctBuild extends BehaviorBuild {
     Draw.z(Layer.blockUnder + 0.2);
     this.drawAt(this.x, this.y, this.blendbits, rotation, SliceMode.none, under);
     Draw.reset();
+
+    // Java v160.8 Duct.java L179-183: end caps draw in the UNDER pass only
+    // (capRegion.found() → the v159.7 asset pack has no duct-cap region yet,
+    // so this stays invisible until the atlas is upgraded — graceful no-op,
+    // exactly like Java with a missing region).
+    if (!under) return;
+
+    const cap = cachedRegion(`${this.block.name}-cap`);
+    if (this.capped && cap !== null) Draw.rect(cap, this.x, this.y, this.rotdeg());
+    if (this.backCapped && cap !== null) Draw.rect(cap, this.x, this.y, this.rotdeg() + 180);
   }
 
   /** Java DuctBuild.drawAt (Duct.java L184-190). */
@@ -2474,25 +2517,53 @@ export class ItemBridgeBuild extends BehaviorBuild {
   }
 
   linkValid(tile: Tile | null, other: Tile | null, checkDouble = true): boolean {
-    if (other === null || tile === null || !this.positionsValid(tile.x, tile.y, other.x, other.y)) return false;
+    // Java v160.8 ItemBridge.java L150-167 (linkValid rework for linkSameType):
+    // when linkSameType=false the bridge can link to ANY ItemBridge block
+    // (range = the larger of both bridges' ranges; both sides must share
+    // items XOR liquids). With the vanilla default linkSameType=true this
+    // reduces exactly to the v159.7 same-type rule.
+    const stats = st<ItemBridgeStats>(this.block);
+    const linkSameType = stats.linkSameType !== false;
+    if (other === null || tile === null) return false;
 
-    // Java ItemBridge.linkValid (ItemBridge.java L149-155). The second clause
-    // covers tiles that are not themselves ItemBridges (e.g. drawPlace
-    // previews): then `other` only needs to be this block type. `tile.build
-    // instanceof ItemBridgeBuild` == `tile.block() instanceof ItemBridge`
-    // (bridge/phase-conveyor/bridge-conveyor/bridge-conduit/phase-conduit).
+    // `block instanceof ItemBridge` == `build instanceof ItemBridgeBuild` (the
+    // file's established equivalence — bridge/phase-conveyor/bridge-conveyor/
+    // bridge-conduit/phase-conduit all use ItemBridgeBuild subclasses).
+    const otherIsBridge = other.build instanceof ItemBridgeBuild;
+    const tileIsBridge = tile.build instanceof ItemBridgeBuild;
+    const otherBridgeRange = otherIsBridge ? (st<ItemBridgeStats>(other.block).range ?? this.range) : this.range;
+    const tileBridgeRange = tileIsBridge ? (st<ItemBridgeStats>(tile.block).range ?? this.range) : this.range;
+    if (!this.positionsValid(tile.x, tile.y, other.x, other.y, linkSameType ? this.range : Math.max(tileBridgeRange, otherBridgeRange))) return false;
+
+    if (!linkSameType) {
+      // false if at least 1 module isn't shared (Java v160.8 L156-158)
+      if (!((tile.block.hasItems && other.block.hasItems) || (tile.block.hasLiquids && other.block.hasLiquids))) return false;
+    }
+
+    // The second clause covers tiles that are not themselves ItemBridges
+    // (e.g. drawPlace previews): then `other` only needs to be this block
+    // type. `tile.build instanceof ItemBridgeBuild` == `tile.block()
+    // instanceof ItemBridge` (bridge/phase-conveyor/bridge-conveyor/
+    // bridge-conduit/phase-conduit).
     return (
-      ((other.block === tile.block && tile.block === this.block) ||
+      ((linkSameType ? other.block === tile.block && tile.block === this.block
+        : tileIsBridge && otherIsBridge) ||
         (!(tile.build instanceof ItemBridgeBuild) && other.block === this.block)) &&
       (other.team() === tile.team() || tile.block !== this.block) &&
       (!checkDouble || (other.build as ItemBridgeBuild).link !== tile.pos())
     );
   }
 
-  positionsValid(x1: number, y1: number, x2: number, y2: number): boolean {
-    // same block, straight line, within range
-    if (Math.abs(x1 - x2) > this.range || Math.abs(y1 - y2) > this.range) return false;
-    return x1 === x2 || y1 === y2;
+  positionsValid(x1: number, y1: number, x2: number, y2: number, baseRange = this.range): boolean {
+    // Java v160.8 ItemBridge.java L170-180: range check parameterized by
+    // baseRange (== range unless cross-type linking merges both ranges).
+    if (x1 === x2) {
+      return Math.abs(y1 - y2) <= baseRange;
+    } else if (y1 === y2) {
+      return Math.abs(x1 - x2) <= baseRange;
+    } else {
+      return false;
+    }
   }
 
   checkIncoming(): void {
@@ -2570,7 +2641,12 @@ export class ItemBridgeBuild extends BehaviorBuild {
 
   acceptItem(source: Building, _item: Item): boolean {
     void _item;
-    return this.block.hasItems && this.team === source.team && this.items!.total < this.block.itemCapacity && this.checkAccept(source, world.tile(this.link));
+    // Java v160.8 ItemBridge.java L438: && (!noAcceptDisabled || enabled) —
+    // noAcceptDisabled bridges (bridge-conduit, phase-conduit) stop accepting
+    // items while disabled (power loss / logic control).
+    return this.block.hasItems && this.team === source.team && this.items!.total < this.block.itemCapacity
+      && (st<ItemBridgeStats>(this.block).noAcceptDisabled !== true || this.enabled)
+      && this.checkAccept(source, world.tile(this.link));
   }
 
   canDumpLiquid(to: Building, _liquid: Liquid): boolean {
@@ -2579,14 +2655,16 @@ export class ItemBridgeBuild extends BehaviorBuild {
   }
 
   acceptLiquid(source: Building, liquid: Liquid): boolean {
-    // Java ItemBridgeBuild.acceptLiquid (ItemBridge.java L434-439) — defined on
-    // the item-bridge base and inherited by LiquidBridgeBuild
+    // Java ItemBridgeBuild.acceptLiquid (v160.8 ItemBridge.java L444-450) —
+    // defined on the item-bridge base and inherited by LiquidBridgeBuild
     // (bridge-conduit/phase-conduit): a linked bridge accepts only matching /
     // nearly-empty liquid, never from the side it outputs to (checkAccept);
-    // an unlinked bridge accepts nothing (checkAccept → false).
-    return this.block.hasLiquids && this.team === source.team &&
-      (this.liquids!.current() === liquid || this.liquids!.get(this.liquids!.current()) < 0.2) &&
-      this.checkAccept(source, world.tile(this.link));
+    // an unlinked bridge accepts nothing (checkAccept → false). v160.8 adds
+    // (!noAcceptDisabled || enabled) — disabled conduits accept no liquid.
+    return this.block.hasLiquids && this.team === source.team
+      && (st<ItemBridgeStats>(this.block).noAcceptDisabled !== true || this.enabled)
+      && (this.liquids!.current() === liquid || this.liquids!.get(this.liquids!.current()) < 0.2)
+      && this.checkAccept(source, world.tile(this.link));
   }
 
   protected checkAccept(source: Building, link: Tile | null): boolean {
