@@ -151,6 +151,31 @@ export class DoorBuild extends BehaviorBuild {
     return this.chained.length === 0 ? this : this.chained[0];
   }
 
+  override sense(sensor: LAccessE): number {
+    // Java: DoorBuild.sense (Door.java L88-91) — `enabled` reads the OPEN
+    // state, not the Building.enabled flag (logic `sensor door@enabled`).
+    if (sensor === LAccess.enabled) return this.open ? 1 : 0;
+    return super.sense(sensor);
+  }
+
+  override control(type: LAccessE, p1: number | unknown, _p2: number, _p3: number, _p4: number): void {
+    // Java: DoorBuild.control (Door.java L94-104) — `control door@enabled 0/1`
+    // OPENS/CLOSES the door (chain-toggles via configureAny); it must NOT
+    // fall through to Building.control, which would set the enabled flag
+    // instead and permanently disable the door. Guards: same-state no-op +
+    // origin toggle-timer 80f (the Units.anyEntities "don't close on a unit"
+    // check is a known entities-wave limitation, see doorConfig).
+    if (type === LAccess.enabled && typeof p1 === 'number') {
+      const shouldOpen = !Mathf.zero(p1);
+      if (this.open === shouldOpen || !this.origin().timer(Timers.toggle, 80)) {
+        return;
+      }
+      this.configureAny(shouldOpen);
+      return;
+    }
+    super.control(type, p1, _p2, _p3, _p4);
+  }
+
   updateChained(): void {
     this.chained = [];
     const doorQueue: DoorBuild[] = [this];

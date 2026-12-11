@@ -523,6 +523,9 @@ export class FloorBlock extends Block {
   overlayAlpha = 0.65;
   /** whether this floor supports an overlay floor. */
   supportsOverlay = false;
+  /** If false, this floor can't be used as an overlay (liquid underlay), even
+   *  if the floor it's placed on supports it. Java: Floor.java L58 (v160.8). */
+  supportsBeingOverlaid = true;
   /** shallow water flag used for generation. */
   shallow = false;
   /** Group of blocks that this block does not draw edges on (null = this). */
@@ -908,13 +911,26 @@ export class GenericCrafter extends Block {
 /** AttributeCrafter — efficiency scales with a floor attribute. */
 export class AttributeCrafter extends GenericCrafter {
   attribute = 'heat';
+  /** Base efficiency of the crafter. */
   baseEfficiency = 1;
-  boostScale = 1;
+  /** Maximum efficiency/output boost from attributes. */
   maxBoost = 1;
+  /** Minimum efficiency required to place this block. */
   minEfficiency = -1;
-  displayEfficiencyScale = 1;
+  /** Whether to show the efficiency bar in the UI. */
   displayEfficiency = true;
+  /** Whether to show the scaled-output (yield) bar in the UI (Java: AttributeCrafter.java L21, v160.8). */
+  displayScaledOutput = true;
+  /** Whether liquid consumption scales with efficiency. */
   scaleLiquidConsumption = false;
+  /** Scaled output (yield) multiplier, scales with attribute. <=0 to disable
+   *  (Java: AttributeCrafter.java L25, v160.8 — e.g. silicon-crucible 0.15). */
+  outputScale = 0;
+  /** Scaled efficiency (speed) multiplier, scales with attribute (Java v160.8 moved this below outputScale). */
+  boostScale = 1;
+  /** @deprecated Removed from Java AttributeCrafter in v160.8 (kept only on
+   *  ThermalGenerator); retained here until blocks.ts/UI readers migrate. */
+  displayEfficiencyScale = 1;
 }
 
 /** HeatCrafter — requires heat input. */
@@ -1316,11 +1332,17 @@ export class ItemBridgeBlock extends Block {
   fadeIn = true;
   moveArrows = true;
   pulse = false;
+  /** If true, only allows this bridge to link with the same block type;
+   *  otherwise it can link with any ItemBridge. Java: ItemBridge.java L35 (v160.8). */
+  linkSameType = true;
   arrowSpacing = 4;
   arrowOffset = 2;
   arrowPeriod = 0.4;
   arrowTimeScl = 6.2;
   bridgeWidth = 6.5;
+  /** If true, this bridge will not accept items or liquids when disabled.
+   *  Java: ItemBridge.java L42 (v160.8). */
+  noAcceptDisabled = false;
   range = 0;
   transportTime = 0;
 
@@ -1670,6 +1692,21 @@ export class PowerGeneratorBlock extends PowerDistributorBlock {
   explosionPuddleAmount = 100;
   explosionPuddleLiquid: Liquid | null = null;
   explosionMinWarmup = 0;
+  // Java: PowerGenerator.java L45-55 (v160.8) — new explosion visual/fire
+  // fields (onExplosion rework: scorch decals, tile ignition, boulder
+  // breaking, extra fireballs).
+  /** Whether the explosion breaks props/boulders in radius. */
+  explosionBreaksProps = true;
+  /** Size of the scorch decal after explosion (1-9; <1 disables). */
+  explosionScorchSize = 0;
+  /** Chance per tile in radius to catch fire. */
+  explosionIgnitionChance = 0;
+  /** If true, ignition chance decreases with distance. */
+  explosionScaleIgnitionChance = true;
+  /** Speed at which ignition spreads (tiles/tick). */
+  explosionSpeed = 0.4;
+  /** Extra number of fireballs spawned from the explosion. */
+  explosionFireballs = 0;
 
   constructor(name: string) {
     super(name);
@@ -1730,8 +1767,12 @@ export class NuclearReactorBlock extends PowerGeneratorBlock {
   hotColor = new Color().setHex('ff9575a3');
   itemDuration = 120;
   heating = 0.01;
-  heatOutput = 15;
+  /** Max heat this block can output PER SIDE (Java v160.8: 15 -> 8, NuclearReactor.java L33). */
+  heatOutput = 8;
+  /** Rate at which heat progress increases. */
   heatWarmupRate = 1;
+  /** Rate at which fuel consumption scales with heat (Java: NuclearReactor.java L37, v160.8). */
+  heatConsumeRate = 10;
   ambientCooldownTime = 60 * 20;
   smokeThreshold = 0.3;
   flashThreshold = 0.46;
@@ -2195,6 +2236,8 @@ export class ForceProjectorBlock extends Block {
   coolantConsumption = 0.1;
   consumeCoolant = true;
   crashDamageMultiplier = 2;
+  /** Effect played when the shield shrinks on removal (Java: ForceProjector.java L51, v160.8). */
+  forceShrinkEffect = 'forceShrink';
 
   constructor(name: string) {
     super(name);
@@ -2343,6 +2386,13 @@ export class TurretBlock extends ReloadTurretBlock {
   maxHeatEfficiency = 3;
   inaccuracy = 0;
   velocityRnd = 0;
+  /** Extra velocity that is added as a fraction (Java: Turret.java L61, v160.8). */
+  extraVelocity = 0;
+  /** Fraction of lifetime that is random (Java: Turret.java L63, v160.8). */
+  lifeRnd = 0;
+  /** Extra lifetime that is added as a fraction (Java: Turret.java L65, v160.8). */
+  extraLife = 0;
+  /** Fraction of lifetime that is added to bullets with lifeScale. */
   scaleLifetimeOffset = 0;
   shootCone = 8;
   shootX = 0;
@@ -2563,6 +2613,8 @@ export class TractorBeamTurretBlock extends BaseTurretBlock {
   scaledForce = 0;
   damage = 0;
   statusDuration = 300;
+  /** Chance for the tractor status effect to apply (Java: TractorBeamTurret.java L33, v160.8). */
+  statusChance = 1;
   targetAir = true;
   targetGround = false;
   shootSound = 'beamParallax';
@@ -2621,7 +2673,7 @@ export class BuildTurretBlock extends BaseTurretBlock {
 /** PayloadBlock base. */
 export class PayloadBlockDef extends Block {
   payloadSpeed = 0.7;
-  payloadRotateSpeed = 5;
+  payloadRotateSpeed = 3; // Java v160.8: 5 -> 3 (PayloadBlock.java L18)
   regionSuffix = '';
 
   constructor(name: string) {
@@ -2675,6 +2727,9 @@ export class ReconstructorBlock extends UnitBlockDef {
   regionSuffix = '';
   createSound = 'unitCreate';
   createSoundVolume = 1;
+  /** If false, only the output unit's own commands are selectable (Java:
+   *  Reconstructor.java L42, v160.8 — false on the 4 Erekir refabricators). */
+  showAllCommands = true;
   /** Java: Block.researchCostMultipliers (hoist to Block when block.ts allows). */
   researchCostMultipliers = new Map<Item, number>();
 
@@ -2874,6 +2929,9 @@ export class PayloadDeconstructorBlock extends PayloadBlockDef {
   maxPayloadSize = 4;
   deconstructSpeed = 2.5;
   dumpRate = 4;
+  /** Any payload with build requirements equalling or exceeding this value
+   *  is accepted regardless (Java: PayloadDeconstructor.java L24, v160.8). */
+  itemBuffer = 0;
 
   constructor(name: string) {
     super(name);

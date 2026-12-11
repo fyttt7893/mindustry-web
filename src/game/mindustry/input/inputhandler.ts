@@ -941,7 +941,7 @@ class InputHandlerImpl {
             for (const su of Vars.player.team.data().units) {
               // W18-A6: Java L324 `unit.isCommandable()` — the registry
               // equivalent (UnitComp.java L504-506).
-              if (isUnitCommandable(su) && su.isValid() && su.type.controlSelectGlobal) {
+              if (isUnitCommandable(su as Unit) && su.isValid() && su.type.controlSelectGlobal) {
                 this.selectedUnits.push(su as Unit);
               }
             }

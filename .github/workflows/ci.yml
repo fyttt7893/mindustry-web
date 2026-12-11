@@ -1,0 +1,102 @@
+# W20-A5 (New Req 3): CI for fyttt7893/mindustry-web
+#
+# Pipeline: typecheck (tsc strict) -> lint (eslint) -> build (next build with
+# output:"standalone") -> verify the standalone bundle is self-contained
+# (server.js + static chunks + public assets) -> upload as artifact.
+#
+# Runs on every push to main and every pull request; workflow_dispatch allows
+# the maintainer to re-run manually after a fix without pushing a commit.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel superseded runs on the same branch/PR to save runner minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: typecheck / lint / build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      # Only consumed by `prisma generate` (prisma/schema.prisma uses
+      # env("DATABASE_URL")). `generate` never opens a connection, and the
+      # Next.js build never touches the DB (src/lib/db.ts is not imported by
+      # any page/route).
+      DATABASE_URL: "file:./dev.db"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The .bin shims (next, tsc, eslint, prisma) are node scripts — pin Node
+      # for determinism. Next 16 requires Node >= 20.9.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Bun is pinned to the version that generated bun.lock (1.3.14); bump
+      # deliberately. `cache: true` caches bun's global install cache
+      # (~/.bun/install/cache) keyed on bun.lock — node_modules itself is NOT
+      # cached: a warm bun cache reinstalls in seconds and avoids 600MB+
+      # artifact upload/download churn on every run.
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+          cache: true
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Generates node_modules/.prisma/client types used by src/lib/db.ts
+      # during typecheck. Makes no network calls beyond (optionally) fetching
+      # query-engine binaries on first run.
+      - name: Prisma generate (client types)
+        run: bun run db:generate
+
+      - name: Typecheck (tsc strict)
+        run: bun run typecheck
+
+      - name: Lint (eslint)
+        run: bun run lint
+
+      # `bun run build` = `next build` (next.config.ts sets
+      # output:"standalone") followed by copying .next/static and public/
+      # into .next/standalone, making it a self-contained deployable.
+      # 171k LOC of TS: cap the node heap at 6GB of the runner's ~7GB.
+      - name: Build (standalone + static assets)
+        run: bun run build
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
+
+      # Static-build verification: the standalone bundle must exist and be
+      # complete (entry server + prerendered/client chunks + public assets).
+      - name: Verify standalone output
+        run: |
+          set -euo pipefail
+          test -f .next/standalone/server.js
+          test -d .next/standalone/.next/static
+          test -d .next/standalone/public
+          echo "standalone server.js: OK"
+          echo "static chunk files: $(find .next/standalone/.next/static -type f | wc -l)"
+          echo "public asset files: $(find .next/standalone/public -type f | wc -l)"
+          du -sh .next/standalone
+
+      - name: Upload standalone build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-build
+          path: .next/standalone/
+          retention-days: 7
+          if-no-files-found: error

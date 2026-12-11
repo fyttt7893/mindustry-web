@@ -41,16 +41,17 @@
  * - Building bullet damage lives here as `Damage.buildCollision()` (Java
  *   BuildingComp.collision) because world/building.ts's collide() is a no-op
  *   stub owned by another wave.
- * - Fires (incend), puddles and lightning VISUAL rendering are no-op TODO
- *   hooks here; lightning DAMAGE is real (createLightningBolt spawns per-step
- *   damageLightning bullets exactly like Java Lightning.createLightningInternal).
- *   (W10-C2 update: incend/puddle/fire runtime now lives in entities/fires.ts
- *   + entities/puddles.ts and is wired below — see createIncend/createPuddles/
- *   makeFire and the LiquidBulletType/FireBulletType overrides; the fire/
- *   puddle ENTITIES draw themselves via renderer.drawOverlays, registered in
- *   those modules at ClientLoadEvent. Bullet-SHAPE drawing for
- *   LiquidBulletType/FireBulletType orbs is dispatched in
- *   graphics/unitrenderer.ts (unowned) — see the W10-C2-R2 report.)
+ * - Fires (incend), puddles and fire runtime are FULLY WIRED (W10-C2): the
+ *   entities live in entities/fires.ts + entities/puddles.ts and are invoked
+ *   below — see createIncend/createPuddles/makeFire and the
+ *   LiquidBulletType/FireBulletType overrides; the fire/puddle ENTITIES draw
+ *   themselves via renderer.drawOverlays, registered in those modules at
+ *   ClientLoadEvent. Bullet-SHAPE drawing for LiquidBulletType/FireBulletType
+ *   orbs is dispatched in graphics/unitrenderer.ts (unowned) — see the
+ *   W10-C2-R2 report. Lightning DAMAGE is likewise real (createLightningBolt
+ *   spawns per-step damageLightning bullets exactly like Java
+ *   Lightning.createLightningInternal); only its along-the-beam VISUAL
+ *   effect remains a no-op (see RailBulletType.drawBullet).
  * - `Pal` subset exported from this file (full Pal is the graphics wave's).
  */
 import { Color } from '../../arc/graphics/color';
@@ -460,7 +461,8 @@ export abstract class BulletType extends Content {
   healEffect: EffectName = 'healBlockFull';
   /** Fraction of bullet damage that heals that shooter. */
   lifesteal = 0;
-  /** Whether to make fire on impact (TODO: fires wave). */
+  /** Whether to make fire on impact (wired: hit/despawn ignite via Fires.create,
+   *  bullets.ts L836/L938 — W10-C2 fires wave). */
   makeFire = false;
   /** Whether this bullet will always hit blocks under it. */
   hitUnder = false;
@@ -568,7 +570,8 @@ export abstract class BulletType extends Content {
   /** If true, splash damage pierces through tiles. */
   splashDamagePierce = false;
 
-  /** Amount of fires attempted around bullet (TODO: fires wave). */
+  /** Amount of fires attempted around bullet (wired: createIncend → Damage.createIncend,
+   *  bullets.ts L848-852 — W10-C2 fires wave). */
   incendAmount = 0;
   incendSpread = 8;
   incendChance = 1;
@@ -611,7 +614,8 @@ export abstract class BulletType extends Content {
   /** Rotation speed of the bullet velocity as it travels. */
   rotateSpeed = 0;
 
-  /** Number of individual puddles created (TODO: puddles wave). */
+  /** Number of individual puddles created (wired: createPuddles → Puddles deposit,
+   *  bullets.ts L855-862 — W10-C2 puddles wave). */
   puddles = 0;
   puddleRange = 0;
   puddleAmount = 5;

@@ -74,10 +74,13 @@ import { state, State, Gamemode, GameRules } from '@/game/mindustry/core/state';
 import {
   TechTree, contentUnlocked, unlockContent, hasSectorBase, parseSectorKey, presetHasBase,
   isSectorCaptured, bestCoreSize, sectorWave,
+  sectorDestination, setSectorDestination, sectorExportRates, sectorImportRates, eachImportSource,
+  loadSectorItems, getLaunchResources, getLoadoutCore, clearLoadoutInfo,
 } from '@/game/mindustry/game/research';
 import { ContentType, content } from '@/game/mindustry/core/content';
 import { SectorPreset } from '@/game/mindustry/type/types';
-import type { Planet } from '@/game/mindustry/type/types';
+import type { Planet, Item } from '@/game/mindustry/type/types';
+import type { Block } from '@/game/mindustry/world/block';
 import { maps } from '@/game/mindustry/maps/maps';
 import { GameMap } from '@/game/mindustry/maps/maps';
 import { MapIO } from '@/game/mindustry/io/mapio';
@@ -478,6 +481,13 @@ class CampaignPlanet {
 
   texture: TextureRegion | null = null;
 
+  /** Java Planet.allowSelfSectorLaunch (Planets.java L155 — serpulo only): the
+   *  planet can be launched to from ITSELF. Vanilla never assigns
+   *  Planet.launchCandidates (the Seq stays empty), so same-planet
+   *  allowSelfSectorLaunch is the ONLY planetLaunch candidate path
+   *  (PlanetDialog.selectablePlanet L610). */
+  allowSelfSectorLaunch = false;
+
   /** Lazy lookup (Java Planet extends UnlockableContent → localizedName from bundle at
    * content init, AFTER bundle load). This wrapper is constructed at module-init time,
    * before loadBundles() runs, so the name must resolve lazily — not in the ctor.
@@ -667,18 +677,21 @@ const DRAG_TMP = new Vec3();
 // ---------------------------------------------------------------------------
 
 function createPlanets(): CampaignPlanet[] {
+  const serpulo = new CampaignPlanet(
+    'serpulo', 3, 170, SERPULO_PRESETS,
+    true, // allowLaunchToNumbered
+    true, // allowCampaignRules (Java Planet ctor: isVanilla → true)
+    0.5, 2,
+    new Color().setHex('7d4dff'),
+    true, // allowSectorInvasion (Planets.java L137)
+    true, // showRtsAIRule (Planets.java L148)
+    false, // clearSectorOnLose
+    1,
+  );
+  // Planets.java L155
+  serpulo.allowSelfSectorLaunch = true;
   return [
-    new CampaignPlanet(
-      'serpulo', 3, 170, SERPULO_PRESETS,
-      true, // allowLaunchToNumbered
-      true, // allowCampaignRules (Java Planet ctor: isVanilla → true)
-      0.5, 2,
-      new Color().setHex('7d4dff'),
-      true, // allowSectorInvasion (Planets.java L137)
-      true, // showRtsAIRule (Planets.java L148)
-      false, // clearSectorOnLose
-      1,
-    ),
+    serpulo,
     new CampaignPlanet(
       'erekir', 2, 10, EREKIR_PRESETS,
       false, // allowLaunchToNumbered
@@ -1012,6 +1025,20 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
   selected: CampaignSector | null = null;
   hoverSector: CampaignSector | null = null;
   mode: PlanetMode = 'look';
+
+  /** Java PlanetDialog.listener (L59) — the showSelect/showPlanetLaunch
+   *  callback (playSelected L1422-1423: `listener.get(sector)` in
+   *  select/planetLaunch modes). */
+  private listener: ((sector: CampaignSector) => void) | null = null;
+  /** Java PlanetDialog.launchSector (L60) — the sector the current selection
+   *  round was opened from (showSelect/showPlanetLaunch argument). */
+  private launchFrom: CampaignSector | null = null;
+  /** W20-A7: pending Accelerator loadout (core name + launch resources) — set
+   *  by playSectorFromAccelerator, applied by launchSector() right after the
+   *  destination map started (Java Control.playNewSector L571-589 →
+   *  Schematics.placeLaunchLoadout: the loadout core replaces the generated
+   *  one and receives the launch resources). */
+  private accelLoadout: { coreName: string; resources: Record<string, number>; origin: { planet: string; id: number } } | null = null;
 
   /** Java state (PlanetParams) — created with the renderer on demand. */
   params: PlanetParams3D = new PlanetParams3D(null as unknown as Planet3D);
@@ -1375,6 +1402,12 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
   /** Java PlanetDialog.selectable (PlanetDialog.java L607-612) — look mode. */
   private selectablePlanet(node: Planet3D): boolean {
     if (node === sun.node) return false; // the sun itself is not selectable
+    // Java L610: planetLaunch — launchCandidates (never assigned in vanilla,
+    // so empty) || same-planet allowSelfSectorLaunch (serpulo only)
+    if (this.mode === 'planetLaunch') {
+      return this.launchFrom != null
+        && this.launchFrom.planet.node === node && this.launchFrom.planet.allowSelfSectorLaunch;
+    }
     return node === this.planet.node
       || (node.isLandable() && (node === planets[0].node || node === planets[1].node));
   }
@@ -1392,9 +1425,23 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     this.zoom = Mathf.clamp(this.zoom, this.planet.minZoom, this.planet.maxZoom);
   }
 
-  /** Java canSelect(sector) (PlanetDialog.java L414-435). */
+  /** Java PlanetDialog.canSelect (PlanetDialog.java L414-435). */
   canSelect(sector: CampaignSector): boolean {
-    if (this.mode === 'select') return false; // (unused on this pass)
+    // Java L416: select mode — same-planet base sectors of the launch sector
+    if (this.mode === 'select') {
+      return sector.hasBase() && this.launchFrom != null && sector.planet === this.launchFrom.planet;
+    }
+
+    // Java L418-421: planetLaunch — sectors with a base can't be landed on
+    // (they'd be re-visited), and neither can addStartingItems presets (they
+    // override the accelerator's core + items; vanilla's only one is Ground
+    // Zero — SectorPresets.java L20-25; the port's PresetInfo lacks the flag,
+    // so the name stands in, documented).
+    if (this.mode === 'planetLaunch'
+      && (sector.hasBase() || (sector.preset != null && sector.preset.name === 'groundZero'))) {
+      return false;
+    }
+
     // generator != null for both ported planets; no shields
     if (sector.hasBase() || sector.id === this.planet.startSector) return true;
     if (sector.preset != null && sector.preset.requireUnlock) {
@@ -1411,6 +1458,9 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
           && (!(node.parent.content instanceof SectorPreset) || presetHasBase(node.parent.content.name)))
       );
     }
+    // Java L433-434: mode == planetLaunch → generator.allowAcceleratorLanding
+    // (PlanetGenerator.java: allowLaunchToNumbered); else allowLanding.
+    if (this.mode === 'planetLaunch') return sector.planet.allowLaunchToNumbered;
     // Java L433-434: generator.allowLanding — serpulo OVERRIDES it
     // (SerpuloPlanetGenerator.allowLanding, L96-98): allowLaunchToNumbered &&
     // (hasBase || near().contains(this::allowNumberedLaunch)) — the
@@ -1514,6 +1564,17 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
 
     stable.row();
 
+    // Java L1325: the @stats button (base sectors only; select mode keeps it
+    // too — planetLaunch can never have a base selected) → showStats. (Java
+    // passes Styles.cleart + Icon.info; the port's Table has no
+    // (text, image, style, clicked) button overload — text+icon 3-arg form,
+    // documented.)
+    if (sector.hasBase()) {
+      stable.button(bundleGet('stats', 'Stats'), Icon.info, () => {
+        this.showStats(sector);
+      }).height(40).fillX().row();
+    }
+
     // launch button (Java L1328-1348: label chain select/resume/go/locked/
     // nolaunchcandidate/launch; disabled when locked || no launch candidate)
     if ((sector.hasBase() && this.mode === 'look') || this.canSelect(sector)
@@ -1536,6 +1597,103 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     stable.pack();
     stable.setPosition(panelX, panelY, Align.center);
     stable.act(0);
+  }
+
+  /**
+   * Java PlanetDialog.displayItems (PlanetDialog.java L1030-1053): a stats row
+   * — per item, the mean × 60 (items/min), only entries with total > 1,
+   * 3 per row; the extras builder runs on the OUTER table before the item
+   * row (Java builder.get(c)).
+   */
+  private displayItems(c: Table, rates: Record<string, number>, title: string, extras: (c: Table) => void): void {
+    const t = new Table().left();
+
+    let i = 0;
+    for (const item of content.byType(ContentType.item) as Item[]) {
+      const total = Math.trunc((rates[item.name] ?? 0) * 60);
+      if (total <= 1) continue;
+      const region = Core.atlas?.opt(item.icon());
+      if (region != null) t.image(region).padRight(3);
+      t.add(`${total} ${bundleGet('unit.perminute', '/min')}`).color(Color.lightGray.cpy()).padRight(3);
+      if (++i % 3 === 0) t.row();
+    }
+
+    if (t.getCells().length > 0) {
+      c.defaults().left();
+      c.add(title).row();
+      extras(c);
+      c.add(t).padLeft(10).row();
+    }
+  }
+
+  /**
+   * Java PlanetDialog.showStats (PlanetDialog.java L1055-1147) — the @stats
+   *  sector dialog (L1325). Port subset (no sector saves): preset description
+   *  / playtime / attempts / production / the abandon button are omitted
+   *  (documented); wave / threat / export / import / stored items are wired to
+   *  the research.ts SectorInfo layer (W20-A7: live stats for the sector
+   *  being played, the settings banks otherwise).
+   */
+  private showStats(sector: CampaignSector): void {
+    const dialog = new BaseDialog(sector.name());
+
+    dialog.cont.pane((c) => {
+      c.defaults().padBottom(5);
+
+      // Java L1071-1073: the wave the sector's save is on (info.waves &&
+      // hasBase — port: a base that is not captured yet)
+      if (sector.hasBase() && !sector.isCaptured()) {
+        c.add(`${bundleGet('sectors.wave', 'Wave')} [accent]${sectorWave(sector.planet.name, sector.id)}`).left().row();
+      }
+
+      // Java L1075-1077: threat
+      if (sector.isAttacked() || !sector.hasBase()) {
+        c.add(`${bundleGet('sectors.threat', 'Threat')} [accent]${sector.displayThreat()}`).left().row();
+      }
+
+      // export (Java L1099-1108) — means + the destination line when the
+      // destination sector has a base
+      this.displayItems(c, sectorExportRates(sector.planet.name, sector.id), bundleGet('sectors.export', 'Exports'), (t) => {
+        const dest = sectorDestination(sector.planet.name, sector.id);
+        if (dest !== null && hasSectorBase(dest.planet, dest.id)) {
+          t.add(`${String.fromCharCode(Iconc.codes.get('rightOpen') ?? 0)} ${sectorRefName(dest)}`).padLeft(10).row();
+        }
+      });
+
+      // import (Java L1110-1120) — means + the source sectors
+      if (sector.hasBase()) {
+        this.displayItems(c, sectorImportRates(sector.planet.name, sector.id), bundleGet('sectors.import', 'Imports'), (t) => {
+          eachImportSource(sector.planet.name, sector.id, (other) => {
+            t.add(`${String.fromCharCode(Iconc.codes.get('rightOpen') ?? 0)} ${sectorRefName(other)}`).padLeft(10).row();
+          });
+        });
+      }
+
+      // stored resources (Java L1122-1141): the banked core items; the LIVE
+      // core items while the sector is being played (Java sector.items())
+      const stored = sector.isBeingPlayed() ? liveCoreItems() : loadSectorItems(sector.planet.name, sector.id);
+      const entries = Object.entries(stored).filter(([, n]) => n > 0);
+      if (sector.hasBase() && entries.length > 0) {
+        c.add(bundleGet('sectors.stored', 'Stored Resources')).left().row();
+        c.table((t) => {
+          t.left();
+          t.table((res) => {
+            let i = 0;
+            for (const [name, amount] of entries) {
+              const item = content.getByName<Item>(ContentType.item, name);
+              if (item == null) continue;
+              const region = Core.atlas?.opt(item.icon());
+              if (region != null) res.image(region).padRight(3);
+              res.add(String(Math.max(Math.round(amount), 0))).color(Color.lightGray.cpy());
+              if (++i % 4 === 0) res.row();
+            }
+          }).padLeft(10);
+        }).left().row();
+      }
+    }).grow();
+
+    dialog.addCloseButton();
+    dialog.show();
   }
 
   /** Java PlanetDialog.isLocked (PlanetDialog.java L1360-1362): preset not
@@ -1583,6 +1741,16 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
     if (sector.preset != null && sector.preset.requireUnlock && this.isLocked(sector)) {
       return;
     }
+
+    // Java playSelected L1422-1423: select/planetLaunch modes delegate the
+    // choice to the listener (LaunchPad destination / Accelerator launch)
+    if (this.mode === 'select' || this.mode === 'planetLaunch') {
+      const listener = this.listener;
+      listener?.(sector);
+      this.hide();
+      return;
+    }
+
     void this.launchSector(sector);
   }
 
@@ -1598,6 +1766,13 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
   private async launchSector(sector: CampaignSector): Promise<void> {
     const planet = sector.planet;
     const preset = sector.preset;
+
+    // W20-A7 — Java playSelected L1396-1401 free-launch branch:
+    // universe.clearLoadoutInfo() — a normal launch uses only the basic
+    // loadout. (Every port launch is a free launch — no loadout deduction,
+    // W8-I1b documented; the Accelerator path arms accelLoadout BEFORE
+    // calling this, so its loadout survives the clear.)
+    if (this.accelLoadout == null) clearLoadoutInfo();
 
     if (preset == null) {
       // Numbered (procedural) sector — Java World.loadSector (World.java
@@ -1647,6 +1822,8 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
           }).then(resolve, resolve);
         });
       });
+      // W20-A7: Accelerator loadout (Java playNewSector → placeLaunchLoadout)
+      this.applyAcceleratorLoadout(sector);
       return;
     }
 
@@ -1710,6 +1887,8 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
           void startGame(map, { rules, mode: Gamemode.survival }).then(resolve, resolve);
         });
       });
+      // W20-A7: Accelerator loadout (Java playNewSector → placeLaunchLoadout)
+      this.applyAcceleratorLoadout(sector);
     } catch (e) {
       // Java maps.tryCatchMapError → ui.showException("@editor.errorload", …)
       console.error('[campaign] sector launch failed', e);
@@ -1738,6 +1917,107 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
       rules.waveTeam = Team.crux;
       rules.hideSpawns = true;
       rules.derelictRepair = true;
+    }
+  }
+
+  /**
+   * W20-A7 — Java PlanetDialog.showSelect (PlanetDialog.java L375-391): the
+   *  LaunchPad destination picker. select mode; the listener receives the
+   *  picked sector (playSelected L1422-1423).
+   */
+  showSelectMode(sector: CampaignSector, listener: (sector: CampaignSector) => void): void {
+    this.show(); // reset view state (Java super.show() tail — mode set below)
+    this.selected = null;
+    this.hoverSector = null;
+    this.listener = listener;
+    this.launchFrom = sector;
+
+    // Java: lookAt(sector); zoom = 1f
+    this.mode = 'select';
+    this.lookAt(sector);
+    this.zoom = 1;
+    this.clampZoom();
+    this.updateSelected();
+  }
+
+  /**
+   * W20-A7 — Java PlanetDialog.showPlanetLaunch (PlanetDialog.java L334-372):
+   *  the Accelerator destination picker. planetLaunch mode; the vanilla
+   *  launchCandidates Seq is never assigned (empty — selectablePlanet L610
+   *  keeps only same-planet allowSelfSectorLaunch), so the L343-357
+   *  auto-select-single-candidate branch never runs. Java L369-371 sets
+   *  sectorTop.color.a = 0 (fades back in) — the port's panel is simply
+   *  empty until a sector is selected (updateSelected), same net effect.
+   */
+  showPlanetLaunchMode(sector: CampaignSector, listener: (sector: CampaignSector) => void): void {
+    this.show(); // reset view state (mode set below)
+    this.selected = null;
+    this.hoverSector = null;
+    this.listener = listener;
+    this.launchFrom = sector;
+
+    this.mode = 'planetLaunch';
+    this.zoom = 1;
+    this.clampZoom();
+    this.updateSelected();
+    this.rebuildExpand();
+  }
+
+  /**
+   * W20-A7 — Java control.playSector(origin, sector) for an Accelerator
+   *  launch (Accelerator.java L284): the same launch path as playSelected,
+   *  but the destination receives the pending loadout (universe
+   *  updateLoadout/updateLaunchResources — captured here) and its initial
+   *  destination points back at the origin sector (Java playNewSector L576
+   *  info.destination = origin).
+   */
+  playFromAccelerator(sector: { planet: string; id: number }): void {
+    const planet = planets.find((p) => p.name === sector.planet);
+    const target = planet != null ? planet.sectors[sector.id] : undefined;
+    if (target == null) return;
+    const origin = parseSectorKey(state.rules.sector);
+    this.accelLoadout = {
+      coreName: getLoadoutCore() ?? 'core-nucleus',
+      resources: getLaunchResources(),
+      origin: origin ?? { planet: sector.planet, id: sector.id },
+    };
+    void this.launchSector(target);
+  }
+
+  /**
+   * W20-A7 — the Accelerator loadout transform: Java Control.playNewSector
+   *  (L571-589) → Schematics.placeLaunchLoadout (Schematics.java L... — loadout
+   *  schematic core placed at the spawn + items.add(universe
+   *  getLaunchResources)). Port: the loadout core REPLACES the generated
+   *  core at its tile (the sector gen hardcodes core-shard — gen/
+   *  generators.ts, not this file), then the launch resources go into it.
+   *  Also playNewSector L576: sector.info.destination = origin.
+   */
+  private applyAcceleratorLoadout(sector: CampaignSector): void {
+    const loadout = this.accelLoadout;
+    this.accelLoadout = null;
+    if (loadout == null) return;
+
+    // Java playNewSector L576: the new sector's launch-pad destination = the origin
+    setSectorDestination(sector.planet.name, sector.id, loadout.origin);
+
+    const coreBlock = content.getByName<Block>(ContentType.block, loadout.coreName);
+    if (coreBlock == null) return;
+
+    // Schematics.placeLaunchLoadout: loadout core + launch resources. (The
+    // port's loadout is single-core; Java's schematic may carry walls —
+    // omitted, documented.)
+    const cores = state.rules.defaultTeam.cores();
+    const core = cores.length > 0 ? cores[0] : null;
+    const tile = core?.tile ?? null;
+    if (core == null || tile == null) return;
+    tile.setBlock(coreBlock, state.rules.defaultTeam, 0);
+    const build = tile.build;
+    if (build != null && build.items != null) {
+      for (const [name, amount] of Object.entries(loadout.resources)) {
+        const item = content.getByName<Item>(ContentType.item, name);
+        if (item != null && amount > 0) build.items.add(item, Math.trunc(amount));
+      }
     }
   }
 
@@ -2015,8 +2295,10 @@ class PlanetDialogImpl extends BaseDialog implements PlanetInterfaceRenderer3D {
    *  launchSector = the sector currently being played (show() L263 — null
    *  after game over); the planet generator's findLaunchCandidate resolves
    *  the actual source, falling back to the played sector when it is not
-   *  under attack. (mode is never planetLaunch on the port.) */
+   *  under attack. planetLaunch returns the selection round's launch sector
+   *  (Java L437-438). */
   private findLauncher(to: CampaignSector): CampaignSector | null {
+    if (this.mode === 'planetLaunch') return this.launchFrom;
     const launchSector = this.currentLaunchSector();
     const actual = launchSector != null && launchSector.planet === to.planet ? launchSector : null;
     const candidate = this.findLaunchCandidate(to, actual);
@@ -2159,10 +2441,72 @@ function largeIcon(name: string): TextureRegion | null {
 
 let campaignInstance: PlanetDialogImpl | null = null;
 
+/** The display name of a {planet, id} sector reference (stats dialogs). */
+function sectorRefName(ref: { planet: string; id: number }): string {
+  const planet = planets.find((p) => p.name === ref.planet);
+  const sector = planet != null ? planet.sectors[ref.id] : undefined;
+  return sector != null ? sector.name() : `${ref.planet}-${ref.id}`;
+}
+
+/** Java Sector.items() while being played — the summed live core items. */
+function liveCoreItems(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const core of state.rules.defaultTeam.cores()) {
+    const items = core.items as { each: (cons: (item: Item, amount: number) => void) => void } | null | undefined;
+    items?.each((item, amount) => { out[item.name] = (out[item.name] ?? 0) + amount; });
+  }
+  return out;
+}
+
 /** The PlanetDialog factory (ui.campaign — PlanetDialog.java). */
 export function campaignDialog(): BaseDialog {
   if (campaignInstance == null) campaignInstance = new PlanetDialogImpl();
   return campaignInstance;
+}
+
+/**
+ * W20-A7 — Java PlanetDialog.showSelect (PlanetDialog.java L375-391), the
+ *  LaunchPad destination entry (LaunchPad.java L192): pick the export
+ *  destination (select mode — same-planet base sectors, canSelect L416).
+ */
+export function showPlanetSectorSelect(
+  key: { planet: string; id: number },
+  listener: (other: { planet: string; id: number }) => void,
+): void {
+  const dialog = campaignDialog() as PlanetDialogImpl;
+  const planet = planets.find((p) => p.name === key.planet);
+  const sector = planet != null ? planet.sectors[key.id] : undefined;
+  if (sector == null) return;
+  dialog.showSelectMode(sector, (other) => listener({ planet: other.planet.name, id: other.id }));
+}
+
+/**
+ * W20-A7 — Java PlanetDialog.showPlanetLaunch (PlanetDialog.java L334-372),
+ *  the Accelerator entry (Accelerator.java L263): pick the interplanetary
+ *  launch destination (planetLaunch mode — canSelect L418-421 + L434
+ *  allowAcceleratorLanding).
+ */
+export function showPlanetLaunchDialog(
+  key: { planet: string; id: number },
+  listener: (sector: { planet: string; id: number }) => void,
+): void {
+  const dialog = campaignDialog() as PlanetDialogImpl;
+  const planet = planets.find((p) => p.name === key.planet);
+  const sector = planet != null ? planet.sectors[key.id] : undefined;
+  if (sector == null) return;
+  dialog.showPlanetLaunchMode(sector, (other) => listener({ planet: other.planet.name, id: other.id }));
+}
+
+/**
+ * W20-A7 — Java control.playSector(sector) for an Accelerator launch
+ *  (Accelerator.java L284): play the destination sector with the pending
+ *  Universe loadout (updateLoadout core + updateLaunchResources — applied by
+ *  the launch path's loadout transform, Java Control.playNewSector L571-589
+ *  → Schematics.placeLaunchLoadout).
+ */
+export function playSectorFromAccelerator(sector: { planet: string; id: number }): void {
+  const dialog = campaignDialog() as PlanetDialogImpl;
+  dialog.playFromAccelerator(sector);
 }
 
 /** The ported planets (for the later campaign wave). */

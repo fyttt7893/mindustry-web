@@ -2411,10 +2411,95 @@ class BlockRendererImpl {
     Draw.color();
   }
 
+  // ── destroyed-block ghosts (Java drawDestroyed) ───────────────────────────
+
+  /** Java BlockRenderer.brokenFade — destroyed-block ghost fade (W20-B2). */
+  private brokenFade = 0;
+
+  /** W20-B2: lazy control.input.isPlacing() — resolved on first use (the
+   *  inputhandler module is guaranteed evaluated by the first drawn frame). */
+  private placingState: (() => boolean) | null = null;
+  private placingStateResolved = false;
+
+  /**
+   * Java BlockRenderer.drawDestroyed (BlockRenderer.java L454-476, W20-B2):
+   * half-transparent ghosts of the player team's destroyed-block rebuild
+   * plans (TeamData.plans, filled by Building.addPlan), faded in while the
+   * player is placing/breaking/rebuild-selecting — the campaign rebuild aid
+   * behind the 'destroyedblocks' setting.
+   *
+   * Deviations (documented): isBreaking()/isRebuildSelecting() are not part
+   * of the port's public control API yet (input/** is a different owner's
+   * domain) — the fade ramps on isPlacing() only; Java's extra terms only
+   * widen WHEN the ghosts appear, not what is drawn. visualRotationOffset is
+   * 0 for every vanilla block (Block.java L126, no setter in Blocks.java).
+   */
+  drawDestroyed(): void {
+    // L455: settings gate (registered 'destroyedblocks' default true —
+    // dialogs.ts L1492 graphics.checkPref).
+    if (Core.settings === null || !Core.settings.getBool('destroyedblocks', true)) return;
+
+    // L457-461: brokenFade lerp (0.1) toward 1 while placing, else toward 0.
+    if (!this.placingStateResolved) {
+      this.placingStateResolved = true;
+      // statuses.ts lazy-bridge pattern: a static import of inputhandler here
+      // would close the cycle inputhandler → renderer → blockrenderer →
+      // inputhandler; the dynamic import resolves long after module init.
+      void import('../input/inputhandler').then(
+        (m) => { this.placingState = m.control.isPlacing; },
+        () => { /* headless: no input module */ },
+      );
+    }
+    const placing = this.placingState !== null && this.placingState();
+    this.brokenFade = Mathf.lerpDelta(this.brokenFade, placing ? 1 : 0, 0.1);
+
+    if (this.brokenFade <= 0.001) return;
+
+    const atlas = Core.atlas;
+    const cam = this.cameraProvider !== null ? this.cameraProvider() : null;
+    if (atlas === null || Draw.batch === null || cam === null) return;
+
+    // L464: player team's rebuild plans (Java player.team().data().plans).
+    const plans = Vars.player.team.data().plans;
+    if (plans.length === 0) return;
+
+    // L466: camera bounds grown by 2 tiles vs the plan's block rect.
+    const grow = Vars.tilesize * 2;
+    const bx0 = cam.position.x - cam.width / 2 - grow, bx1 = cam.position.x + cam.width / 2 + grow;
+    const by0 = cam.position.y - cam.height / 2 - grow, by1 = cam.position.y + cam.height / 2 + grow;
+
+    Draw.z(Layer.block);
+    for (let i = 0; i < plans.length; i++) {
+      const plan = plans[i];
+      // consumed plans are tombstoned (inputhandler L3280 / build-tower) and
+      // spliced lazily — Java's queue would already have dropped them.
+      if (plan.removed) continue;
+      const b = plan.block as Block | null;
+      if (b === null || b.id === 0) continue;
+
+      const s = b.size * Vars.tilesize;
+      const px = plan.x * Vars.tilesize + b.offset, py = plan.y * Vars.tilesize + b.offset;
+      if (px + s / 2 < bx0 || px - s / 2 > bx1 || py + s / 2 < by0 || py - s / 2 > by1) continue;
+
+      const region = atlas.opt(b.name);
+      if (region === null) continue;
+
+      // L468-470: 33% alpha + pulsing white mix; rotated blocks at their
+      // saved rotation (visualRotationOffset always 0 in vanilla).
+      Draw.alpha(0.33 * this.brokenFade);
+      Draw.mixcol(Color.white, 0.2 + Mathf.absin(Time.globalTime, 6, 0.2));
+      Draw.rect(region, px, py, b.rotate ? plan.rotation * 90 : 0);
+    }
+    Draw.reset();
+  }
+
   // ── dynamic block pass (Java drawBlocks) ─────────────────────────────────
 
   /** Java drawBlocks: base draw + cracks + team overlays for the tileview. */
   drawBlocks(): void {
+    // Java drawBlocks L667-670: drawDestroyed() first.
+    this.drawDestroyed();
+
     const atlas = Core.atlas;
     if (atlas === null || Draw.batch === null) {
       if (!this.warnedNoAtlas) {

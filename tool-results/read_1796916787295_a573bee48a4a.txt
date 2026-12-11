@@ -1,0 +1,811 @@
+     1→/**
+     2→ * BlockConfigFragment — 1:1 port of mindustry.ui.fragments.BlockConfigFragment
+     3→ * (v159.7), plus the per-block `buildConfiguration()` overrides
+     4→ * (mindustry.world.blocks.*) and the ItemSelection grid builder
+     5→ * (mindustry.world.blocks.ItemSelection.java).
+     6→ *
+     7→ * ALSO HERE: PlanConfigFragment (mindustry.ui.fragments.PlanConfigFragment.java)
+     8→ * — the pre-placement config UI for BUILD PLANS ("Shamelessly stolen from
+     9→ * Foo's Client"): ctrl+drop a grabbed queued plan (DesktopInput.java L803-808)
+    10→ * opens an ItemSelection grid at the plan's position; picking an option sets
+    11→ * plan.config so the block is PLACED pre-configured. Ported W18-A13.
+    12→ *
+    13→ * Java flow mirrored here:
+    14→ *   InputHandler.tileTapped(build) → ui.configfrag.showConfig(build)
+    15→ *     [input wiring: this fragment only EXPORTS the API — inputhandler.ts must
+    16→ *      call blockConfig.showConfig(build); see the W7-13 report]
+    17→ *   showConfig(build) → build.configTapped()
+    18→ *       (SwitchBuild overrides this: toggles + returns false → no table, 1:1
+    19→ *        with Java SwitchBlock — there is NO switch config UI in vanilla)
+    20→ *     → build.buildConfiguration(table)  (dispatch below — our Building has no
+    21→ *       buildConfiguration hook, so it lives here next to the fragment)
+    22→ *
+    23→ * Positioning (NOT anchored top-left): the config table floats at the tapped
+    24→ * building's screen position — BuildingComp.updateTableAlign:
+    25→ *   pos = Core.input.mouseScreen(x, y - block.size*tilesize/2 - 1);
+    26→ *   table.setPosition(pos.x - scene.marginLeft, pos.y - scene.marginBottom, Align.top);
+    27→ * (scene side margins are 0 on desktop — see hud.ts header note.)
+    28→ * Z-order (InputHandler.buildUI line 2262): config.build(group) with the group
+    29→ * inserted into hudGroup *before* the "overlaymarker" child, i.e. BELOW the
+    30→ * wave-info table in draw order — hud.ts inserts this fragment accordingly.
+    31→ *
+    32→ * Config application goes through Building.configure() → configured() →
+    33→ * Block.configurations handlers — the exact same path the save system uses.
+    34→ *
+    35→ * Port deviations (documented inline):
+    36→ *   - Actions.scaleTo(...) tweens are driven manually from table.update
+    37→ *     (no arc Actions system in this port);
+    38→ *   - ItemSelection filter skips unlockedNow()/isOnPlanet() (no research or
+    39→ *     planet system yet — sandbox semantics, like PlacementFragment);
+    40→ *   - MessageBlock's TextArea is a single-line TextField (no TextArea widget);
+    41→ *   - LogicBlock's ui.logic editor lives in ui/dialogs-logic.ts (plain-code
+    42→ *     variant; the LCanvas visual editor is a batch-3 gap).
+    43→ */
+    44→import { Core } from '@/game/core';
+    45→import { Table } from '@/game/arc/scene/table';
+    46→import type { Group } from '@/game/arc/scene/element';
+    47→import { ButtonGroup, ScrollPane, openOsTextInput } from '@/game/arc/scene/widgets';
+    48→import type { TextField, ImageButton } from '@/game/arc/scene/widgets';
+    49→import { BaseDialog } from '@/game/arc/scene/dialog';
+    50→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    51→import type { TextureRegion } from '@/game/arc/graphics/region';
+    52→import { Color } from '@/game/arc/graphics/color';
+    53→import { Align } from '@/game/arc/graphics/font';
+    54→import { Time } from '@/game/arc/util/time';
+    55→import { content, ContentType } from '@/game/mindustry/core/content';
+    56→import { state } from '@/game/mindustry/core/state';
+    57→import { Mathf } from '@/game/arc/util/math';
+    58→import { Events, ResetEvent } from '@/game/mindustry/core/events';
+    59→import type { PlayerRef } from '@/game/mindustry/core/events';
+    60→import { Vars } from '@/game/mindustry/core/vars';
+    61→import type { Item, Liquid } from '@/game/mindustry/type/types';
+    62→import type { Block } from '@/game/mindustry/world/block';
+    63→import type { UnitType } from '@/game/mindustry/content/units';
+    64→import type { Building } from '@/game/mindustry/world/building';
+    65→import { renderer } from '@/game/mindustry/graphics/renderer';
+    66→import {
+    67→  SorterBuild, DuctRouterBuild, DirectionalUnloaderBuild, ItemSourceBuild, LiquidSourceBuild,
+    68→} from '@/game/mindustry/world/blocks/distribution';
+    69→import { UnloaderBuild } from '@/game/mindustry/world/blocks/storage';
+    70→import { MessageBuild, LogicBuild } from '@/game/mindustry/world/blocks/logicblocks';
+    71→import { ConstructBuild } from '@/game/mindustry/world/blocks/buildblock';
+    72→import {
+    73→  PayloadSourceBuild, PayloadRouterBuild,
+    74→  canProduceBlock, canProduceUnit, canSortBlock, canSortUnit,
+    75→} from '@/game/mindustry/world/blocks/payloads';
+    76→import { UnitFactoryBuild } from '@/game/mindustry/world/blocks/units';
+    77→import { UnitFactoryBlock, PayloadSourceBlock, PayloadRouterBlock, ConstructorBlockDef, CoreBlockDef } from '@/game/mindustry/content/blocks-def';
+    78→import type { BuildPlan } from '@/game/mindustry/input/inputhandler';
+    79→import { contentUnlockedNow } from '@/game/mindustry/game/research';
+    80→import { showLogicDialog } from './dialogs-logic';
+    81→import { Styles } from './styles';
+    82→import { Icon } from './icons';
+    83→
+    84→function bundleGet(key: string, def?: string): string {
+    85→  const b = Core.bundle;
+    86→  if (b == null) return def ?? key;
+    87→  if (b.has(key)) return b.get(key);
+    88→  return def ?? key;
+    89→}
+    90→
+    91→/** content.items() / content.liquids() (ContentLoader Seq views). */
+    92→function contentItems(): Item[] {
+    93→  return content.byType(ContentType.item) as Item[];
+    94→}
+    95→
+    96→function contentLiquids(): Liquid[] {
+    97→  return content.byType(ContentType.liquid) as Liquid[];
+    98→}
+    99→
+   100→/**
+   101→ * PayloadSource.java L114-118 buildConfiguration options:
+   102→ * content.blocks().select(canProduce) + content.units().select(canProduce).
+   103→ */
+   104→function payloadSourceOptions(self: Block): Selectable[] {
+   105→  // Java: content.blocks().select(canProduce).<UnlockableContent>as()
+   106→  //   .add(content.units().select(canProduce).as()) — one Seq, blocks first.
+   107→  return [
+   108→    ...(content.byType(ContentType.block) as Block[]).filter((b) => canProduceBlock(b, self)),
+   109→    ...(content.byType(ContentType.unit) as UnitType[]).filter((t) => canProduceUnit(t)),
+   110→  ];
+   111→}
+   112→
+   113→/**
+   114→ * PayloadRouter.java L183-186 buildConfiguration options:
+   115→ * content.blocks().select(canSort) + content.units().select(canSort).
+   116→ */
+   117→function payloadRouterOptions(self: Block): Selectable[] {
+   118→  // Java: content.blocks().select(canSort).<UnlockableContent>as()
+   119→  //   .add(content.units().select(canSort).as()) — one Seq, blocks first.
+   120→  return [
+   121→    ...(content.byType(ContentType.block) as Block[]).filter((b) => canSortBlock(b, self)),
+   122→    ...(content.byType(ContentType.unit) as UnitType[]).filter((t) => canSortUnit(t)),
+   123→  ];
+   124→}
+   125→
+   126→/** Interp.pow3Out — 1 - (1-t)^3 (arc.math.Interp). */
+   127→function pow3Out(t: number): number {
+   128→  return 1 - Math.pow(1 - t, 3);
+   129→}
+   130→
+   131→/**
+   132→ * UnlockableContent.uiIcon region chain (same as hud.ts contentUiIconRegion,
+   133→ * duplicated here to keep the fragment free of a hud.ts import cycle):
+   134→ * '<ctype>-<name>-ui' → '<ctype>-<name>-full' → '<name>-full' → '<name>' →
+   135→ * '<ctype>-<name>' → '<name>1'.
+   136→ * Java UnlockableContent.loadIcon (L108-117): uiIcon = find(ctype+"-"+name+"-ui",
+   137→ * fullIcon). All 22 items and 11 liquids of the v159.7 atlas have a real '-ui'
+   138→ * region (verified), so the fallback chain is dormant here. Item.loadIcon
+   139→ * (Item.java L72-88) additionally builds animated multi-frame icons when
+   140→ * Item.frames > 0 — no vanilla item uses frames, so the static '-ui' region is
+   141→ * the 1:1 result.
+   142→ */
+   143→function uiIconRegion(c: Selectable): TextureRegion | null {
+   144→  const atlas = Core.atlas;
+   145→  if (atlas == null) return null;
+   146→  const type = selectableTypeName(c);
+   147→  const ui = atlas.opt(`${type}-${c.name}-ui`);
+   148→  if (ui != null) return ui;
+   149→  for (const key of [`${type}-${c.name}-full`, `${c.name}-full`, c.name, `${type}-${c.name}`, `${c.name}1`]) {
+   150→    const r = atlas.opt(key);
+   151→    if (r != null) return r;
+   152→  }
+   153→  return null;
+   154→}
+   155→
+   156→/**
+   157→ * Java `item.isHidden()` (ItemSelection.java L68) — polymorphic per type:
+   158→ * Item (Item.java L67-69), Liquid (Liquid.java L102-104) and UnitType
+   159→ * (UnitType.java L783-785) return their `hidden` field; Block overrides it
+   160→ * (Block.java L1542-44) with `!buildVisibility.visible() &&
+   161→ * !state.rules.revealedBlocks.contains(this)` — the port's Block.isHidden()
+   162→ * (block.ts L1537). Without this the payload tables would show build-1..16,
+   163→ * air and legacy blocks as selectable options.
+   164→ */
+   165→function isHidden(item: Selectable): boolean {
+   166→  return item.contentType === ContentType.block
+   167→    ? (item as Block).isHidden()
+   168→    : (item as Item | Liquid | UnitType).hidden;
+   169→}
+   170→
+   171→/**
+   172→ * ContentType.name for the icon-region prefix ("item"/"liquid"/"block"/
+   173→ * "unit") — UnlockableContent.getContentType().name().
+   174→ */
+   175→function selectableTypeName(c: Selectable): string {
+   176→  switch (c.contentType) {
+   177→    case ContentType.item: return 'item';
+   178→    case ContentType.liquid: return 'liquid';
+   179→    case ContentType.unit: return 'unit';
+   180→    default: return 'block';
+   181→  }
+   182→}
+   183→
+   184→/**
+   185→ * Java selectionSize — the clamp argument of ItemSelection's button size
+   186→ * (ItemSelection.java L70): UnlockableContent default 24 (items/liquids,
+   187→ * UnlockableContent.java L44), Block ctor 28 (Block.java L443), UnitType 30
+   188→ * (UnitType.java L532).
+   189→ */
+   190→function selectionSizeOf(c: Selectable): number {
+   191→  switch (c.contentType) {
+   192→    case ContentType.block: return 28;
+   193→    case ContentType.unit: return 30;
+   194→    default: return 24;
+   195→  }
+   196→}
+   197→
+   198→// ---------------------------------------------------------------------------
+   199→// ItemSelection (mindustry.world.blocks.ItemSelection.java)
+   200→// ---------------------------------------------------------------------------
+   201→
+   202→/** Selectable config content — Java's <T extends UnlockableContent> bound
+   203→ * (ItemSelection.buildTable is generic: items, liquids, blocks AND unit
+   204→ * types — the payload source/router tables pass Block/UnitType). */
+   205→type Selectable = Item | Liquid | Block | UnitType;
+   206→
+   207→/**
+   208→ * 1:1 port of ItemSelection.buildTable — the item/liquid selection grid used
+   209→ * by sorter / source / unloader config tables.
+   210→ *
+   211→ * Java signature: buildTable(block, table, items, holder, consumer, closeSelect, rows, columns).
+   212→ * Our Block has no `selectScroll` field, so the block parameter (scroll
+   213→ * position memory) is dropped; rows/columns default to the Block.java
+   214→ * defaults (selectionRows = 5, selectionColumns = 4 — line 268).
+   215→ */
+   216→class ItemSelection {
+   217→  private static search: TextField | null = null;
+   218→  private static rowCount = 0;
+   219→
+   220→  static buildTable(
+   221→    table: Table,
+   222→    items: Selectable[],
+   223→    holder: () => Selectable | null,
+   224→    consumer: (value: Selectable | null) => void,
+   225→    rows = 5,
+   226→    columns = 4,
+   227→    closeSelect = true,
+   228→  ): void {
+   229→    const group = new ButtonGroup<ImageButton>();
+   230→    group.setMinCheckCount(0);
+   231→    const cont = new Table().top();
+   232→    cont.defaults().size(40);
+   233→
+   234→    if (ItemSelection.search != null) ItemSelection.search.clearText();
+   235→
+   236→    const rebuild = (): void => {
+   237→      group.clear();
+   238→      cont.clearChildren();
+   239→
+   240→      const text = ItemSelection.search != null ? ItemSelection.search.getText() : '';
+   241→      let i = 0;
+   242→      ItemSelection.rowCount = 0;
+   243→
+   244→      // Java: items.select(u -> text.isEmpty() || u.localizedName.toLowerCase().contains(...))
+   245→      const list = items.filter((u) =>
+   246→        text === '' || u.localizedName.toLowerCase().includes(text.toLowerCase()));
+   247→      for (const item of list) {
+   248→        // Java: !item.unlockedNow() || !item.isOnPlanet(state.getPlanet()) || item.isHidden()
+   249→        // — no research/planet system in this port: only isHidden() applies.
+   250→        if (isHidden(item)) continue;
+   251→
+   252→        // Java L70-72: cont.button(Tex.whiteui, Styles.clearNoneTogglei,
+   253→        //   clamp(item.selectionSize, 0, 40), () -> { if(closeSelect) control.input.config.hideConfig(); })
+   254→        //   .tooltip(item.localizedName).group(group).get();
+   255→        const button = cont
+   256→          .button(Styles.whiteui, Styles.clearNoneTogglei, Math.min(Math.max(selectionSizeOf(item), 0), 40), () => {
+   257→            if (closeSelect) blockConfig.hideConfig();
+   258→          })
+   259→          .tooltip(item.localizedName)
+   260→          .get();
+   261→        group.add(button);
+   262→
+   263→        // Java L73: button.changed(() -> consumer.get(button.isChecked() ? item : null));
+   264→        button.changed(() => consumer(button.isChecked ? item : null));
+   265→
+   266→        // Java L74: button.getStyle().imageUp = new TextureRegionDrawable(item.uiIcon);
+   267→        // (ImageButton copies its style — mutating it here is safe.)
+   268→        const region = uiIconRegion(item);
+   269→        if (region != null && button.getStyle() != null) {
+   270→          button.getStyle()!.imageUp = new TextureRegionDrawable(region);
+   271→        }
+   272→
+   273→        // Java L75: button.update(() -> button.setChecked(holder.get() == item));
+   274→        button.update(() => button.setChecked(holder() === item));
+   275→
+   276→        if (i++ % columns === columns - 1) {
+   277→          cont.row();
+   278→          ItemSelection.rowCount++;
+   279→        }
+   280→      }
+   281→    };
+   282→
+   283→    rebuild();
+   284→
+   285→    const main = new Table().background(Styles.black6);
+   286→    if (ItemSelection.rowCount > rows * 1.5) {
+   287→      // Java L87-93: search row (zoom icon + text field) when the grid is tall.
+   288→      main.table((s) => {
+   289→        s.image(Icon.zoom).padLeft(4);
+   290→        ItemSelection.search = s.field('', (_text) => rebuild()).padBottom(4).left().growX().get();
+   291→        ItemSelection.search.setMessageText(bundleGet('players.search', 'Search...'));
+   292→      }).fillX();
+   293→      main.row();
+   294→    }
+   295→
+   296→    const pane = new ScrollPane(cont, Styles.smallPane);
+   297→    pane.setScrollingDisabled(true, false);
+   298→    pane.exited(() => {
+   299→      if (pane.hasScroll() && Core.scene != null) Core.scene.setScrollFocus(null);
+   300→    });
+   301→    pane.setOverscroll(false, false);
+   302→    main.add(pane).maxHeight(40 * rows);
+   303→    table.top().add(main);
+   304→  }
+   305→}
+   306→
+   307→// ---------------------------------------------------------------------------
+   308→// Building.buildConfiguration dispatch (Java per-block overrides)
+   309→// ---------------------------------------------------------------------------
+   310→
+   311→/**
+   312→ * The `Building.buildConfiguration(Table)` equivalent. The default
+   313→ * (BuildingComp.java L1679) is an EMPTY body — configurable blocks without an
+   314→ * override (e.g. power nodes) show an empty, zero-size table, exactly like
+   315→ * Java. SwitchBlock has no override either: it toggles in configTapped() and
+   316→ * returns false, so showConfig() never opens a table for it.
+   317→ */
+   318→function buildConfiguration(table: Table, build: Building): void {
+   319→  if (build instanceof SorterBuild) {
+   320→    // Sorter.java L146: buildTable(Sorter.this, table, content.items(), () -> sortItem,
+   321→    //   this::configure, selectionRows, selectionColumns) — Block defaults 5x4.
+   322→    ItemSelection.buildTable(table, contentItems(), () => build.sortItem, (v) => build.configure(v), 5, 4);
+   323→  } else if (build instanceof DuctRouterBuild) {
+   324→    // DuctRouter.java L124: default 5x4 overload, () -> sortItem.
+   325→    ItemSelection.buildTable(table, contentItems(), () => build.sortItem, (v) => build.configure(v));
+   326→  } else if (build instanceof DirectionalUnloaderBuild) {
+   327→    // DirectionalUnloader.java L145: default 5x4 overload, () -> unloadItem.
+   328→    ItemSelection.buildTable(table, contentItems(), () => build.unloadItem, (v) => build.configure(v));
+   329→  } else if (build instanceof UnloaderBuild) {
+   330→    // Unloader.java L257: buildTable(..., content.items(), () -> sortItem, this::configure,
+   331→    //   selectionRows, selectionColumns).
+   332→    ItemSelection.buildTable(table, contentItems(), () => build.sortItem, (v) => build.configure(v), 5, 4);
+   333→  } else if (build instanceof ItemSourceBuild) {
+   334→    // ItemSource.java L115: buildTable(..., content.items(), () -> outputItem, ...) — 5x4.
+   335→    ItemSelection.buildTable(table, contentItems(), () => build.sourceItem, (v) => build.configure(v), 5, 4);
+   336→  } else if (build instanceof LiquidSourceBuild) {
+   337→    // LiquidSource.java L93: buildTable(..., content.liquids(), () -> source, ...) — 5x4.
+   338→    ItemSelection.buildTable(table, contentLiquids(), () => build.sourceLiquid, (v) => build.configure(v), 5, 4);
+   339→  } else if (build instanceof PayloadSourceBuild) {
+   340→    // PayloadSource.java L114-118: blocks+units grid (canProduce filters);
+   341→    // selectionRows = selectionColumns = 8 (ctor L36).
+   342→    ItemSelection.buildTable(table, payloadSourceOptions(build.block!),
+   343→      () => build.config() as Selectable | null, (v) => build.configure(v), 8, 8);
+   344→  } else if (build instanceof PayloadRouterBuild) {
+   345→    // PayloadRouter.java L183-187: blocks+units grid (canSort filters), the
+   346→    // 6-arg buildTable overload → Block defaults 5x4; holder = () -> config()
+   347→    // (config() returns `sorted`).
+   348→    ItemSelection.buildTable(table, payloadRouterOptions(build.block!),
+   349→      () => build.config() as Selectable | null, (v) => build.configure(v));
+   350→  } else if (build instanceof MessageBuild) {
+   351→    buildMessageConfig(table, build);
+   352→  } else if (build instanceof LogicBuild) {
+   353→    buildLogicConfig(table, build);
+   354→  } else if (build instanceof ConstructBuild) {
+   355→    // W11-A1b (mission-mandated): tapping a construction site shows its
+   356→    // requirements + progress (v159.7 ConstructBuild has no config UI).
+   357→    buildConstructConfig(table, build);
+   358→  } else if (build instanceof UnitFactoryBuild) {
+   359→    // Java UnitFactory.java L277-341: unlocked, non-banned plan units in the
+   360→    // standard ItemSelection grid (5x4 Block defaults); plan index is the
+   361→    // config. The unit-command button row (L294-330) is not ported (unit
+   362→    // command system — W15-F5 Remaining #6). Reconstructor has no config UI.
+   363→    const plans = (build.block as UnitFactoryBlock).plans;
+   364→    const units = plans.map((p) => content.getByName(ContentType.unit, p.unit) as UnitType | null)
+   365→      .filter((u): u is UnitType => u != null && contentUnlockedNow(u) && !state.rules.isBannedUnit(u.name));
+   366→    if (units.length > 0) {
+   367→      ItemSelection.buildTable(table, units, () => build.unit() as Selectable | null,
+   368→        (v) => build.configure(plans.findIndex((p) => p.unit === (v as UnitType).name)), 5, 4);
+   369→    } else {
+   370→      table.table(Styles.black3, (t) => t.add(bundleGet('none', 'none')).color(Color.lightGray));
+   371→    }
+   372→  }
+   373→  // else: Java default — empty table.
+   374→}
+   375→
+   376→/**
+   377→ * The construction-site requirements table (mission-mandated UX, W11-A1b):
+   378→ * one row of item icons with remaining/total counts and a progress readout
+   379→ * (mirrors ConstructBuild.drawSelect's hover row — the blockconfig variant
+   380→ * appears on TAP, like every other config table).
+   381→ */
+   382→function buildConstructConfig(table: Table, build: ConstructBuild): void {
+   383→  const block = build.plan?.block ?? null;
+   384→  if (block === null || block.requirements.length === 0) return;
+   385→
+   386→  table.background(Styles.black6);
+   387→  table.label((): string => build.getDisplayName()).color(Color.lightGray).padBottom(4);
+   388→  table.row();
+   389→
+   390→  for (let i = 0; i < block.requirements.length; i++) {
+   391→    const stack = block.requirements[i];
+   392→    const region = uiIconRegion(stack.item);
+   393→    if (region != null) {
+   394→      table.image(region).size(24);
+   395→    }
+   396→    const idx = i;
+   397→    const total = Math.round(stack.amount * state.rules.buildCostMultiplier);
+   398→    table.label((): string => `${build.itemsLeft[idx] ?? 0}/${total}`)
+   399→      .color(Color.lightGray).padLeft(2).padRight(8).top();
+   400→  }
+   401→
+   402→  table.row();
+   403→  table.label((): string => `${Math.round(Mathf.clamp(build.progressv, 0, 1) * 100)}%`)
+   404→    .color(new Color().setHex('ffd37f')).padTop(4); // Pal.accent
+   405→}
+   406→
+   407→/**
+   408→ * MessageBlock.java L109-154 buildConfiguration: pencil button → mobile: the
+   409→ * OS text input (L111-124 — TextInput multiline, maxLength, accepted →
+   410→ * configure when changed); desktop: BaseDialog with the message text, an
+   411→ * "n / maxTextLength" counter and an OK button that applies configure(text).
+   412→ */
+   413→function buildMessageConfig(table: Table, build: MessageBuild): void {
+   414→  table.button(Icon.pencil, Styles.cleari, () => {
+   415→    // Java L111-124 (mobile branch): the OS input dialog replaces the whole
+   416→    // edit dialog — the web openOsTextInput bar is the getTextInput analog.
+   417→    if (Vars.mobile && openOsTextInput({
+   418→      text: build.message.toString(),
+   419→      multiline: true,
+   420→      maxLength: build.maxTextLength,
+   421→      accepted: (str: string) => {
+   422→        if (str !== build.message.toString()) build.configure(str);
+   423→      },
+   424→    })) {
+   425→      // Java calls deselect() here (→ config.hideConfig()); our Building.deselect
+   426→      // is a UI-wave stub, so call the fragment directly.
+   427→      blockConfig.hideConfig();
+   428→      return;
+   429→    }
+   430→
+   431→    const dialog = new BaseDialog(bundleGet('editmessage', 'Edit Message'));
+   432→    dialog.setFillParent(false);
+   433→
+   434→    // Java uses a multiline TextArea (380x160, newline filter ≤ maxNewlines=10).
+   435→    // No TextArea widget in this port: a single-line TextField with the exact
+   436→    // maxTextLength cap (MessageBlock.maxTextLength, default 220).
+   437→    const a = dialog.cont
+   438→      .field(build.message.toString().replace(/\r/g, '\n'), () => {})
+   439→      .size(380, 160)
+   440→      .get();
+   441→    a.setMaxLength(build.maxTextLength);
+   442→
+   443→    dialog.cont.row();
+   444→    dialog.cont.label(() => `${a.getText().length} / ${build.maxTextLength}`).color(Color.lightGray);
+   445→
+   446→    dialog.buttons.button(bundleGet('ok', 'OK'), () => {
+   447→      if (a.getText() !== build.message.toString()) build.configure(a.getText());
+   448→      dialog.hide();
+   449→    }).size(130, 60);
+   450→
+   451→    dialog.update(() => {
+   452→      // Java L144-148: hide when tile.build != this (destroyed/replaced).
+   453→      if (!build.isValid()) dialog.hide();
+   454→    });
+   455→    dialog.closeOnBack();
+   456→    dialog.show();
+   457→
+   458→    // Java calls deselect() here (→ config.hideConfig()); our Building.deselect
+   459→    // is a UI-wave stub, so call the fragment directly.
+   460→    blockConfig.hideConfig();
+   461→  }).size(40);
+   462→}
+   463→
+   464→/**
+   465→ * LogicBlock.java L741-743 buildConfiguration: `table.button(Icon.pencil,
+   466→ * Styles.cleari, this::showEditDialog).size(40)` — showEditDialog opens the
+   467→ * ui.logic code editor (ui/dialogs-logic.ts; the opener there is installed by
+   468→ * the showLogicDialog import above).
+   469→ */
+   470→function buildLogicConfig(table: Table, build: LogicBuild): void {
+   471→  table.button(Icon.pencil, Styles.cleari, () => {
+   472→    showLogicDialog(build);
+   473→  }).size(40);
+   474→}
+   475→
+   476→// ---------------------------------------------------------------------------
+   477→// BlockConfigFragment (mindustry.ui.fragments.BlockConfigFragment.java)
+   478→// ---------------------------------------------------------------------------
+   479→
+   480→class BlockConfigFragment {
+   481→  private readonly table = new Table();
+   482→  private selected: Building | null = null;
+   483→
+   484→  /**
+   485→   * Manual Actions port — Java:
+   486→   *   show:  scaleTo(0,1), visible(true), scaleTo(1,1, 0.07f, Interp.pow3Out)
+   487→   *   hide:  scaleTo(0,1, 0.06f, Interp.pow3Out), visible(false)
+   488→   * Durations in ticks (Time.delta is tick units: 60 = 1s).
+   489→   */
+   490→  private anim: { t: number; dur: number; closing: boolean; from: number } | null = null;
+   491→
+   492→  build(parent: Group): void {
+   493→    this.table.name = 'config';
+   494→    this.table.visible = false;
+   495→    parent.addChild(this.table);
+   496→
+   497→    Events.on(ResetEvent, () => this.forceHide());
+   498→
+   499→    // Java InputHandler.add L2263: `planConfig.build(group)` — invoked right
+   500→    // after config.build(group), on the SAME parent group (hud.ts calls only
+   501→    // blockConfig.build; wiring it here keeps the Java child order
+   502→    // inv → config → planConfig without touching hud.ts, which A4 owns).
+   503→    planConfig.build(parent);
+   504→  }
+   505→
+   506→  forceHide(): void {
+   507→    this.table.visible = false;
+   508→    this.selected = null;
+   509→    this.anim = null;
+   510→    this.table.setScale(1, 1);
+   511→  }
+   512→
+   513→  isShown(): boolean {
+   514→    return this.table.visible && this.selected != null;
+   515→  }
+   516→
+   517→  getSelected(): Building | null {
+   518→    return this.selected;
+   519→  }
+   520→
+   521→  showConfig(tile: Building): void {
+   522→    if (this.selected != null) this.selected.onConfigureClosed();
+   523→    if (tile.configTapped()) {
+   524→      this.selected = tile;
+   525→
+   526→      this.table.visible = true;
+   527→      this.table.clear();
+   528→      this.table.background(null);
+   529→      buildConfiguration(this.table, tile);
+   530→      this.table.pack();
+   531→      this.table.setTransform(true);
+   532→      // Actions.scaleTo(0f, 1f) → then the open tween (see tickAnim).
+   533→      this.table.setScale(0, 1);
+   534→      this.anim = { t: 0, dur: 0.07 * 60, closing: false, from: 0 };
+   535→
+   536→      this.table.update(() => {
+   537→        // (port) advance the scale tween every act, before the Java checks.
+   538→        this.tickAnim();
+   539→
+   540→        if (this.selected != null && this.selected.shouldHideConfigure(Vars.player as unknown as PlayerRef)) {
+   541→          this.hideConfig();
+   542→          return;
+   543→        }
+   544→
+   545→        this.table.setOrigin(Align.center);
+   546→
+   547→        const sel = this.selected;
+   548→        if (sel == null || sel.block == null || sel.block.isAir() || !sel.isValid()) {
+   549→          // Java re-calls hideConfig() here every frame (re-adding the actions);
+   550→          // the closing-tween guard prevents the restart — same visual result.
+   551→          if (this.anim == null || !this.anim.closing) this.hideConfig();
+   552→        } else {
+   553→          this.updateTableAlign(sel, this.table);
+   554→        }
+   555→      });
+   556→    }
+   557→  }
+   558→
+   559→  hasConfigMouse(): boolean {
+   560→    const e = Core.scene != null ? Core.scene.getHoverElement() : null;
+   561→    return e != null && (e === this.table || e.isDescendantOf(this.table));
+   562→  }
+   563→
+   564→  hideConfig(): void {
+   565→    if (this.selected != null) this.selected.onConfigureClosed();
+   566→    this.selected = null;
+   567→    if (this.table.visible) {
+   568→      // Actions.scaleTo(0f, 1f, 0.06f, Interp.pow3Out), Actions.visible(false)
+   569→      this.anim = { t: 0, dur: 0.06 * 60, closing: true, from: this.table.scaleX };
+   570→    } else {
+   571→      this.anim = null;
+   572→    }
+   573→  }
+   574→
+   575→  /**
+   576→   * BuildingComp.updateTableAlign (L1683): position the table at the tapped
+   577→   * building's screen position, top-aligned just above the block.
+   578→   */
+   579→  private updateTableAlign(build: Building, table: Table): void {
+   580→    // Core.input.mouseScreen(x, y - block.size*tilesize/2 - 1) — worldToScreen
+   581→    // is the port's exact equivalent (top-left origin screen pixels).
+   582→    const pos = renderer.worldToScreen(build.x, build.y - build.block!.size * Vars.tilesize / 2 - 1);
+   583→    // Java: pos.x - Core.scene.marginLeft, pos.y - Core.scene.marginBottom
+   584→    // (BuildingComp.java L1685) — worldToScreen is FULL-screen coords, the
+   585→    // table lives in the inset root. Y-flip: Java y-up subtracts marginBottom;
+   586→    // the port's y-down root offset is marginTop (W19-B3 R4 — margins were
+   587→    // previously hard 0, see safemargins.ts).
+   588→    const scene = Core.scene;
+   589→    const ml = scene !== null ? scene.marginLeft : 0;
+   590→    const mt = scene !== null ? scene.marginTop : 0;
+   591→    table.setPosition(pos.x - ml, pos.y - mt, Align.top);
+   592→  }
+   593→
+   594→  /** Drives the Java scaleTo actions from the table's act/update. */
+   595→  private tickAnim(): void {
+   596→    const anim = this.anim;
+   597→    if (anim == null) return;
+   598→    anim.t = Math.min(anim.t + Time.delta, anim.dur);
+   599→    const p = anim.dur <= 0 ? 1 : anim.t / anim.dur;
+   600→    const e = pow3Out(p);
+   601→    if (anim.closing) {
+   602→      this.table.setScale(anim.from * (1 - e), 1);
+   603→      if (p >= 1) {
+   604→        this.table.visible = false;
+   605→        this.anim = null;
+   606→        this.table.setScale(1, 1);
+   607→      }
+   608→    } else {
+   609→      this.table.setScale(e, 1);
+   610→      if (p >= 1) this.anim = null;
+   611→    }
+   612→  }
+   613→}
+   614→
+   615→/** The singleton fragment (Java: control.input.config / ui.configfrag). */
+   616→export const blockConfig = new BlockConfigFragment();
+   617→
+   618→// ---------------------------------------------------------------------------
+   619→// PlanConfigFragment (mindustry.ui.fragments.PlanConfigFragment.java, whole
+   620→// file L23-83 — "Displays the configuration UI for build plans before they
+   621→// have been placed. Shamelessly stolen from Foo's Client.")
+   622→// ---------------------------------------------------------------------------
+   623→
+   624→/**
+   625→ * The input-handler state the fragment's update guard reads (Java
+   626→ * `control.input.selectPlans` / `player.dead()` / `player.unit().plans()`).
+   627→ * Provided by inputhandler.ts (same provider pattern as
+   628→ * fogRenderer.cameraProvider — blockconfig.ts cannot import inputhandler at
+   629→ * runtime without a cycle).
+   630→ */
+   631→export interface PlanConfigInputSource {
+   632→  /** Java player.unit().plans() (the port's player build queue). */
+   633→  readonly plans: readonly BuildPlan[];
+   634→  /** Java InputHandler.selectPlans (schematic placement ghosts). */
+   635→  readonly selectPlans: readonly BuildPlan[];
+   636→  /** Java player.dead(). */
+   637→  playerDead(): boolean;
+   638→}
+   639→
+   640→/**
+   641→ * Java Block.getPlanConfigs dispatch (Block.java default = EMPTY; overrides:
+   642→ * PayloadSource L72-75, PayloadRouter L49-52, Constructor L50-52,
+   643→ * UnitFactory L199-205). Returns the selectable plan-config options.
+   644→ */
+   645→function getPlanConfigs(block: Block, options: Selectable[]): void {
+   646→  if (block instanceof PayloadSourceBlock) {
+   647→    // PayloadSource.java L72-75: blocks.select(canProduce) + units.select(canProduce).
+   648→    for (const b of content.byType(ContentType.block) as Block[]) {
+   649→      if (canProduceBlock(b, block)) options.push(b);
+   650→    }
+   651→    for (const t of content.byType(ContentType.unit) as UnitType[]) {
+   652→      if (canProduceUnit(t)) options.push(t);
+   653→    }
+   654→  } else if (block instanceof PayloadRouterBlock) {
+   655→    // PayloadRouter.java L49-52: blocks.select(canSort) + units.select(canSort).
+   656→    for (const b of content.byType(ContentType.block) as Block[]) {
+   657→      if (canSortBlock(b, block)) options.push(b);
+   658→    }
+   659→    for (const t of content.byType(ContentType.unit) as UnitType[]) {
+   660→      if (canSortUnit(t)) options.push(t);
+   661→    }
+   662→  } else if (block instanceof ConstructorBlockDef) {
+   663→    // Constructor.java L50-52: blocks.select(this::canProduce).
+   664→    // canProduce (L54-56): visible, minBlockSize <= size <= maxBlockSize,
+   665→    // not a core, not banned, environmentBuildable, (filter empty or contains).
+   666→    const filter = block.filter;
+   667→    for (const b of content.byType(ContentType.block) as Block[]) {
+   668→      if (b.isVisible() && b.size >= block.minBlockSize && b.size <= block.maxBlockSize &&
+   669→        !(b instanceof CoreBlockDef) && !state.rules.isBannedBlock(b.name) &&
+   670→        b.environmentBuildable() && (filter.length === 0 || filter.includes(b.name))) {
+   671→        options.push(b);
+   672→      }
+   673→    }
+   674→  } else if (block instanceof UnitFactoryBlock) {
+   675→    // UnitFactory.java L199-205: every non-banned plan unit.
+   676→    for (const plan of block.plans) {
+   677→      const unit = content.getByName(ContentType.unit, plan.unit) as UnitType | null;
+   678→      if (unit != null && !state.rules.isBannedUnit(unit.name)) options.push(unit);
+   679→    }
+   680→  }
+   681→  // else: Java Block.getPlanConfigs default — empty (no plan config).
+   682→}
+   683→
+   684→class PlanConfigFragment {
+   685→  private readonly table = new Table();
+   686→  private selected: BuildPlan | null = null;
+   687→
+   688→  /** inputhandler.ts wires this (Java control.input.* reads in the guard). */
+   689→  inputSource: PlanConfigInputSource | null = null;
+   690→
+   691→  /** Same manual Actions port as BlockConfigFragment (show 0.07s / hide 0.06s). */
+   692→  private anim: { t: number; dur: number; closing: boolean; from: number } | null = null;
+   693→
+   694→  /** Java PlanConfigFragment.build (L27-32). */
+   695→  build(parent: Group): void {
+   696→    this.table.visible = false;
+   697→    parent.addChild(this.table);
+   698→
+   699→    Events.on(ResetEvent, () => this.forceHide());
+   700→  }
+   701→
+   702→  /** Java PlanConfigFragment.showConfig (L34-72). */
+   703→  showConfig(plan: BuildPlan): void {
+   704→    if (this.selected === plan || plan.block === null) {
+   705→      this.hide();
+   706→      return;
+   707→    }
+   708→    const block = plan.block;
+   709→    if (!block.configurable) return;
+   710→    this.selected = plan;
+   711→    this.table.clear();
+   712→
+   713→    const options: Selectable[] = [];
+   714→    getPlanConfigs(block, options);
+   715→
+   716→    if (options.length === 0) return;
+   717→
+   718→    // Java L49-57: ItemSelection.buildTable(table, options, holder, consumer,
+   719→    //   block.selectionRows, block.selectionColumns) — closeSelect defaults
+   720→    //   true (ItemSelection.java 7-arg overload → buildTable(null, ..., true,
+   721→    //   rows, columns)), so tapping a button ALSO hides the BLOCK config.
+   722→    ItemSelection.buildTable(
+   723→      this.table, options,
+   724→      (): Selectable | null => {
+   725→        // Java: selected != null ? (selected.config instanceof UnlockableContent c ? c : null) : null
+   726→        const sel = this.selected;
+   727→        const cfg = sel != null ? sel.config : null;
+   728→        return cfg != null && typeof (cfg as Selectable).contentType === 'number' ? (cfg as Selectable) : null;
+   729→      },
+   730→      (content) => {
+   731→        // Java: selected.config = content; hide();
+   732→        if (this.selected != null) this.selected.config = content;
+   733→        this.hide();
+   734→      },
+   735→      block.selectionRows, block.selectionColumns,
+   736→    );
+   737→    this.table.pack();
+   738→    this.table.setTransform(true);
+   739→    this.table.visible = true;
+   740→    // Actions.scaleTo(0,1), Actions.visible(true), scaleTo(1,1, 0.07, pow3Out)
+   741→    this.table.setScale(0, 1);
+   742→    this.anim = { t: 0, dur: 0.07 * 60, closing: false, from: 0 };
+   743→
+   744→    this.table.update(() => {
+   745→      this.tickAnim();
+   746→      this.table.setOrigin(Align.center);
+   747→
+   748→      // Java L65-68: hide when the plan finished or left both plan lists
+   749→      // (selectPlans / player.unit().plans) — unless the player is dead.
+   750→      const src = this.inputSource;
+   751→      const keep = src != null &&
+   752→        (src.selectPlans.includes(plan) || src.playerDead() || src.plans.includes(plan));
+   753→      if (plan.isDone() || !keep) {
+   754→        // (Java re-calls hide() every frame here; the closing-tween guard
+   755→        // keeps the 0.06s exit from restarting — same visual result.)
+   756→        if (this.anim == null || !this.anim.closing) this.hide();
+   757→        return;
+   758→      }
+   759→
+   760→      // Java L69-70: mouseScreen(plan.drawx(), plan.drawy() - size*ts/2 - 1)
+   761→      // — drawx/drawy = tile*tilesize + block.offset (BuildPlan.java L142-147).
+   762→      const pos = renderer.worldToScreen(
+   763→        plan.x * Vars.tilesize + block.offset,
+   764→        plan.y * Vars.tilesize + block.offset - block.size * Vars.tilesize / 2 - 1,
+   765→      );
+   766→      this.table.setPosition(pos.x, pos.y, Align.top);
+   767→    });
+   768→  }
+   769→
+   770→  /** Java forceHide (L74-77). */
+   771→  forceHide(): void {
+   772→    this.table.visible = false;
+   773→    this.selected = null;
+   774→    this.anim = null;
+   775→    this.table.setScale(1, 1);
+   776→  }
+   777→
+   778→  /** Java hide (L79-82): scaleTo(0,1, 0.06, pow3Out) + visible(false). */
+   779→  hide(): void {
+   780→    this.selected = null;
+   781→    if (this.table.visible) {
+   782→      this.anim = { t: 0, dur: 0.06 * 60, closing: true, from: this.table.scaleX };
+   783→    } else {
+   784→      this.anim = null;
+   785→    }
+   786→  }
+   787→
+   788→  /** Drives the Java scaleTo actions from the table's act/update. */
+   789→  private tickAnim(): void {
+   790→    const anim = this.anim;
+   791→    if (anim == null) return;
+   792→    anim.t = Math.min(anim.t + Time.delta, anim.dur);
+   793→    const p = anim.dur <= 0 ? 1 : anim.t / anim.dur;
+   794→    const e = pow3Out(p);
+   795→    if (anim.closing) {
+   796→      this.table.setScale(anim.from * (1 - e), 1);
+   797→      if (p >= 1) {
+   798→        this.table.visible = false;
+   799→        this.anim = null;
+   800→        this.table.setScale(1, 1);
+   801→      }
+   802→    } else {
+   803→      this.table.setScale(e, 1);
+   804→      if (p >= 1) this.anim = null;
+   805→    }
+   806→  }
+   807→}
+   808→
+   809→/** The plan-config singleton (Java: control.input.planConfig). */
+   810→export const planConfig = new PlanConfigFragment();
+   811→

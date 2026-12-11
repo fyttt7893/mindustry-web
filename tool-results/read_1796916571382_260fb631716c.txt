@@ -1,0 +1,2002 @@
+     1→/**
+     2→ * payloads.ts — 1:1 port of the mindustry.world.blocks.payloads CORE family
+     3→ * (v159.7 @ c9686eb5). Payloads are units/blocks carried as cargo — the base
+     4→ * of the Erekir unit progression (units are produced as payloads, moved on
+     5→ * payload conveyors, upgraded in reconstructors).
+     6→ *
+     7→ * Java sources (all in mindustry/world/blocks/payloads/):
+     8→ *   Payload.java            — the Payload interface + static write/read
+     9→ *   UnitPayload.java        — unit cargo (dump = spawn, draw = unit sprite)
+    10→ *   BuildPayload.java       — block cargo (wraps a Building, place() on tile)
+    11→ *   PayloadBlock.java       — PayloadBlockBuild: carry / move-in / move-out
+    12→ *                             state machine (payVector / payRotation) + blends
+    13→ *   PayloadConveyor.java    — timed step transport (payload-conveyor,
+    14→ *                             reinforced-payload-conveyor)
+    15→ *   PayloadRouter.java      — sorting router (payload-router,
+    16→ *                             reinforced-payload-router)
+    17→ *   PayloadSource.java      — sandbox source: spawns any unit/block payload
+    18→ *   PayloadVoid.java        — sandbox void: deletes payloads
+    19→ *   PayloadDeconstructor.java — small-deconstructor / deconstructor: progress
+    20→ *                             deconstruction → item refund via accum buffer
+    21→ * plus the BuildingComp payload members they rely on:
+    22→ *   BuildingComp.java L702-721 (handleUnitPayload), L735-737 (payloadCheck),
+    23→ *   L825-835 (movePayload), L842-860 (dumpPayload to proximity).
+    24→ *
+    25→ * NOT ported here (later waves — see W10-B2 report): Constructor /
+    26→ * BlockProducer (block assemblers), PayloadLoader / PayloadUnloader,
+    27→ * PayloadMassDriver (+large), UnitAssembler (+modules) and the unit-side carry
+    28→ * system (entities/comp/PayloadComp.java — units as payload carriers).
+    29→ *
+    30→ * Port deviations (documented inline, all cited):
+    31→ *  - regions: Java TextureRegion fields resolve lazily by NAME (atlas lookup
+    32→ *    at draw time) with PayloadBlock.findFactoryRegion's fallback chain
+    33→ *    (name+suf → factory{suf}-{size}{regionSuffix}; the mod branch is dropped).
+    34→ *  - UnitPayload.draw: unitrenderer's single-unit draw is private (renderer
+    35→ *    wave), so the elevation=0 body subset (outline+body+cell) is drawn here
+    36→ *    (Java: unit.type.draw(unit) — UnitPayload.java L156-159).
+    37→ *  - Puddles.deposit for the PayloadDeconstructor liquid dump (L149-152) — ported
+    38→ *    (W11-F1); the stale "puddles not ported" skip was removed.
+    39→ *  - UnitUnloadEvent / Units.notifyUnitSpawn / NetServer.syncBuilding — no
+    40→ *    event/net hooks yet; skipped.
+    41→ *  - UnitType.getTotalRequirements()/getBuildTime() (content/units.ts is
+    42→ *    D2-owned) are ported HERE as module functions reading the reconstructor
+    43→ *    ConsumeItems consumers + unit-factory plan stats (Java UnitType.java
+    44→ *    L1311-1393).
+    45→ *  - ItemSelection.buildTable config UI for source/router needs the shared
+    46→ *    ui/blockconfig.ts dispatch (not owned) — exact patch in the report.
+    47→ */
+    48→import { Mathf, Vec2 } from '@/game/arc/util/math';
+    49→import { Time } from '@/game/arc/util/time';
+    50→import { Reads, Writes } from '@/game/arc/util/io';
+    51→import { Color } from '@/game/arc/graphics/color';
+    52→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    53→import { Core } from '@/game/core';
+    54→import { TextureRegion } from '@/game/arc/graphics/region';
+    55→import { content, ContentType, ContentTypeAll } from '@/game/mindustry/core/content';
+    56→import type { UnlockableContent } from '@/game/mindustry/core/content';
+    57→import { state } from '@/game/mindustry/core/state';
+    58→import { Team } from '@/game/mindustry/core/teams';
+    59→import { Vars } from '@/game/mindustry/core/vars';
+    60→import { world } from '../world';
+    61→import { Geometry, emptyTile } from '../tile';
+    62→import type { Tile, FloorBlock } from '../tile';
+    63→import { Building } from '../building';
+    64→import type { Block } from '../block';
+    65→import { ConsumeItems } from '../block';
+    66→import { ItemStack } from '../../type/types';
+    67→import type { Item } from '../../type/types';
+    68→import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
+    69→import { Drawf as GfxDrawf } from '@/game/mindustry/graphics/drawf'; // W17-A10: canonical Drawf.construct (alias: legacy Drawf stub imported below)
+    70→import { Groups } from '../../entities/groups';
+    71→import { Unit } from '../../entities/unit';
+    72→import type { UnitType } from '../../content/units';
+    73→import { UnitTypes } from '../../content/units';
+    74→import { CoreBlockDef } from '../../content/blocks-def';
+    75→import { Fx, Drawf, Pal } from '../../entities/effects';
+    76→import { Puddles } from '../../entities/puddles';
+    77→import { unitClassId } from '../../io/entityio';
+    78→import { LAccess, LAccessE, ContentLike } from '../../logic/logic';
+    79→import {
+    80→  angleTo,
+    81→  canDraw,
+    82→  findRegion,
+    83→  moveTowardAngle,
+    84→  playSound,
+    85→  st,
+    86→  trnsx,
+    87→  trnsy,
+    88→  BehaviorBuild,
+    89→} from './behavior-bridge';
+    90→
+    91→const tilesize = Vars.tilesize;
+    92→
+    93→// ===========================================================================
+    94→// arc helpers not (yet) in the shared arc port — exact arc sources
+    95→// ===========================================================================
+    96→
+    97→/** arc Vec2.approach(target, alpha) — Vec2.java L525-539. */
+    98→function approachVec(v: Vec2, tx: number, ty: number, alpha: number): void {
+    99→  const dx = v.x - tx, dy = v.y - ty;
+   100→  const alpha2 = alpha * alpha;
+   101→  const len2 = dx * dx + dy * dy;
+   102→  if (len2 > alpha2) {
+   103→    const scl = Math.sqrt(alpha2 / len2);
+   104→    v.x -= dx * scl;
+   105→    v.y -= dy * scl;
+   106→  } else {
+   107→    v.set(tx, ty);
+   108→  }
+   109→}
+   110→
+   111→/** arc Vec2.clamp(minx, miny, maxx, maxy) — Vec2.java L318-322. */
+   112→function clampVec(v: Vec2, minx: number, miny: number, maxx: number, maxy: number): void {
+   113→  v.x = Mathf.clamp(v.x, minx, maxx);
+   114→  v.y = Mathf.clamp(v.y, miny, maxy);
+   115→}
+   116→
+   117→/** arc Vec2.isZero(margin) — Vec2.java L679-681 (len2 < margin). */
+   118→function isZeroMargin(v: Vec2, margin: number): boolean {
+   119→  return v.len2() < margin;
+   120→}
+   121→
+   122→/** arc Position.within — dst² ≤ dst². */
+   123→function withinPoint(x: number, y: number, px: number, py: number, dst: number): boolean {
+   124→  const dx = x - px, dy = y - py;
+   125→  return dx * dx + dy * dy <= dst * dst;
+   126→}
+   127→
+   128→/** arc Mathf.slerp(deg, deg, progress) — Mathf.java L455-458. */
+   129→function slerpDeg(fromDegrees: number, toDegrees: number, progress: number): number {
+   130→  const delta = Mathf.mod(toDegrees - fromDegrees + 360 + 180, 360) - 180;
+   131→  return Mathf.mod(fromDegrees + delta * progress + 360, 360);
+   132→}
+   133→
+   134→/** arc Mathf.slerpDelta — Mathf.java L460-462. */
+   135→function slerpDelta(from: number, to: number, progress: number): number {
+   136→  return slerpDeg(from, to, Mathf.clamp(progress * Time.delta, 0, 1));
+   137→}
+   138→
+   139→/** arc Interp.pow5 = Pow(5) — Interp.java L44 + L103-106. */
+   140→function pow5(a: number): number {
+   141→  if (a <= 0.5) return Math.pow(a * 2, 5) / 2;
+   142→  return Math.pow((a - 1) * 2, 5) / 2 + 1;
+   143→}
+   144→
+   145→/** arc Interp.pow5In = PowIn(5) — Interp.java L45 + L118-121. */
+   146→function pow5In(a: number): number {
+   147→  return Math.pow(a, 5);
+   148→}
+   149→
+   150→/** arc Interp.exp5Out = ExpOut(2, 5) — Interp.java L57 + L167-175. */
+   151→function exp5Out(a: number): number {
+   152→  // Exp base 2, power 5: min = 2^-5, scale = 1/(1-min)
+   153→  const min = Math.pow(2, -5);
+   154→  const scale = 1 / (1 - min);
+   155→  return 1 - (Math.pow(2, -5 * a) - min) * scale;
+   156→}
+   157→
+   158→/** mindustry iconSmall — Vars.java L139: `iconSmall = 8*3f` = 24 (no Scl on desktop). */
+   159→const ICON_SMALL = 24;
+   160→
+   161→// ===========================================================================
+   162→// stat interfaces (populated by content/blocks-def.ts payload carriers)
+   163→// ===========================================================================
+   164→
+   165→/** PayloadBlock.java L18-20 fields. */
+   166→export interface PayloadBlockStats {
+   167→  payloadSpeed?: number;
+   168→  payloadRotateSpeed?: number;
+   169→  regionSuffix?: string;
+   170→}
+   171→
+   172→/** PayloadConveyor.java L21-26 fields. */
+   173→export interface PayloadConveyorStats extends PayloadBlockStats {
+   174→  moveTime?: number;
+   175→  moveForce?: number;
+   176→  payloadLimit?: number;
+   177→  pushUnits?: boolean;
+   178→}
+   179→
+   180→/** PayloadRouter.java L24. */
+   181→export interface PayloadRouterStats extends PayloadConveyorStats {
+   182→  invert?: boolean;
+   183→}
+   184→
+   185→/** PayloadDeconstructor.java L18-20 fields. */
+   186→export interface PayloadDeconstructorStats extends PayloadBlockStats {
+   187→  maxPayloadSize?: number;
+   188→  deconstructSpeed?: number;
+   189→  dumpRate?: number;
+   190→}
+   191→
+   192→// ===========================================================================
+   193→// Payload — mindustry.world.blocks.payloads.Payload (interface, L15-113)
+   194→// ===========================================================================
+   195→
+   196→/** Payload.java L16 — payloadUnit = 0. */
+   197→export const payloadUnit = 0;
+   198→/** Payload.java L16 — payloadBlock = 1. */
+   199→export const payloadBlock = 1;
+   200→
+   201→/** Payload.java — the payload interface. */
+   202→export interface Payload {
+   203→  /** Sets this payload's position on the map. */
+   204→  set(x: number, y: number, rotation: number): void;
+   205→  /** Draws this payload at its position. */
+   206→  draw(): void;
+   207→  drawShadow(alpha: number): void;
+   208→  /** @return hitbox size of the payload. */
+   209→  size(): number;
+   210→  x(): number;
+   211→  y(): number;
+   212→  /** @return the items needed to make this payload; may be empty. */
+   213→  requirements(): ItemStack[];
+   214→  /** @return the time taken to build this payload. */
+   215→  buildTime(): number;
+   216→  contentEquals(other: Payload): boolean;
+   217→  /** Update this payload inside a container unit or building (either null). */
+   218→  update(unitHolder: Unit | null, buildingHolder: Building | null): void;
+   219→  /** @return whether this payload was dumped. */
+   220→  dump(): boolean;
+   221→  /** @return whether this payload fits in a given size (Payload.java L50-52). */
+   222→  fits(s: number): boolean;
+   223→  /** @return rotation of this payload (Payload.java L55-57). */
+   224→  rotation(): number;
+   225→  destroyed(): void;
+   226→  /** Writes the payload for saving. */
+   227→  write(write: Writes): void;
+   228→  /** @return icon region name describing the contents. */
+   229→  icon(): string;
+   230→  /** @return content describing this payload (block or unit). */
+   231→  content(): UnlockableContent;
+   232→  remove(): void;
+   233→}
+   234→
+   235→/** Payload.write(Payload, Writes) — Payload.java L82-89. */
+   236→export function writePayload(payload: Payload | null, write: Writes): void {
+   237→  if (payload === null) {
+   238→    write.bool(false);
+   239→  } else {
+   240→    write.bool(true);
+   241→    payload.write(write);
+   242→  }
+   243→}
+   244→
+   245→/**
+   246→ * Payload.read(Reads) — Payload.java L93-113. The unit branch uses the
+   247→ * port-reserved unit class id (io/entityio.ts — desktop saves' generated
+   248→ * class ids are unknown here, matching the entity-region convention).
+   249→ */
+   250→export function readPayload(read: Reads): Payload | null {
+   251→  const exists = read.bool();
+   252→  if (!exists) return null;
+   253→
+   254→  const type = read.b();
+   255→  if (type === payloadBlock) {
+   256→    const block = content.get<Block>(ContentType.block, read.s());
+   257→    if (block === undefined) return null;
+   258→    const payload = new BuildPayload(block, Team.derelict);
+   259→    const version = read.b();
+   260→    payload.build.readAll(read, version);
+   261→    payload.build.tile = emptyTile;
+   262→    return payload;
+   263→  } else if (type === payloadUnit) {
+   264→    const id = read.b();
+   265→    if (id !== unitClassId) return null; // unknown entity type: payload dropped
+   266→    const unit = new Unit(UnitTypes.alpha, Team.derelict);
+   267→    unit.mounts = []; // fresh entities hold no mounts (entityio convention)
+   268→    unit.read(read);
+   269→    return new UnitPayload(unit);
+   270→  }
+   271→  return null;
+   272→}
+   273→
+   274→// ===========================================================================
+   275→// unit requirement resolution — UnitType.java L1311-1393 (getBuildTime /
+   276→// getTotalRequirements / getRequirements), ported HERE because
+   277→// content/units.ts is D2-owned. Reads the plan/consumer stats the content
+   278→// wave registered (ReconstructorBlock.upgrades + consumeItems, UnitFactory
+   279→// plans).
+   280→// ===========================================================================
+   281→
+   282→/** Reconstructor stats shape (blocks-def.ts ReconstructorBlock). */
+   283→interface ReconstructorLike extends Block {
+   284→  upgrades?: [string, string][];
+   285→}
+   286→
+   287→/** UnitFactory stats shape (blocks-def.ts UnitFactoryBlock). */
+   288→interface UnitFactoryLike extends Block {
+   289→  plans?: { unit: string; time: number; requirements: ItemStack[] }[];
+   290→}
+   291→
+   292→/** The ConsumeItems of a block (post-init consumers or the pre-init builder). */
+   293→function consumeItemsOf(block: Block): ItemStack[] | null {
+   294→  const ci = block.consumers.find((c) => c instanceof ConsumeItems) as ConsumeItems | undefined;
+   295→  if (ci !== undefined) return ci.items;
+   296→  // pre-init fallback: the consumer builder (world/block.ts consumeBuilder)
+   297→  const builder = (block as unknown as { consumeBuilder?: ConsumeItems[] }).consumeBuilder;
+   298→  if (builder !== undefined) {
+   299→    for (const c of builder) if (c instanceof ConsumeItems) return c.items;
+   300→  }
+   301→  return null;
+   302→}
+   303→
+   304→/** Java UnitType.getRequirements result (requirements + previous unit name). */
+   305→function unitRequirements(typeName: string): { reqs: ItemStack[] | null; prev: string | null } {
+   306→  // find reconstructor whose upgrades produce this unit (L1347-1356)
+   307→  for (const b of content.byType(ContentType.block) as Block[]) {
+   308→    const rec = b as ReconstructorLike;
+   309→    if (rec.upgrades === undefined || rec.upgrades.length === 0) continue;
+   310→    for (const [from, to] of rec.upgrades) {
+   311→      if (to !== typeName) continue;
+   312→      const items = consumeItemsOf(b);
+   313→      if (items !== null) {
+   314→        return { reqs: items, prev: from };
+   315→      }
+   316→    }
+   317→  }
+   318→  // find a factory plan producing this unit (L1358-1366)
+   319→  for (const b of content.byType(ContentType.block) as Block[]) {
+   320→    const factory = b as UnitFactoryLike;
+   321→    if (factory.plans === undefined) continue;
+   322→    for (const plan of factory.plans) {
+   323→      if (plan.unit === typeName) {
+   324→        return { reqs: plan.requirements, prev: null };
+   325→      }
+   326→    }
+   327→  }
+   328→  // (Java also checks UnitAssembler plans — assemblers not ported)
+   329→  return { reqs: null, prev: null };
+   330→}
+   331→
+   332→const unitRequirementCache = new Map<string, ItemStack[]>();
+   333→const unitBuildTimeCache = new Map<string, number>();
+   334→
+   335→/** Java UnitType.getTotalRequirements (L1318-1342) — includes reconstructor steps. */
+   336→export function unitTotalRequirements(typeName: string): ItemStack[] {
+   337→  const cached = unitRequirementCache.get(typeName);
+   338→  if (cached !== undefined) return cached;
+   339→
+   340→  // guard against circular reconstructor chains (L1325: totalRequirements = empty first)
+   341→  unitRequirementCache.set(typeName, ItemStack.empty);
+   342→
+   343→  const { reqs, prev } = unitRequirements(typeName);
+   344→  let result: ItemStack[] = ItemStack.empty;
+   345→  if (reqs !== null) {
+   346→    // ItemSeq add (types.ts ItemSeq.add sums per item)
+   347→    const seq = new Map<Item, number>();
+   348→    const addAll = (stacks: ItemStack[]): void => {
+   349→      for (const s of stacks) seq.set(s.item, (seq.get(s.item) ?? 0) + s.amount);
+   350→    };
+   351→    addAll(reqs);
+   352→    if (prev !== null) {
+   353→      addAll(unitTotalRequirements(prev));
+   354→    }
+   355→    result = [...seq.entries()].map(([item, amount]) => new ItemStack(item, amount));
+   356→  }
+   357→
+   358→  unitRequirementCache.set(typeName, result);
+   359→  return result;
+   360→}
+   361→
+   362→/** Java UnitType.getBuildTime (L1312-1315): Σ stack.item.cost × amount. */
+   363→export function unitBuildTime(typeName: string): number {
+   364→  const cached = unitBuildTimeCache.get(typeName);
+   365→  if (cached !== undefined) return cached;
+   366→  let t = 0;
+   367→  for (const stack of unitTotalRequirements(typeName)) {
+   368→    t += stack.item.cost * stack.amount;
+   369→  }
+   370→  unitBuildTimeCache.set(typeName, t);
+   371→  return t;
+   372→}
+   373→
+   374→// ===========================================================================
+   375→// UnitPayload — UnitPayload.java
+   376→// ===========================================================================
+   377→
+   378→/** Java UnitPayload.overlayDuration. */
+   379→const OVERLAY_DURATION = 40;
+   380→
+   381→/** UnitPayload.java L22-184. */
+   382→export class UnitPayload implements Payload {
+   383→  unit: Unit;
+   384→  overlayTime = 0;
+   385→  overlayRegion: string | null = null;
+   386→
+   387→  constructor(unit: Unit) {
+   388→    this.unit = unit;
+   389→  }
+   390→
+   391→  /** Flashes a red overlay region — UnitPayload.java L34-37. */
+   392→  showOverlay(icon: string | null): void {
+   393→    this.overlayRegion = icon;
+   394→    this.overlayTime = 1;
+   395→  }
+   396→
+   397→  // Payload.java L50-52 fits()
+   398→  fits(s: number): boolean {
+   399→    return this.size() / tilesize <= s;
+   400→  }
+   401→
+   402→  rotation(): number {
+   403→    return this.unit.rotation;
+   404→  }
+   405→
+   406→  contentEquals(other: Payload): boolean {
+   407→    // Java L46-48
+   408→    return other instanceof UnitPayload && other.unit.type === this.unit.type;
+   409→  }
+   410→
+   411→  update(_unitHolder: Unit | null, _buildingHolder: Building | null): void {
+   412→    // Java L51-53: unit.type.updatePayload(...) — payload-held units don't
+   413→    // tick in this port (no PayloadComp controller state); no-op.
+   414→  }
+   415→
+   416→  content(): UnlockableContent {
+   417→    return this.unit.type;
+   418→  }
+   419→
+   420→  requirements(): ItemStack[] {
+   421→    // Java L61-63
+   422→    return unitTotalRequirements(this.unit.type.name);
+   423→  }
+   424→
+   425→  buildTime(): number {
+   426→    // Java L66-68
+   427→    return unitBuildTime(this.unit.type.name);
+   428→  }
+   429→
+   430→  write(write: Writes): void {
+   431→    // Java L71-75
+   432→    write.b(payloadUnit);
+   433→    write.b(unitClassId);
+   434→    this.unit.write(write);
+   435→  }
+   436→
+   437→  set(x: number, y: number, rotation: number): void {
+   438→    // Java L78-81 (UnitComp.set)
+   439→    this.unit.x = x;
+   440→    this.unit.y = y;
+   441→    this.unit.rotation = rotation;
+   442→  }
+   443→
+   444→  x(): number {
+   445→    return this.unit.x;
+   446→  }
+   447→
+   448→  y(): number {
+   449→    return this.unit.y;
+   450→  }
+   451→
+   452→  size(): number {
+   453→    // Java L99-101
+   454→    return this.unit.hitSize;
+   455→  }
+   456→
+   457→  dump(): boolean {
+   458→    // Java UnitPayload.dump L104-141
+   459→    if (this.unit.type == null) return true;
+   460→
+   461→    if (!canCreateUnit(this.unit.team, this.unit.type)) {
+   462→      this.overlayTime = 1;
+   463→      this.overlayRegion = null;
+   464→      return false;
+   465→    }
+   466→
+   467→    // check if unit can be dumped here — Java L115-123 uses the unit's
+   468→    // solidity() predicate: naval hulls get waterSolid (blocked by LAND too),
+   469→    // other grounded units get solid. WaterMoveComp.java L63-67 +
+   470→    // EntityCollisions.java L138-146.
+   471→    if (this.unit.isGrounded() && !this.unit.type.hovering) {
+   472→      const tx = Math.floor((this.unit.x + trnsx(this.unit.rotation, 1)) / tilesize);
+   473→      const ty = Math.floor((this.unit.y + trnsy(this.unit.rotation, 1)) / tilesize);
+   474→      const tile = world.tile(tx, ty);
+   475→      const solidHere = this.unit.type.naval
+   476→        ? tile === null || tile.solid() || !((tile.floor as FloorBlock).isLiquid ?? false)
+   477→        : world.solid(tx, ty);
+   478→      if (solidHere) return false;
+   479→    }
+   480→
+   481→    // cannot dump when there's a lot of overlap going on (L126-128)
+   482→    if (!this.unit.type.flying && countUnits(
+   483→      this.unit.x, this.unit.y, this.unit.hitSize * 0.7 * 1.05, // physicSize() = hitSize*0.7 (UnitComp.java L169-171)
+   484→      (o) => o.isGrounded() && o.type.allowLegStep === this.unit.type.allowLegStep,
+   485→    ) > 0) {
+   486→      return false;
+   487→    }
+   488→
+   489→    // prevents stacking (L134)
+   490→    this.unit.vel.x += Mathf.range(0.5);
+   491→    this.unit.vel.y += Mathf.range(0.5);
+   492→    this.unit.add();
+   493→    // Java: unit.unloaded(); UnitUnloadEvent; Units.notifyUnitSpawn — not ported
+   494→    return true;
+   495→  }
+   496→
+   497→  drawShadow(alpha: number): void {
+   498→    // Java L144-149: unit.type.drawSoftShadow(unit, alpha) — the renderer
+   499→    // wave's soft shadow blob (unitrenderer deviation, same shape)
+   500→    Drawf.shadow(this.unit.x, this.unit.y, Math.max(this.unit.hitSize, 8) * 1.1, alpha);
+   501→  }
+   502→
+   503→  draw(): void {
+   504→    // Java L152-178: unit.type.draw(unit) at elevation 0 + warning overlay.
+   505→    // (elevation=0 means no engine flames in Java; the body subset drawn here
+   506→    //  is outline → body → cell — see the header deviation note.)
+   507→    const atlas = Core.atlas;
+   508→    if (atlas === null || this.unit.type == null) return;
+   509→    const type = this.unit.type;
+   510→    const unit = this.unit;
+   511→    const rot = unit.rotation - 90;
+   512→
+   513→    // body subset of unitrenderer.drawUnit (outline → body → cell)
+   514→    const outline = atlas.opt(`${type.name}-outline`);
+   515→    if (outline !== null) {
+   516→      Draw.colorLerp(Draw.getColor(), type.outlineColor, 1);
+   517→      Draw.rect(outline, unit.x, unit.y, rot);
+   518→      Draw.reset();
+   519→    }
+   520→    const body = atlas.opt(type.name);
+   521→    if (body !== null) {
+   522→      Draw.rect(body, unit.x, unit.y, rot);
+   523→    }
+   524→    if (type.drawCell) {
+   525→      const cell = atlas.opt(`${type.name}-cell`) ?? atlas.opt('power-cell');
+   526→      if (cell !== null) {
+   527→        // cellColor: black → team color by health (UnitType.cellColor)
+   528→        const f = Mathf.clamp(unit.maxHealth > 0 ? unit.health / unit.maxHealth : 1, 0, 1);
+   529→        const cellCol = new Color(0, 0, 0, 1).lerp(
+   530→          unit.team.color,
+   531→          Mathf.clamp(f + Mathf.absin(Time.time, Math.max(f * 5, 1), 1 - f), 0, 1),
+   532→        );
+   533→        Draw.color(cellCol);
+   534→        Draw.rect(cell, unit.x, unit.y, rot);
+   535→        Draw.reset();
+   536→      }
+   537→    }
+   538→
+   539→    // draw warning (L163-177)
+   540→    if (this.overlayTime > 0) {
+   541→      const z = Draw.z();
+   542→      Draw.z(Layer.groundUnit + 1);
+   543→      const region = this.overlayRegion === null ? 'warning' : this.overlayRegion;
+   544→      Draw.color(Color.scarlet);
+   545→      Draw.alpha(0.8 * exp5Out(this.overlayTime));
+   546→
+   547→      const size = 8;
+   548→      Draw.rect(region, unit.x, unit.y, size, size);
+   549→
+   550→      Draw.reset();
+   551→
+   552→      this.overlayTime = Math.max(this.overlayTime - Time.delta / OVERLAY_DURATION, 0);
+   553→      Draw.z(z);
+   554→    }
+   555→  }
+   556→
+   557→  icon(): string {
+   558→    // Java L182: unit.type.fullIcon
+   559→    return this.unit.type.icon();
+   560→  }
+   561→
+   562→  destroyed(): void {
+   563→    // Payload default no-op (payloads despawn silently with the holder)
+   564→  }
+   565→
+   566→  remove(): void {
+   567→    // Payload.java L80 default no-op
+   568→  }
+   569→}
+   570→
+   571→/** Units.canCreate — Units.java L115-117 (+ getCap L119-125). */
+   572→function canCreateUnit(team: Team, type: UnitType): boolean {
+   573→  if (!type.useUnitCap) return true;
+   574→  if (state.rules.isBannedUnit(type.name)) return false;
+   575→  const wave = team === state.rules.waveTeam && !state.rules.pvp;
+   576→  if (wave || state.rules.disableUnitCap || team.ignoreUnitCap) return true;
+   577→  const cap = Math.max(0, state.rules.unitCapVariable
+   578→    ? state.rules.unitCap + team.data().unitCap
+   579→    : state.rules.unitCap);
+   580→  return team.data().countType(type) < cap;
+   581→}
+   582→
+   583→/** Units.count(x, y, size, filter) — Units.java L413-426 (square bounds). */
+   584→function countUnits(x: number, y: number, size: number, filter: (u: Unit) => boolean): number {
+   585→  let count = 0;
+   586→  const hw = size / 2;
+   587→  for (const u of Groups.unit.all) {
+   588→    if (u.x >= x - hw && u.x <= x + hw && u.y >= y - hw && u.y <= y + hw && filter(u)) count++;
+   589→  }
+   590→  return count;
+   591→}
+   592→
+   593→// ===========================================================================
+   594→// BuildPayload — BuildPayload.java
+   595→// ===========================================================================
+   596→
+   597→/** BuildPayload.java L16-133. */
+   598→export class BuildPayload implements Payload {
+   599→  build: Building;
+   600→
+   601→  constructor(blockOrBuild: Block | Building, team?: Team) {
+   602→    if (blockOrBuild instanceof Building) {
+   603→      // Java L24-26
+   604→      this.build = blockOrBuild;
+   605→    } else {
+   606→      // Java L19-22
+   607→      this.build = blockOrBuild.newBuilding().create(blockOrBuild, team ?? Team.derelict);
+   608→      this.build.tile = emptyTile;
+   609→    }
+   610→  }
+   611→
+   612→  block(): Block {
+   613→    return this.build.block!;
+   614→  }
+   615→
+   616→  /** Places this payload's building on a tile — Java L32-39. */
+   617→  place(tile: Tile, rotation = 0): void {
+   618→    tile.setBlock(this.build.block!, this.build.team, rotation, () => this.build);
+   619→    (this.build as unknown as { dropped?: () => void }).dropped?.();
+   620→  }
+   621→
+   622→  fits(s: number): boolean {
+   623→    return this.size() / tilesize <= s;
+   624→  }
+   625→
+   626→  rotation(): number {
+   627→    return 0;
+   628→  }
+   629→
+   630→  contentEquals(other: Payload): boolean {
+   631→    // Java L42-44
+   632→    return other instanceof BuildPayload && other.block() === this.block();
+   633→  }
+   634→
+   635→  content(): UnlockableContent {
+   636→    return this.block();
+   637→  }
+   638→
+   639→  update(unitHolder: Unit | null, buildingHolder: Building | null): void {
+   640→    // Java L52-57
+   641→    if (unitHolder !== null && !this.build.block!.updateInUnits) return;
+   642→    this.build.tile = emptyTile;
+   643→    this.build.updatePayload(unitHolder, buildingHolder);
+   644→  }
+   645→
+   646→  destroyed(): void {
+   647→    // Java L60-63
+   648→    this.build.dead = true;
+   649→    this.build.onDestroyed();
+   650→  }
+   651→
+   652→  requirements(): ItemStack[] {
+   653→    // Java L66-68
+   654→    return this.build.block!.requirements;
+   655→  }
+   656→
+   657→  buildTime(): number {
+   658→    // Java L71-73
+   659→    return this.build.block!.buildTime;
+   660→  }
+   661→
+   662→  x(): number {
+   663→    return this.build.x;
+   664→  }
+   665→
+   666→  y(): number {
+   667→    return this.build.y;
+   668→  }
+   669→
+   670→  size(): number {
+   671→    // Java L87-89
+   672→    return this.build.block!.size * tilesize;
+   673→  }
+   674→
+   675→  /** Payload.java L45-47 default — block payloads cannot be dumped as units. */
+   676→  dump(): boolean {
+   677→    return false;
+   678→  }
+   679→
+   680→  remove(): void {
+   681→    // Java L91-93
+   682→    this.build.remove();
+   683→  }
+   684→
+   685→  write(write: Writes): void {
+   686→    // Java L96-101
+   687→    write.b(payloadBlock);
+   688→    write.s(this.build.block!.id);
+   689→    write.b(this.build.version());
+   690→    this.build.writeAll(write);
+   691→  }
+   692→
+   693→  set(x: number, y: number, _rotation: number): void {
+   694→    // Java L104-106
+   695→    this.build.set(x, y);
+   696→  }
+   697→
+   698→  drawShadow(alpha: number): void {
+   699→    // Java L109-111
+   700→    Drawf.squareShadow(this.build.x, this.build.y, this.build.block!.size * tilesize * 1.85, alpha);
+   701→  }
+   702→
+   703→  draw(): void {
+   704→    // Java L114-127. The z-transform rescaling (Draw.zTransform) has no port
+   705→    // equivalent; the block sprite draws directly at the current z (the
+   706→    // payload block draw()s run at Layer.blockOver ≥ any under-unit z anyway).
+   707→    Drawf.squareShadow(this.build.x, this.build.y, this.build.block!.size * tilesize * 1.85, 1);
+   708→    this.build.tile = emptyTile;
+   709→    // build.payloadDraw() — BuildingComp default: Draw.rect(block.fullIcon, x, y)
+   710→    const payloadDraw = (this.build as unknown as { payloadDraw?: () => void }).payloadDraw;
+   711→    if (typeof payloadDraw === 'function') {
+   712→      payloadDraw.call(this.build);
+   713→    } else {
+   714→      const region = findRegion(this.build.block!.icon());
+   715→      if (region !== null) Draw.rect(region, this.build.x, this.build.y);
+   716→    }
+   717→  }
+   718→
+   719→  icon(): string {
+   720→    // Java L130-132
+   721→    return this.block().icon();
+   722→  }
+   723→}
+   724→
+   725→// ===========================================================================
+   726→// region resolution — PayloadBlock.load / findFactoryRegion (L34-49)
+   727→// ===========================================================================
+   728→
+   729→/** PayloadBlock.findFactoryRegion — name+suf → factory{suf}-{size}{regionSuffix}.
+   730→ * Exported for world/blocks/units.ts (UnitFactory/Reconstructor draw — they
+   731→ * share this exact fallback chain, Java UnitFactory/Reconstructor inherit
+   732→ * PayloadBlock.load). */
+   733→export function findFactoryRegion(block: Block, suf: string): TextureRegion | null {
+   734→  const atlas = Core.atlas;
+   735→  if (atlas === null) return null;
+   736→  const suffix = st<PayloadBlockStats>(block).regionSuffix ?? '';
+   737→
+   738→  let region = atlas.opt(block.name + suf);
+   739→  if (region !== null) return region;
+   740→  // (Java mod branch dropped — no mods in this port)
+   741→  region = atlas.opt(`factory${suf}-${block.size}${suffix}`);
+   742→  return region;
+   743→}
+   744→
+   745→/** @Load("@-top") — direct name+"-top" lookup. */
+   746→function topRegionOf(block: Block): TextureRegion | null {
+   747→  const atlas = Core.atlas;
+   748→  return atlas === null ? null : atlas.opt(`${block.name}-top`);
+   749→}
+   750→
+   751→// ===========================================================================
+   752→// BuildingComp payload members (building.ts is lead-owned → module functions)
+   753→// ===========================================================================
+   754→
+   755→/** BuildingComp.payloadCheck — BuildingComp.java L735-737. */
+   756→export function payloadCheck(build: Building, conveyorRotation: number): boolean {
+   757→  return build.block!.rotate && (build.rotation + 2) % 4 === conveyorRotation;
+   758→}
+   759→
+   760→/** BuildingComp.movePayload — BuildingComp.java L825-835. */
+   761→export function movePayload(build: Building, todump: Payload): boolean {
+   762→  const trns = Math.trunc(build.block!.size / 2) + 1;
+   763→  const next = build.tile!.nearby(Geometry.d4xi(build.rotation) * trns, Geometry.d4yi(build.rotation) * trns);
+   764→
+   765→  if (next !== null && next.build !== null && next.build.team === build.team) {
+   766→    const acceptor = next.build as Building & PayloadAcceptor;
+   767→    if (acceptor.acceptPayload(build, todump)) {
+   768→      acceptor.handlePayload(build, todump);
+   769→      return true;
+   770→    }
+   771→  }
+   772→  return false;
+   773→}
+   774→
+   775→/** BuildingComp.dumpPayload — BuildingComp.java L842-860 (any proximity side). */
+   776→export function dumpPayloadToProximity(build: Building, todump: Payload): boolean {
+   777→  if (build.proximity.length === 0) return false;
+   778→
+   779→  const dump = build.cdump;
+   780→  for (let i = 0; i < build.proximity.length; i++) {
+   781→    const other = build.proximity[(i + dump) % build.proximity.length] as Building & PayloadAcceptor;
+   782→    if (other.acceptPayload(build, todump)) {
+   783→      other.handlePayload(build, todump);
+   784→      build.incrementDump(build.proximity.length);
+   785→      return true;
+   786→    }
+   787→    build.incrementDump(build.proximity.length);
+   788→  }
+   789→  return false;
+   790→}
+   791→
+   792→/** BuildingComp.handleUnitPayload — BuildingComp.java L702-721. */
+   793→export function handleUnitPayload(unit: Unit, grabber: (payload: Payload) => void): void {
+   794→  Fx.spawn.at(unit.x, unit.y);
+   795→
+   796→  // Java: player.clearUnit() when player-controlled — the port's player unit
+   797→  // bookkeeping (Vars.player.unit) is input-handler-owned; skip.
+   798→
+   799→  unit.remove();
+   800→  // Java reassigns the unit id (net bookkeeping) — singleplayer: keep the id.
+   801→
+   802→  grabber(new UnitPayload(unit));
+   803→  Fx.unitDrop.at(unit.x, unit.y);
+   804→}
+   805→
+   806→/** Structural view of a building that carries payloads. */
+   807→export interface PayloadAcceptor {
+   808→  acceptPayload(source: Building | null, payload: Payload): boolean;
+   809→  handlePayload(source: Building | null, payload: Payload): void;
+   810→}
+   811→
+   812→// ===========================================================================
+   813→// PayloadBlock.blends + pushOutput — PayloadBlock.java L51-89
+   814→// ===========================================================================
+   815→
+   816→/** PayloadBlock.blends(Building, int) — PayloadBlock.java L51-73. */
+   817→export function payloadBlends(build: Building, direction: number): boolean {
+   818→  const size = build.block!.size;
+   819→  const trns = Math.trunc(build.block!.size / 2) + 1;
+   820→  const accept = build.nearby(Geometry.d4xi(direction) * trns, Geometry.d4yi(direction) * trns);
+   821→  if (accept === null || accept.block === null || !accept.block.outputsPayload) return false;
+   822→
+   823→  const ablock = accept.block;
+   824→  const tilesizeNum = tilesize;
+   825→  return (
+   826→    // if size is the same, block must either be facing this one, or not be rotating
+   827→    (ablock.size === size
+   828→      && Math.abs(accept.tileX - build.tileX) % size === 0 // check alignment
+   829→      && Math.abs(accept.tileY - build.tileY) % size === 0
+   830→      && ((ablock.rotate && accept.tileX + Geometry.d4xi(accept.rotation) * size === build.tileX
+   831→        && accept.tileY + Geometry.d4yi(accept.rotation) * size === build.tileY)
+   832→        || !ablock.rotate
+   833→        || !ablock.outputFacing))
+   834→    ||
+   835→    // if the other block is smaller, check alignment
+   836→    (ablock.size !== size
+   837→      && (accept.rotation % 2 === 0 // check orientation; make sure it's aligned properly with this block
+   838→        ? Math.abs(accept.y - build.y) <= Math.abs(size * tilesizeNum - ablock.size * tilesizeNum) / 2 // check Y alignment
+   839→        : Math.abs(accept.x - build.x) <= Math.abs(size * tilesizeNum - ablock.size * tilesizeNum) / 2 // check X alignment
+   840→      ) && (!ablock.rotate || accept.front() === build || !ablock.outputFacing) // make sure it's facing this block
+   841→    )
+   842→  );
+   843→}
+   844→
+   845→/** PayloadBlock.pushOutput — PayloadBlock.java L75-89. */
+   846→export function pushOutput(payload: Payload, progress: number): void {
+   847→  const thresh = 0.55;
+   848→  if (progress >= thresh) {
+   849→    const legStep = payload instanceof UnitPayload && payload.unit.type.allowLegStep;
+   850→    const size = payload.size(), radius = size / 2, x = payload.x(), y = payload.y();
+   851→    const scl = Mathf.clamp(((progress - thresh) / (1 - thresh)) * 1.1);
+   852→
+   853→    // Groups.unit.intersect — square bounds (Units.count convention)
+   854→    const hw = size / 2;
+   855→    for (const u of Groups.unit.all) {
+   856→      if (u.x < x - hw || u.x > x + hw || u.y < y - hw || u.y > y + hw) continue;
+   857→      const dx = u.x - x, dy = u.y - y;
+   858→      const dst = Math.sqrt(dx * dx + dy * dy);
+   859→      const rs = radius + u.hitSize / 2;
+   860→      if (u.isGrounded() && u.type.allowLegStep === legStep && dst < rs) {
+   861→        const len = Math.min(rs - dst, 1);
+   862→        const vl = Math.sqrt(dx * dx + dy * dy);
+   863→        // arc Vec2.setLength on a zero vector is a no-op (Vec2.java L304-306:
+   864→        // oldLen2 == 0 → return this) — so a perfectly-centered unit gets NO push.
+   865→        const nx = vl > 0.0001 ? (dx / vl) * len : 0, ny = vl > 0.0001 ? (dy / vl) * len : 0;
+   866→        u.vel.x += nx * scl;
+   867→        u.vel.y += ny * scl;
+   868→      }
+   869→    }
+   870→  }
+   871→}
+   872→
+   873→// ===========================================================================
+   874→// PayloadBlockBuild — PayloadBlock.java L91-280 (PayloadBlockBuild<T>)
+   875→// ===========================================================================
+   876→
+   877→/**
+   878→ * Base class of all payload-carrying buildings. Java is the generic inner
+   879→ * class PayloadBlockBuild&lt;T extends Payload&gt;; the port drops the generic
+   880→ * (payload: Payload | null).
+   881→ */
+   882→export class PayloadBlockBuild extends BehaviorBuild implements PayloadAcceptor {
+   883→  payload: Payload | null = null;
+   884→  /** Java field (Vec2) — offset of the payload from the block center. */
+   885→  payVector = new Vec2();
+   886→  /** Java field — payload rotation in degrees. */
+   887→  payRotation = 0;
+   888→  carried = false;
+   889→
+   890→  /** Java PayloadBlockBuild.acceptUnitPayload (L98-100). */
+   891→  acceptUnitPayload(_unit: Unit): boolean {
+   892→    return false;
+   893→  }
+   894→
+   895→  /** Java canControlSelect (L102-104) — player unit standing on the block. */
+   896→  canControlSelect(player: unknown): boolean {
+   897→    const unit = player as Unit;
+   898→    if (unit == null || typeof unit !== 'object' || unit.type == null) return false;
+   899→    const tileOn = world.tile(Math.floor(unit.x / tilesize), Math.floor(unit.y / tilesize));
+   900→    return !unit.spawnedByCore && unit.type.allowedInPayloads && this.payload === null
+   901→      && this.acceptUnitPayload(unit) && tileOn !== null && tileOn.build === this;
+   902→  }
+   903→
+   904→  /** Java onControlSelect (L107-113) — a player unit is picked up into the block. */
+   905→  onControlSelect(player: Unit): void {
+   906→    const x = player.x, y = player.y;
+   907→    handleUnitPayload(player, (p) => { this.payload = p; });
+   908→    this.payVector.set(x - this.x, y - this.y);
+   909→    clampVec(this.payVector, -this.block.size * tilesize / 2, -this.block.size * tilesize / 2,
+   910→      this.block.size * tilesize / 2, this.block.size * tilesize / 2);
+   911→    this.payRotation = player.rotation;
+   912→  }
+   913→
+   914→  /** Java acceptPayload (L116-118). */
+   915→  acceptPayload(_source: Building | null, _payload: Payload): boolean {
+   916→    return this.payload === null;
+   917→  }
+   918→
+   919→  /** Java handlePayload (L121-127). */
+   920→  handlePayload(source: Building | null, payload: Payload): void {
+   921→    this.payload = payload;
+   922→    this.payVector.set(source!.x - this.x, source!.y - this.y);
+   923→    clampVec(this.payVector, -this.block.size * tilesize / 2, -this.block.size * tilesize / 2,
+   924→      this.block.size * tilesize / 2, this.block.size * tilesize / 2);
+   925→    this.payRotation = payload.rotation();
+   926→
+   927→    this.updatePayload();
+   928→  }
+   929→
+   930→  /** Java getPayload (L130-132). */
+   931→  getPayload(): Payload | null {
+   932→    return this.payload;
+   933→  }
+   934→
+   935→  /** Java pickedUp (L135-137). */
+   936→  pickedUp(): void {
+   937→    this.carried = true;
+   938→  }
+   939→
+   940→  /** Java drawTeamTop (L140-142). */
+   941→  drawTeamTop(): void {
+   942→    this.carried = false;
+   943→  }
+   944→
+   945→  /** Java takePayload (L145-149). */
+   946→  takePayload(): Payload | null {
+   947→    const t = this.payload;
+   948→    this.payload = null;
+   949→    return t;
+   950→  }
+   951→
+   952→  /** Java onRemoved (L152-155). */
+   953→  onRemoved(): void {
+   954→    super.onRemoved();
+   955→    if (this.payload !== null && !this.carried) this.payload.dump();
+   956→  }
+   957→
+   958→  /** Java updateTile (L158-162). */
+   959→  updateTile(): void {
+   960→    if (this.payload !== null) {
+   961→      this.payload.update(null, this);
+   962→    }
+   963→  }
+   964→
+   965→  /** Java onDestroyed (L165-168). */
+   966→  onDestroyed(): void {
+   967→    if (this.payload !== null) this.payload.destroyed();
+   968→    super.onDestroyed();
+   969→  }
+   970→
+   971→  /** Java blends(int) (L170-172). */
+   972→  blends(direction: number): boolean {
+   973→    return payloadBlends(this, direction);
+   974→  }
+   975→
+   976→  /** Java updatePayload (L174-178). */
+   977→  updatePayload(): void {
+   978→    if (this.payload !== null) {
+   979→      this.payload.set(this.x + this.payVector.x, this.y + this.payVector.y, this.payRotation);
+   980→    }
+   981→  }
+   982→
+   983→  /** @return true if the payload is in position — Java moveInPayload (L181-183). */
+   984→  moveInPayload(): boolean {
+   985→    return this.moveInPayload2(true);
+   986→  }
+   987→
+   988→  /** Java moveInPayload(boolean) (L185-197). */
+   989→  moveInPayload2(rotate: boolean): boolean {
+   990→    if (this.payload === null) return false;
+   991→
+   992→    this.updatePayload();
+   993→
+   994→    if (rotate) {
+   995→      this.payRotation = moveTowardAngle(this.payRotation, this.block.rotate ? this.rotdeg() : 90,
+   996→        (st<PayloadBlockStats>(this.block).payloadRotateSpeed ?? 5) * this.delta());
+   997→    }
+   998→    approachVec(this.payVector, 0, 0, (st<PayloadBlockStats>(this.block).payloadSpeed ?? 0.7) * this.delta());
+   999→
+  1000→    return this.hasArrived();
+  1001→  }
+  1002→
+  1003→  /** Java moveOutPayload (L199-228). */
+  1004→  moveOutPayload(): void {
+  1005→    if (this.payload === null) return;
+  1006→
+  1007→    this.updatePayload();
+  1008→
+  1009→    const destX = trnsx(this.rotdeg(), this.block.size * tilesize / 2);
+  1010→    const destY = trnsy(this.rotdeg(), this.block.size * tilesize / 2);
+  1011→
+  1012→    this.payRotation = moveTowardAngle(this.payRotation, this.rotdeg(),
+  1013→      (st<PayloadBlockStats>(this.block).payloadRotateSpeed ?? 5) * this.delta());
+  1014→    approachVec(this.payVector, destX, destY, (st<PayloadBlockStats>(this.block).payloadSpeed ?? 0.7) * this.delta());
+  1015→
+  1016→    const front = this.front();
+  1017→    const frontBlock = front === null ? null : front.block;
+  1018→    const canDump = front === null || !front.tile!.solid();
+  1019→    const canMove = frontBlock !== null && (frontBlock.outputsPayload || frontBlock.acceptsPayload);
+  1020→
+  1021→    if (canDump && !canMove) {
+  1022→      pushOutput(this.payload, 1 - (Math.sqrt(
+  1023→        (this.payVector.x - destX) * (this.payVector.x - destX)
+  1024→        + (this.payVector.y - destY) * (this.payVector.y - destY)) / (this.block.size * tilesize / 2)));
+  1025→    }
+  1026→
+  1027→    if (withinPoint(this.payVector.x + this.x, this.payVector.y + this.y, this.x + destX, this.y + destY, 0.001)) {
+  1028→      clampVec(this.payVector, -this.block.size * tilesize / 2, -this.block.size * tilesize / 2,
+  1029→        this.block.size * tilesize / 2, this.block.size * tilesize / 2);
+  1030→
+  1031→      if (canMove) {
+  1032→        if (movePayload(this, this.payload)) {
+  1033→          this.payload = null;
+  1034→        }
+  1035→      } else if (canDump) {
+  1036→        this.dumpPayload();
+  1037→      }
+  1038→    }
+  1039→  }
+  1040→
+  1041→  /** Java dumpPayload (L230-240). */
+  1042→  dumpPayload(): void {
+  1043→    // translate payload forward slightly
+  1044→    const tx = trnsx(this.payload!.rotation(), 0.1), ty = trnsy(this.payload!.rotation(), 0.1);
+  1045→    this.payload!.set(this.payload!.x() + tx, this.payload!.y() + ty, this.payload!.rotation());
+  1046→
+  1047→    if (this.payload!.dump()) {
+  1048→      this.payload = null;
+  1049→    } else {
+  1050→      this.payload!.set(this.payload!.x() - tx, this.payload!.y() - ty, this.payload!.rotation());
+  1051→    }
+  1052→  }
+  1053→
+  1054→  /** Java hasArrived (L242-244). */
+  1055→  hasArrived(): boolean {
+  1056→    return isZeroMargin(this.payVector, 0.01);
+  1057→  }
+  1058→
+  1059→  /** Java drawPayload (L246-253). */
+  1060→  drawPayload(): void {
+  1061→    if (this.payload !== null) {
+  1062→      this.updatePayload();
+  1063→
+  1064→      Draw.z(Layer.blockOver);
+  1065→      this.payload.draw();
+  1066→    }
+  1067→  }
+  1068→
+  1069→  /** Java sense(Content) (L256-260) — payload content match. */
+  1070→  senseContent(c: ContentLike): number {
+  1071→    if (this.payload instanceof UnitPayload && (this.payload.unit.type as unknown as ContentLike) === c) return 1;
+  1072→    if (this.payload instanceof BuildPayload && (this.payload.block() as unknown as ContentLike) === c) return 1;
+  1073→    return super.senseContent(c);
+  1074→  }
+  1075→
+  1076→  /** Java write (L263-270). */
+  1077→  write(write: Writes): void {
+  1078→    write.f(this.payVector.x);
+  1079→    write.f(this.payVector.y);
+  1080→    write.f(this.payRotation);
+  1081→    writePayload(this.payload, write);
+  1082→  }
+  1083→
+  1084→  /** Java read (L273-279). */
+  1085→  read(read: Reads, _revision: number): void {
+  1086→    this.payVector.set(read.f(), read.f());
+  1087→    this.payRotation = read.f();
+  1088→    this.payload = readPayload(read);
+  1089→  }
+  1090→}
+  1091→
+  1092→// ===========================================================================
+  1093→// PayloadConveyorBuild — PayloadConveyor.java L76-389
+  1094→// ===========================================================================
+  1095→
+  1096→/** PayloadConveyor.java L76+. */
+  1097→export class PayloadConveyorBuild extends BehaviorBuild implements PayloadAcceptor {
+  1098→  item: Payload | null = null;
+  1099→  /** Java field `progress` (renamed: Building.progress() is a method here). */
+  1100→  progressv = 0;
+  1101→  itemRotation = 0;
+  1102→  animation = 0;
+  1103→  curInterp = 0;
+  1104→  lastInterp = 0;
+  1105→  next: Building | null = null;
+  1106→  blocked = false;
+  1107→  step = -1;
+  1108→  stepAccepted = -1;
+  1109→
+  1110→  get moveTime(): number {
+  1111→    return st<PayloadConveyorStats>(this.block).moveTime ?? 45;
+  1112→  }
+  1113→
+  1114→  /** Java canControlSelect (L85-87). */
+  1115→  canControlSelect(player: unknown): boolean {
+  1116→    const unit = player as Unit;
+  1117→    if (unit == null || typeof unit !== 'object' || unit.type == null) return false;
+  1118→    const tileOn = world.tile(Math.floor(unit.x / tilesize), Math.floor(unit.y / tilesize));
+  1119→    return this.item === null && unit.type.allowedInPayloads && !unit.spawnedByCore
+  1120→      && unit.hitSize / tilesize <= (st<PayloadConveyorStats>(this.block).payloadLimit ?? 3)
+  1121→      && tileOn !== null && tileOn.build === this;
+  1122→  }
+  1123→
+  1124→  /** Java onControlSelect (L89-92). */
+  1125→  onControlSelect(player: Unit): void {
+  1126→    handleUnitPayload(player, (p) => { this.item = p; });
+  1127→  }
+  1128→
+  1129→  /** Java takePayload (L95-99). */
+  1130→  takePayload(): Payload | null {
+  1131→    const t = this.item;
+  1132→    this.item = null;
+  1133→    return t;
+  1134→  }
+  1135→
+  1136→  /** Java onProximityUpdate (L102-122) — computes `next` + blocked state. */
+  1137→  onProximityUpdate(): void {
+  1138→    super.onProximityUpdate();
+  1139→
+  1140→    const accept = this.nearby(
+  1141→      Geometry.d4xi(this.rotation) * (Math.trunc(this.block.size / 2) + 1),
+  1142→      Geometry.d4yi(this.rotation) * (Math.trunc(this.block.size / 2) + 1),
+  1143→    );
+  1144→    // next block must be aligned and of the same size
+  1145→    if (accept !== null && accept.block != null && (
+  1146→      // same size
+  1147→      (accept.block.size === this.block.size
+  1148→        && this.tileX + Geometry.d4xi(this.rotation) * this.block.size === accept.tileX
+  1149→        && this.tileY + Geometry.d4yi(this.rotation) * this.block.size === accept.tileY)
+  1150→      ||
+  1151→      // differing sizes
+  1152→      (accept.block.size > this.block.size
+  1153→        && (this.rotation % 2 === 0 // check orientation
+  1154→          ? Math.abs(accept.y - this.y) <= (accept.block.size * tilesize - this.block.size * tilesize) / 2 // check Y alignment
+  1155→          : Math.abs(accept.x - this.x) <= (accept.block.size * tilesize - this.block.size * tilesize) / 2 // check X alignment
+  1156→        )))) {
+  1157→      this.next = accept;
+  1158→    } else {
+  1159→      this.next = null;
+  1160→    }
+  1161→    this.checkBlocked();
+  1162→  }
+  1163→
+  1164→  /** Java checkBlocked (L124-128). */
+  1165→  checkBlocked(): void {
+  1166→    const ntrns = 1 + Math.trunc(this.block.size / 2);
+  1167→    const next = this.tile!.nearby(Geometry.d4xi(this.rotation) * ntrns, Geometry.d4yi(this.rotation) * ntrns);
+  1168→    this.blocked = (next !== null && next.solid() && !(next.block.outputsPayload || next.block.acceptsPayload))
+  1169→      || (this.next !== null && payloadCheck(this.next, this.rotation));
+  1170→  }
+  1171→
+  1172→  /** Java getPayload (L131-133). */
+  1173→  getPayload(): Payload | null {
+  1174→    return this.item;
+  1175→  }
+  1176→
+  1177→  /** Java updateTile (L136-189). */
+  1178→  updateTile(): void {
+  1179→    if (this.enabled) {
+  1180→      if (this.item !== null) this.item.update(null, this);
+  1181→      this.lastInterp = this.curInterp;
+  1182→      this.curInterp = this.fract();
+  1183→      // rollover skip
+  1184→      if (this.lastInterp > this.curInterp) this.lastInterp = 0;
+  1185→      this.progressv = this.time() % this.moveTime;
+  1186→    }
+  1187→
+  1188→    this.updatePayload();
+  1189→
+  1190→    if (!this.enabled) return;
+  1191→
+  1192→    if (this.item !== null && this.next === null) {
+  1193→      pushOutput(this.item, this.progressv / this.moveTime);
+  1194→    }
+  1195→
+  1196→    // (Java TODO nondeterministic input priority — ported as-is)
+  1197→    const curStep = this.curStep();
+  1198→    if (curStep > this.step) {
+  1199→      const valid = this.step !== -1;
+  1200→      this.step = curStep;
+  1201→      const had = this.item !== null;
+  1202→
+  1203→      if (valid && this.stepAccepted !== curStep && this.item !== null) {
+  1204→        this.checkBlocked();
+  1205→        if (this.next !== null) {
+  1206→          // trigger update forward
+  1207→          this.next.updateTile();
+  1208→
+  1209→          if (this.next !== null && (this.next as Building & PayloadAcceptor).acceptPayload(this, this.item)) {
+  1210→            // move forward
+  1211→            (this.next as Building & PayloadAcceptor).handlePayload(this, this.item);
+  1212→            this.item = null;
+  1213→            this.moved();
+  1214→          }
+  1215→        } else if (!this.blocked) {
+  1216→          // dump item forward
+  1217→          if (this.item.dump()) {
+  1218→            this.item = null;
+  1219→            this.moved();
+  1220→            // Java: NetServer.syncBuilding(this) — no net in this port
+  1221→          }
+  1222→        }
+  1223→      }
+  1224→
+  1225→      if (had && this.item !== null) {
+  1226→        this.moveFailed();
+  1227→      }
+  1228→    }
+  1229→  }
+  1230→
+  1231→  /** Java moveFailed (L191-193) — router override point. */
+  1232→  moveFailed(): void {
+  1233→    // no-op
+  1234→  }
+  1235→
+  1236→  /** Java moved (L195-197). */
+  1237→  moved(): void {
+  1238→    // no-op
+  1239→  }
+  1240→
+  1241→  /** Java drawBottom (L199-201) — base block draw (called under units by
+  1242→   *  renderers that split conveyor passes; unused by this port's renderer). */
+  1243→  drawBottom(): void {
+  1244→    this.drawBaseRegion();
+  1245→  }
+  1246→
+  1247→  /** Java onDestroyed (L203-207). */
+  1248→  onDestroyed(): void {
+  1249→    if (this.item !== null) this.item.destroyed();
+  1250→    super.onDestroyed();
+  1251→  }
+  1252→
+  1253→  /** Java draw (L210-257). */
+  1254→  draw(): void {
+  1255→    if (!canDraw()) return;
+  1256→    const atlas = Core.atlas;
+  1257→    if (atlas === null) return;
+  1258→
+  1259→    this.drawBaseRegion();
+  1260→
+  1261→    const topRegion = atlas.opt(`${this.block.name}-top`);
+  1262→    const edgeRegion = atlas.opt(`${this.block.name}-edge`);
+  1263→
+  1264→    const dst = 0.8;
+  1265→
+  1266→    if (topRegion !== null) {
+  1267→      const glow = Math.max((dst - Math.abs(this.fract() - 0.5) * 2) / dst, 0);
+  1268→      Draw.mixcol(this.team.color, glow);
+  1269→    }
+  1270→
+  1271→    const s = tilesize * this.block.size;
+  1272→    const trnext = s * this.fract(), trprev = s * (this.fract() - 1), rot = this.rotdeg();
+  1273→
+  1274→    // hitboxes (Java tile.getHitbox into Tmp.r1/r2)
+  1275→    const bx = this.x - s / 2, by = this.y - s / 2;
+  1276→
+  1277→    // next
+  1278→    let clipped = topRegion === null ? null : clipRegion(bx, by, s, s, bx + trnext, by, s, s, topRegion);
+  1279→    if (clipped !== null) {
+  1280→      const widthNext = (s - clipped.width) * 0.5;
+  1281→      const heightNext = (s - clipped.height) * 0.5;
+  1282→      const vx = widthNext, vy = heightNext;
+  1283→      const cos = Mathf.cosDeg(rot), sin = Mathf.sinDeg(rot);
+  1284→      Draw.rect(clipped, this.x + (vx * cos - vy * sin), this.y + (vx * sin + vy * cos), rot);
+  1285→    }
+  1286→
+  1287→    // prev
+  1288→    clipped = topRegion === null ? null : clipRegion(bx, by, s, s, bx + trprev, by, s, s, topRegion);
+  1289→    if (clipped !== null) {
+  1290→      const widthPrev = (clipped.width - s) * 0.5;
+  1291→      const heightPrev = (clipped.height - s) * 0.5;
+  1292→      const vx = widthPrev, vy = heightPrev;
+  1293→      const cos = Mathf.cosDeg(rot), sin = Mathf.sinDeg(rot);
+  1294→      Draw.rect(clipped, this.x + (vx * cos - vy * sin), this.y + (vx * sin + vy * cos), rot);
+  1295→
+  1296→      for (let i = 0; i < 4; i++) {
+  1297→        if (this.blends(i) && i !== this.rotation) {
+  1298→          Draw.alpha(1 - pow5In(this.fract()));
+  1299→          // prev from back
+  1300→          const rotI = i * 90 + 180;
+  1301→          const c2 = Mathf.cosDeg(rotI), s2 = Mathf.sinDeg(rotI);
+  1302→          Draw.rect(clipped, this.x + (vx * c2 - vy * s2), this.y + (vx * s2 + vy * c2), rotI);
+  1303→        }
+  1304→      }
+  1305→    }
+  1306→
+  1307→    Draw.reset();
+  1308→
+  1309→    if (edgeRegion !== null) {
+  1310→      for (let i = 0; i < 4; i++) {
+  1311→        if (!this.blends(i)) {
+  1312→          Draw.rect(edgeRegion, this.x, this.y, i * 90);
+  1313→        }
+  1314→      }
+  1315→    }
+  1316→
+  1317→    Draw.z(Layer.blockOver);
+  1318→
+  1319→    if (this.item !== null) {
+  1320→      this.item.draw();
+  1321→    }
+  1322→  }
+  1323→
+  1324→  /** Java payloadDraw override (L259-262) — this conveyor carried as payload. */
+  1325→  payloadDraw(): void {
+  1326→    const region = findRegion(this.block.icon());
+  1327→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1328→  }
+  1329→
+  1330→  /** Java time() (L264-266). */
+  1331→  time(): number {
+  1332→    return Time.time;
+  1333→  }
+  1334→
+  1335→  /** Java unitOn (L269-276) — conveyor pushes ground units along. */
+  1336→  unitOn(unit: Unit): void {
+  1337→    const pushUnits = st<PayloadConveyorStats>(this.block).pushUnits ?? true;
+  1338→    const moveForce = st<PayloadConveyorStats>(this.block).moveForce ?? 201;
+  1339→    if (!pushUnits || !this.enabled || this.lastInterp === 0) return;
+  1340→
+  1341→    // calculate derivative of units moved last frame
+  1342→    const delta = (this.curInterp - this.lastInterp) * this.block.size * tilesize;
+  1343→    const fx = trnsx(this.rotdeg(), delta * moveForce) / Math.max(unit.mass(), 201);
+  1344→    const fy = trnsy(this.rotdeg(), delta * moveForce) / Math.max(unit.mass(), 201);
+  1345→    unit.move(fx, fy);
+  1346→  }
+  1347→
+  1348→  /** Java acceptPayload (L279-283). */
+  1349→  acceptPayload(_source: Building | null, payload: Payload): boolean {
+  1350→    return this.item === null
+  1351→      && payload.fits(st<PayloadConveyorStats>(this.block).payloadLimit ?? 3)
+  1352→      && (_source === this || (this.enabled && this.progressv <= 5));
+  1353→  }
+  1354→
+  1355→  /** Java handlePayload (L286-293). */
+  1356→  handlePayload(source: Building | null, payload: Payload): void {
+  1357→    this.item = payload;
+  1358→    this.stepAccepted = this.curStep();
+  1359→    this.itemRotation = source === this ? this.rotdeg() : angleTo(source!.x, source!.y, this.x, this.y);
+  1360→    this.animation = 0;
+  1361→
+  1362→    this.updatePayload();
+  1363→  }
+  1364→
+  1365→  /** Java sense(Content) (L296-300). */
+  1366→  senseContent(c: ContentLike): number {
+  1367→    if (this.item instanceof UnitPayload && (this.item.unit.type as unknown as ContentLike) === c) return 1;
+  1368→    if (this.item instanceof BuildPayload && (this.item.block() as unknown as ContentLike) === c) return 1;
+  1369→    return super.senseContent(c);
+  1370→  }
+  1371→
+  1372→  /** Java onRemoved (L302-306). */
+  1373→  onRemoved(): void {
+  1374→    super.onRemoved();
+  1375→    if (this.item !== null) this.item.dump();
+  1376→  }
+  1377→
+  1378→  /** Java write (L309-315). */
+  1379→  write(write: Writes): void {
+  1380→    write.f(this.progressv);
+  1381→    write.f(this.itemRotation);
+  1382→    writePayload(this.item, write);
+  1383→  }
+  1384→
+  1385→  /** Java read (L317-325). */
+  1386→  read(read: Reads, _revision: number): void {
+  1387→    // for derelicts
+  1388→    this.progressv = read.f();
+  1389→    this.itemRotation = read.f();
+  1390→    this.item = readPayload(read);
+  1391→  }
+  1392→
+  1393→  /** Java updatePayload (L327-348) — payload slide/rotate animation. */
+  1394→  updatePayload(): void {
+  1395→    if (this.item !== null) {
+  1396→      if (this.animation > this.fract()) {
+  1397→        this.animation = lerpTo(this.animation, 0.8, 0.15);
+  1398→      }
+  1399→
+  1400→      this.animation = Math.max(this.animation, this.fract());
+  1401→
+  1402→      const fract = this.animation;
+  1403→      const rot = slerpDeg(this.itemRotation, this.rotdeg(), fract);
+  1404→
+  1405→      let vx: number, vy: number;
+  1406→      if (fract < 0.5) {
+  1407→        const len = (0.5 - fract) * tilesize * this.block.size;
+  1408→        vx = trnsx(this.itemRotation + 180, len);
+  1409→        vy = trnsy(this.itemRotation + 180, len);
+  1410→      } else {
+  1411→        const len = (fract - 0.5) * tilesize * this.block.size;
+  1412→        vx = trnsx(this.rotdeg(), len);
+  1413→        vy = trnsy(this.rotdeg(), len);
+  1414→      }
+  1415→
+  1416→      this.item.set(this.x + vx, this.y + vy, rot);
+  1417→    }
+  1418→  }
+  1419→
+  1420→  /** Java blends(int) override (L350-355). */
+  1421→  blends(direction: number): boolean {
+  1422→    if (direction === this.rotation) {
+  1423→      return !this.blocked || this.next !== null;
+  1424→    }
+  1425→    return payloadBlends(this, direction);
+  1426→  }
+  1427→
+  1428→  /** Java curStep (L382-384). */
+  1429→  curStep(): number {
+  1430→    return Math.trunc(this.time() / this.moveTime);
+  1431→  }
+  1432→
+  1433→  /** Java fract (L386-388) — Interp.pow5(progress / moveTime). */
+  1434→  fract(): number {
+  1435→    return pow5(this.progressv / this.moveTime);
+  1436→  }
+  1437→
+  1438→  /** BuildingComp.draw base region (block region rotated when block.rotate). */
+  1439→  protected drawBaseRegion(): void {
+  1440→    const region = findRegion(this.block.region);
+  1441→    if (region !== null) Draw.rect(region, this.x, this.y, this.block.rotate ? this.rotdeg() : 0);
+  1442→  }
+  1443→}
+  1444→
+  1445→/** arc Mathf.lerp with delta clamp (Vec2 lerp 0.15 ≈ Java Mathf.lerp). */
+  1446→function lerpTo(from: number, to: number, alpha: number): number {
+  1447→  return from + (to - from) * alpha;
+  1448→}
+  1449→
+  1450→/**
+  1451→ * Java PayloadConveyorBuild.clipRegion (L357-380) — intersect `bounds` with a
+  1452→ * sprite rect (the block bounds moved by the scroll offset) and produce the
+  1453→ * matching UV sub-region of `region`. Arguments here are world-space edges.
+  1454→ * (Java reuses Tmp.tr1; the same single scratch region is used here — the
+  1455→ * returned region is drawn before the next call.)
+  1456→ */
+  1457→const clipScratch = new TextureRegion();
+  1458→
+  1459→function clipRegion(
+  1460→  bx: number, by: number, bw: number, bh: number,
+  1461→  sx: number, sy: number, sw: number, sh: number,
+  1462→  region: TextureRegion,
+  1463→): TextureRegion | null {
+  1464→  // Intersector.intersectRectangles
+  1465→  const ox = Math.max(bx, sx);
+  1466→  const oy = Math.max(by, sy);
+  1467→  const ox2 = Math.min(bx + bw, sx + sw);
+  1468→  const oy2 = Math.min(by + bh, sy + sh);
+  1469→  const overlaps = ox < ox2 && oy < oy2;
+  1470→
+  1471→  const out = clipScratch;
+  1472→  out.texture = region.texture;
+  1473→  if (overlaps) {
+  1474→    const w = region.u2 - region.u;
+  1475→    const h = region.v2 - region.v;
+  1476→    const x = region.u, y = region.v;
+  1477→    const newX = ((ox - sx) / sw) * w + x;
+  1478→    const newY = ((oy - sy) / sh) * h + y;
+  1479→    const newW = ((ox2 - ox) / sw) * w, newH = ((oy2 - oy) / sh) * h;
+  1480→    out.u = newX; out.v = newY; out.u2 = newX + newW; out.v2 = newY + newH;
+  1481→    out.width = ox2 - ox;
+  1482→    out.height = oy2 - oy;
+  1483→    return out;
+  1484→  }
+  1485→  // Java sets a zero region (draws nothing)
+  1486→  out.u = 0; out.v = 0; out.u2 = 0; out.v2 = 0;
+  1487→  out.width = 0; out.height = 0;
+  1488→  return out;
+  1489→}
+  1490→
+  1491→// ===========================================================================
+  1492→// PayloadRouterBuild — PayloadRouter.java L62-219
+  1493→// ===========================================================================
+  1494→
+  1495→/** PayloadRouter.java L62+. */
+  1496→export class PayloadRouterBuild extends PayloadConveyorBuild {
+  1497→  /** Sorted block/unit content (Block or UnitType content object). */
+  1498→  sorted: UnlockableContent | null = null;
+  1499→  recDir = 0;
+  1500→  matches = false;
+  1501→
+  1502→  smoothRot = 0;
+  1503→  controlTime = -1;
+  1504→
+  1505→  /** Java add() (L71-74). */
+  1506→  add(): void {
+  1507→    super.add();
+  1508→    this.smoothRot = this.rotdeg();
+  1509→  }
+  1510→
+  1511→  /** Java pickNext (L76-103). */
+  1512→  pickNext(): void {
+  1513→    if (this.item !== null && this.controlTime <= 0) {
+  1514→      if (this.matches) {
+  1515→        // when the item matches, always move forward
+  1516→        this.rotation = this.recDir;
+  1517→        this.onProximityUpdate();
+  1518→      } else {
+  1519→        let rotations = 0;
+  1520→        do {
+  1521→          this.rotation = (this.rotation + 1) % 4;
+  1522→          // if it doesn't match the sort item and this router is facing forward, skip this rotation
+  1523→          if (!this.matches && this.sorted !== null && this.rotation === this.recDir) {
+  1524→            this.rotation++;
+  1525→          }
+  1526→          this.onProximityUpdate();
+  1527→
+  1528→          // force update to transfer if necessary
+  1529→          if (this.next instanceof PayloadConveyorBuild && !(this.next instanceof PayloadRouterBuild)) {
+  1530→            this.next.updateTile();
+  1531→          }
+  1532→          // this condition intentionally uses "accept from itself" conditions (Java comment)
+  1533→        } while ((this.blocked || this.next === null
+  1534→          || !(this.next as Building & PayloadAcceptor).acceptPayload(this.next, this.item))
+  1535→          && ++rotations < 4);
+  1536→      }
+  1537→    } else {
+  1538→      this.onProximityUpdate();
+  1539→    }
+  1540→  }
+  1541→
+  1542→  /** Java control(LAccess.config, rotation) override (L106-117). */
+  1543→  control(type: LAccessE, p1: number | unknown, p2: number, p3: number, p4: number): void {
+  1544→    super.control(type, p1, p2, p3, p4);
+  1545→    if (type === LAccess.config && typeof p1 === 'number') {
+  1546→      const prev = this.rotation;
+  1547→      this.rotation = Mathf.mod(Math.trunc(p1), 4);
+  1548→      // when manually controlled, routers do not turn automatically for a while, same as turrets
+  1549→      this.controlTime = 60 * 6;
+  1550→      if (prev !== this.rotation) {
+  1551→        this.onProximityUpdate();
+  1552→      }
+  1553→    }
+  1554→  }
+  1555→
+  1556→  /** Java onControlSelect (L120-125). */
+  1557→  onControlSelect(player: Unit): void {
+  1558→    super.onControlSelect(player);
+  1559→    // this will immediately snap back if logic controlled
+  1560→    this.recDir = this.rotation;
+  1561→    this.checkMatch();
+  1562→  }
+  1563→
+  1564→  /** Java handlePayload (L128-135). */
+  1565→  handlePayload(source: Building | null, payload: Payload): void {
+  1566→    super.handlePayload(source, payload);
+  1567→    if (this.controlTime < 0) { // don't overwrite logic recDir
+  1568→      // Java: PayloadRouter.java L131 — source.relativeTo(this) = direction the payload
+  1569→      // TRAVELED (source → this), i.e. forward; this.relativeTo(source) points BACK at the source.
+  1570→      this.recDir = source === null ? this.rotation : source.relativeTo(this);
+  1571→    }
+  1572→    this.checkMatch();
+  1573→    this.pickNext();
+  1574→  }
+  1575→
+  1576→  /** Java checkMatch (L137-143). */
+  1577→  checkMatch(): void {
+  1578→    this.matches = this.sorted !== null
+  1579→      && ((this.item instanceof BuildPayload && this.item.block() === this.sorted)
+  1580→        || (this.item instanceof UnitPayload && this.item.unit.type === this.sorted));
+  1581→
+  1582→    if (st<PayloadRouterStats>(this.block).invert ?? false) this.matches = !this.matches;
+  1583→  }
+  1584→
+  1585→  /** Java moveFailed (L146-149). */
+  1586→  moveFailed(): void {
+  1587→    this.pickNext();
+  1588→  }
+  1589→
+  1590→  /** Java updateTile (L151-156). */
+  1591→  updateTile(): void {
+  1592→    super.updateTile();
+  1593→
+  1594→    this.controlTime -= Time.delta;
+  1595→    this.smoothRot = slerpDelta(this.smoothRot, this.rotdeg(), 0.2);
+  1596→  }
+  1597→
+  1598→  /** Java drawSelect (L159-161) — BuildingComp.drawItemSelection (L1255-1263). */
+  1599→  drawSelect(): void {
+  1600→    const selection = this.sorted;
+  1601→    if (selection !== null) {
+  1602→      // Java: dx/dy = block top-left corner; s = iconSmall/4 * ratio, h = iconSmall/4
+  1603→      const dx = this.x - this.block.size * tilesize / 2, dy = this.y + this.block.size * tilesize / 2;
+  1604→      const h = ICON_SMALL / 4;
+  1605→      const region = findRegion(selection.icon());
+  1606→      if (region !== null && region.height > 0) {
+  1607→        const s = h * (region.width / region.height); // fullIcon.ratio()
+  1608→        Draw.mixcol(Color.darkGray, 1);
+  1609→        Draw.rect(region, dx, dy - 1, s, h);
+  1610→        Draw.reset();
+  1611→        Draw.rect(region, dx, dy, s, h);
+  1612→      }
+  1613→    }
+  1614→  }
+  1615→
+  1616→  /** Java draw (L164-180). */
+  1617→  draw(): void {
+  1618→    if (!canDraw()) return;
+  1619→    const region = findRegion(this.block.name);
+  1620→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1621→
+  1622→    const topRegion = topRegionOf(this.block);
+  1623→    const overRegion = findRegion(`${this.block.name}-over`);
+  1624→    const dst = 0.8;
+  1625→
+  1626→    if (topRegion !== null) {
+  1627→      Draw.mixcol(this.team.color, Math.max((dst - Math.abs(this.fract() - 0.5) * 2) / dst, 0));
+  1628→      Draw.rect(topRegion, this.x, this.y, this.smoothRot);
+  1629→      Draw.reset();
+  1630→    }
+  1631→
+  1632→    if (overRegion !== null) {
+  1633→      Draw.rect(overRegion, this.x, this.y);
+  1634→    }
+  1635→
+  1636→    Draw.z(Layer.blockOver);
+  1637→
+  1638→    if (this.item !== null) {
+  1639→      this.item.draw();
+  1640→    }
+  1641→  }
+  1642→
+  1643→  /** Java config (L191-193). */
+  1644→  config(): unknown {
+  1645→    return this.sorted;
+  1646→  }
+  1647→
+  1648→  /** Java version (L196-198). */
+  1649→  version(): number {
+  1650→    return 1;
+  1651→  }
+  1652→
+  1653→  /** Java write (L201-206). */
+  1654→  write(write: Writes): void {
+  1655→    super.write(write);
+  1656→    write.b(this.sorted === null ? -1 : this.sorted.contentType);
+  1657→    write.s(this.sorted === null ? -1 : this.sorted.id);
+  1658→    write.b(this.recDir);
+  1659→  }
+  1660→
+  1661→  /** Java read (L209-218). */
+  1662→  read(read: Reads, revision: number): void {
+  1663→    super.read(read, revision);
+  1664→    if (revision >= 1) {
+  1665→      const ctype = read.b();
+  1666→      const sort = read.s();
+  1667→      this.sorted = ctype === -1 ? null : content.get<UnlockableContent>(ContentTypeAll[ctype], sort) ?? null;
+  1668→      this.recDir = read.b();
+  1669→      this.checkMatch();
+  1670→    }
+  1671→  }
+  1672→}
+  1673→
+  1674→// ===========================================================================
+  1675→// PayloadSourceBuild — PayloadSource.java L97-189
+  1676→// ===========================================================================
+  1677→
+  1678→/** PayloadSource.java L97+. */
+  1679→export class PayloadSourceBuild extends PayloadBlockBuild {
+  1680→  /** Configured unit type to produce (Java field `unit`). */
+  1681→  unitType: UnitType | null = null;
+  1682→  /** Configured block to produce (Java field `configBlock`). */
+  1683→  configBlock: Block | null = null;
+  1684→  commandX = 0;
+  1685→  commandY = 0;
+  1686→  commandSet = false;
+  1687→  scl = 0;
+  1688→
+  1689→  /** Java acceptPayload (L127-129) — sources never accept. */
+  1690→  acceptPayload(_source: Building | null, _payload: Payload): boolean {
+  1691→    return false;
+  1692→  }
+  1693→
+  1694→  /** Java updateTile (L132-154). */
+  1695→  updateTile(): void {
+  1696→    super.updateTile();
+  1697→    if (this.payload === null) {
+  1698→      this.scl = 0;
+  1699→      if (this.unitType !== null) {
+  1700→        const unit = this.unitType.create(this.team);
+  1701→        this.payload = new UnitPayload(unit);
+  1702→        // Java: command position + UnitCreateEvent — command system not ported
+  1703→      } else if (this.configBlock !== null) {
+  1704→        this.payload = new BuildPayload(this.configBlock, this.team);
+  1705→      }
+  1706→      this.payVector.zero();
+  1707→      this.payRotation = this.rotdeg();
+  1708→    }
+  1709→    this.scl = lerpDelta2(this.scl, 1, 0.1);
+  1710→
+  1711→    this.moveOutPayload();
+  1712→  }
+  1713→
+  1714→  /** Java draw (L157-165). */
+  1715→  draw(): void {
+  1716→    if (!canDraw()) return;
+  1717→    const region = findRegion(this.block.name);
+  1718→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1719→    const out = findFactoryRegion(this.block, '-out');
+  1720→    if (out !== null) Draw.rect(out, this.x, this.y, this.rotdeg());
+  1721→    const top = findFactoryRegion(this.block, '-top');
+  1722→    if (top !== null) Draw.rect(top, this.x, this.y);
+  1723→
+  1724→    // Draw.scl(scl) — arc Draw.scl(float) sets xscl/yscl (Draw.java L107-114)
+  1725→    Draw.xscl = this.scl;
+  1726→    Draw.yscl = this.scl;
+  1727→    this.drawPayload();
+  1728→    Draw.reset();
+  1729→  }
+  1730→
+  1731→  /** Java config (L122-124). */
+  1732→  config(): unknown {
+  1733→    return this.unitType ?? this.configBlock;
+  1734→  }
+  1735→
+  1736→  /** Java version (L168-170). */
+  1737→  version(): number {
+  1738→    return 1;
+  1739→  }
+  1740→
+  1741→  /** Java write (L173-178). */
+  1742→  write(write: Writes): void {
+  1743→    super.write(write);
+  1744→    write.s(this.unitType === null ? -1 : this.unitType.id);
+  1745→    write.s(this.configBlock === null ? -1 : this.configBlock.id);
+  1746→    // TypeIO.writeVecNullable: f,f — NaN = null
+  1747→    write.f(this.commandSet ? this.commandX : Number.NaN);
+  1748→    write.f(this.commandSet ? this.commandY : Number.NaN);
+  1749→  }
+  1750→
+  1751→  /** Java read (L181-188). */
+  1752→  read(read: Reads, revision: number): void {
+  1753→    super.read(read, revision);
+  1754→    this.unitType = content.get<UnitType>(ContentType.unit, read.s()) ?? null;
+  1755→    this.configBlock = content.get<Block>(ContentType.block, read.s()) ?? null;
+  1756→    if (revision >= 1) {
+  1757→      const x = read.f(), y = read.f();
+  1758→      this.commandSet = Number.isFinite(x) && Number.isFinite(y);
+  1759→      this.commandX = x;
+  1760→      this.commandY = y;
+  1761→    }
+  1762→  }
+  1763→}
+  1764→
+  1765→/** arc Mathf.lerpDelta — frame-rate independent lerp (math.ts has it, but the
+  1766→ *  behavior files use the bridge copy; kept local for the 0.1 scl ramp). */
+  1767→function lerpDelta2(from: number, to: number, frac: number): number {
+  1768→  return from + (to - from) * Math.min(1, frac * Time.delta);
+  1769→}
+  1770→
+  1771→// ===========================================================================
+  1772→// PayloadVoidBuild — PayloadVoid.java L32-65
+  1773→// ===========================================================================
+  1774→
+  1775→/** PayloadVoid.java L32+. */
+  1776→export class PayloadVoidBuild extends PayloadBlockBuild {
+  1777→  /** Java draw (L35-49). */
+  1778→  draw(): void {
+  1779→    if (!canDraw()) return;
+  1780→    const region = findRegion(this.block.name);
+  1781→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1782→
+  1783→    // draw input
+  1784→    const inRegion = findFactoryRegion(this.block, '-in');
+  1785→    if (inRegion !== null) {
+  1786→      for (let i = 0; i < 4; i++) {
+  1787→        if (this.blends(i)) {
+  1788→          Draw.rect(inRegion, this.x, this.y, (i * 90) - 180);
+  1789→        }
+  1790→      }
+  1791→    }
+  1792→
+  1793→    const top = findFactoryRegion(this.block, '-top');
+  1794→    if (top !== null) Draw.rect(top, this.x, this.y);
+  1795→
+  1796→    Draw.z(Layer.blockOver);
+  1797→    this.drawPayload();
+  1798→  }
+  1799→
+  1800→  /** Java acceptUnitPayload (L52-54). */
+  1801→  acceptUnitPayload(_unit: Unit): boolean {
+  1802→    return true;
+  1803→  }
+  1804→
+  1805→  /** Java updateTile (L57-64). */
+  1806→  updateTile(): void {
+  1807→    super.updateTile();
+  1808→    if (this.moveInPayload2(false) && this.efficiency > 0) {
+  1809→      this.payload = null;
+  1810→      Fx.blastExplosion.at(this.x, this.y);
+  1811→      playSound('unitExplode1', this.x, this.y, 1, 1);
+  1812→    }
+  1813→  }
+  1814→}
+  1815→
+  1816→// ===========================================================================
+  1817→// PayloadDeconstructorBuild — PayloadDeconstructor.java L51-253
+  1818→// ===========================================================================
+  1819→
+  1820→/** PayloadDeconstructor.java L51+. */
+  1821→export class PayloadDeconstructorBuild extends PayloadBlockBuild {
+  1822→  deconstructing: Payload | null = null;
+  1823→  accum: number[] | null = null;
+  1824→  /** Java field `progress` (renamed: Building.progress() is a method here). */
+  1825→  progressv = 0;
+  1826→  time = 0;
+  1827→  speedScl = 0;
+  1828→
+  1829→  get maxPayloadSize(): number {
+  1830→    return st<PayloadDeconstructorStats>(this.block).maxPayloadSize ?? 4;
+  1831→  }
+  1832→
+  1833→  get deconstructSpeed(): number {
+  1834→    return st<PayloadDeconstructorStats>(this.block).deconstructSpeed ?? 2.5;
+  1835→  }
+  1836→
+  1837→  get dumpRate(): number {
+  1838→    return st<PayloadDeconstructorStats>(this.block).dumpRate ?? 4;
+  1839→  }
+  1840→
+  1841→  /** Java draw (L58-89). */
+  1842→  draw(): void {
+  1843→    if (!canDraw()) return;
+  1844→    const region = findRegion(this.block.name);
+  1845→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1846→
+  1847→    // draw input
+  1848→    const inRegion = findFactoryRegion(this.block, '-in');
+  1849→    if (inRegion !== null) {
+  1850→      for (let i = 0; i < 4; i++) {
+  1851→        if (this.blends(i)) {
+  1852→          Draw.rect(inRegion, this.x, this.y, (i * 90) - 180);
+  1853→        }
+  1854→      }
+  1855→    }
+  1856→
+  1857→    Draw.z(Layer.blockOver);
+  1858→    this.drawPayload();
+  1859→    if (this.deconstructing !== null) {
+  1860→      this.deconstructing.set(this.x + this.payVector.x, this.y + this.payVector.y, this.payRotation);
+  1861→
+  1862→      Draw.z(Layer.blockOver);
+  1863→      this.deconstructing.drawShadow(1 - this.progressv);
+  1864→
+  1865→      // Java L77-85: Draw.draw(Layer.blockOver, () -> {
+  1866→      //   Drawf.construct(x, y, deconstructing.icon(), Pal.remove,
+  1867→      //     deconstructing instanceof BuildPayload ? 0f : payRotation - 90f,
+  1868→      //     1f - progress, 1f - progress, time);
+  1869→      //   Draw.color(Pal.remove); Draw.alpha(1f);
+  1870→      //   Lines.lineAngleCenter(x + sin(time, 20, tilesize/2*block.size - 3f),
+  1871→      //     y, 90f, block.size*tilesize - 6f);
+  1872→      //   Draw.reset(); })
+  1873→      // — the (x, y, region, color, ...) constructXY form (Drawf.java
+  1874→      // L564-576: NO scan line of its own; the Pal.remove line is drawn here,
+  1875→      // PayloadDeconstructor.java L79-82).
+  1876→      const time = this.time;
+  1877→      const progress = this.progressv;
+  1878→      drawZ(Layer.blockOver, () => {
+  1879→        const icon = findRegion(this.deconstructing!.icon());
+  1880→        if (icon !== null) {
+  1881→          GfxDrawf.constructXY(this.x, this.y, icon, Pal.remove,
+  1882→            this.deconstructing instanceof BuildPayload ? 0 : this.payRotation - 90,
+  1883→            1 - progress, 1 - progress, time);
+  1884→        }
+  1885→
+  1886→        Draw.color(Pal.remove);
+  1887→        Draw.alpha(1);
+  1888→        Lines.stroke(1);
+  1889→        Lines.lineAngleCenter(
+  1890→          this.x + Mathf.sin(time, 20, tilesize / 2 * this.block.size - 3),
+  1891→          this.y, 90, this.block.size * tilesize - 6);
+  1892→        Draw.reset();
+  1893→      });
+  1894→    }
+  1895→
+  1896→    const top = findFactoryRegion(this.block, '-top');
+  1897→    if (top !== null) Draw.rect(top, this.x, this.y);
+  1898→  }
+  1899→
+  1900→  /** Java acceptUnitPayload (L92-95). */
+  1901→  acceptUnitPayload(unit: Unit): boolean {
+  1902→    return this.payload === null && this.deconstructing === null && unit.type.allowedInPayloads
+  1903→      && !unit.spawnedByCore
+  1904→      && unitTotalRequirements(unit.type.name).length > 0
+  1905→      && unit.hitSize / tilesize <= this.maxPayloadSize;
+  1906→  }
+  1907→
+  1908→  /** Java handlePayload (L98-101). */
+  1909→  handlePayload(source: Building | null, payload: Payload): void {
+  1910→    super.handlePayload(source, payload);
+  1911→    this.accum = null;
+  1912→  }
+  1913→
+  1914→  /** Java acceptPayload (L104-106). */
+  1915→  acceptPayload(source: Building | null, payload: Payload): boolean {
+  1916→    return this.deconstructing === null && this.payload === null && super.acceptPayload(source, payload)
+  1917→      && payload.requirements().length > 0 && payload.fits(this.maxPayloadSize);
+  1918→  }
+  1919→
+  1920→  /** Java updateTile (L109-203). */
+  1921→  updateTile(): void {
+  1922→    super.updateTile();
+  1923→    if (this.items !== null && this.items.total > 0) {
+  1924→      for (let i = 0; i < this.dumpRate; i++) {
+  1925→        this.dumpAccumulate();
+  1926→      }
+  1927→    }
+  1928→
+  1929→    if (this.deconstructing === null) {
+  1930→      this.progressv = 0;
+  1931→    }
+  1932→
+  1933→    this.payRotation = moveTowardAngle(this.payRotation, 90,
+  1934→      (st<PayloadBlockStats>(this.block).payloadRotateSpeed ?? 5) * this.edelta());
+  1935→
+  1936→    if (this.deconstructing !== null) {
+  1937→      const reqs = this.deconstructing.requirements();
+  1938→      if (this.accum === null || reqs.length !== this.accum.length) {
+  1939→        this.accum = new Array<number>(reqs.length).fill(0);
+  1940→      }
+  1941→
+  1942→      const itemCapacity = this.block.itemCapacity;
+  1943→
+  1944→      // check if there is enough space to get the items for deconstruction
+  1945→      let canProgress = this.items!.total <= itemCapacity;
+  1946→      if (canProgress) {
+  1947→        for (const ac of this.accum) {
+  1948→          if (ac >= 1) {
+  1949→            canProgress = false;
+  1950→            break;
+  1951→          }
+  1952→        }
+  1953→      }
+  1954→
+  1955→      // move progress forward if possible
+  1956→      if (canProgress) {
+  1957→        const shift = this.edelta() * this.deconstructSpeed / this.deconstructing.buildTime();
+  1958→        const realShift = Math.min(shift, 1 - this.progressv);
+  1959→
+  1960→        // if began deconstruction... dump the payload's stored liquid on the
+  1961→        // floor (does not respect block configuration for dumping liquids)
+  1962→        // — Java PayloadDeconstructor.java L146-153.
+  1963→        if (this.progressv === 0 && shift > 0 && this.deconstructing instanceof BuildPayload) {
+  1964→          const build = this.deconstructing.build;
+  1965→          if (build.liquids !== null && build.liquids.currentAmount() > 0) {
+  1966→            const perCell = build.liquids.currentAmount() / (this.block.size * this.block.size) * 2;
+  1967→            this.tile!.getLinkedTiles((other) => Puddles.deposit(other, build.liquids!.current(), perCell));
+  1968→          }
+  1969→        }
+  1970→
+  1971→        this.progressv += shift;
+  1972→        this.time += this.edelta();
+  1973→
+  1974→        for (let i = 0; i < reqs.length; i++) {
+  1975→          this.accum[i] += reqs[i].amount
+  1976→            * (this.deconstructing instanceof BuildPayload ? state.rules.buildCostMultiplier : state.rules.unitCost(this.team))
+  1977→            * realShift;
+  1978→        }
+  1979→      }
+  1980→
+  1981→      this.speedScl = lerpDelta2(this.speedScl, canProgress ? 1 : 0, 0.1);
+  1982→
+  1983→      // transfer items from accumulation buffer into block inventory when they reach integers
+  1984→      for (let i = 0; i < reqs.length; i++) {
+  1985→        const taken = Math.min(Math.trunc(this.accum[i]), itemCapacity - this.items!.total);
+  1986→        if (taken > 0) {
+  1987→          this.items!.add(reqs[i].item, taken);
+  1988→          this.accum[i] -= taken;
+  1989→        }
+  1990→      }
+  1991→
+  1992→      // finish deconstruction, prepare for next payload
+  1993→      if (this.progressv >= 1) {
+  1994→        canProgress = true;
+  1995→        // check for rounding errors
+  1996→        for (let i = 0; i < reqs.length; i++) {
+  1997→          if (Mathf.equal(this.accum[i], 1, 0.0001)) {
+  1998→            if (this.items!.total < itemCapacity) {
+  1999→              this.items!.add(reqs[i].item, 1);
+  2000→              this.accum[i] = 0;
+
+[showing lines 1-2000 of 2144; use offset=2001 with limit to continue reading]

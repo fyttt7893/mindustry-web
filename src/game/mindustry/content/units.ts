@@ -227,7 +227,23 @@ export class RepairFieldAbility extends Ability {
   sound: SoundName = 'healWave';
   soundVolume = 0.5;
   parentizeEffects = false;
+  /** Multiplies healing to units of the same type by this amount. */
   sameTypeHealMult = 1;
+  // Java: RepairFieldAbility.java L25-41 (v160.8) — smart-heal rework fields.
+  /** Maximum number of units healed. -1 = unlimited. */
+  maxTargets = -1;
+  /** If true, this ability considers missing hp, target count, cooldowns etc. */
+  smartHeal = false;
+  /** Damaged-unit health % below which healing fires immediately. */
+  smartHealPercent = 0;
+  /** Multiplier on potential healing efficiency (high -> AoE, low -> single target). */
+  smartHealStrength = 1;
+  /** If no damaged unit has been hurt for this long, force healing. */
+  smartDowntime = 60 * 8;
+  /** How often to re-check for healing when a damaged unit is found. */
+  smartInterval = 20;
+  /** Random initial reload multiplier to desync healer timers once. <0 = off. */
+  randDesync = -1;
   constructor(amount?: number, reload?: number, range?: number, healPercent?: number) {
     super();
     if (amount !== undefined) this.amount = amount;
@@ -639,6 +655,10 @@ export class Weapon {
   velocityRnd = 0;
   /** Extra velocity that is added as a fraction. */
   extraVelocity = 0;
+  /** Fraction of lifetime that is random (Java Weapon.lifeRnd, v160.8). */
+  lifeRnd = 0;
+  /** Extra lifetime that is added as a fraction (Java Weapon.extraLife, v160.8). */
+  extraLife = 0;
   /** The half-radius of the cone in which shooting will start. */
   shootCone = 5;
   /** Cone in which the weapon can rotate relative to its mount. */
@@ -657,8 +677,10 @@ export class Weapon {
   ignoreRotation = false;
   /** If true, this weapon cannot be used to attack targets. */
   noAttack = false;
-  /** Min velocity required for this weapon to shoot. */
+  /** Min velocity required for this weapon to shoot. -1 disables the limit. */
   minShootVelocity = -1;
+  /** Max velocity at which this weapon can shoot. -1 disables the limit (Java Weapon.maxShootVelocity, v160.8). */
+  maxShootVelocity = -1;
   /** Whether shoot effects follow the unit. */
   parentizeEffects = false;
   /** Internal value used for alternation — do not change! */
@@ -1305,6 +1327,8 @@ export class UnitType extends UnlockableContent {
   strafePenalty = 0.5;
   /** Tech tree research cost multiplier. */
   researchCostMultiplier = 50;
+  /** Multiplier for knockback this unit receives (Java UnitType.knockbackMultiplier, v160.8). */
+  knockbackMultiplier = 1;
   /** Ground unit draw layer. */
   groundLayer = Layer.groundUnit;
   /** Flying unit draw layer; <0 for default. */
@@ -1409,7 +1433,7 @@ export class UnitType extends UnlockableContent {
   isMissile = false;
 
   /** Default AI controller (name of the Java ai/types class). */
-  aiControllerName: 'ground' | 'flying' | 'suicide' | 'defender' | 'flyingFollow' | 'hug' | 'cargo' | 'assembler' | 'missile' = 'ground';
+  aiControllerName: 'ground' | 'flying' | 'suicide' | 'defender' | 'flyingFollow' | 'hug' | 'cargo' | 'assembler' | 'missile' | 'no' = 'ground';
   /** Command assigned on creation (name of the UnitCommand). */
   defaultCommand: string | null = null;
 
@@ -1949,6 +1973,9 @@ export const UnitTypes = {
   conquer: null as unknown as TankUnitType,
   renale: null as unknown as NeoplasmUnitType,
   latum: null as unknown as NeoplasmUnitType,
+  // Java v160.8: new TargetDummyc unit (UnitTypes.java L79, loaded LAST —
+  // content id after latum).
+  dummy: null as unknown as UnitType,
   // endregion
 
   load(): void {
@@ -2054,7 +2081,7 @@ export const UnitTypes = {
       u.hitSize = 22;
       u.rotateSpeed = 2.1;
       u.health = 9000;
-      u.armor = 10;
+      u.armor = 20; // Java v160.8: armor 10 -> 20 (UnitTypes.java L195)
       u.mechFrontSway = 1;
 
       u.mechStepParticles = true;
@@ -2156,7 +2183,7 @@ export const UnitTypes = {
       u.hitSize = 30;
       u.rotateSpeed = 1.65;
       u.health = 24000;
-      u.armor = 18;
+      u.armor = 30; // Java v160.8: armor 18 -> 30 (UnitTypes.java L296)
       u.mechStepParticles = true;
       u.stepShake = 0.75;
       u.drownTimeMultiplier = 1.6;
@@ -2219,19 +2246,27 @@ export const UnitTypes = {
     this.nova = cfg(new UnitType('nova'), (u) => {
       u.entityComponents = ['Unitc', 'Mechc'];
       u.canBoost = true;
-      u.boostMultiplier = 1.5;
+      u.boostMultiplier = 2; // Java v160.8: 1.5 -> 2 (UnitTypes.java L358)
       u.speed = 0.55;
       u.hitSize = 8;
-      u.health = 120;
+      u.health = 200; // Java v160.8: 120 -> 200 (UnitTypes.java L361)
       u.buildSpeed = 0.3;
       u.armor = 1;
 
-      u.abilities.push(new RepairFieldAbility(10, 60 * 4, 60));
+      // Java v160.8 (UnitTypes.java L364-371): RepairFieldAbility reworked to
+      // amount 20 / reload 60*2 / range 100 with smartHeal + maxTargets 6 +
+      // sameTypeHealMult 0.15 + smartDowntime 60*4.
+      u.abilities.push(cfg(new RepairFieldAbility(20, 60 * 2, 100), (a) => {
+        a.sameTypeHealMult = 0.15;
+        a.maxTargets = 6;
+        a.smartHeal = true;
+        a.smartDowntime = 60 * 4;
+      }));
 
       u.weapons.push(cfg(new Weapon('heal-weapon'), (w) => {
         w.top = false;
         w.shootY = 2;
-        w.reload = 24;
+        w.reload = 30; // Java v160.8: 24 -> 30 (UnitTypes.java L381)
         w.x = 4.5;
         w.alternate = false;
         w.ejectEffect = 'none';
@@ -2241,6 +2276,10 @@ export const UnitTypes = {
         w.bullet = cfg(new LaserBoltBulletType(5.2, 13), (b) => {
           b.lifetime = 30;
           b.healPercent = 5;
+          // Java v160.8 (UnitTypes.java L387-389): nova heal bolt now pierces.
+          b.pierce = true;
+          b.pierceBuilding = true;
+          b.pierceCap = 2;
           b.collidesTeam = true;
           b.backColor = Pal.heal.cpy();
           b.frontColor = Color.white.cpy();
@@ -2375,7 +2414,7 @@ export const UnitTypes = {
       u.descentSpeed = 0.02;
 
       u.health = 8200;
-      u.armor = 9;
+      u.armor = 16; // Java v160.8: armor 9 -> 16 (UnitTypes.java L517)
       u.canBoost = true;
       u.mechLandShake = 4;
       u.immunities = new Set([StatusEffects.burning]);
@@ -2449,7 +2488,7 @@ export const UnitTypes = {
       u.entityComponents = ['Unitc', 'Legsc'];
       u.hitSize = 29;
       u.health = 18000;
-      u.armor = 9;
+      u.armor = 14; // Java v160.8: armor 9 -> 14 (UnitTypes.java L588)
       u.stepShake = 1.5;
       u.rotateSpeed = 1.5;
       u.drownTimeMultiplier = 1.6;
@@ -2625,7 +2664,7 @@ export const UnitTypes = {
       u.legMoveSpace = 1.4;
       u.legBaseOffset = 2;
       u.hovering = true;
-      u.armor = 5;
+      u.armor = 9; // Java v160.8: armor 5 -> 9 (UnitTypes.java L756)
 
       u.shadowElevation = 0.3;
       u.groundLayer = Layer.legUnit;
@@ -2646,7 +2685,7 @@ export const UnitTypes = {
         w.y = -1.5;
 
         w.bullet = cfg(new SapBulletType(), (b) => {
-          b.sapStrength = 0.5;
+          b.sapStrength = 0.4; // Java v160.8: 0.5 -> 0.4 (UnitTypes.java L777)
           b.length = 75;
           b.damage = 23;
           b.shootEffect = 'shootSmall';
@@ -2667,7 +2706,7 @@ export const UnitTypes = {
         w.shootSound = 'shootSap';
 
         w.bullet = cfg(new SapBulletType(), (b) => {
-          b.sapStrength = 0.8;
+          b.sapStrength = 0.7; // Java v160.8: 0.8 -> 0.7 (UnitTypes.java L797)
           b.length = 40;
           b.damage = 18;
           b.shootEffect = 'shootSmall';
@@ -2687,7 +2726,7 @@ export const UnitTypes = {
       u.speed = 0.62;
       u.hitSize = 23;
       u.health = 8000;
-      u.armor = 6;
+      u.armor = 14; // Java v160.8: armor 6 -> 14 (UnitTypes.java L815)
 
       u.rotateSpeed = 2.7;
 
@@ -2799,7 +2838,7 @@ export const UnitTypes = {
       u.speed = 0.5;
       u.hitSize = 26;
       u.health = 22000;
-      u.armor = 13;
+      u.armor = 22; // Java v160.8: armor 13 -> 22 (UnitTypes.java L919)
       u.lightRadius = 140;
       u.stepSound = 'walkerStep';
       u.stepSoundVolume = 1.1;
@@ -3086,7 +3125,7 @@ export const UnitTypes = {
       u.flying = true;
       u.lowAltitude = true;
       u.health = 7200;
-      u.armor = 9;
+      u.armor = 17; // Java v160.8: armor 9 -> 17 (UnitTypes.java L1195)
       u.engineOffset = 21;
       u.engineSize = 5.3;
       u.hitSize = 46;
@@ -3166,7 +3205,7 @@ export const UnitTypes = {
       u.engineOffset = 38;
       u.engineSize = 7.3;
       u.hitSize = 58;
-      u.armor = 13;
+      u.armor = 22; // Java v160.8: armor 13 -> 22 (UnitTypes.java L1274)
       u.targetFlags = ['reactor', 'battery', 'core', null];
 
       u.loopSound = 'loopHover';
@@ -3270,7 +3309,7 @@ export const UnitTypes = {
       u.accel = 0.1;
       u.range = 130;
       u.health = 400;
-      u.buildSpeed = 0.5;
+      u.buildSpeed = 0.4; // Java v160.8: 0.5 -> 0.4 (UnitTypes.java L1374)
       u.engineOffset = 6.5;
       u.hitSize = 9;
       u.lowAltitude = true;
@@ -3370,7 +3409,7 @@ export const UnitTypes = {
 
     this.quad = cfg(new UnitType('quad'), (u) => {
       u.entityComponents = ['Unitc', 'Payloadc'];
-      u.armor = 8;
+      u.armor = 10; // Java v160.8: armor 8 -> 10 (UnitTypes.java L1474)
       u.health = 6000;
       u.speed = 1.2;
       u.rotateSpeed = 2;
@@ -3452,7 +3491,7 @@ export const UnitTypes = {
       u.entityComponents = ['Unitc', 'Payloadc'];
       u.aiControllerName = 'defender';
 
-      u.armor = 16;
+      u.armor = 20; // Java v160.8: armor 16 -> 20 (UnitTypes.java L1550)
       u.health = 24000;
       u.speed = 0.8;
       u.rotateSpeed = 1;
@@ -4244,7 +4283,7 @@ export const UnitTypes = {
       u.speed = 0.65;
       u.drag = 0.17;
       u.hitSize = 58;
-      u.armor = 16;
+      u.armor = 20; // Java v160.8: armor 16 -> 20 (UnitTypes.java L2330)
       u.accel = 0.2;
       u.rotateSpeed = 1.1;
       u.faceTarget = false;
@@ -4287,7 +4326,7 @@ export const UnitTypes = {
           b.timeIncrease = 3;
           b.timeDuration = 60 * 20;
           b.powerDamageScl = 3;
-          b.damage = 60;
+          b.damage = 110; // Java v160.8: 60 -> 110 (UnitTypes.java L2372)
           b.hitColor = Pal.heal.cpy();
           b.lightColor = Pal.heal.cpy();
           b.lightRadius = 70;
@@ -4306,7 +4345,7 @@ export const UnitTypes = {
           b.trailWidth = 6;
           b.trailColor = Pal.heal.cpy();
           b.trailInterval = 3;
-          b.splashDamage = 70;
+          b.splashDamage = 110; // Java v160.8: 70 -> 110 (UnitTypes.java L2389)
           b.splashDamageRadius = rad;
           b.hitShake = 4;
           b.trailRotation = true;
@@ -4432,7 +4471,7 @@ export const UnitTypes = {
           b.lightColor = Pal.yellowBoltFront.cpy();
 
           b.lifetime = 60;
-          b.buildingDamageMultiplier = 0.01;
+          b.buildingDamageMultiplier = 0; // Java v160.8: 0.01 -> 0 (UnitTypes.java L2539, alpha)
           b.homingPower = 0.02;
         });
       }));
@@ -4486,7 +4525,7 @@ export const UnitTypes = {
           b.lightColor = Pal.yellowBoltFront.cpy();
 
           b.lifetime = 60;
-          b.buildingDamageMultiplier = 0.01;
+          b.buildingDamageMultiplier = 0; // Java v160.8: 0.01 -> 0 (UnitTypes.java L2590, beta)
           b.homingPower = 0.03;
         });
       }));
@@ -4544,7 +4583,7 @@ export const UnitTypes = {
           b.lightColor = Pal.yellowBoltFront.cpy();
 
           b.lifetime = 70;
-          b.buildingDamageMultiplier = 0.01;
+          b.buildingDamageMultiplier = 0; // Java v160.8: 0.01 -> 0 (UnitTypes.java L2645, gamma)
           b.homingPower = 0.04;
         });
       }));
@@ -6488,6 +6527,45 @@ export const UnitTypes = {
       u.createWreck = false;
       u.envEnabled = Env.any;
       u.envDisabled = Env.none;
+    });
+
+    // Java v160.8 (UnitTypes.java L4635-4672): new `dummy` TargetDummyc unit —
+    // the immobile sandbox target dummy driven by the target-dummy block
+    // (world/blocks/defense/TargetDummy.java). NoAI controller (data-only
+    // here; the 'no' aiControllerName has no port-side factory yet — spawn
+    // wiring lands with the TargetDummy block port). drawBody override is
+    // visual-only (spinSprite) and not ported.
+    this.dummy = cfg(new UnitType('dummy'), (u) => {
+      u.entityComponents = ['Unitc', 'TargetDummyc'];
+      u.aiControllerName = 'no';
+
+      u.envEnabled = Env.any;
+      u.envDisabled = Env.none;
+      u.isEnemy = false;
+      u.allowedInPayloads = false;
+      u.logicControllable = false;
+      u.playerControllable = false;
+      u.hidden = true;
+      u.hoverable = false;
+      u.canBoost = true;
+      u.useUnitCap = false;
+      u.killable = false;
+      u.physics = false;
+      u.internal = true;
+      u.internalGenerateSprites = true;
+
+      u.flyingLayer = Layer.flyingUnit - 1;
+      u.drag = 0.33;
+      u.hitSize = 12;
+      u.engineOffset = 7;
+      u.engineSize = 2;
+      // Java: for(i<3) engines.add(new UnitEngine(d4x(i)*engineOffset,
+      // d4y(i)*engineOffset, engineSize, i*90)) — d4 = (1,0),(0,1),(-1,0).
+      u.engines.push(
+        new UnitEngine(7, 0, 2, 0),
+        new UnitEngine(0, 7, 2, 90),
+        new UnitEngine(-7, 0, 2, 180),
+      );
     });
 
     // endregion

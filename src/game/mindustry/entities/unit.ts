@@ -1041,7 +1041,11 @@ export class Unit implements BulletOwner {
       y: this.y,
       team: this.team.id,
       bounds: () => this.bounds(),
-      damage: (amount: number) => this.damagePierce(amount),
+      // Java StatusEffects.java L84 (wet→shocked affinity): unit.damage(transitionDamage)
+      // — the ARMORED path (ShieldComp.java L26-31 @Replace damage →
+      // Damage.applyArmor); only the burning/melting affinities (L29/L47) use
+      // damagePierce, which maps to the pierce entry below. B2 handoff.
+      damage: (amount: number) => this.damage(amount),
       damagePierce: (amount: number) => this.damagePierce(amount),
     };
   }

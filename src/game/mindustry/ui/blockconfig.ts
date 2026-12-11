@@ -71,9 +71,11 @@ import { MessageBuild, LogicBuild } from '@/game/mindustry/world/blocks/logicblo
 import { ConstructBuild } from '@/game/mindustry/world/blocks/buildblock';
 import {
   PayloadSourceBuild, PayloadRouterBuild,
+  ConstructorBuild,
   canProduceBlock, canProduceUnit, canSortBlock, canSortUnit,
+  constructorCanProduce,
 } from '@/game/mindustry/world/blocks/payloads';
-import { UnitFactoryBuild } from '@/game/mindustry/world/blocks/units';
+import { UnitFactoryBuild, UnitCargoUnloadPointBuild } from '@/game/mindustry/world/blocks/units';
 import { UnitFactoryBlock, PayloadSourceBlock, PayloadRouterBlock, ConstructorBlockDef, CoreBlockDef } from '@/game/mindustry/content/blocks-def';
 import type { BuildPlan } from '@/game/mindustry/input/inputhandler';
 import { contentUnlockedNow } from '@/game/mindustry/game/research';
@@ -369,6 +371,25 @@ function buildConfiguration(table: Table, build: Building): void {
     } else {
       table.table(Styles.black3, (t) => t.add(bundleGet('none', 'none')).color(Color.lightGray));
     }
+  } else if (build instanceof ConstructorBuild) {
+    // W20-A6 — Constructor.java L67-69: `ItemSelection.buildTable(Constructor.this,
+    // table, filter.isEmpty() ? content.blocks().select(this::canProduce) : filter,
+    // () -> recipe, this::configure, selectionRows, selectionColumns)` — the
+    // filter entries are content NAME strings here (resolve to Blocks).
+    const self = build.block!;
+    const filter = (self as ConstructorBlockDef).filter ?? [];
+    const options: Selectable[] = filter.length === 0
+      ? (content.byType(ContentType.block) as Block[]).filter((b) => constructorCanProduce(b, self))
+      : filter
+        .map((name) => content.getByName(ContentType.block, name) as Block | null)
+        .filter((b): b is Block => b != null && constructorCanProduce(b, self));
+    ItemSelection.buildTable(table, options,
+      () => build.config() as Selectable | null, (v) => build.configure(v), 5, 4);
+  } else if (build instanceof UnitCargoUnloadPointBuild) {
+    // W20-A6 — UnitCargoUnloadPoint.java L82-84: the item filter grid
+    // (default 5x4 buildTable overload; holder = () -> item).
+    ItemSelection.buildTable(table, contentItems(),
+      () => (build.config() as Item | null) as Selectable | null, (v) => build.configure(v));
   }
   // else: Java default — empty table.
 }

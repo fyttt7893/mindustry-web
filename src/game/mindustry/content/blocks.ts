@@ -249,6 +249,15 @@ import {
 import { Point2 } from '../world/tile';
 // W11-A1: ConstructBlock build sites (build1..16 behavior wiring in load() below)
 import { initConstructBlocks } from '../world/blocks/buildblock';
+// W20-A7: campaign launch block behaviors (buildType + init wiring in the
+// campaign rows below — LaunchPad/LandingPad/Accelerator.java ports)
+import {
+  AcceleratorBuild,
+  LandingPadBuild,
+  LaunchPadBuild,
+  initAccelerator,
+  initLandingPad,
+} from '../world/blocks/launch';
 
 export const Blocks = {
   // =========================================================================
@@ -5171,6 +5180,8 @@ export const Blocks = {
       b.hasPower = true;
       b.acceptMultipleItems = true;
       b.consumePower(4);
+      // W20-A7 — Java LaunchPad buildType (LaunchPad.java L83-223)
+      b.buildType = () => new LaunchPadBuild();
     });
 
     this.advancedLaunchPad = def(H(new LaunchPadBlock('advanced-launch-pad')), (b) => {
@@ -5183,6 +5194,8 @@ export const Blocks = {
       b.drawLiquid = Liquids.oil;
       b.consumeLiquid(Liquids.oil, 9 / 60);
       b.consumePower(8);
+      // W20-A7 — Java LaunchPad buildType (LaunchPad.java L83-223)
+      b.buildType = () => new LaunchPadBuild();
     });
 
     this.landingPad = def(H(new LandingPadBlock('landing-pad')), (b) => {
@@ -5193,6 +5206,14 @@ export const Blocks = {
       b.coolingEffect = 'steamCoolSmoke';
       b.liquidCapacity = 3000;
       b.consumeLiquidAmount = 1500;
+      // W20-A7 — Java LandingPad field default consumeLiquid = Liquids.water
+      // (LandingPad.java L47; the port's stat carrier defaults to null)
+      b.consumeLiquidType = Liquids.water;
+      // W20-A7 — Java LandingPad.init (L88-104): the ConsumeLiquid(consumeLiquid,
+      // consumeLiquidAmount) consumer with update(false) + binary efficiency
+      initLandingPad(b);
+      // W20-A7 — Java LandingPad buildType (LandingPad.java L136-482)
+      b.buildType = () => new LandingPadBuild();
     });
 
     this.interplanetaryAccelerator = def(H(new AcceleratorBlock('interplanetary-accelerator')), (b) => {
@@ -5204,6 +5225,11 @@ export const Blocks = {
       b.consumePower(10);
       b.buildCostMultiplier = 0.5;
       b.scaledHealth = 80;
+      // W20-A7 — Java Accelerator.init (L84-93): itemCapacity = Σ core-nucleus
+      // requirements; capacities per item; consumeItems(launchBlock.requirements)
+      initAccelerator(b);
+      // W20-A7 — Java Accelerator buildType (Accelerator.java L119-645)
+      b.buildType = () => new AcceleratorBuild();
     });
 
     // endregion campaign

@@ -2902,9 +2902,12 @@ class PlacementFragment {
         if (out != null) addLiquidBar(out.liquid);
       }
       // NuclearReactor.setBars (NuclearReactor.java L84-87): +heat.
+      // W20-B2: the Java `heat` field is `heatv` in the port build (the name
+      // `heat` is the HeatBlock METHOD — Java allows the field/method pair,
+      // TS does not).
       if (build instanceof NuclearReactorBuild) {
         const nr = build;
-        addBar('heat', () => new Bar(() => bundleGet('bar.heat'), () => PalLightOrange, () => nr.heat));
+        addBar('heat', () => new Bar(() => bundleGet('bar.heat'), () => PalLightOrange, () => nr.heatv));
       }
       // ImpactReactor.setBars (ImpactReactor.java L45-48): REPLACES "power"
       // with the NET output bar (production − own draw, clamped ≥ 0) — Java

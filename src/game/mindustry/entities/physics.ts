@@ -16,6 +16,9 @@
  *  - mindustry/ClientLauncher.java L254-260 — asyncCore.begin() before
  *    super.update(), asyncCore.end() after it.
  *  - mindustry/entities/comp/UnitComp.java L477-480 — collisionLayer().
+ *  - mindustry/entities/comp/UnderwaterMoveComp.java L24-27 — collisionLayer()
+ *    @Override → layerUnderwater (naval units, UnitTypes.java L74:
+ *    risso…navanax are WaterMovec; W20-A8 correction).
  *  - mindustry/Vars.java L121 — unitCollisionRadiusScale = 0.6f.
  *  - mindustry/entities/comp/TankComp.java L26-143 — tank overlap update
  *    (crushFragile L60-68, crush damage L87-97, slowdown L105, treads L107-112).
@@ -38,26 +41,28 @@
  *    fresher, same overlap math, identical convergence.
  *  - Broadphase: Java uses one QuadTree per layer (PhysicsWorld.trees); this
  *    port uses a per-layer uniform spatial hash (32px cells). The candidate
- *    set of an AABB query is identical, and the resolution loop iterates
- *    bodies in the same insertion order Java's `bodies` Seq maintains, so
- *    resolved pairs and the `collided` one-pass skip behave 1:1.
+ *    set of an AABB query is identical (two AABBs overlap ⇔ they share a
+ *    hash cell), so the resolved-pair set is 1:1. Iteration order: Java's
+ *    refs/bodies Seqs are UNORDERED (Seq(false) — swap-remove on entity
+ *    death, arc Seq.java L689-700), so Java's own body order is an artifact
+ *    of death history; this port keeps stable insertion order. The pair set
+ *    and the `collided` one-pass skip are order-independent — only the
+ *    sequential-update micro-order inside a tangled cluster differs, the
+ *    same class of variation Java exhibits between runs.
  *  - The TankComp `walked` flag is set from Unit.moveAt()/approach() in Java;
- *    entities/unit.ts is not owned by this wave — the one-line hook is
- *    `markUnitWalked(this)` (exact positions in the W10-C3 report). Until it
- *    lands, tanks only crush while actually moving (deltaLen >= 0.01).
+ *    the equivalent one-line hooks `markUnitWalked(this)` landed in
+ *    entities/unit.ts moveAt()/approach() (W10-C3 report §2a, applied).
  *  - The tank/crawl slowdown multiplies UnitComp.floorSpeedMultiplier via a
- *    @Replace in Java; the one-line hook `unitSlowdown(this)` for
- *    entities/unit.ts floorSpeedMultiplier() is in the report.
+ *    @Replace in Java; the hook `unitSlowdown(this)` is applied in
+ *    entities/unit.ts floorSpeedMultiplier() (W10-C3 report §2b, applied).
  *  - Crawl segment child units (SegmentComp, collisionLayer -1) are not
  *    spawned by the port yet; the head unit carries the update. The port
  *    already excludes future segments via the layer < 0 guard, like Java.
  *  - Tank tread dust/sound (TankComp L34-55) is a visual/audio concern and
  *    stays with the renderer wave; treadTime is tracked here for it.
- *  - GroundAI itself is W10-C4 territory. The stuck state machine is fully
- *    ported and self-driven for AI ground units; `updateGroundStuck(unit,
- *    moved)` + `isGroundStuck(unit)` are exported so C4's GroundAI can drive
- *    them with the exact `moved` flag (Java's is "decided to move", the
- *    interim proxy here is velocity/delta-based).
+ *  - GroundAI stuck detection lives in ai/types/ground-ai.ts (full 1:1 state
+ *    machine, Java GroundAI.java L14-85). An interim self-driven proxy used
+ *    to live here; W20-A8 removed it (dead code — zero consumers).
  *  - AvoidanceProcess (flow-field unit avoidance) is NOT ported here: it has
  *    no consumer until the pathfinder grows avoidance fields (pathfinder.ts
  *    header explicitly lists them as unported). See W10-C3 report.
@@ -100,15 +105,21 @@ const cellSize = 32;
 // ---------------------------------------------------------------------------
 
 /**
- * The collision layer to use for unit physics (Java UnitComp.collisionLayer).
- * Legged units with legPhysicsLayer sit on the legs layer, other grounded
- * units on the ground layer, flyers on the flying layer. (Java
- * UnderwaterMoveComp overrides this to layerUnderwater; no vanilla v159.7
- * unit uses it. SegmentComp returns -1 for child segments.)
+ * The collision layer to use for unit physics (Java UnitComp.collisionLayer,
+ * with the UnderwaterMoveComp override). Legged units with legPhysicsLayer
+ * sit on the legs layer, other grounded units on the ground layer, flyers on
+ * the flying layer; naval units (WaterMovec → UnderwaterMoveComp) are
+ * unconditionally on the underwater layer — they only push other naval units,
+ * never ground ones. (SegmentComp returns -1 for child segments; no v159.7
+ * vanilla unit spawns segments, and the layer<0 guard covers future ones.)
  */
 export function collisionLayer(unit: Unit): number {
-  // Java: type.allowLegStep && type.legPhysicsLayer ? layerLegs
-  //       : isGrounded() ? layerGround : PhysicsProcess.layerFlying
+  // Java: UnderwaterMoveComp.java L24-27 — `return PhysicsProcess.layerUnderwater;`
+  // (replaces UnitComp.collisionLayer for WaterMovec entities: risso, minke,
+  // bryde, sei, omura, retusa, oxynoe, cyerce, aegires, navanax — UnitTypes L74).
+  if (unit.type.naval) return layerUnderwater;
+  // Java: UnitComp.java L479 — type.allowLegStep && type.legPhysicsLayer ?
+  //       layerLegs : isGrounded() ? layerGround : layerFlying
   return unit.type.allowLegStep && unit.type.legPhysicsLayer
     ? layerLegs
     : unit.isGrounded()
@@ -343,10 +354,6 @@ interface UnitPhysState {
   lastDeepFloor: Block | null;
   /** CrawlComp L25/L100 — crawl slowdown multiplier. */
   lastCrawlSlowdown: number;
-  /** GroundAI L15-16. */
-  stuckTime: number;
-  stuckX: number;
-  stuckY: number;
   /** Component identity (Java instanceof Tankc/Crawlc). */
   isTank: boolean;
   isCrawl: boolean;
@@ -369,9 +376,6 @@ function unitPhysState(unit: Unit): UnitPhysState {
       lastSlowdown: 1,
       lastDeepFloor: null,
       lastCrawlSlowdown: 1,
-      stuckTime: 0,
-      stuckX: -999,
-      stuckY: -999,
       isTank: comps.includes('Tankc'),
       isCrawl: comps.includes('Crawlc'),
     };
@@ -588,92 +592,23 @@ function updateCrawlPhysics(unit: Unit, ps: UnitPhysState): void {
 }
 
 // ---------------------------------------------------------------------------
-// GroundAI stuck detection (Java: GroundAI.java L14-85)
-// ---------------------------------------------------------------------------
-
-/** Java: GroundAI L18 — `static final float stuckRange = tilesize * 1.5f;` */
-function stuckRange(): number {
-  return Vars.tilesize * 1.5;
-}
-
-/**
- * GroundAI eligibility stand-in (Java: `controller instanceof GroundAI`)
- * until the AI wave (W10-C4) ports the real controllers: AI-controlled
- * ground units whose default controller is the ground AI.
- */
-export function isGroundAI(unit: Unit): boolean {
-  return !unit.isPlayer() && unit.type.aiControllerName === 'ground' && unit.isGrounded();
-}
-
-/** Java: GroundAI L24 — stuck threshold in ticks. */
-function stuckThreshold(unit: Unit): number {
-  return Math.max(1, (stuckRange() * 2) / unit.type.speed);
-}
-
-/** Whether this unit currently counts as stuck (Java: pathfind avoidance arg, L54). */
-export function isGroundStuck(unit: Unit): boolean {
-  const ps = unitStates.get(unit);
-  return ps !== undefined && ps.stuckTime >= stuckThreshold(unit);
-}
-
-/**
- * GroundAI.updateMovement stuck bookkeeping (Java: GroundAI.java L63-84).
- * `moved` is Java's "the AI decided to move this frame" flag; until C4 wires
- * the real GroundAI, updatePhysics() self-drives this with a velocity /
- * displacement proxy.
- */
-export function updateGroundStuck(unit: Unit, moved: boolean): void {
-  const ps = unitPhysState(unit);
-  const range = stuckRange();
-  const threshold = stuckThreshold(unit);
-
-  if (moved) {
-    if (unit.within(ps.stuckX, ps.stuckY, range)) {
-      ps.stuckTime += Time.delta;
-      // Java: L67 — fire once, when the threshold is crossed.
-      if (ps.stuckTime - Time.delta < threshold && ps.stuckTime >= threshold) {
-        // Java: L68-75 — propagate the stuck state to stacked teammates so
-        // they all start avoiding instead of grinding against each other.
-        const radius = unit.hitSize * unitCollisionRadiusScale * 2;
-        // Java Units.nearby(team, x, y, radius, cons) uses radius as a
-        // half-extent; the port's nearby() takes the full square size.
-        Groups.unit.nearby(unit.team, unit.x, unit.y, radius * 2, (other) => {
-          if (
-            other !== unit && isGroundAI(other) &&
-            other.within(unit.x, unit.y, radius + other.hitSize * unitCollisionRadiusScale)
-          ) {
-            const ops = unitPhysState(other);
-            ops.stuckX = other.x;
-            ops.stuckY = other.y;
-            ops.stuckTime = Math.max(1, (range * 2) / other.type.speed) + 1;
-          }
-        });
-      }
-    } else {
-      // Java: L77-81 — moved out of the anchor range: re-anchor.
-      ps.stuckX = unit.x;
-      ps.stuckY = unit.y;
-      ps.stuckTime = 0;
-    }
-  } else {
-    // Java: L82-84.
-    ps.stuckTime = 0;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Frame entry point
 // ---------------------------------------------------------------------------
+// W20-A8: the GroundAI stuck-detection interim proxy that used to live here
+// (isGroundAI/isGroundStuck/updateGroundStuck, self-driven per frame) was
+// removed — ai/types/ground-ai.ts has the full 1:1 GroundAI state machine
+// (stuckTime/stuckX/stuckY + propagation, Java GroundAI.java L14-85), so the
+// proxy had zero consumers and only burned per-frame bookkeeping.
 
 /**
  * One frame of unit physics — the merge of AsyncCore.begin() → (frame) →
  * AsyncCore.end() for PhysicsProcess, plus the per-unit TankComp/CrawlComp
- * overlap updates and the GroundAI stuck bookkeeping.
+ * overlap updates.
  *
- * INSERTION (unowned file, orchestrator applies — see W10-C3 report):
- *   src/game/boot/launcher.ts, inside `update: () => { ... }`, the line
- *   AFTER `logic.update();`:
- *     updatePhysics();
+ * WIRED (since W10-C3 + orchestrator): src/game/boot/launcher.ts calls this
+ * in `update: () => { ... }` on the line AFTER `logic.update();` — the Java
+ * ClientLauncher.java L254-260 position (asyncCore.begin() before
+ * super.update(), asyncCore.end() after it).
  *
  * Guard mirrors Java AsyncCore.begin/end (L41, L69): only while playing
  * (paused/menu/editor do not simulate, like vanilla).
@@ -702,13 +637,6 @@ export function updatePhysics(_dt?: number): void {
       updateTankPhysics(unit, ps);
     } else if (ps.isCrawl) {
       updateCrawlPhysics(unit, ps);
-    }
-
-    if (isGroundAI(unit)) {
-      // Proxy for Java GroundAI's `moved` decision flag (see header): a
-      // unit trying to move keeps velocity, even when the push-apart
-      // physics cancels its displacement.
-      updateGroundStuck(unit, Math.abs(unit.vel.x) >= 0.01 || Math.abs(unit.vel.y) >= 0.01 || ps.deltaLen >= 0.01);
     }
   }
 

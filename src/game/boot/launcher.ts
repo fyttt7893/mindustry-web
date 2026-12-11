@@ -53,7 +53,7 @@ import { attachCursorElement } from '../arc/graphics/cursor';
 import { state, State } from '../mindustry/core/state';
 import { Scene } from '../arc/scene/scene';
 import { Events, ClientLoadEvent } from '../mindustry/core/events';
-import { Vars, Version } from '../mindustry/core/vars';
+import { Vars, Version, mdtxEnabled } from '../mindustry/core/vars';
 const ASSETS = '/assets';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -592,6 +592,19 @@ async function doBootGame(canvas: HTMLCanvasElement): Promise<void> {
   };
 
   app.start(listener);
+
+  // W20-A3 (New Req 1): MindustryX client-QoL mod layer — activated ONLY by
+  // the ?mdtx=true URL param (vars.ts mdtxEnabled, the ?device= pattern).
+  // DYNAMIC import: with the flag absent none of the mod code is fetched or
+  // run (zero vanilla impact, no import side effects). Wired AFTER
+  // app.start(): the mod registers Events/drawOverlays hooks and builds its
+  // HUD tables, all of which need the fully-initialized scene/renderer —
+  // the equivalent point of MindustryX Hooks.onClientLoad.
+  if (mdtxEnabled) {
+    void import('../mods/mdtx').then((m) => m.activate()).catch((e: unknown) => {
+      Log.err('mdtx', `MindustryX mod failed to activate: ${e instanceof Error ? e.message : e}`);
+    });
+  }
 
   // debug hook (dev). W19-A10: world comes off the module cache (maps.ts
   // imported it during the maps stage).

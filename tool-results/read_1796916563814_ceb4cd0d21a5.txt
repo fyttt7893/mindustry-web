@@ -1,0 +1,1554 @@
+     1→/**
+     2→ * powerblocks.ts — behavior classes for power blocks (W3-N).
+     3→ * Java sources:
+     4→ *   world/blocks/power/{PowerNode,LongPowerNode,BeamNode,Battery,PowerGenerator,
+     5→ *   ConsumeGenerator,ThermalGenerator,SolarGenerator,NuclearReactor,
+     6→ *   PowerSource,PowerVoid}.java
+     7→ *
+     8→ * Notes:
+     9→ * - PowerNode behavior (laser links + auto-linking + config) is fully ported;
+    10→ *   laser drawing is the full Drawf.laser chain (W12-A3: graphics/drawf.ts —
+    11→ *   textured Lines.lineRegion + laser-end caps + satisfaction color +
+    12→ *   Renderer.laserOpacity + Lod + endpoint insets).
+    13→ * - W12-A3c: drawPowerBlockPlace is the Block.drawPlace dispatch entry for
+    14→ *   the shared placement-ghost dispatcher (production.ts drawBlockPlace,
+    15→ *   wired by W12-A8) — PowerNode/BeamNode drawPlace + base
+    16→ *   Block.drawPotentialLinks (Block.java L508-529). drawPowerNodePlanConfigTop
+    17→ *   is the plan-config laser preview (PowerNode.java L335-351) for queued/
+    18→ *   schematic plans carrying Point2[] link configs.
+    19→ * - BeamNode (erekir) re-implements getPowerConnections/updateDirections 1:1.
+    20→ * - NuclearReactor keeps the heat/coolant model; explosion visuals are
+    21→ *   delegated to the effect/sound hooks.
+    22→ * - PowerNode "instanceof" checks are name-based: apply.ts registers the
+    23→ *   node block names via registerPowerNodeNames().
+    24→ */
+    25→import { queueZDraw } from '../../graphics/blockrenderer'; // W12-F1 R3
+    26→import { Mathf } from '@/game/arc/util/math';
+    27→import { Time } from '@/game/arc/util/time';
+    28→import { Reads, Writes } from '@/game/arc/util/io';
+    29→import { Draw, Lines } from '@/game/arc/graphics/batch';
+    30→import { Color } from '@/game/arc/graphics/color';
+    31→import { TextureRegion } from '@/game/arc/graphics/region';
+    32→import { content, ContentType } from '@/game/mindustry/core/content';
+    33→import { state } from '@/game/mindustry/core/state';
+    34→import { Vars } from '@/game/mindustry/core/vars';
+    35→import { Team } from '@/game/mindustry/core/teams';
+    36→import { Building } from '../building';
+    37→import type { Block, Consume } from '../block';
+    38→import { BlockStatus } from '../block';
+    39→import { PowerGraph } from '../power';
+    40→import { Geometry, Point2, Tile } from '../tile';
+    41→import { world } from '../world';
+    42→import type { Item, Liquid } from '../../type/types';
+    43→import { Pal } from '../../entities/effects';
+    44→import { Layer } from '../../graphics/layer';
+    45→import { Drawf, Lod } from '../../graphics/drawf';
+    46→import { renderer } from '../../graphics/renderer';
+    47→import {
+    48→  Timers,
+    49→  canDraw,
+    50→  randomRange,
+    51→  findRegion,
+    52→  lerpDelta,
+    53→  playSound,
+    54→  runEffect,
+    55→  st,
+    56→  BehaviorBuild,
+    57→} from './behavior-bridge';
+    58→
+    59→const tilesize = Vars.tilesize;
+    60→
+    61→// ===========================================================================
+    62→// stat interfaces (populated by content/blocks-def.ts)
+    63→// ===========================================================================
+    64→
+    65→/** PowerNode.java fields. */
+    66→export interface PowerNodeStats {
+    67→  laserRange?: number;
+    68→  maxNodes?: number;
+    69→  autolink?: boolean;
+    70→  /** Java PowerNode.drawRange (L35, default true) — range circle in drawSelect/drawConfigure. */
+    71→  drawRange?: boolean;
+    72→  /** Java PowerNode.sameBlockConnection (L35, default false) — linkValid block check. */
+    73→  sameBlockConnection?: boolean;
+    74→  /** Java PowerNode.laserScale (L36, default 0.25). */
+    75→  laserScale?: number;
+    76→  /** Java PowerNode.useLod (L37, default true). */
+    77→  useLod?: boolean;
+    78→  /** Java PowerNode.powerLayer (L38, default Layer.power). */
+    79→  powerLayer?: number;
+    80→  /** Java PowerNode.laserColor1 (L39, default Color.white). */
+    81→  laserColor1?: Color;
+    82→  /** Java PowerNode.laserColor2 (L40, default Pal.powerLight). */
+    83→  laserColor2?: Color;
+    84→  /** Java LongPowerNode glow fields (LongPowerNode.java L13-14, beam-link only). */
+    85→  glowColor?: Color;
+    86→  glowScl?: number;
+    87→  glowMag?: number;
+    88→}
+    89→
+    90→export interface BeamNodeStats {
+    91→  range?: number;
+    92→  /** Java BeamNode.laserColor1 (L34, default Color.white). */
+    93→  laserColor1?: Color;
+    94→  /** Java BeamNode.laserColor2 (L35, default ffd9c2; set by BeamNodeBlock). */
+    95→  laserColor2?: Color;
+    96→  /** Java BeamNode.pulseScl / pulseMag / laserWidth (L36-37). */
+    97→  pulseScl?: number;
+    98→  pulseMag?: number;
+    99→  laserWidth?: number;
+   100→}
+   101→
+   102→/** PowerGenerator.java fields (all generators). */
+   103→export interface PowerGeneratorStats {
+   104→  powerProduction?: number;
+   105→}
+   106→
+   107→/** ConsumeGenerator.java fields. */
+   108→export interface ConsumeGeneratorStats {
+   109→  powerProduction?: number;
+   110→  /** Java default 120 (ticks one fuel item lasts). */
+   111→  itemDuration?: number;
+   112→  /** Java default 0.05. */
+   113→  warmupSpeed?: number;
+   114→  generateEffectRange?: number;
+   115→  effectChance?: number;
+   116→  generateEffect?: string;
+   117→  consumeEffect?: string;
+   118→  /** per-item itemDuration multipliers (pyratite 3x on combustion gen). */
+   119→  itemDurationMultipliers?: Map<Item, number>;
+   120→  outputLiquid?: { liquid: Liquid; amount: number } | null;
+   121→  explodeOnFull?: boolean;
+   122→}
+   123→
+   124→/** Structural view of a ConsumeItemFilter consumer (blocks-def ConsumeItemFilterDef). */
+   125→interface ItemFilterConsumer {
+   126→  filter: (item: Item) => boolean;
+   127→  getConsumed?: (build: Building) => Item | null;
+   128→}
+   129→
+   130→/** Java ConsumeGenerator.init(): filterItem = findConsumer(ConsumeItemFilter). */
+   131→function filterItemOf(block: Block): ItemFilterConsumer | null {
+   132→  for (const cons of block.consumers) {
+   133→    if (typeof (cons as unknown as ItemFilterConsumer).filter === 'function') return cons as unknown as ItemFilterConsumer;
+   134→  }
+   135→  return null;
+   136→}
+   137→
+   138→/** Java ConsumeGenerator.init(): filterLiquid = findConsumer(ConsumeLiquidFilter). */
+   139→function filterLiquidOf(block: Block): Consume | null {
+   140→  for (const cons of block.consumers) {
+   141→    if (typeof (cons as unknown as { liquidFilter?: unknown }).liquidFilter === 'function') return cons;
+   142→  }
+   143→  return null;
+   144→}
+   145→
+   146→/** ThermalGenerator.java fields. */
+   147→export interface ThermalGeneratorStats {
+   148→  powerProduction?: number;
+   149→  attribute?: string;
+   150→  effectChance?: number;
+   151→  generateEffect?: string;
+   152→  outputLiquid?: { liquid: Liquid; amount: number } | null;
+   153→}
+   154→
+   155→/** NuclearReactor.java fields. */
+   156→export interface NuclearReactorStats {
+   157→  powerProduction?: number;
+   158→  heating?: number;
+   159→  coolantPower?: number;
+   160→  itemDuration?: number;
+   161→  fuelItem?: Item | string;
+   162→}
+   163→
+   164→// ===========================================================================
+   165→// power-node name registry (instanceof replacement)
+   166→// ===========================================================================
+   167→
+   168→const powerNodeNames = new Set<string>();
+   169→
+   170→/** Register block names that count as PowerNodes for linking checks. */
+   171→export function registerPowerNodeNames(names: string[]): void {
+   172→  for (const n of names) powerNodeNames.add(n);
+   173→}
+   174→
+   175→function isPowerNodeBlock(block: Block): boolean {
+   176→  return powerNodeNames.has(block.name);
+   177→}
+   178→
+   179→/** Vanilla beam-node blocks (Java `block instanceof BeamNode` dispatch). */
+   180→const beamNodeNames = new Set<string>(['beam-node', 'beam-tower']);
+   181→
+   182→/** Register additional beam-node block names (mods). */
+   183→export function registerBeamNodeNames(names: string[]): void {
+   184→  for (const n of names) beamNodeNames.add(n);
+   185→}
+   186→
+   187→export function isBeamNodeBlockName(name: string): boolean {
+   188→  return beamNodeNames.has(name);
+   189→}
+   190→
+   191→/** circle-rect overlap (arc Intersector.overlaps(Circle, Rect)). */
+   192→function circleOverlapsRect(cx: number, cy: number, r: number, rx: number, ry: number, rw: number, rh: number): boolean {
+   193→  const closestX = Mathf.clamp(cx, rx, rx + rw);
+   194→  const closestY = Mathf.clamp(cy, ry, ry + rh);
+   195→  const dx = cx - closestX;
+   196→  const dy = cy - closestY;
+   197→  return dx * dx + dy * dy <= r * r;
+   198→}
+   199→
+   200→// ===========================================================================
+   201→// laser sprites (Java @Load resolution)
+   202→// ===========================================================================
+   203→
+   204→/**
+   205→ * Java sprite lookups (v159.7):
+   206→ * - PowerNode.java L31-32: `laser = atlas.find(name + "-laser", "laser")`,
+   207→ *   `laserEnd = atlas.find(name + "-laser-end", "laser-end")`.
+   208→ * - LongPowerNode.load() L25-26 (beam-link): `laser = atlas.find(name + "-beam",
+   209→ *   atlas.find("power-beam"))`, `laserEnd = find(name + "-beam-end",
+   210→ *   find("power-beam-end"))`.
+   211→ * - BeamNode.java L31-32: `laser = find(name + "-beam", "power-beam")`,
+   212→ *   `laserEnd = find(name + "-beam-end", "power-beam-end")`.
+   213→ * Vanilla v159.7 ships no per-node "-laser"/"-beam" sprites (verified in
+   214→ * sprites.aatls), so the fallbacks always win — the chain is ported anyway.
+   215→ */
+   216→interface LaserSprites { laser: TextureRegion | null; laserEnd: TextureRegion | null }
+   217→
+   218→const powerNodeLaserCache = new Map<string, LaserSprites>();
+   219→
+   220→function powerNodeLaserSprites(block: Block): LaserSprites {
+   221→  let cached = powerNodeLaserCache.get(block.name);
+   222→  // Cache only successful lookups: findRegion returns null before the atlas
+   223→  // is bound (headless boot); retry until the regions exist.
+   224→  if (cached === undefined || (cached.laser === null && cached.laserEnd === null)) {
+   225→    if (block.name === 'beam-link') {
+   226→      // Java LongPowerNode.load() L25-26 (vanilla's only LongPowerNode).
+   227→      cached = {
+   228→        laser: findRegion(`${block.name}-beam`) ?? findRegion('power-beam'),
+   229→        laserEnd: findRegion(`${block.name}-beam-end`) ?? findRegion('power-beam-end'),
+   230→      };
+   231→    } else {
+   232→      // Java PowerNode @Load L31-32.
+   233→      cached = {
+   234→        laser: findRegion(`${block.name}-laser`) ?? findRegion('laser'),
+   235→        laserEnd: findRegion(`${block.name}-laser-end`) ?? findRegion('laser-end'),
+   236→      };
+   237→    }
+   238→    powerNodeLaserCache.set(block.name, cached);
+   239→  }
+   240→  return cached;
+   241→}
+   242→
+   243→const beamNodeLaserCache = new Map<string, LaserSprites>();
+   244→
+   245→function beamNodeLaserSprites(block: Block): LaserSprites {
+   246→  let cached = beamNodeLaserCache.get(block.name);
+   247→  // Retry while unresolved (see powerNodeLaserSprites).
+   248→  if (cached === undefined || (cached.laser === null && cached.laserEnd === null)) {
+   249→    // Java BeamNode @Load L31-32.
+   250→    cached = {
+   251→      laser: findRegion(`${block.name}-beam`) ?? findRegion('power-beam'),
+   252→      laserEnd: findRegion(`${block.name}-beam-end`) ?? findRegion('power-beam-end'),
+   253→    };
+   254→    beamNodeLaserCache.set(block.name, cached);
+   255→  }
+   256→  return cached;
+   257→}
+   258→
+   259→// ===========================================================================
+   260→// laser color scratch (Java Tmp.c1)
+   261→// ===========================================================================
+   262→
+   263→const tmpLaserColor = new Color();
+   264→
+   265→/** Java LongPowerNode.glowColor (LongPowerNode.java L13). */
+   266→const beamLinkGlowColor = new Color().setHex('cbfd81').aof(0.45);
+   267→
+   268→/** Java BeamNode.laserColor2 default (BeamNode.java L35). */
+   269→const beamNodeLaserColor2 = new Color().setHex('ffd9c2');
+   270→
+   271→// ===========================================================================
+   272→// PowerNode statics (Java PowerNode static methods)
+   273→// ===========================================================================
+   274→
+   275→/**
+   276→ * Java World.raycast (World.java L558-578) + PowerNode.insulated(int,int,int,int)
+   277→ * (PowerNode.java L382-387): bresenham over tiles INCLUDING both endpoints,
+   278→ * true when any building on the line is insulated.
+   279→ */
+   280→function insulatedRaycast(x1: number, y1: number, x2: number, y2: number): boolean {
+   281→  let x = x1;
+   282→  const dx = Math.abs(x2 - x1), sx = x < x2 ? 1 : -1;
+   283→  let y = y1;
+   284→  const dy = Math.abs(y2 - y1), sy = y < y2 ? 1 : -1;
+   285→  let err = dx - dy;
+   286→
+   287→  for (;;) {
+   288→    const b = world.build(x, y);
+   289→    if (b !== null && b.isInsulated()) return true;
+   290→    if (x === x2 && y === y2) return false;
+   291→
+   292→    const e2 = 2 * err;
+   293→    if (e2 > -dy) { err -= dy; x += sx; }
+   294→    if (e2 < dx) { err += dx; y += sy; }
+   295→  }
+   296→}
+   297→
+   298→/** do not link to adjacent buildings (they conduct through proximity anyway).
+   299→ *  Java PowerNode.getPotentialLinks L230-233 (Edges check with the node's size). */
+   300→function isAdjacentAt(block: Block, tile: Tile, other: Building): boolean {
+   301→  for (const p of block.getEdges()) {
+   302→    const t = world.tile(tile.x + p.x, tile.y + p.y);
+   303→    if (t !== null && t.build === other) return true;
+   304→  }
+   305→  return false;
+   306→}
+   307→
+   308→/**
+   309→ * Java PowerNode.getPotentialLinks(Tile, Team, Cons) — the static block-level
+   310→ * scan (PowerNode.java L221-274). Used by PowerNodeBuild.placed (L400-410) and
+   311→ * drawPowerNodePlace (drawPlace L168-173); the team buildingTree intersect is
+   312→ * a spatial optimization, so scanning world.builds() is semantically equal.
+   313→ *
+   314→ * NOTE(world.ts gap, worked around here): `world.builds()` is a cache that
+   315→ * is only invalidated from Building.add()/remove() — blocks with
+   316→ * update=false (battery, power node itself) are never "added", so placing
+   317→ * them does NOT invalidate a previously-cached (possibly empty) list, and a
+   318→ * node placed after them would see zero candidates. Java's team buildingTree
+   319→ * is always current; invalidate the stand-in cache before scanning so
+   320→ * autolink behaves 1:1.
+   321→ */
+   322→function powerNodeGetPotentialLinks(block: Block, tile: Tile, team: Team, others: (build: Building) => void): void {
+   323→  const stats = st<PowerNodeStats>(block);
+   324→  if (stats.autolink === false) return;
+   325→
+   326→  world.invalidateBuildCache();
+   327→
+   328→  const laserRange = stats.laserRange ?? 6;
+   329→  const maxNodes = stats.maxNodes ?? 3;
+   330→  const tempBuilds: Building[] = [];
+   331→  const graphs = new Set<PowerGraph>();
+   332→
+   333→  // add conducting graphs to prevent double link (Java L239-244)
+   334→  for (const p of block.getEdges()) {
+   335→    const other = world.build(tile.x + p.x, tile.y + p.y);
+   336→    if (other !== null && other.team === team && other.power !== null) {
+   337→      graphs.add(other.power.graph);
+   338→    }
+   339→  }
+   340→  if (tile.build !== null && tile.build.power !== null) {
+   341→    graphs.add(tile.build.power.graph);
+   342→  }
+   343→
+   344→  // Java L226: src point = tile.x * tilesize + offset (the NODE's offset).
+   345→  const srcx = tile.x * tilesize + block.offset;
+   346→  const srcy = tile.y * tilesize + block.offset;
+   347→
+   348→  const valid = (other: Building): boolean =>
+   349→    other != null &&
+   350→    other.tile !== tile &&
+   351→    other.block!.connectedPower &&
+   352→    other.power !== null &&
+   353→    (other.block!.outputsPower || other.block!.consumesPower || isPowerNodeBlock(other.block!)) &&
+   354→    // Java L226 overlaps(srcx, srcy, other.tile, laserRange * tilesize) — the
+   355→    // other building's hitbox (centered other.x/y, block-size squared).
+   356→    circleOverlapsRect(srcx, srcy, laserRange * tilesize,
+   357→      other.x - (other.block!.size * tilesize) / 2, other.y - (other.block!.size * tilesize) / 2,
+   358→      other.block!.size * tilesize, other.block!.size * tilesize) &&
+   359→    other.team === team &&
+   360→    !graphs.has(other.power.graph) &&
+   361→    !insulatedRaycast(tile.x, tile.y, other.tileX, other.tileY) &&
+   362→    !(other instanceof PowerNodeBuild && other.power!.links.length >= (st<PowerNodeStats>(other.block!).maxNodes ?? 3)) &&
+   363→    !isAdjacentAt(block, tile, other);
+   364→
+   365→  for (const build of world.builds()) {
+   366→    if (build.tile !== tile && valid(build) && !tempBuilds.includes(build)) {
+   367→      tempBuilds.push(build);
+   368→    }
+   369→  }
+   370→
+   371→  tempBuilds.sort((a, b) => {
+   372→    // Java L260-264: nodes first, then by distance to the tile (dst2(tile) is
+   373→    // measured from the tile's worldx/worldy — NOT drawx, which would add the
+   374→    // tile's current block offset).
+   375→    const type = -Number(isPowerNodeBlock(a.block!)) + Number(isPowerNodeBlock(b.block!));
+   376→    if (type !== 0) return type;
+   377→    return a.dst2(tile.worldx(), tile.worldy()) - b.dst2(tile.worldx(), tile.worldy());
+   378→  });
+   379→
+   380→  for (const t of tempBuilds) {
+   381→    // Java L268-273: tempBuilds.each(valid, ...) — the graph set grows as
+   382→    // links are made, so a second building already in a linked graph is not
+   383→    // linked twice (and other valid() clauses are re-checked). NO maxNodes
+   384→    // cap here — Java getPotentialLinks/placed() link ALL valid consumers
+   385→    // (W12-R6 D2: the cap starved surge-tower auto-links); the cap lives
+   386→    // only in the "other node full" valid clause + onConfigureBuildTapped.
+   387→    if (!valid(t)) continue;
+   388→    graphs.add(t.power!.graph);
+   389→    others(t);
+   390→  }
+   391→}
+   392→
+   393→/**
+   394→ * Java PowerNode.overlaps(srcx, srcy, Tile other, Block otherBlock, range)
+   395→ * (PowerNode.java L199-202): circle vs the other block's rect, centered at
+   396→ * other.worldx() + otherBlock.offset (= tile.x * tilesize + offset).
+   397→ */
+   398→function powerNodeOverlapsPlacement(srcx: number, srcy: number, tile: Tile, otherBlock: Block, range: number): boolean {
+   399→  const s = otherBlock.size * tilesize;
+   400→  return circleOverlapsRect(srcx, srcy, range,
+   401→    tile.x * tilesize + otherBlock.offset - s / 2,
+   402→    tile.y * tilesize + otherBlock.offset - s / 2,
+   403→    s, s);
+   404→}
+   405→
+   406→/**
+   407→ * Java PowerNode.getNodeLinks(Tile, Block, Team, Cons) — the static
+   408→ * PLACEMENT-side scan (PowerNode.java L278-326): which autolinking power
+   409→ * nodes would link TO a block placed at `tile`. Used by the generic
+   410→ * Block.drawPotentialLinks preview (Java Block.java L512) and BuildingComp
+   411→ * .placed (the port's Building.placed has its own copy in building.ts).
+   412→ * Unlike getPotentialLinks there is NO maxNodes cap on the results.
+   413→ */
+   414→function powerNodeGetNodeLinks(tile: Tile, block: Block, team: Team, others: (node: Building) => void): void {
+   415→  const graphs = new Set<PowerGraph>();
+   416→  const tempBuilds: Building[] = [];
+   417→
+   418→  const valid = (other: Building): boolean =>
+   419→    other !== null &&
+   420→    other.tile !== tile &&
+   421→    other.power !== null &&
+   422→    isPowerNodeBlock(other.block!) &&
+   423→    (st<PowerNodeStats>(other.block!).autolink !== false) &&
+   424→    other.power.links.length < (st<PowerNodeStats>(other.block!).maxNodes ?? 3) &&
+   425→    // Java L282: node.overlaps(other.x, other.y, tile, block, node.laserRange * tilesize)
+   426→    powerNodeOverlapsPlacement(other.x, other.y, tile, block, (st<PowerNodeStats>(other.block!).laserRange ?? 6) * tilesize) &&
+   427→    other.team === team &&
+   428→    !graphs.has(other.power.graph) &&
+   429→    !insulatedRaycast(tile.x, tile.y, other.tileX, other.tileY) &&
+   430→    !isAdjacentAt(block, tile, other);
+   431→
+   432→  // Java scans the team buildingTree; the port's world.builds() cache can be
+   433→  // stale for update=false blocks (see powerNodeGetPotentialLinks) — refresh.
+   434→  world.invalidateBuildCache();
+   435→
+   436→  tempBuilds.length = 0;
+   437→  graphs.clear();
+   438→
+   439→  // add conducting graphs to prevent double link (Java L293-300: pure
+   440→  // consumers do not chain through each other)
+   441→  for (const p of block.getEdges()) {
+   442→    const t = world.tile(tile.x + p.x, tile.y + p.y);
+   443→    if (t !== null && t.build !== null && t.build.team === team && t.build.power !== null &&
+   444→      !(block.consumesPower && t.build.block!.consumesPower && !block.outputsPower && !t.build.block!.outputsPower)) {
+   445→      graphs.add(t.build.power.graph);
+   446→    }
+   447→  }
+   448→  if (tile.build !== null && tile.build.power !== null) {
+   449→    graphs.add(tile.build.power.graph);
+   450→  }
+   451→
+   452→  for (const build of world.builds()) {
+   453→    if (build.tile !== tile && valid(build) && !tempBuilds.includes(build)) {
+   454→      tempBuilds.push(build);
+   455→    }
+   456→  }
+   457→
+   458→  tempBuilds.sort((a, b) => {
+   459→    // Java L316-320: nodes first, then by distance to the tile (dst2(tile)
+   460→    // uses the tile's worldx/worldy, not drawx).
+   461→    const type = -Number(isPowerNodeBlock(a.block!)) + Number(isPowerNodeBlock(b.block!));
+   462→    if (type !== 0) return type;
+   463→    return a.dst2(tile.worldx(), tile.worldy()) - b.dst2(tile.worldx(), tile.worldy());
+   464→  });
+   465→
+   466→  for (const t of tempBuilds) {
+   467→    // Java L322-325: tempBuilds.each(valid, ...) — NO maxNodes cap here.
+   468→    if (!valid(t)) continue;
+   469→    graphs.add(t.power!.graph);
+   470→    others(t);
+   471→  }
+   472→}
+   473→
+   474→/**
+   475→ * Java BeamNodeBuild.couldConnect (BeamNode.java L162-187): whether a beam
+   476→ * could theoretically connect with the specified block at a position — scan
+   477→ * from the node along `direction`, blocked by insulated buildings and
+   478→ * power-connected team buildings, true once a tile of the target rectangle
+   479→ * is reached.
+   480→ */
+   481→function beamNodeCouldConnect(node: BeamNodeBuild, direction: number, target: Block, targetX: number, targetY: number): boolean {
+   482→  const offset = -Math.trunc((target.size - 1) / 2);
+   483→  const minX = targetX + offset, minY = targetY + offset;
+   484→  const maxX = targetX + offset + target.size - 1, maxY = targetY + offset + target.size - 1;
+   485→  const dir = Geometry.d4[direction];
+   486→
+   487→  const rangeOffset = Math.trunc(node.block.size / 2);
+   488→
+   489→  // find first block with power in range
+   490→  for (let j = 1 + rangeOffset; j <= node.range + rangeOffset; j++) {
+   491→    const other = world.tile(node.tile!.x + j * dir.x, node.tile!.y + j * dir.y);
+   492→
+   493→    if (other === null) return false;
+   494→
+   495→    // Java L173-178: hit insulated wall / any power-connected team building
+   496→    // (Tile.team() = build team, derelict when empty).
+   497→    if ((other.build !== null && other.build.isInsulated()) ||
+   498→      (other.block.hasPower && other.block.connectedPower && other.team() === node.team)) {
+   499→      return false;
+   500→    }
+   501→
+   502→    // within target rectangle
+   503→    if (other.x >= minX && other.y >= minY && other.x <= maxX && other.y <= maxY) {
+   504→      return true;
+   505→    }
+   506→  }
+   507→
+   508→  return false;
+   509→}
+   510→
+   511→/**
+   512→ * Java BeamNode.getNodeLinks (BeamNode.java L115-139): for each of the four
+   513→ * directions, the closest beam node that couldConnect(opposite direction) to
+   514→ * a block placed at `tile` (up to 4 results, one per direction). The Java
+   515→ * spatial ray-rect tree query is a prefilter — scanning the team's beam
+   516→ * nodes and testing couldConnect is equivalent (a node can only qualify for
+   517→ * the direction the placement lies in).
+   518→ */
+   519→function beamNodeGetNodeLinks(tile: Tile, block: Block, team: Team, others: (node: Building) => void): void {
+   520→  const cx = tile.x * tilesize + block.offset, cy = tile.y * tilesize + block.offset;
+   521→
+   522→  world.invalidateBuildCache();
+   523→
+   524→  const candidates: BeamNodeBuild[] = [];
+   525→  for (const build of world.builds()) {
+   526→    if (build.team === team && build instanceof BeamNodeBuild) candidates.push(build);
+   527→  }
+   528→
+   529→  for (let i = 0; i < 4; i++) {
+   530→    // Java L133: tempBuilds.min(b -> couldConnect((fi + 2) % 4, ...), b -> dst2(cx, cy))
+   531→    let closest: BeamNodeBuild | null = null;
+   532→    let closestDst = Infinity;
+   533→    for (const b of candidates) {
+   534→      if (beamNodeCouldConnect(b, (i + 2) % 4, block, tile.x, tile.y)) {
+   535→        const d = b.dst2(cx, cy);
+   536→        if (d < closestDst) {
+   537→          closestDst = d;
+   538→          closest = b;
+   539→        }
+   540→      }
+   541→    }
+   542→    if (closest !== null) others(closest);
+   543→  }
+   544→}
+   545→
+   546→/**
+   547→ * Java PowerNode.setupColor (L183-185) — block-level form (drawPlanConfigTop
+   548→ * L337 calls it with satisfaction 1; the build's draw uses its graph's).
+   549→ */
+   550→function powerNodeSetupColor(block: Block, satisfaction: number): void {
+   551→  const stats = st<PowerNodeStats>(block);
+   552→  Lod.update();
+   553→  Draw.color(
+   554→    tmpLaserColor
+   555→      .setc(stats.laserColor1 ?? Color.white)
+   556→      .lerp(stats.laserColor2 ?? Pal.powerLight, (1 - satisfaction) * 0.86 + Mathf.absin(3, 0.1))
+   557→      .aof(renderer.laserOpacity * ((stats.useLod ?? true) ? Lod.alpha2 : 1)),
+   558→  );
+   559→}
+   560→
+   561→/**
+   562→ * Java PowerNode.drawLaser (PowerNode.java L191-197) — module form shared by
+   563→ * PowerNodeBuild.drawLaser and drawPowerNodePlace. Insets both endpoints
+   564→ * along the axis by `size * tilesize / 2 - 1.5` so the laser does not overdraw
+   565→ * the node sprites, then Drawf.laser with laserScale/useLod.
+   566→ */
+   567→function powerNodeDrawLaserAt(
+   568→  block: Block,
+   569→  x1: number, y1: number, x2: number, y2: number,
+   570→  size1: number, size2: number,
+   571→  light = true,
+   572→): void {
+   573→  const sprites = powerNodeLaserSprites(block);
+   574→  if (sprites.laser === null || sprites.laserEnd === null) return;
+   575→
+   576→  const stats = st<PowerNodeStats>(block);
+   577→  const angle1 = Mathf.angleDeg(x2 - x1, y2 - y1);
+   578→  const vx = Mathf.cosDeg(angle1), vy = Mathf.sinDeg(angle1);
+   579→  const len1 = (size1 * tilesize) / 2 - 1.5;
+   580→  const len2 = (size2 * tilesize) / 2 - 1.5;
+   581→
+   582→  Drawf.laser(sprites.laser, sprites.laserEnd, sprites.laserEnd,
+   583→    x1 + vx * len1, y1 + vy * len1, x2 - vx * len2, y2 - vy * len2,
+   584→    stats.laserScale ?? 0.25, light, stats.useLod ?? true);
+   585→}
+   586→
+   587→// ===========================================================================
+   588→// PowerNode (also power-node-large, surge-tower, beam-link)
+   589→// ===========================================================================
+   590→
+   591→export class PowerNodeBuild extends BehaviorBuild {
+   592→  get laserRange(): number {
+   593→    return st<PowerNodeStats>(this.block).laserRange ?? 6;
+   594→  }
+   595→
+   596→  get maxNodes(): number {
+   597→    return st<PowerNodeStats>(this.block).maxNodes ?? 3;
+   598→  }
+   599→
+   600→  get autolink(): boolean {
+   601→    return st<PowerNodeStats>(this.block).autolink !== false;
+   602→  }
+   603→
+   604→  placed(): void {
+   605→    if (this.power!.links.length > 0) return;
+   606→
+   607→    this.getPotentialLinks((other) => {
+   608→      if (!this.power!.links.includes(other.pos())) {
+   609→        this.configureAny(other.pos());
+   610→      }
+   611→    });
+   612→
+   613→    super.placed();
+   614→  }
+   615→
+   616→  dropped(): void {
+   617→    this.power!.links.length = 0;
+   618→    this.updatePowerGraph();
+   619→  }
+   620→
+   621→  /** Java PowerNodeBuild.placed → PowerNode.getPotentialLinks(tile, team, cons). */
+   622→  getPotentialLinks(others: (build: Building) => void): void {
+   623→    powerNodeGetPotentialLinks(this.block!, this.tile!, this.team, others);
+   624→  }
+   625→  linkValid(other: Building | null, checkMaxNodes = true): boolean {
+   626→    // Java PowerNode.linkValid (L362-372) — sameBlockConnection: beam-link only
+   627→    // links to other beam-links (L363).
+   628→    if (
+   629→      this === other || other === null || !other.block!.hasPower || !other.block!.connectedPower ||
+   630→      this.team !== other.team ||
+   631→      (st<PowerNodeStats>(this.block).sameBlockConnection === true && this.block !== other.block)
+   632→    ) return false;
+   633→
+   634→    if (
+   635→      this.overlaps(other, this.laserRange * tilesize) ||
+   636→      (isPowerNodeBlock(other.block!) && this.overlapsXY(other.x, other.y, (st<PowerNodeStats>(other.block!).laserRange ?? 6) * tilesize, this))
+   637→    ) {
+   638→      if (checkMaxNodes && isPowerNodeBlock(other.block!)) {
+   639→        return other.power!.links.length < (st<PowerNodeStats>(other.block!).maxNodes ?? 3) || other.power!.links.includes(this.pos());
+   640→      }
+   641→      return true;
+   642→    }
+   643→    return false;
+   644→  }
+   645→
+   646→  /** PowerNode.overlaps(src, other, range). */
+   647→  protected overlaps(other: Building, range: number): boolean {
+   648→    return this.overlapsXY(this.x, this.y, range, other);
+   649→  }
+   650→
+   651→  protected overlapsXY(x: number, y: number, range: number, other: Building): boolean {
+   652→    const s = other.block!.size * tilesize;
+   653→    return circleOverlapsRect(x, y, range, other.x - s / 2, other.y - s / 2, s, s);
+   654→  }
+   655→
+   656→  /** Java PowerNode.insulated(Building, Building) (L378-380) → insulated(int,
+   657→   *  int, int, int) (L382-387): plain World.raycast between the anchor tiles
+   658→   *  (v159.7 has NO block-size adjustments). */
+   659→  insulatedFrom(other: Building): boolean {
+   660→    return insulatedRaycast(this.tileX, this.tileY, other.tileX, other.tileY);
+   661→  }
+   662→
+   663→  onConfigureBuildTapped(other: Building): boolean {
+   664→    if (this.linkValid(other)) {
+   665→      this.configure(other.pos());
+   666→      return false;
+   667→    }
+   668→
+   669→    if (this === other) {
+   670→      // double tapped: find links or clear them
+   671→      if (this.power!.links.length === 0) {
+   672→        const points: Point2[] = [];
+   673→        this.getPotentialLinks((link) => {
+   674→          if (!this.insulatedFrom(link) && points.length < this.maxNodes) {
+   675→            points.push(new Point2(link.tileX - this.tileX, link.tileY - this.tileY));
+   676→          }
+   677→        });
+   678→        this.configureAny(points);
+   679→      } else {
+   680→        this.configureAny([]);
+   681→      }
+   682→      this.deselect();
+   683→      return false;
+   684→    }
+   685→
+   686→    return true;
+   687→  }
+   688→
+   689→  /** Java PowerNodeBuild.linked (L515-517). */
+   690→  protected linked(other: Building): boolean {
+   691→    return this.power!.links.includes(other.pos());
+   692→  }
+   693→
+   694→  /** Java PowerNode.setupColor (L183-185): laser color lerped by (lack of)
+   695→   *  graph satisfaction + a slow pulse, alpha = laserOpacity * Lod.alpha2. */
+   696→  protected setupColor(satisfaction: number): void {
+   697→    powerNodeSetupColor(this.block, satisfaction);
+   698→  }
+   699→
+   700→  /** Java PowerNode.drawLaser (L187-197). */
+   701→  drawLaser(x1: number, y1: number, x2: number, y2: number, size1: number, size2: number, light = true): void {
+   702→    powerNodeDrawLaserAt(this.block!, x1, y1, x2, y2, size1, size2, light);
+   703→  }
+   704→
+   705→  /** Java LongPowerNodeBuild.warmup (L30) — renamed (Building.warmup() is a
+   706→   *  method in this port). */
+   707→  glowWarmup = 0;
+   708→
+   709→  /** Java LongPowerNodeBuild.updateTile (L33-37) — beam-link glow warmup only
+   710→   *  (vanilla's only LongPowerNode; other nodes have no updateTile). */
+   711→  updateTile(): void {
+   712→    if (this.block.name === 'beam-link') {
+   713→      this.glowWarmup = lerpDelta(this.glowWarmup, this.power!.links.length > 0 ? 1 : 0, 0.05);
+   714→    }
+   715→  }
+   716→
+   717→  draw(): void {
+   718→    if (!canDraw()) return;
+   719→    const region = findRegion(this.block.name);
+   720→    if (region !== null) Draw.rect(region, this.x, this.y);
+   721→
+   722→    // Java PowerNodeBuild.draw (L495-513): the sprite is drawn via drawCached
+   723→    // (super.draw()) there — drawn above here (pass-ordered port); the rest is
+   724→    // the laser half, verbatim.
+   725→    // Java PowerNodeBuild.draw (L495-513): lasers queue at Layer.power (70)
+   726→    // / the per-block powerLayer (77 beam-link) — z=80-darkness ordering via
+   727→    // queueZDraw (W12-F1 R3). Guard-wrap (NOT early return) so the
+   728→    // LongPowerNode glow below always runs (W12-F1 R4).
+   729→    //
+   730→    // ██████ R9-7 POWER-LINK INVARIANT (W17-A5) ██████
+   731→    // drawLinks() MUST be queued here UNCONDITIONALLY on every draw() — the
+   732→    // ONLY permitted gate is the Java L497 guard above (laserOpacity/payload/
+   733→    // derelict). Never gate it on fog/wasVisible/zoom/Lod/camera or any other
+   734→    // condition: that is how the links "disappeared" repeatedly (R9-7). See
+   735→    // the full regression history in the drawLinks() doc block below.
+   736→    if (!(Mathf.zero(renderer.laserOpacity) || this.isPayload() || this.team === Team.derelict)) {
+   737→      queueZDraw(st<PowerNodeStats>(this.block).powerLayer ?? Layer.power, () => {
+   738→        this.drawLinks();
+   739→      });
+   740→    }
+   741→
+   742→    // Java LongPowerNodeBuild.draw (L39-46): additive glow while linked.
+   743→    if (this.block.name === 'beam-link' && this.glowWarmup > 0.001) {
+   744→      const stats = st<PowerNodeStats>(this.block);
+   745→      const glow = findRegion(`${this.block.name}-glow`);
+   746→      if (glow !== null) {
+   747→        const glowMag = stats.glowMag ?? 0.6;
+   748→        Drawf.additive(
+   749→          glow,
+   750→          tmpLaserColor
+   751→            .setc(stats.glowColor ?? beamLinkGlowColor)
+   752→            .mulFloat(this.glowWarmup)
+   753→            .mulFloat(1 - glowMag + Mathf.absin(stats.glowScl ?? 16, glowMag)),
+   754→          this.x, this.y,
+   755→        );
+   756→      }
+   757→    }
+   758→  }
+   759→
+   760→  /**
+   761→   * Java PowerNodeBuild.draw laser half (PowerNode.java L495-513) — draws a
+   762→   * textured laser to every valid link, deduped between two PowerNodes by id
+   763→   * (the LOWER id draws the shared edge).
+   764→   *
+   765→   * ██████ R9-7 ANTI-REGRESSION INVARIANT (W17-A5) — READ BEFORE EDITING ██████
+   766→   *
+   767→   * REGRESSION HISTORY of "power connection lines disappeared" (chronic):
+   768→   *  - W3-N: original port drew plain Lines.line links (no texture) — worked.
+   769→   *  - W12-A3c: full Drawf.laser chain port (textured beam + caps + Lod +
+   770→   *    Layer.power z-order via queueZDraw). Static-verified only; the Erekir
+   771→   *    live pass never happened (W12-SUMMARY "live-verify pending").
+   772→   *  - W15 B2r2 (Dec 6 08:12): lasers verified LIVE on Serpulo
+   773→   *    (W15-B2r2-08b-power-links.png, "thin yellow beams").
+   774→   *  - W16 user report (R9-7): "lines DISAPPEARED again" — while the three
+   775→   *    power files (powerblocks/power2/renderer) were byte-identical to the
+   776→   *    W15-pushed tree (verified vs /tmp/mw-push) and zero src edits happened
+   777→   *    between the passing live evidence and the report (mtime sweep). The
+   778→   *    laser CODE was never the breaker.
+   779→   *
+   780→   * ROOT CAUSE of the chronic fragility (W17-A5 headless harness proof —
+   781→   * agent-ctx/w17a5-power-harness.ts, ALL PASS on the untouched tree):
+   782→   * the port, unlike Java's single z-sorted batch, renders lasers through a
+   783→   * DEFERRED queue (queueZDraw → blockrenderer.flushStaticZ at the
+   784→   * Layer.darkness boundary). Until W17-A5, flushStaticZ ran queued
+   785→   * callbacks bare: ONE throwing queued draw (prop/tall-block/turret/heat)
+   786→   * aborted the whole flush — leaving every power laser invisible for as
+   787→   * long as that entry kept throwing, while block sprites (drawn earlier in
+   788→   * the same pass) stayed visible: exactly "power lines disappeared" with
+   789→   * no power-file diff. Same bug class was already fixed for layer.ts
+   790→   * flushZ in W15-P2 — the static queue was missed.
+   791→   *
+   792→   * INVARIANTS (do not violate):
+   793→   *  1. drawLinks() is queued from draw() on EVERY frame — only the Java
+   794→   *     L497 guard may skip it (laserOpacity/payload/derelict).
+   795→   *  2. The queue must be flushed even when a render pass throws:
+   796→   *     blockrenderer.flushStaticZ isolates entries per-callback, and
+   797→   *     renderer.draw()'s end-of-frame safety net drains leftovers.
+   798→   *  3. Links DATA (power.links) and lasers are independent — the harness
+   799→   *     asserts both; a link regression shows as unpowered buildings, a
+   800→   *     draw regression as invisible-but-powered buildings.
+   801→   */
+   802→  drawLinks(): void {
+   803→    this.setupColor(this.power!.graph.getSatisfaction());
+   804→
+   805→    for (let i = 0; i < this.power!.links.length; i++) {
+   806→      const link = world.build(this.power!.links[i]);
+   807→
+   808→      if (!this.linkValid(link)) continue;
+   809→      if (link instanceof PowerNodeBuild && link.id >= this.id) continue;
+   810→
+   811→      this.drawLaser(this.x, this.y, link!.x, link!.y, this.block.size, link!.block!.size);
+   812→    }
+   813→
+   814→    Draw.reset();
+   815→  }
+   816→
+   817→  /** Java PowerNodeBuild.drawSelect (L444-455). */
+   818→  drawSelect(): void {
+   819→    if (st<PowerNodeStats>(this.block).drawRange === false) return;
+   820→
+   821→    Lines.stroke(1);
+   822→    Draw.color(Pal.accent);
+   823→    Drawf.circles(this.x, this.y, this.laserRange * tilesize);
+   824→    Draw.reset();
+   825→  }
+   826→
+   827→  /** Java PowerNodeBuild.drawConfigure (L457-488) — drawn by the block config
+   828→   *  overlay while this node is selected (Java BlockConfigFragment). */
+   829→  drawConfigure(): void {
+   830→    Drawf.circles(this.x, this.y, (this.block.size * tilesize) / 2 + 1 + Mathf.absin(Time.time, 4, 1));
+   831→
+   832→    if (st<PowerNodeStats>(this.block).drawRange !== false) {
+   833→      Drawf.circles(this.x, this.y, this.laserRange * tilesize);
+   834→
+   835→      for (let x = Math.trunc(this.tile!.x - this.laserRange - 2); x <= this.tile!.x + this.laserRange + 2; x++) {
+   836→        for (let y = Math.trunc(this.tile!.y - this.laserRange - 2); y <= this.tile!.y + this.laserRange + 2; y++) {
+   837→          const link = world.build(x, y);
+   838→
+   839→          if (link !== null && link !== this && this.linkValid(link, false)) {
+   840→            if (this.linked(link)) {
+   841→              Drawf.square(link.x, link.y, (link.block!.size * tilesize) / 2 + 1, Pal.place);
+   842→            }
+   843→          }
+   844→        }
+   845→      }
+   846→
+   847→      Draw.reset();
+   848→    } else {
+   849→      for (const i of this.power!.links) {
+   850→        const link = world.build(i);
+   851→        if (link !== null && this.linkValid(link, false)) {
+   852→          Drawf.square(link.x, link.y, (link.block!.size * tilesize) / 2 + 1, Pal.place);
+   853→        }
+   854→      }
+   855→    }
+   856→  }
+   857→}
+   858→
+   859→// ===========================================================================
+   860→// PowerNode.drawPlace / BeamNode.drawPlace (placement previews)
+   861→// ===========================================================================
+   862→
+   863→/**
+   864→ * Java PowerNode.drawPlace (L158-176): range circle (Pal.placing) + half-alpha
+   865→ * lasers to every potential link + Pal.place squares on them. Called from
+   866→ * drawPowerBlockPlace (the shared placement-ghost dispatcher in
+   867→ * production.ts drawBlockPlace, wired to the ghost by W12-A8).
+   868→ */
+   869→export function drawPowerNodePlace(block: Block, x: number, y: number): void {
+   870→  const tile = world.tile(x, y);
+   871→  if (tile === null) return;
+   872→
+   873→  const stats = st<PowerNodeStats>(block);
+   874→  if (stats.autolink === false) return;
+   875→
+   876→  Lines.stroke(1);
+   877→  Draw.color(Pal.placing);
+   878→  Drawf.circles(x * tilesize + block.offset, y * tilesize + block.offset, (stats.laserRange ?? 6) * tilesize);
+   879→
+   880→  powerNodeGetPotentialLinks(block, tile, Vars.player.team, (other) => {
+   881→    // Java L169: disabled/broken link color.
+   882→    Draw.color(stats.laserColor1 ?? Color.white, renderer.laserOpacity * 0.5);
+   883→    powerNodeDrawLaserAt(block, x * tilesize + block.offset, y * tilesize + block.offset, other.x, other.y, block.size, other.block!.size);
+   884→
+   885→    Drawf.square(other.x, other.y, (other.block!.size * tilesize) / 2 + 2, Pal.place);
+   886→  });
+   887→
+   888→  Draw.reset();
+   889→}
+   890→
+   891→/** Java Tile.relativeTo(x, y, cx, cy) static (Tile.java L103-112). */
+   892→function tileRelativeTo(x: number, y: number, cx: number, cy: number): number {
+   893→  if (Math.abs(x - cx) > Math.abs(y - cy)) {
+   894→    if (x <= cx - 1) return 0;
+   895→    if (x >= cx + 1) return 2;
+   896→  } else {
+   897→    if (y <= cy - 1) return 1;
+   898→    if (y >= cy + 1) return 3;
+   899→  }
+   900→  return -1;
+   901→}
+   902→
+   903→/**
+   904→ * Java BeamNode.drawPlace (L71-105): per-direction dash lines (Pal.placing) to
+   905→ * the max scan length (or the found block) + Pal.accent squares on found
+   906→ * power blocks. Called from drawPowerBlockPlace (see drawPowerNodePlace).
+   907→ */
+   908→export function drawBeamNodePlace(block: Block, x: number, y: number): void {
+   909→  const stats = st<BeamNodeStats>(block);
+   910→  const range = stats.range ?? 5;
+   911→
+   912→  for (let i = 0; i < 4; i++) {
+   913→    let maxLen = range + Math.trunc(block.size / 2);
+   914→    let dest: Building | null = null;
+   915→    const dir = Geometry.d4[i];
+   916→    const dx = dir.x, dy = dir.y;
+   917→    const offset = Math.trunc(block.size / 2);
+   918→    for (let j = 1 + offset; j <= range + offset; j++) {
+   919→      const other = world.build(x + j * dir.x, y + j * dir.y);
+   920→
+   921→      // hit insulated wall
+   922→      if (other !== null && other.isInsulated()) break;
+   923→
+   924→      // Java L87: hasPower + player team + not a PowerNode.
+   925→      if (other !== null && other.block!.hasPower && other.team === Vars.player.team && !isPowerNodeBlock(other.block!)) {
+   926→        maxLen = j;
+   927→        dest = other;
+   928→        break;
+   929→      }
+   930→    }
+   931→
+   932→    Drawf.dashLine(Pal.placing,
+   933→      x * tilesize + dx * ((tilesize * block.size) / 2 + 2),
+   934→      y * tilesize + dy * ((tilesize * block.size) / 2 + 2),
+   935→      x * tilesize + dx * maxLen * tilesize,
+   936→      y * tilesize + dy * maxLen * tilesize);
+   937→
+   938→    if (dest !== null) {
+   939→      Drawf.square(dest.x, dest.y, (dest.block!.size * tilesize) / 2 + 2.5, 0);
+   940→    }
+   941→  }
+   942→}
+   943→
+   944→/**
+   945→ * Java Block.drawPotentialLinks (Block.java L508-529) — the base
+   946→ * Block.drawPlace body for every power-connected block: half-alpha lasers
+   947→ * from each autolinking PowerNode / BeamNode that would link TO the
+   948→ * placement + Pal.place squares on those nodes.
+   949→ */
+   950→export function drawPotentialLinks(block: Block, x: number, y: number): void {
+   951→  if (!((block.consumesPower || block.outputsPower) && block.hasPower && block.connectedPower)) return;
+   952→  const tile = world.tile(x, y);
+   953→  if (tile === null) return;
+   954→
+   955→  powerNodeGetNodeLinks(tile, block, Vars.player.team, (other) => {
+   956→    // Java L513-517: node.laserColor1 at half laserOpacity, laser drawn with
+   957→    // the NODE's sprites/scale from the placement to the node.
+   958→    Draw.color(st<PowerNodeStats>(other.block!).laserColor1 ?? Color.white, renderer.laserOpacity * 0.5);
+   959→    powerNodeDrawLaserAt(other.block!,
+   960→      x * tilesize + block.offset, y * tilesize + block.offset, other.x, other.y,
+   961→      block.size, other.block!.size);
+   962→
+   963→    Drawf.square(other.x, other.y, (other.block!.size * tilesize) / 2 + 2, Pal.place);
+   964→  });
+   965→
+   966→  beamNodeGetNodeLinks(tile, block, Vars.player.team, (other) => {
+   967→    // Java L520-526: same for beam nodes — drawLaser from the NODE to the
+   968→    // placement (BeamNode.drawLaser L142-153; x1/y1 are the beam's origin).
+   969→    Draw.color(st<BeamNodeStats>(other.block!).laserColor1 ?? Color.white, renderer.laserOpacity * 0.5);
+   970→    if (other instanceof BeamNodeBuild) {
+   971→      other.drawLaser(other.x, other.y, x * tilesize + block.offset, y * tilesize + block.offset,
+   972→        block.size, other.block!.size);
+   973→    }
+   974→
+   975→    Drawf.square(other.x, other.y, (other.block!.size * tilesize) / 2 + 2, Pal.place);
+   976→  });
+   977→}
+   978→
+   979→/**
+   980→ * Java virtual Block.drawPlace dispatch for the power families — the single
+   981→ * entry point for the shared placement-ghost dispatcher (production.ts
+   982→ * drawBlockPlace, wired to the ghost by W12-A8):
+   983→ * - PowerNode.drawPlace (L159-176) for the power-node family,
+   984→ * - BeamNode.drawPlace (L72-105) for beam nodes,
+   985→ * - base Block.drawPlace (L491-494: drawPotentialLinks + no-op drawOverlay)
+   986→ *   for every other power-connected block.
+   987→ * Neither PowerNode nor BeamNode calls super.drawPlace (no potential links
+   988→ * when placing the nodes themselves).
+   989→ */
+   990→export function drawPowerBlockPlace(block: Block, x: number, y: number, _rotation: number, _valid: boolean): void {
+   991→  if (isPowerNodeBlock(block)) {
+   992→    drawPowerNodePlace(block, x, y);
+   993→  } else if (isBeamNodeBlockName(block.name)) {
+   994→    drawBeamNodePlace(block, x, y);
+   995→  } else {
+   996→    drawPotentialLinks(block, x, y);
+   997→  }
+   998→}
+   999→
+  1000→/** Minimal BuildPlan surface (inputhandler.ts BuildPlan) — structural type. */
+  1001→export interface PlanConfigTopPlan {
+  1002→  x: number;
+  1003→  y: number;
+  1004→  block: Block | null;
+  1005→  config: unknown;
+  1006→}
+  1007→
+  1008→/**
+  1009→ * Java PowerNode.drawPlanConfigTop (L335-351): while a build plan carrying a
+  1010→ * Point2[] link config is drawn (queued player plans, schematic ghosts,
+  1011→ * builder units — Java InputHandler L1469/L1842, BuilderComp L241,
+  1012→ * Schematics L273), draw the link lasers to the other plans the config
+  1013→ * points at. `list` is the plan list the config targets are searched in.
+  1014→ */
+  1015→export function drawPowerNodePlanConfigTop(plan: PlanConfigTopPlan, plans: Iterable<PlanConfigTopPlan>): void {
+  1016→  // Java: `plan.config instanceof Point2[] ps` (empty arrays pass).
+  1017→  if (plan.block === null) return;
+  1018→  if (!Array.isArray(plan.config)) return;
+  1019→  if (plan.config.length > 0 && !(plan.config[0] instanceof Point2)) return;
+  1020→
+  1021→  const block = plan.block;
+  1022→
+  1023→  // Java L337: setupColor(1f) — full satisfaction color.
+  1024→  powerNodeSetupColor(block, 1);
+  1025→  for (const point of plan.config as Point2[]) {
+  1026→    // Java planFinder (L330-332): another plan covering (fx, fy) with a
+  1027→    // power block — plan bounds x-(size-1)/2 .. x+size/2 (int division).
+  1028→    const fx = plan.x + point.x;
+  1029→    const fy = plan.y + point.y;
+  1030→
+  1031→    let otherReq: PlanConfigTopPlan | null = null;
+  1032→    for (const p of plans) {
+  1033→      if (p.block === null || p === plan) continue;
+  1034→      if (fx >= p.x - Math.trunc((p.block.size - 1) / 2) && fy >= p.y - Math.trunc((p.block.size - 1) / 2) &&
+  1035→        fx <= p.x + Math.trunc(p.block.size / 2) && fy <= p.y + Math.trunc(p.block.size / 2) &&
+  1036→        p.block.hasPower) {
+  1037→        otherReq = p;
+  1038→        break;
+  1039→      }
+  1040→    }
+  1041→
+  1042→    if (otherReq === null || otherReq.block === null) continue;
+  1043→
+  1044→    // Java L347: drawLaser(plan.drawx(), plan.drawy(), otherReq.drawx(),
+  1045→    // otherReq.drawy(), size, otherReq.block.size, false) — light=false.
+  1046→    powerNodeDrawLaserAt(block,
+  1047→      plan.x * tilesize + block.offset, plan.y * tilesize + block.offset,
+  1048→      otherReq.x * tilesize + otherReq.block.offset, otherReq.y * tilesize + otherReq.block.offset,
+  1049→      block.size, otherReq.block.size, false);
+  1050→  }
+  1051→  Draw.color();
+  1052→}
+  1053→
+  1054→// ===========================================================================
+  1055→// BeamNode (erekir) — line-of-sight power conduction
+  1056→// ===========================================================================
+  1057→
+  1058→export class BeamNodeBuild extends BehaviorBuild {
+  1059→  links: (Building | null)[] = [null, null, null, null];
+  1060→  dests: ({ x: number; y: number } | null)[] = [null, null, null, null];
+  1061→  lastChange = -2;
+  1062→
+  1063→  get range(): number {
+  1064→    return st<BeamNodeStats>(this.block).range ?? 5;
+  1065→  }
+  1066→
+  1067→  updateTile(): void {
+  1068→    if (this.lastChange !== world.tileChanges) {
+  1069→      this.lastChange = world.tileChanges;
+  1070→      this.updateDirections();
+  1071→    }
+  1072→  }
+  1073→
+  1074→  pickedUp(): void {
+  1075→    this.links.fill(null);
+  1076→    this.dests.fill(null);
+  1077→  }
+  1078→
+  1079→  updateDirections(): void {
+  1080→    for (let i = 0; i < 4; i++) {
+  1081→      const prev = this.links[i];
+  1082→      const dir = Geometry.d4[i];
+  1083→      this.links[i] = null;
+  1084→      this.dests[i] = null;
+  1085→      const offset = Math.trunc(this.block.size / 2);
+  1086→      // find first block with power in range
+  1087→      for (let j = 1 + offset; j <= this.range + offset; j++) {
+  1088→        const other = world.build(this.tile!.x + j * dir.x, this.tile!.y + j * dir.y);
+  1089→
+  1090→        // hit insulated wall
+  1091→        if (other !== null && other.isInsulated()) break;
+  1092→
+  1093→        // power nodes do NOT play nice with beam nodes; skip them
+  1094→        if (other !== null && other.block!.hasPower && other.block!.connectedPower && other.team === this.team && !isPowerNodeBlock(other.block!)) {
+  1095→          this.links[i] = other;
+  1096→          this.dests[i] = { x: this.tile!.x + j * dir.x, y: this.tile!.y + j * dir.y };
+  1097→          break;
+  1098→        }
+  1099→      }
+  1100→
+  1101→      const next = this.links[i];
+  1102→
+  1103→      if (next !== prev) {
+  1104→        // unlinked, disconnect and reflow
+  1105→        if (prev !== null && prev.isAdded() && prev.power !== null) {
+  1106→          const idx = prev.power.links.indexOf(this.pos());
+  1107→          if (idx !== -1) prev.power.links.splice(idx, 1);
+  1108→          const ownIdx = this.power!.links.indexOf(prev.pos());
+  1109→          if (ownIdx !== -1) this.power!.links.splice(ownIdx, 1);
+  1110→
+  1111→          const newgraph = new PowerGraph();
+  1112→          newgraph.reflow(this);
+  1113→
+  1114→          if (prev.power.graph !== newgraph) {
+  1115→            const og = new PowerGraph();
+  1116→            og.reflow(prev);
+  1117→          }
+  1118→        }
+  1119→
+  1120→        // linked to a new one, connect graphs
+  1121→        if (next !== null && next.power !== null) {
+  1122→          if (!this.power!.links.includes(next.pos())) this.power!.links.push(next.pos());
+  1123→          if (!next.power.links.includes(this.pos())) next.power.links.push(this.pos());
+  1124→
+  1125→          this.power!.graph.addGraph(next.power.graph);
+  1126→        }
+  1127→      }
+  1128→    }
+  1129→  }
+  1130→
+  1131→  /** BeamNode overrides getPowerConnections to use its links. */
+  1132→  getPowerConnections(out: Building[]): Building[] {
+  1133→    out.length = 0;
+  1134→    if (this.power === null) return out;
+  1135→    for (const l of this.links) {
+  1136→      if (l !== null && l.power !== null && l.team === this.team) out.push(l);
+  1137→    }
+  1138→    return out;
+  1139→  }
+  1140→
+  1141→  /** Java BeamNodeBuild.status (BeamNode.java L199-203). */
+  1142→  status(): BlockStatus {
+  1143→    if (this.power === null) return super.status();
+  1144→    const balance = this.power.graph.getPowerBalance();
+  1145→    if (balance > 0) return BlockStatus.active;
+  1146→    if (balance < 0 && this.power.graph.getLastPowerStored() > 0) return BlockStatus.noOutput;
+  1147→    return BlockStatus.noInput;
+  1148→  }
+  1149→
+  1150→  /**
+  1151→   * Java BeamNode.drawLaser (L141-153) — used by placement previews
+  1152→   * (Block.drawPotentialLinks → BeamNode.getNodeLinks). x1/y1 are the
+  1153→   * coordinates of the node the beam is drawn FROM.
+  1154→   */
+  1155→  drawLaser(x1: number, y1: number, x2: number, y2: number, size1: number, size2: number): void {
+  1156→    const stats = st<BeamNodeStats>(this.block);
+  1157→    const sprites = beamNodeLaserSprites(this.block);
+  1158→    if (sprites.laser === null || sprites.laserEnd === null) return;
+  1159→
+  1160→    const w = stats.laserWidth ?? 0.4;
+  1161→    // Java L144 (verbatim — y2 - y1, not y1 - y2).
+  1162→    const dst = Math.max(Math.abs(x1 - x2), Math.abs(y2 - y1)) / tilesize;
+  1163→    const sizeOff = dst * tilesize - ((size1 + size2) * tilesize) / 2;
+  1164→
+  1165→    // don't draw lasers for adjacent blocks (Java L148 — `size` is this
+  1166→    // node's own block size, not size1).
+  1167→    if (dst > 1 + Math.trunc(this.block.size / 2)) {
+  1168→      const point = Geometry.d4i(tileRelativeTo(x1, y1, x2, y2));
+  1169→      const poff = tilesize / 2;
+  1170→      Drawf.laser(sprites.laser, sprites.laserEnd,
+  1171→        x1 + poff * this.block.size * point.x, y1 + poff * this.block.size * point.y,
+  1172→        x1 + (poff * this.block.size + sizeOff) * point.x, y1 + (poff * this.block.size + sizeOff) * point.y,
+  1173→        w);
+  1174→    }
+  1175→  }
+  1176→
+  1177→  draw(): void {
+  1178→    if (!canDraw()) return;
+  1179→    const region = findRegion(this.block.name);
+  1180→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1181→
+  1182→    // Java BeamNodeBuild.draw (L206-233): sprite via super.draw() (above),
+  1183→    // then beams at Layer.power — verbatim below.
+  1184→    //
+  1185→    // R9-7 POWER-LINK INVARIANT (W17-A5): drawBeamLasers() is queued
+  1186→    // UNCONDITIONALLY (only the Java L210 guard); see the full history in
+  1187→    // PowerNodeBuild.drawLinks() — the same rules apply here.
+  1188→    if (Mathf.zero(renderer.laserOpacity) || this.team === Team.derelict) return;
+  1189→
+  1190→    // W12-F1 R3: beams queue at Layer.power (70) for the z=80-darkness
+  1191→    // ordering.
+  1192→    queueZDraw(Layer.power, () => this.drawBeamLasers());
+  1193→  }
+  1194→
+  1195→  /** BeamNodeBuild.draw laser half (Java L213-233). */
+  1196→  private drawBeamLasers(): void {
+  1197→    const stats = st<BeamNodeStats>(this.block);
+  1198→    // Java L213-214: color lerped by (lack of) satisfaction, alpha laserOpacity.
+  1199→    Draw.colorLerp(stats.laserColor1 ?? Color.white, stats.laserColor2 ?? beamNodeLaserColor2,
+  1200→      (1 - this.power!.graph.getSatisfaction()) * 0.86 + Mathf.absin(3, 0.1));
+  1201→    Draw.alpha(renderer.laserOpacity);
+  1202→    const w = (stats.laserWidth ?? 0.4) + Mathf.absin(stats.pulseScl ?? 7, stats.pulseMag ?? 0.05);
+  1203→
+  1204→    const sprites = beamNodeLaserSprites(this.block);
+  1205→    if (sprites.laser === null || sprites.laserEnd === null) {
+  1206→      Draw.reset();
+  1207→      return;
+  1208→    }
+  1209→
+  1210→    for (let i = 0; i < 4; i++) {
+  1211→      const link = this.links[i];
+  1212→      // Java L218-220 guard. links[i].wasVisible is true in Java for any
+  1213→      // updated building (updateFogVisibility sets it immediately without
+  1214→      // fog); this port has no fog tracking — treated as true.
+  1215→      if (this.dests[i] === null || link === null) continue;
+  1216→
+  1217→      const linkIsBeam = link instanceof BeamNodeBuild;
+  1218→      const linkRange = linkIsBeam ? (st<BeamNodeStats>(link.block!).range ?? 5) : 0;
+  1219→      if (!linkIsBeam ||
+  1220→        (link.tileX !== this.tileX && link.tileY !== this.tileY) ||
+  1221→        (link.id > this.id && this.range >= linkRange) || this.range > linkRange) {
+  1222→
+  1223→        const dst = Math.max(Math.abs(this.dests[i]!.x - this.tile!.x), Math.abs(this.dests[i]!.y - this.tile!.y));
+  1224→        // don't draw lasers for adjacent blocks
+  1225→        if (dst > 1 + Math.trunc(this.block.size / 2)) {
+  1226→          const point = Geometry.d4[i];
+  1227→          const poff = tilesize / 2;
+  1228→          // Java L227: from this node's edge to half a tile before the dest
+  1229→          // tile center (dests[i].worldx()/worldy() = tile * tilesize).
+  1230→          Drawf.laser(sprites.laser, sprites.laserEnd,
+  1231→            this.x + poff * this.block.size * point.x, this.y + poff * this.block.size * point.y,
+  1232→            this.dests[i]!.x * tilesize - poff * point.x, this.dests[i]!.y * tilesize - poff * point.y,
+  1233→            w);
+  1234→        }
+  1235→      }
+  1236→    }
+  1237→
+  1238→    Draw.reset();
+  1239→  }
+  1240→}
+  1241→
+  1242→// ===========================================================================
+  1243→// Battery
+  1244→// ===========================================================================
+  1245→
+  1246→export class BatteryBuild extends BehaviorBuild {
+  1247→  warmupValue(): number {
+  1248→    return this.power!.status;
+  1249→  }
+  1250→
+  1251→  /** Java BatteryBuild.status (Battery.java L99-103): empty → noInput, full
+  1252→   *  → active, partially charged → noOutput (not the generic blink). */
+  1253→  status(): BlockStatus {
+  1254→    if (this.power === null) return super.status();
+  1255→    if (Mathf.equal(this.power.status, 0, 0.001)) return BlockStatus.noInput;
+  1256→    if (Mathf.equal(this.power.status, 1, 0.001)) return BlockStatus.active;
+  1257→    return BlockStatus.noOutput;
+  1258→  }
+  1259→
+  1260→  overwrote(previous: Building[]): void {
+  1261→    for (const other of previous) {
+  1262→      if (other.power !== null && other.block!.consPower !== null && other.block!.consPower.buffered) {
+  1263→        const amount = other.block!.consPower.capacity * other.power.status;
+  1264→        this.power!.status = Mathf.clamp(this.power!.status + amount / this.block.consPower!.capacity, 0, 1);
+  1265→      }
+  1266→    }
+  1267→  }
+  1268→
+  1269→  draw(): void {
+  1270→    if (!canDraw()) return;
+  1271→    const region = findRegion(this.block.name);
+  1272→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1273→    if (this.power!.status > 0.01) {
+  1274→      const lights = findRegion(`${this.block.name}-lights`);
+  1275→      if (lights !== null) {
+  1276→        Draw.color('#fefd7f');
+  1277→        Draw.rect(lights, this.x, this.y);
+  1278→        Draw.color();
+  1279→      }
+  1280→    }
+  1281→  }
+  1282→}
+  1283→
+  1284→// ===========================================================================
+  1285→// PowerGenerator base
+  1286→// ===========================================================================
+  1287→
+  1288→export class GeneratorBuild extends BehaviorBuild {
+  1289→  generateTime = 0;
+  1290→  /** The efficiency of the producer. 1.0 = 100%. */
+  1291→  productionEfficiency = 0;
+  1292→
+  1293→  get powerProduction(): number {
+  1294→    return st<PowerGeneratorStats>(this.block).powerProduction ?? 0;
+  1295→  }
+  1296→
+  1297→  warmupValue(): number {
+  1298→    return this.enabled ? this.productionEfficiency : 0;
+  1299→  }
+  1300→
+  1301→  getPowerProduction(): number {
+  1302→    return this.enabled ? this.powerProduction * this.productionEfficiency : 0;
+  1303→  }
+  1304→
+  1305→  ambientVolume(): number {
+  1306→    return Mathf.clamp(this.productionEfficiency);
+  1307→  }
+  1308→
+  1309→  version(): number {
+  1310→    return 1;
+  1311→  }
+  1312→
+  1313→  write(write: Writes): void {
+  1314→    write.f(this.productionEfficiency);
+  1315→    write.f(this.generateTime);
+  1316→  }
+  1317→
+  1318→  read(read: Reads, revision: number): void {
+  1319→    this.productionEfficiency = read.f();
+  1320→    // Java GeneratorBuild.read: generateTime only exists since revision 1.
+  1321→    if (revision >= 1) {
+  1322→      this.generateTime = read.f();
+  1323→    }
+  1324→  }
+  1325→}
+  1326→
+  1327→// ===========================================================================
+  1328→// ConsumeGenerator (combustion/steam/rtg/chemical/pyrolysis/differential)
+  1329→// ===========================================================================
+  1330→
+  1331→export class ConsumeGeneratorBuild extends GeneratorBuild {
+  1332→  /** Java field `warmup` (renamed: Building.warmup() is a method in the port). */
+  1333→  warmupv = 0;
+  1334→  totalTime = 0;
+  1335→  efficiencyMultiplier = 1;
+  1336→  /** Java ConsumeGeneratorBuild.itemDurationMultiplier (per-fuel burn length). */
+  1337→  itemDurationMultiplier = 1;
+  1338→
+  1339→  get itemDuration(): number {
+  1340→    return st<ConsumeGeneratorStats>(this.block).itemDuration ?? 120;
+  1341→  }
+  1342→
+  1343→  /** Java ConsumeGeneratorBuild.warmup() override. */
+  1344→  warmup(): number {
+  1345→    return this.warmupv;
+  1346→  }
+  1347→
+  1348→  /** Java ConsumeGeneratorBuild.updateEfficiencyMultiplier — replaces the base
+  1349→   * method entirely (efficiencyScale is not applied for consume generators):
+  1350→   * keep the last fuel's efficiency multiplier while it is still burning. */
+  1351→  updateEfficiencyMultiplier(): void {
+  1352→    const filterItem = filterItemOf(this.block);
+  1353→    const filterLiquid = filterLiquidOf(this.block);
+  1354→    if (filterItem !== null) {
+  1355→      const m = (filterItem as unknown as Consume).efficiencyMultiplier(this);
+  1356→      if (m > 0) this.efficiencyMultiplier = m;
+  1357→    } else if (filterLiquid !== null) {
+  1358→      const m = filterLiquid.efficiencyMultiplier(this);
+  1359→      if (m > 0) this.efficiencyMultiplier = m;
+  1360→    }
+  1361→  }
+  1362→
+  1363→  updateTile(): void {
+  1364→    const stats = st<ConsumeGeneratorStats>(this.block);
+  1365→    const valid = this.efficiency > 0;
+  1366→
+  1367→    this.warmupv = lerpDelta(this.warmupv, valid ? 1 : 0, stats.warmupSpeed ?? 0.05);
+  1368→
+  1369→    this.productionEfficiency = this.efficiency * this.efficiencyMultiplier;
+  1370→    this.totalTime += this.warmupv * Time.delta;
+  1371→
+  1372→    if (valid && (stats.effectChance ?? 0) > 0 && Math.random() < (stats.effectChance ?? 0) * Time.delta) {
+  1373→      runEffect(stats.generateEffect, this.x + randomRange(stats.generateEffectRange ?? 3), this.y + randomRange(stats.generateEffectRange ?? 3));
+  1374→    }
+  1375→
+  1376→    // make sure the multiplier doesn't change when there is nothing to consume while it's still running
+  1377→    const filterItem = filterItemOf(this.block);
+  1378→    const consumed = filterItem !== null && filterItem.getConsumed !== undefined ? filterItem.getConsumed(this) : null;
+  1379→    if (filterItem !== null && valid && stats.itemDurationMultipliers != null && stats.itemDurationMultipliers.size > 0 && consumed !== null) {
+  1380→      this.itemDurationMultiplier = stats.itemDurationMultipliers.get(consumed) ?? 1;
+  1381→    }
+  1382→
+  1383→    // take in items periodically
+  1384→    if (this.block.hasItems && valid && this.generateTime <= 0) {
+  1385→      this.consume();
+  1386→      runEffect(stats.consumeEffect, this.x + randomRange(stats.generateEffectRange ?? 3), this.y + randomRange(stats.generateEffectRange ?? 3));
+  1387→      this.generateTime = 1;
+  1388→    }
+  1389→
+  1390→    if (stats.outputLiquid != null) {
+  1391→      const added = Math.min(
+  1392→        this.productionEfficiency * this.delta() * stats.outputLiquid.amount,
+  1393→        this.block.liquidCapacity - this.liquids!.get(stats.outputLiquid.liquid)
+  1394→      );
+  1395→      this.liquids!.add(stats.outputLiquid.liquid, added);
+  1396→      this.dumpLiquid(stats.outputLiquid.liquid);
+  1397→
+  1398→      if (stats.explodeOnFull === true && this.liquids!.get(stats.outputLiquid.liquid) >= this.block.liquidCapacity - 0.01) {
+  1399→        this.kill();
+  1400→      }
+  1401→    }
+  1402→
+  1403→    // generation time always goes down, but only at the end so
+  1404→    // consumeTriggerValid doesn't assume fake items
+  1405→    this.generateTime -= this.delta() / (this.itemDuration * this.itemDurationMultiplier);
+  1406→    if (this.generateTime < 0) this.generateTime = 0;
+  1407→  }
+  1408→
+  1409→  consumeTriggerValid(): boolean {
+  1410→    return this.generateTime > 0;
+  1411→  }
+  1412→
+  1413→  // Java ConsumeGeneratorBuild does not override write/read: only the two
+  1414→  // PowerGeneratorBuild floats (productionEfficiency, generateTime) persist.
+  1415→  // warmup is runtime-only.
+  1416→}
+  1417→
+  1418→// ===========================================================================
+  1419→// ThermalGenerator
+  1420→// ===========================================================================
+  1421→
+  1422→export class ThermalGeneratorBuild extends GeneratorBuild {
+  1423→  sum = 0;
+  1424→
+  1425→  updateTile(): void {
+  1426→    const stats = st<ThermalGeneratorStats>(this.block);
+  1427→    this.productionEfficiency = this.sum;
+  1428→
+  1429→    if (this.productionEfficiency > 0.1 && Math.random() < Math.min(stats.effectChance ?? 0.06, 1) * Time.delta) {
+  1430→      runEffect(stats.generateEffect, this.x + randomRange(3), this.y + randomRange(3));
+  1431→    }
+  1432→
+  1433→    if (stats.outputLiquid != null) {
+  1434→      const added = Math.min(
+  1435→        this.productionEfficiency * this.delta() * stats.outputLiquid.amount,
+  1436→        this.block.liquidCapacity - this.liquids!.get(stats.outputLiquid.liquid)
+  1437→      );
+  1438→      this.liquids!.add(stats.outputLiquid.liquid, added);
+  1439→      this.dumpLiquid(stats.outputLiquid.liquid);
+  1440→    }
+  1441→  }
+  1442→
+  1443→  afterPickedUp(): void {
+  1444→    super.afterPickedUp();
+  1445→    this.sum = 0;
+  1446→  }
+  1447→
+  1448→  onProximityAdded(): void {
+  1449→    super.onProximityAdded();
+  1450→    const stats = st<ThermalGeneratorStats>(this.block);
+  1451→    if (stats.attribute != null) {
+  1452→      this.sum = this.block.sumAttribute(stats.attribute, this.tile!.x, this.tile!.y);
+  1453→    }
+  1454→  }
+  1455→}
+  1456→
+  1457→// ===========================================================================
+  1458→// SolarGenerator + PowerSource
+  1459→// ===========================================================================
+  1460→
+  1461→export class SolarGeneratorBuild extends GeneratorBuild {
+  1462→  updateTile(): void {
+  1463→    // Java: solarMultiplier * maxZero(light.env() + (lighting ? 1 - ambientLight.a : 1))
+  1464→    this.productionEfficiency = this.enabled
+  1465→      ? state.rules.solarMultiplier * Math.max(0, state.rules.attributes.get('light') + (state.rules.lighting ? 1 - state.rules.ambientLight.a : 1))
+  1466→      : 0;
+  1467→  }
+  1468→}
+  1469→
+  1470→/**
+  1471→ * PowerSource — produces unconditionally.
+  1472→ *
+  1473→ * W17-A8 (net world-load fix): Java PowerSourceBuild extends PowerNodeBuild
+  1474→ * (world/blocks/sandbox/PowerSource.java L15-27), NOT GeneratorBuild. The old
+  1475→ * GeneratorBuild modeling added read()/write() of two floats
+  1476→ * (productionEfficiency/generateTime) that vanilla never writes for this block
+  1477→ * — every save/net stream containing a power-source desynced (the multiplayer
+  1478→ * world load threw "Out of bounds access" at the first power-source chunk).
+  1479→ * Wire format now matches Java exactly: base Building IO + PowerModule links.
+  1480→ */
+  1481→export class PowerSourceBuild extends PowerNodeBuild {
+  1482→  /** Java PowerSourceBuild.onProximityUpdate (L20-25). */
+  1483→  onProximityUpdate(): void {
+  1484→    super.onProximityUpdate();
+  1485→    if (!this.allowUpdate()) {
+  1486→      this.enabled = false;
+  1487→    }
+  1488→  }
+  1489→
+  1490→  /** Java PowerSourceBuild.getPowerProduction (L27-30): unconditional while enabled. */
+  1491→  getPowerProduction(): number {
+  1492→    return this.enabled ? (st<PowerGeneratorStats>(this.block).powerProduction ?? 10000) : 0;
+  1493→  }
+  1494→}
+  1495→
+  1496→// ===========================================================================
+  1497→// NuclearReactor (thorium-reactor)
+  1498→// ===========================================================================
+  1499→
+  1500→export class NuclearReactorBuild extends GeneratorBuild {
+  1501→  heat = 0;
+  1502→
+  1503→  get fuelItem(): Item | null {
+  1504→    const f = st<NuclearReactorStats>(this.block).fuelItem ?? null;
+  1505→    if (f === null) return null;
+  1506→    return typeof f !== 'string' ? f : content.getByName<Item>(ContentType.item, f);
+  1507→  }
+  1508→
+  1509→  updateTile(): void {
+  1510→    const stats = st<NuclearReactorStats>(this.block);
+  1511→    const fuelItem = this.fuelItem;
+  1512→    if (fuelItem === null) return;
+  1513→
+  1514→    const fuel = this.items!.get(fuelItem);
+  1515→    const fullness = fuel / this.block.itemCapacity;
+  1516→    this.productionEfficiency = fullness;
+  1517→
+  1518→    if (fuel > 0 && this.enabled) {
+  1519→      this.heat += fullness * (stats.heating ?? 0.001) * Math.min(this.delta(), 4);
+  1520→
+  1521→      if (this.timer(Timers.fuel, (stats.itemDuration ?? 120) / this.timeScaleValue())) {
+  1522→        this.consume();
+  1523→      }
+  1524→    } else {
+  1525→      this.productionEfficiency = 0;
+  1526→      this.heat = Math.max(0, this.heat - Time.delta / 30);
+  1527→    }
+  1528→
+  1529→    if (this.heat > 0) {
+  1530→      const maxUsed = Math.min(this.liquids!.currentAmount(), this.heat / (stats.coolantPower ?? 0.15));
+  1531→      this.heat -= maxUsed * (stats.coolantPower ?? 0.15);
+  1532→      this.liquids!.remove(this.liquids!.current(), maxUsed);
+  1533→    }
+  1534→
+  1535→    this.heat = Mathf.clamp(this.heat);
+  1536→
+  1537→    if (this.heat >= 0.999) {
+  1538→      runEffect('blastExplosion', this.x, this.y);
+  1539→      playSound('bigExplosion', this.x, this.y);
+  1540→      this.kill();
+  1541→    }
+  1542→  }
+  1543→
+  1544→  write(write: Writes): void {
+  1545→    super.write(write);
+  1546→    write.f(this.heat);
+  1547→  }
+  1548→
+  1549→  read(read: Reads, revision: number): void {
+  1550→    super.read(read, revision);
+  1551→    this.heat = read.f();
+  1552→  }
+  1553→}
+  1554→

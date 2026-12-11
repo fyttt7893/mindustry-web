@@ -33,7 +33,8 @@ import {
   ItemStack, Item, Liquid, Planet, SectorPreset, StatusEffect, ItemModule,
 } from '@/game/mindustry/type/types';
 import { UnitType } from '@/game/mindustry/content/units';
-import { Block, ConsumeItems } from '@/game/mindustry/world/block';
+import { Block, BlockFlag, ConsumeItems } from '@/game/mindustry/world/block';
+import { Time } from '@/game/arc/util/time';
 import { SerpuloTechTree, ErekirTechTree } from '@/game/mindustry/content/techtree';
 import type { TechNode as TechNodeData, TechObjective } from '@/game/mindustry/content/techtree';
 import { state } from '@/game/mindustry/core/state';
@@ -716,6 +717,9 @@ export function isSectorCaptured(planetName: string, sectorId: number): boolean 
 export function markSectorBase(planetName: string, sectorId: number): void {
   const key = `sector-base-${planetName}-${sectorId}`;
   if (!appSettings().getBool(key, false)) appSettings().putBool(key, true);
+  // W20-A7: remember the id — the launch-logistics eachImportSource iterates
+  // every sector that can have a base (numbered sectors have no preset entry)
+  knownSectorIds(planetName).add(sectorId);
 }
 
 // ---------------------------------------------------------------------------
@@ -814,6 +818,9 @@ export function bankCurrentSectorItems(): void {
   // SectorInfo.prepare L211-219 (W18-A10): bestCoreType + wave at the bank.
   appSettings().putInt(bestCoreKey(key.planet, key.id), liveBestCoreSize());
   appSettings().putInt(sectorWaveKey(key.planet, key.id), state.wave);
+  // W20-A7: export/import means are part of the sector save too
+  // (SectorInfo state written on every save).
+  persistSectorStats(key.planet, key.id);
   bankedRunKey = `${key.planet}-${key.id}`;
 }
 
@@ -876,6 +883,8 @@ export function saveSectorAtCapture(): void {
   appSettings().putJson(sectorItemsKey(key.planet, key.id), snapshotCoreItems());
   appSettings().putInt(bestCoreKey(key.planet, key.id), liveBestCoreSize());
   appSettings().putInt(sectorWaveKey(key.planet, key.id), state.wave);
+  // W20-A7: the sector save written at capture carries the SectorInfo stats.
+  persistSectorStats(key.planet, key.id);
 }
 
 /** Whether a banked item storage exists for this sector (re-entry gate). */
@@ -892,6 +901,405 @@ export function loadSectorItems(planet: string, id: number): Record<string, numb
 export function saveSectorItems(planet: string, id: number, bank: Record<string, number>): void {
   appSettings().putJson(sectorItemsKey(planet, id), bank);
 }
+
+// ---------------------------------------------------------------------------
+// SectorInfo launch logistics — Java mindustry/game/SectorInfo.java
+// (W20-A7: export/import statistics, launch destination, import cooldown
+// timers, and the Universe launch-resource seq — the state the campaign
+// LaunchPad / LandingPad / Accelerator read & write)
+// ---------------------------------------------------------------------------
+
+/** arc WindowedMean (arc-core/src/arc/math/WindowedMean.java) — 1:1 subset. */
+class WindowedMean {
+  private readonly values: number[];
+  private addedValues = 0;
+  private lastValue = 0;
+
+  constructor(windowSize: number) {
+    this.values = new Array<number>(windowSize).fill(0);
+  }
+
+  /** Java add(float): replaces the oldest value once the window is full. */
+  add(value: number): void {
+    if (this.addedValues < this.values.length) this.addedValues++;
+    this.values[this.lastValue++] = value;
+    if (this.lastValue > this.values.length - 1) this.lastValue = 0;
+  }
+
+  /** Java rawMean(): usable before the window has enough data. */
+  rawMean(): number {
+    if (this.addedValues === 0) return 0;
+    let sum = 0;
+    const n = this.hasEnoughData() ? this.values.length : this.lastValue;
+    for (let i = 0; i < n; i++) sum += this.values[i];
+    return sum / this.addedValues;
+  }
+
+  /** Java fill(float). */
+  fill(value: number): void {
+    this.values.fill(value);
+    this.addedValues = this.values.length;
+    this.lastValue = 0;
+  }
+
+  hasEnoughData(): boolean {
+    return this.addedValues >= this.values.length;
+  }
+}
+
+/** Java SectorInfo.ExportStat (L354-365) — counter + windowed mean. */
+export class ExportStat {
+  counter = 0;
+  mean = 0;
+  readonly means = new WindowedMean(valueWindow);
+  loaded = false;
+}
+
+/** Java SectorInfo.valueWindow = 60 (average window size in samples). */
+const valueWindow = 60;
+/** Java SectorInfo.refreshPeriod = 60 (refresh period of export in ticks). */
+const refreshPeriod = 60;
+
+function sectorDestinationKey(planet: string, id: number): string {
+  return `sector-destination-${planet}-${id}`;
+}
+function sectorExportKey(planet: string, id: number): string {
+  return `sector-export-${planet}-${id}`;
+}
+function sectorImportKey(planet: string, id: number): string {
+  return `sector-import-${planet}-${id}`;
+}
+
+/**
+ * Java SectorInfo.destination (L52): the sector launch pads in `<planet>-<id>`
+ * export to. Stored as the sector key of the destination (null when unset).
+ */
+export function sectorDestination(planet: string, id: number): { planet: string; id: number } | null {
+  const raw = appSettings().getJson<{ planet: string; id: number } | null>(sectorDestinationKey(planet, id), null);
+  return raw !== null && typeof raw.planet === 'string' && Number.isFinite(raw.id) ? raw : null;
+}
+
+/** Java LaunchPad.buildConfiguration L194-197 (info.destination = other). */
+export function setSectorDestination(planet: string, id: number, dest: { planet: string; id: number } | null): void {
+  if (dest === null) appSettings().remove(sectorDestinationKey(planet, id));
+  else appSettings().putJson(sectorDestinationKey(planet, id), dest);
+}
+
+/** Reads a sector's persisted export/import means (Java info.export / .imports). */
+function loadSectorStats(planet: string, id: number, key: (p: string, i: number) => string): Record<string, number> {
+  return appSettings().getJson<Record<string, number>>(key(planet, id), {});
+}
+
+function saveSectorStats(planet: string, id: number, key: (p: string, i: number) => string, means: Record<string, number>): void {
+  appSettings().putJson(key(planet, id), means);
+}
+
+// -- runtime statistics for the sector being played (Java SectorInfo fields) --
+
+/** Java SectorInfo.export — runtime stats of the CURRENT sector. */
+const exportStats = new Map<string, ExportStat>();
+/** Java SectorInfo.imports — runtime stats of the CURRENT sector. */
+const importStats = new Map<string, ExportStat>();
+/** Java SectorInfo.importCooldownTimers (L84) — CURRENT sector only. */
+const importCooldownTimers = new Map<string, number>();
+/** Java SectorInfo.time (Interval) — refresh timer for updateSectorInfo(). */
+let sectorInfoTimer = 0;
+
+function statFor(map: Map<string, ExportStat>, item: Item): ExportStat {
+  let stat = map.get(item.name);
+  if (stat === undefined) {
+    stat = new ExportStat();
+    map.set(item.name, stat);
+  }
+  return stat;
+}
+
+/**
+ * Reloads the played sector's runtime stats from the persisted means (the
+ * port analog of Java loading SectorInfo from the sector save — means are
+ * restored and marked `loaded` so the first updateStats does not zero them).
+ */
+function loadSectorInfoRuntime(planet: string, id: number): void {
+  exportStats.clear();
+  importStats.clear();
+  importCooldownTimers.clear();
+  sectorInfoTimer = 0;
+  const seed = (map: Map<string, ExportStat>, key: (p: string, i: number) => string): void => {
+    for (const [name, mean] of Object.entries(loadSectorStats(planet, id, key))) {
+      const item = content.getByName<Item>(ContentType.item, name);
+      if (item == null) continue;
+      const stat = statFor(map, item);
+      stat.mean = mean;
+      // Java updateStats L299-303: !stat.loaded → means.fill(stat.mean)
+      stat.means.fill(mean);
+      stat.loaded = true;
+    }
+  };
+  seed(exportStats, sectorExportKey);
+  seed(importStats, sectorImportKey);
+}
+
+/**
+ * Java SectorInfo.handleItemExport (L118-125) — a launch pad payload left the
+ * CURRENT sector with this stack.
+ */
+export function handleItemExport(item: Item, amount: number): void {
+  statFor(exportStats, item).counter += amount;
+}
+
+/**
+ * Java SectorInfo.handleItemImport (L128-130) — a landing pad in the CURRENT
+ * sector received items.
+ */
+export function handleItemImport(item: Item, amount: number): void {
+  statFor(importStats, item).counter += amount;
+}
+
+/** Java SectorInfo.updateStats (L297-309) — per-refresh-window mean update. */
+function updateStats(map: Map<string, ExportStat>): void {
+  for (const stat of map.values()) {
+    // initialize stat after loading
+    if (!stat.loaded) {
+      stat.means.fill(stat.mean);
+      stat.loaded = true;
+    }
+    stat.means.add(Math.max(stat.counter, 0));
+    stat.counter = 0;
+    stat.mean = stat.means.rawMean();
+  }
+}
+
+/**
+ * Java SectorInfo.update (L260-295) — every frame while a campaign runs;
+ * every `refreshPeriod` ticks the export/import means are recomputed from the
+ * counters and the import means are capped by the raw import rate.
+ */
+export function updateSectorInfo(): void {
+  if (!state.isGame || !state.isCampaign) return;
+  sectorInfoTimer += Time.delta;
+  if (sectorInfoTimer < refreshPeriod) return;
+  sectorInfoTimer %= refreshPeriod;
+
+  const key = parseSectorKey(state.rules.sector);
+  if (key === null) return;
+
+  updateStats(exportStats);
+  updateStats(importStats);
+
+  // import can't exceed max import rate (L286-289)
+  const rates = getImportRates(key.planet, key.id);
+  for (const [name, stat] of importStats) {
+    stat.mean = Math.min(stat.mean, rates[name] ?? 0);
+  }
+}
+
+// -- persisted-stat readers (other sectors read the settings banks) --
+
+/** Java SectorInfo.getExport(item) (L132-134) — mean, from the bank when offline. */
+export function sectorExportMean(planet: string, id: number, item: Item): number {
+  const current = parseSectorKey(state.rules.sector);
+  if (current !== null && current.planet === planet && current.id === id && state.isGame && !state.gameOver) {
+    return statFor(exportStats, item).mean;
+  }
+  return loadSectorStats(planet, id, sectorExportKey)[item.name] ?? 0;
+}
+
+/** Java SectorInfo.hasExport(item) (L136-139). */
+export function sectorHasExport(planet: string, id: number, item: Item): boolean {
+  return sectorExportMean(planet, id, item) > 0;
+}
+
+/** Java SectorInfo.anyExports() (L329-334) — Σ means >= 0.01. */
+export function sectorAnyExports(planet: string, id: number): boolean {
+  const current = parseSectorKey(state.rules.sector);
+  const live = current !== null && current.planet === planet && current.id === id && state.isGame && !state.gameOver;
+  let sum = 0;
+  if (live) {
+    for (const stat of exportStats.values()) sum += stat.mean;
+  } else {
+    for (const mean of Object.values(loadSectorStats(planet, id, sectorExportKey))) sum += mean;
+  }
+  return sum >= 0.01;
+}
+
+/** All export means of a sector as a name→mean record (UI stats dialog). */
+export function sectorExportRates(planet: string, id: number): Record<string, number> {
+  const current = parseSectorKey(state.rules.sector);
+  if (current !== null && current.planet === planet && current.id === id && state.isGame && !state.gameOver) {
+    const out: Record<string, number> = {};
+    for (const [name, stat] of exportStats) out[name] = stat.mean;
+    return out;
+  }
+  return loadSectorStats(planet, id, sectorExportKey);
+}
+
+/** All import means of a sector as a name→mean record (UI stats dialog). */
+export function sectorImportRates(planet: string, id: number): Record<string, number> {
+  const current = parseSectorKey(state.rules.sector);
+  if (current !== null && current.planet === planet && current.id === id && state.isGame && !state.gameOver) {
+    const out: Record<string, number> = {};
+    for (const [name, stat] of importStats) out[name] = stat.mean;
+    return out;
+  }
+  return loadSectorStats(planet, id, sectorImportKey);
+}
+
+/**
+ * Java SectorInfo.eachImport (L345-352): every sector of the planet that has
+ * a base, exports something and whose destination is `<planet>-<id>`.
+ */
+export function eachImportSource(planet: string, id: number, cons: (source: { planet: string; id: number }) => void): void {
+  for (const i of knownSectorIds(planet)) {
+    if (i === id) continue;
+    if (!hasSectorBase(planet, i)) continue;
+    if (!sectorAnyExports(planet, i)) continue;
+    const dest = sectorDestination(planet, i);
+    if (dest === null || dest.planet !== planet || dest.id !== id) continue;
+    cons({ planet, id: i });
+  }
+}
+
+/**
+ * Every sector id that can possibly have a base on this planet: the preset
+ * sectors (content registry) plus every id ever markSectorBase'd (numbered
+ * sectors — the port has no planet-grid model here, so the base-mark registry
+ * doubles as the id registry).
+ */
+const baseMarkedIds = new Map<string, Set<number>>();
+
+function knownSectorIds(planet: string): Set<number> {
+  let ids = baseMarkedIds.get(planet);
+  if (ids === undefined) {
+    ids = new Set<number>();
+    baseMarkedIds.set(planet, ids);
+    for (const p of content.byType(ContentType.sector) as SectorPreset[]) {
+      if (p.planet !== null && p.planet.name === planet) ids.add(p.sector);
+    }
+  }
+  return ids;
+}
+
+/**
+ * W20-A7 — the known sector ids of a planet as an array (LandingPad's
+ * redirect-exports scan, world/blocks/launch.ts): preset ids + every id ever
+ * markSectorBase'd. A sector can only have exports if it has a base, so the
+ * base-mark registry doubles as the id registry.
+ */
+export function allKnownSectorIds(planet: string): number[] {
+  return [...knownSectorIds(planet)];
+}
+
+// importRateCache — Java SectorInfo.importRateCache (L85)
+const importRateCache = new Map<string, Record<string, number>>();
+
+/**
+ * Java SectorInfo.refreshImportRates (L141-150): recompute the import rates
+ * of `<planet>-<id>` = Σ export means of every sector importing into it.
+ */
+export function refreshImportRates(planet: string, id: number): void {
+  const rates: Record<string, number> = {};
+  eachImportSource(planet, id, (source) => {
+    for (const [name, mean] of Object.entries(loadSectorStats(source.planet, source.id, sectorExportKey))) {
+      rates[name] = (rates[name] ?? 0) + mean;
+    }
+  });
+  importRateCache.set(`${planet}-${id}`, rates);
+}
+
+/**
+ * Java SectorInfo.getImportRates (L152-157) — item-name → items/second.
+ * (The Java per-item-id float[] is a name record here.)
+ */
+export function getImportRates(planet: string, id: number): Record<string, number> {
+  const k = `${planet}-${id}`;
+  if (!importRateCache.has(k)) refreshImportRates(planet, id);
+  return importRateCache.get(k) ?? {};
+}
+
+/** Java SectorInfo.getImportRate(planet, item) (L160-162) — items/second. */
+export function getImportRate(planet: string, id: number, item: Item): number {
+  return getImportRates(planet, id)[item.name] ?? 0;
+}
+
+/** Java SectorInfo.importCooldownTimers accessors (current sector only). */
+export function getImportCooldownTimer(item: Item, fallback = 0): number {
+  return importCooldownTimers.get(item.name) ?? fallback;
+}
+
+export function setImportCooldownTimer(item: Item, value: number): void {
+  importCooldownTimers.set(item.name, value);
+}
+
+/**
+ * Persists the CURRENT sector's export/import means (Java: SectorInfo state
+ * is written to the sector save at every bank — same write points as
+ * bankCurrentSectorItems). Also applies SectorInfo.prepare L244-249: export
+ * stats are CLEARED when the sector has no launch pads, or none with
+ * efficiency > 0.
+ */
+function persistSectorStats(planet: string, id: number): void {
+  // Java SectorInfo.prepare L244-249 — "disable export when launch pads are
+  // disabled, or there aren't any active ones"
+  let activePads = 0;
+  let pads = 0;
+  for (const b of state.rules.defaultTeam.data().buildings) {
+    const block = (b as { block?: Block | null }).block;
+    if (block == null || !block.flags.has(BlockFlag.launchPad)) continue;
+    pads++;
+    if (((b as unknown as { efficiency?: number }).efficiency ?? 0) > 0) activePads++;
+  }
+  const exportMeans: Record<string, number> = {};
+  if (pads > 0 && activePads > 0) {
+    for (const [name, stat] of exportStats) {
+      if (stat.mean > 0) exportMeans[name] = stat.mean;
+    }
+  }
+  const importMeans: Record<string, number> = {};
+  for (const [name, stat] of importStats) {
+    if (stat.mean > 0) importMeans[name] = stat.mean;
+  }
+  saveSectorStats(planet, id, sectorExportKey, exportMeans);
+  saveSectorStats(planet, id, sectorImportKey, importMeans);
+  // destination-dependent caches are stale now
+  importRateCache.clear();
+}
+
+// -- Universe launch resources (Java mindustry/game/Universe.java L99-124) --
+
+const launchResourcesKey = 'launch-resources-seq';
+const launchLoadoutKey = 'launch-loadout-core';
+
+/** Java Universe.getLaunchResources (L108-111). */
+export function getLaunchResources(): Record<string, number> {
+  return appSettings().getJson<Record<string, number>>(launchResourcesKey, {});
+}
+
+/** Java Universe.updateLaunchResources (L113-116). */
+export function updateLaunchResources(stacks: Record<string, number>): void {
+  appSettings().putJson(launchResourcesKey, stacks);
+}
+
+/**
+ * Java Universe.updateLoadout((CoreBlock)launchBlock) (Accelerator.java
+ * L282): the core the NEXT landing places. (Java stores a schematic; the
+ * port stores the core block name — Loadouts are single-core.)
+ */
+export function updateLoadout(coreName: string): void {
+  appSettings().putString(launchLoadoutKey, coreName);
+}
+
+/** Java Universe.getLastLoadout → the stored loadout core (null = default). */
+export function getLoadoutCore(): string | null {
+  const name = appSettings().getString(launchLoadoutKey, '');
+  return name.length > 0 ? name : null;
+}
+
+/** Java Universe.clearLoadoutInfo (L99-105). */
+export function clearLoadoutInfo(): void {
+  appSettings().remove(launchResourcesKey);
+  appSettings().remove(launchLoadoutKey);
+}
+
 
 /**
  * Java Logic.sectorCapture (L393-410): marks wasCaptured and fires
@@ -1289,7 +1697,11 @@ function registerCampaignListeners(): void {
     // a new run re-arms run-end banking (see bankOnRunEnd)
     bankedRunKey = null;
     const current = parseSectorKey(state.rules.sector);
-    if (current !== null) markSectorBase(current.planet, current.id);
+    if (current !== null) {
+      markSectorBase(current.planet, current.id);
+      // W20-A7: (re)load this sector's SectorInfo runtime stats from the bank
+      loadSectorInfoRuntime(current.planet, current.id);
+    }
 
     const planet = current !== null ? content.getByName<Planet>(ContentType.planet, current.planet) : null;
     if (planet !== null) {
@@ -1313,6 +1725,13 @@ function registerCampaignListeners(): void {
     core.items.each((item) => {
       unlockContent(item);
     });
+  });
+
+  // W20-A7 — Java Logic.update L529-531: `if(state.isCampaign())
+  // state.rules.sector.info.update()` — refreshes the export/import mean
+  // windows every refreshPeriod ticks while the sector is played.
+  Events.run(Trigger.afterGameUpdate, () => {
+    updateSectorInfo();
   });
 
   // Java Logic sector capture (L395-410): winning a campaign sector captures
@@ -1462,6 +1881,28 @@ export const researchApi = {
   hasSectorItems,
   loadSectorItems,
   saveSectorItems,
+  // W20-A7 — SectorInfo launch logistics + Universe launch resources
+  sectorDestination,
+  setSectorDestination,
+  handleItemExport,
+  handleItemImport,
+  updateSectorInfo,
+  sectorExportMean,
+  sectorHasExport,
+  sectorAnyExports,
+  sectorExportRates,
+  sectorImportRates,
+  eachImportSource,
+  refreshImportRates,
+  getImportRates,
+  getImportRate,
+  getImportCooldownTimer,
+  setImportCooldownTimer,
+  getLaunchResources,
+  updateLaunchResources,
+  updateLoadout,
+  getLoadoutCore,
+  clearLoadoutInfo,
   hasSectorBase,
   isSectorCaptured,
   markSectorBase,

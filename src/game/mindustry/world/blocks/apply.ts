@@ -757,29 +757,15 @@ export function applyBlockBehaviors(): void {
   // ---------------------------------------------------------------------
   // known gaps — honest reporting (default Building stays attached)
   // ---------------------------------------------------------------------
-  gap('plastanium-conveyor', 'StackConveyor (multi-item stack transport) not ported');
-  gap('surge-conveyor', 'StackConveyor not ported');
-  gap('surge-router', 'StackRouter not ported');
-  gap('mass-driver', 'MassDriver (item ballistics) not ported');
-  gap('impact-reactor', 'ImpactReactor warmup model not ported');
-  gap('flux-reactor', 'VariableReactor heat model not ported');
-  gap('neoplasia-reactor', 'HeaterGenerator heat output not ported');
-  gap('diode', 'PowerDiode one-way conduction not ported');
-  for (const name of ['heat-redirector', 'small-heat-redirector', 'heat-router']) {
-    gap(name, 'HeatConductor (erekir heat) not ported');
-  }
-  for (const name of ['oxidation-chamber', 'electric-heater', 'slag-heater', 'phase-heater', 'heat-reactor', 'heat-source']) {
-    gap(name, 'HeatProducer (erekir heat) not ported');
-  }
-  gap('force-projector', 'ForceProjector shields not ported');
-  gap('shield-projector', 'BaseShield (campaign shields) not ported');
-  gap('large-shield-projector', 'BaseShield (campaign shields) not ported');
+  // (W20-B1 gap-registry cleanup: 24 rows removed — StackConveyor/
+  // StackRouter/MassDriver (transport2.ts), ImpactReactor (power2.ts),
+  // VariableReactor/HeaterGenerator/HeatConductor/HeatProducer (heat.ts),
+  // PowerDiode (power2.ts), ForceProjector/BaseShield/ShockwaveTower/Radar/
+  // PointDefenseTurret/BuildTurret (defense.ts) all have full Build classes
+  // wired via blocks.ts buildType/pinHeatBuild — verified per block against
+  // the W19-C2 §4 stale list before deletion.)
   gap('shielded-wall', 'ShieldWall not ported');
   gap('shock-mine', 'ShockMine not ported');
-  gap('shockwave-tower', 'ShockwaveTower (bullet defense) not ported');
-  gap('radar', 'Radar (fog reveal) not ported — fog wave');
-  gap('segment', 'PointDefenseTurret (anti-bullet) not ported');
-  gap('build-tower', 'BuildTurret (assisted construction) not ported');
   for (const name of ['tank-assembler', 'ship-assembler', 'mech-assembler', 'basic-assembler-module']) {
     gap(name, 'UnitAssembler (payload system) not ported');
   }

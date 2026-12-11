@@ -1,0 +1,1661 @@
+     1→/**
+     2→ * launch.ts — campaign launch logistics behavior (W20-A7).
+     3→ *
+     4→ * Java sources (v159.7 @ c9686eb5):
+     5→ *   mindustry/world/blocks/campaign/LaunchPad.java     (LaunchPad + LaunchPadBuild
+     6→ *     L30-223 + LaunchPayloadComp L225-312)
+     7→ *   mindustry/world/blocks/campaign/LandingPad.java    (LandingPad + LandingPadBuild
+     8→ *     L32-482, static waiting queue L33-41)
+     9→ *   mindustry/world/blocks/campaign/Accelerator.java   (Accelerator +
+    10→ *     AcceleratorBuild L35-645; the launch animator methods L322-643)
+    11→ *   mindustry/game/SectorInfo.java                     (export/import statistics —
+    12→ *     the runtime + persistence layer lives in game/research.ts, W20-A7)
+    13→ *
+    14→ * Deviations (documented; all campaign-economy semantics preserved):
+    15→ * - The per-block configuration tables (`buildConfiguration`) are not ported
+    16→ *   through ui/blockconfig.ts (its dispatch chain is name-hardcoded and
+    17→ *   shared with other agents); instead each Build overrides `configTapped()`
+    18→ *   and opens the equivalent UI directly (SwitchBuild precedent —
+    19→ *   configTapped() false ⇒ no fragment table is shown).
+    20→ * - LaunchPayload is not a world entity: the rising pod is drawn from the
+    21→ *   pad's own draw() via drawZ layer queues, and its `remove()` (the export
+    22→ *   write) fires from pad.updateTile() when the 120-tick lifetime ends. A
+    23→ *   world reset destroys the pad and its payload together — the same net
+    24→ *   effect as Java's entity-group clear (no remove() hook runs on either).
+    25→ * - v159.7 fresh-install semantics: `campaignRules.legacyLaunchPads` is false
+    26→ *   for BOTH planets (nothing in vanilla v159.7 ever sets it — Planets.java
+    27→ *   only sets the planet-level allowLegacyLaunchPads gate, and
+    28→ *   CampaignRulesDialog v159.7 has no such toggle). Launch payloads therefore
+    29→ *   only write export statistics; the items materialize in the destination
+    30→ *   sector through its LandingPads, driven by the import rates.
+    31→ * - The Accelerator's blockbuild-shader construct ghost is approximated by a
+    32→ *   progress-reveal sprite draw (no blockbuild shader on this port), and its
+    33→ *   launch lightning bolts are visual-only (the Lightning damage entity is
+    34→ *   not wired to world blocks).
+    35→ */
+    36→import { Time } from '@/game/arc/util/time';
+    37→import { Mathf, Scl } from '@/game/arc/util/math';
+    38→import { Color } from '@/game/arc/graphics/color';
+    39→import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
+    40→import type { TextureRegion } from '@/game/arc/graphics/region';
+    41→import { content, ContentType } from '@/game/mindustry/core/content';
+    42→import { state } from '@/game/mindustry/core/state';
+    43→import { Vars, tilesize } from '@/game/mindustry/core/vars';
+    44→import { Events, ResetEvent, LaunchItemEvent } from '@/game/mindustry/core/events';
+    45→import { Effect, Fx, Pal, Interp } from '@/game/mindustry/entities/effects';
+    46→import { Layer, drawZ } from '@/game/mindustry/graphics/layer';
+    47→import { renderer } from '@/game/mindustry/graphics/renderer';
+    48→import { Drawf } from '@/game/mindustry/graphics/drawf';
+    49→import { world } from '@/game/mindustry/world/world';
+    50→import { Reads, Writes } from '@/game/arc/util/io';
+    51→import { Building } from '../building';
+    52→import type { Block } from '../block';
+    53→import { ConsumeLiquid } from '../block';
+    54→import type { Item, Liquid } from '../../type/types';
+    55→import { ItemStack } from '../../type/types';
+    56→import { Geometry } from '../tile';
+    57→import { Core } from '@/game/core';
+    58→import { bundle } from '@/game/mindustry/core/bundles';
+    59→import { Team } from '@/game/mindustry/core/teams';
+    60→import {
+    61→  parseSectorKey, sectorDestination, setSectorDestination, handleItemExport, handleItemImport,
+    62→  getImportRate, getImportRates, getImportCooldownTimer, setImportCooldownTimer,
+    63→  refreshImportRates, sectorHasExport, hasSectorBase, updateLaunchResources, updateLoadout,
+    64→  contentUnlockedNow, resolveContent, unlockContent, TechTree,
+    65→} from '@/game/mindustry/game/research';
+    66→import type { Planet } from '@/game/mindustry/type/types';
+    67→import type { LaunchAnimator } from '@/game/mindustry/game/launchanim';
+    68→import { drawTiledFrames } from './drawers';
+    69→import {
+    70→  BehaviorBuild, canDraw, findRegion, playSound, st, randomRange, angleTo, trnsx, trnsy, lerpDelta,
+    71→} from './behavior-bridge';
+    72→
+    73→// UI widgets for the config dialogs (configTapped overrides)
+    74→import { Table } from '@/game/arc/scene/table';
+    75→import { BaseDialog } from '@/game/arc/scene/dialog';
+    76→import { ButtonGroup, ScrollPane } from '@/game/arc/scene/widgets';
+    77→import type { ImageButton } from '@/game/arc/scene/widgets';
+    78→import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
+    79→import { Element } from '@/game/arc/scene/element';
+    80→import { Styles } from '@/game/mindustry/ui/styles';
+    81→import { Icon } from '@/game/mindustry/ui/icons';
+    82→
+    83→// ===========================================================================
+    84→// stats interfaces (structural views of the content-wave stat carriers)
+    85→// ===========================================================================
+    86→
+    87→export interface LaunchPadStats {
+    88→  /** Java LaunchPad.launchTime (ticks). */
+    89→  launchTime?: number;
+    90→  /** Java LaunchPad.acceptMultipleItems. */
+    91→  acceptMultipleItems?: boolean;
+    92→  /** Java LaunchPad.drawLiquid (advanced-launch-pad: oil). */
+    93→  drawLiquid?: Liquid | null;
+    94→  /** Java LaunchPad.launchSoundPitchRand. */
+    95→  launchSoundPitchRand?: number;
+    96→}
+    97→
+    98→export interface LandingPadStats {
+    99→  arrivalDuration?: number;
+   100→  cooldownTime?: number;
+   101→  consumeLiquidAmount?: number;
+   102→  consumeLiquidType?: Liquid | null;
+   103→  coolingEffect?: string;
+   104→  coolingEffectChance?: number;
+   105→}
+   106→
+   107→export interface AcceleratorStats {
+   108→  launchBlock?: string;
+   109→  launchDuration?: number;
+   110→  chargeDuration?: number;
+   111→  buildDuration?: number;
+   112→  powerBufferRequirement?: number;
+   113→}
+   114→
+   115→// ===========================================================================
+   116→// local helpers
+   117→// ===========================================================================
+   118→
+   119→const bundleGet = (key: string, def: string): string => (bundle.has(key) ? bundle.get(key) : def);
+   120→
+   121→/** Java LaunchPad.lightColor = Color.valueOf("eab678") (L39). */
+   122→const LAUNCH_PAD_LIGHT_COLOR = new Color().setHex('eab678');
+   123→/** Java LaunchPad fields: lightStep = 1f, lightSteps = 3, liquidPad = 2f (L42-45). */
+   124→const LIGHT_STEP = 1, LIGHT_STEPS = 3, LIQUID_PAD = 2;
+   125→
+   126→/**
+   127→ * Java LaunchPayloadComp lifetime: entity.lifetime(120f) (LaunchPad.java
+   128→ * L153) — 2 seconds of flight before remove() performs the export write.
+   129→ */
+   130→const PAYLOAD_LIFETIME = 120;
+   131→
+   132→/** arc Mathf.randomSeedRange — deterministic float in -range..range. */
+   133→function randomSeedRange(seed: number, range: number): number {
+   134→  // visual-only scramble (exact arc xorshift sequence not required)
+   135→  let s = (seed + 0x9e3779b9) | 0;
+   136→  s ^= s << 13; s |= 0;
+   137→  s ^= s >>> 17;
+   138→  s ^= s << 5; s |= 0;
+   139→  return ((s >>> 0) / 4294967295) * 2 * range - range;
+   140→}
+   141→
+   142→/** arc Mathf.slerpDelta / lerpDelta fallback for the decaying time spin. */
+   143→function slerpDeltaLocal(from: number, to: number, frac: number): number {
+   144→  return from + (to - from) * Math.min(1, frac * Time.delta);
+   145→}
+   146→
+   147→/** Java Drawf.shadow(x, y, radius) (Drawf.java L350-357): circle-shadow tint. */
+   148→function drawfShadow(x: number, y: number, rad: number): void {
+   149→  const region = findRegion('circle-shadow');
+   150→  if (region === null) return;
+   151→  Draw.color(0, 0, 0, 0.4);
+   152→  Draw.rect(region, x, y, rad, rad);
+   153→  Draw.color();
+   154→}
+   155→
+   156→/** Java LandingPad waiting queue (static, L33) — cleared on ResetEvent (L36-41). */
+   157→const waiting = new Map<Item, LandingPadBuild[]>();
+   158→let lastUpdateId = -1;
+   159→Events.on(ResetEvent, () => {
+   160→  waiting.clear();
+   161→  lastUpdateId = -1;
+   162→});
+   163→
+   164→/** item name → the planets whose tech trees contain it (lazy, from TechTree). */
+   165→let itemPlanetsCache: Map<string, Set<string>> | null = null;
+   166→function itemPlanets(): Map<string, Set<string>> {
+   167→  if (itemPlanetsCache === null) {
+   168→    itemPlanetsCache = new Map();
+   169→    for (const node of TechTree.all) {
+   170→      if (node.planet === null) continue;
+   171→      let set = itemPlanetsCache.get(node.content.name);
+   172→      if (set === undefined) {
+   173→        set = new Set<string>();
+   174→        itemPlanetsCache.set(node.content.name, set);
+   175→      }
+   176→      set.add(node.planet.name);
+   177→    }
+   178→  }
+   179→  return itemPlanetsCache;
+   180→}
+   181→
+   182→/** Java UnlockableContent.isOnPlanet (L132-134): planet == null/sun, or the
+   183→ *  content's shownPlanets is empty/contains it. */
+   184→function itemOnPlanet(item: Item): boolean {
+   185→  const planet = state.getPlanet();
+   186→  if (planet.length === 0 || planet === 'sun') return true;
+   187→  const planets = itemPlanets().get(item.name);
+   188→  return planets === undefined || planets.has(planet);
+   189→}
+   190→
+   191→/**
+   192→ * W20-A7: the campaign dialog registers its planet-grid sector ids here so
+   193→ * the LandingPad redirect scan can enumerate numbered sectors (the research
+   194→ * layer only knows preset ids + base-marked ids).
+   195→ */
+   196→let sectorIdProvider: ((planet: string) => number[]) | null = null;
+   197→
+   198→export function registerSectorIdProvider(fn: (planet: string) => number[]): void {
+   199→  sectorIdProvider = fn;
+   200→}
+   201→
+   202→// ===========================================================================
+   203→// LaunchPayload — Java LaunchPad.LaunchPayloadComp (L225-312)
+   204→// ===========================================================================
+   205→
+   206→/**
+   207→ * The rising launch pod. Java is a Drawc/Timedc entity spawned by the pad;
+   208→ * here it lives on the pad and is drawn from LaunchPadBuild.draw() through
+   209→ * drawZ queues at the same layers (effect+0.001 / weather-1 / flyingUnit+1).
+   210→ */
+   211→class LaunchPayload {
+   212→  /** Java stacks (L230) — the item snapshot the payload carries away. */
+   213→  readonly stacks: { item: Item; amount: number }[] = [];
+   214→  /** Java Timedc time. */
+   215→  time = 0;
+   216→  /** Java Interval in — rocket smoke spawn timer. */
+   217→  private smokeTimer = 0;
+   218→
+   219→  constructor(private readonly pad: LaunchPadBuild) {
+   220→    // Java L151: items.each((item, amount) -> entity.stacks.add(new ItemStack(...)))
+   221→    pad.items!.each((item, amount) => this.stacks.push({ item, amount }));
+   222→  }
+   223→
+   224→  /** Timedc.fin(). */
+   225→  private fin(): number {
+   226→    return Math.min(this.time / PAYLOAD_LIFETIME, 1);
+   227→  }
+   228→
+   229→  /** Timedc.fout(interp). */
+   230→  private fout(interp: (t: number) => number): number {
+   231→    return 1 - interp(this.fin());
+   232→  }
+   233→
+   234→  /** Timedc.fslope() — 0→1→0 triangle. */
+   235→  private fslope(): number {
+   236→    return this.fin() <= 0.5 ? this.fin() / 0.5 : (1 - this.fin()) / 0.5;
+   237→  }
+   238→
+   239→  // Java L273-279: cx/cy — the pod's curved ascent path.
+   240→  private cx(): number {
+   241→    return this.pad.x + Interp.pow2In(this.fin()) * (12 + randomSeedRange(this.pad.id + 3, 4));
+   242→  }
+   243→  private cy(): number {
+   244→    return this.pad.y + Interp.pow5In(this.fin()) * (100 + randomSeedRange(this.pad.id + 2, 30));
+   245→  }
+   246→
+   247→  /**
+   248→   * Java LaunchPayloadComp.update (L281-287) + the Timedc lifetime advance.
+   249→   * Returns true when the lifetime expired (the caller then runs remove()).
+   250→   */
+   251→  update(): boolean {
+   252→    this.time += Time.delta;
+   253→    // Java: if(in.get(4f - fin()*2f)) Fx.rocketSmoke.at(cx + range(3), cy + range(3), fin())
+   254→    const interval = 4 - this.fin() * 2;
+   255→    this.smokeTimer += Time.delta;
+   256→    if (this.smokeTimer >= interval) {
+   257→      this.smokeTimer %= Math.max(interval, 0.001);
+   258→      Fx.rocketSmoke.at(this.cx() + randomRange(3), this.cy() + randomRange(3), this.fin());
+   259→    }
+   260→    return this.time >= PAYLOAD_LIFETIME;
+   261→  }
+   262→
+   263→  /**
+   264→   * Java LaunchPayloadComp.remove (L289-311) — actually launches the items:
+   265→   * export stats for every stack (+ LaunchItemEvent). The legacy
+   266→   * `destsec.addItems(dest)` branch (L307-309) never runs on a fresh v159.7
+   267→   * install (campaignRules.legacyLaunchPads is false — module header).
+   268→   */
+   269→  remove(): void {
+   270→    if (!state.isCampaign) return;
+   271→
+   272→    const key = parseSectorKey(state.rules.sector);
+   273→    if (key === null) return;
+   274→    const dest = sectorDestination(key.planet, key.id);
+   275→
+   276→    // Java L296: team() == state.rules.defaultTeam && destsec != null && destsec != state.rules.sector
+   277→    if (this.pad.team === state.rules.defaultTeam && dest !== null
+   278→      && (dest.planet !== key.planet || dest.id !== key.id)) {
+   279→      for (const stack of this.stacks) {
+   280→        // update export statistics (Java L303)
+   281→        handleItemExport(stack.item, stack.amount);
+   282→        Events.fire(new LaunchItemEvent({ item: stack.item.name, amount: stack.amount }));
+   283→      }
+   284→    }
+   285→  }
+   286→
+   287→  /** Java LaunchPayloadComp.draw (L233-271). Runs from the pad's draw. */
+   288→  draw(): void {
+   289→    const alpha = this.fout(Interp.pow5Out);
+   290→    const scale = (1 - alpha) * 1.3 + 1;
+   291→    const cx = this.cx(), cy = this.cy();
+   292→    const rotation = this.fin() * (130 + randomSeedRange(this.pad.id, 50));
+   293→    const padId = this.pad.id;
+   294→
+   295→    // Java L240-251: engine glow (Layer.effect + 0.001)
+   296→    drawZ(Layer.effect + 0.001, () => {
+   297→      Draw.color(Pal.engine);
+   298→      const rad = 0.2 + this.fslope();
+   299→      Fill.light(cx, cy, 10, 25 * (rad + scale - 1),
+   300→        TMP_C1.setc(Pal.engine).aof(alpha), TMP_C2.setc(Pal.engine).aof(0));
+   301→      Draw.alpha(alpha);
+   302→      for (let i = 0; i < 4; i++) {
+   303→        Drawf.tri(cx, cy, 6, 40 * (rad + scale - 1), i * 90 + rotation);
+   304→      }
+   305→      Draw.color();
+   306→    });
+   307→
+   308→    // Java L255-268: the pod + its ground shadow
+   309→    drawZ(Layer.weather - 1, () => {
+   310→      const blockOn = world.tileWorld(cx, cy)?.build?.block;
+   311→      const region = (blockOn === this.pad.block
+   312→        ? (findRegion(`${this.pad.block.name}-pod`) ?? findRegion('launchpod'))
+   313→        : findRegion('launchpod')) ?? findRegion(this.pad.block.name);
+   314→      if (region === null) return;
+   315→      // region.scl() == 1 on this port (atlas regions carry no scale; Scl.scl == 1)
+   316→      const rw = region.width * scale, rh = region.height * scale;
+   317→
+   318→      Draw.alpha(alpha);
+   319→      Draw.rect(region, cx, cy, rw, rh, rotation);
+   320→
+   321→      // Java L264-268: shadow offset at 225° (Layer.flyingUnit + 1)
+   322→      const ox = trnsx(225, Interp.pow3In(this.fin()) * 250);
+   323→      const oy = trnsy(225, Interp.pow3In(this.fin()) * 250);
+   324→      drawZ(Layer.flyingUnit + 1, () => {
+   325→        Draw.color(0, 0, 0, 0.22 * alpha);
+   326→        Draw.rect(region, cx + ox, cy + oy, rw, rh, rotation);
+   327→        Draw.reset();
+   328→      });
+   329→    });
+   330→    void padId;
+   331→  }
+   332→}
+   333→
+   334→/** scratch colors (Java Tmp.c1/c2). */
+   335→const TMP_C1 = new Color();
+   336→const TMP_C2 = new Color();
+   337→
+   338→// ===========================================================================
+   339→// LaunchPadBuild — Java LaunchPad.LaunchPadBuild (L83-223)
+   340→// ===========================================================================
+   341→
+   342→export class LaunchPadBuild extends BehaviorBuild {
+   343→  /** Java L84: public float launchCounter. */
+   344→  launchCounter = 0;
+   345→
+   346→  /** The in-flight payload (visual; delivers the export at remove()). */
+   347→  private payload: LaunchPayload | null = null;
+   348→
+   349→  private get padStats(): LaunchPadStats {
+   350→    return st<LaunchPadStats>(this.block);
+   351→  }
+   352→
+   353→  private get launchTime(): number {
+   354→    return this.padStats.launchTime ?? 1;
+   355→  }
+   356→
+   357→  // Java L92-95 — shouldConsume(): launchCounter < launchTime (the pad keeps
+   358→  // drawing power while the counter is still filling).
+   359→  shouldConsume(): boolean {
+   360→    return this.launchCounter < this.launchTime;
+   361→  }
+   362→
+   363→  // Java L138-140 — acceptItem.
+   364→  acceptItem(_source: Building, item: Item): boolean {
+   365→    return this.items!.total() < this.block.itemCapacity
+   366→      && ((this.padStats.acceptMultipleItems ?? false) || this.items!.total() === 0 || this.items!.first() === item);
+   367→  }
+   368→
+   369→  // Java L143-161 — updateTile: increment launchCounter then launch when full.
+   370→  updateTile(): void {
+   371→    // Java L146: if((launchCounter += edelta()) >= launchTime && items.total() >= itemCapacity)
+   372→    this.launchCounter += this.edelta();
+   373→    if (this.launchCounter >= this.launchTime && this.items!.total() >= this.block.itemCapacity) {
+   374→      // if there are item requirements, use those.
+   375→      this.consume();
+   376→      // Java L149: launchSound.at(x, y, 1f + Mathf.range(launchSoundPitchRand))
+   377→      playSound('padLaunch', this.x, this.y, 1, 1 + randomRange(this.padStats.launchSoundPitchRand ?? 0.1));
+   378→      // Java L150-155: LaunchPayload.create() + stacks + lifetime(120f)
+   379→      this.payload = new LaunchPayload(this);
+   380→      Fx.launchPod.at(this.x, this.y);
+   381→      this.items!.clear();
+   382→      Effect.shake(3, 3, this.x, this.y);
+   383→      this.launchCounter = 0;
+   384→    }
+   385→
+   386→    // the payload's lifetime + remove() (Java entity update/remove)
+   387→    if (this.payload !== null) {
+   388→      if (this.payload.update()) {
+   389→        this.payload.remove();
+   390→        this.payload = null;
+   391→      }
+   392→    }
+   393→  }
+   394→
+   395→  // Java L104-135 — draw: liquid bottom, light steps, pod + shadow.
+   396→  draw(): void {
+   397→    if (!canDraw()) return;
+   398→    const stats = this.padStats;
+   399→
+   400→    // Java L105-110: hasLiquids && drawLiquid != null — liquid tile under the pad
+   401→    if (this.block.hasLiquids && stats.drawLiquid != null && this.liquids !== null) {
+   402→      Draw.color(Pal.darkerMetal);
+   403→      Fill.square(this.x, this.y, this.block.size * tilesize / 2 - LIQUID_PAD);
+   404→      Draw.color();
+   405→      // LiquidBlock.drawTiledFrames(size, x, y, pad, pad, pad, pad, liquid, fraction)
+   406→      drawTiledFrames(this.block.size, this.x, this.y, LIQUID_PAD, LIQUID_PAD, LIQUID_PAD, LIQUID_PAD,
+   407→        stats.drawLiquid, this.liquids.get(stats.drawLiquid) / Math.max(this.block.liquidCapacity, 1));
+   408→    }
+   409→
+   410→    // Java L112: super.draw() — the base block region
+   411→    const region = findRegion(this.block.name);
+   412→    if (region !== null) Draw.rect(region, this.x, this.y);
+   413→
+   414→    // Java L114-129: the light steps — progress = min(items/capacity, counter/launchTime)
+   415→    const lightRegion = findRegion(`${this.block.name}-light`);
+   416→    if (lightRegion !== null) {
+   417→      const progress = Math.min(this.items!.total() / this.block.itemCapacity, this.launchCounter / this.launchTime);
+   418→      for (let i = 0; i < 4; i++) {
+   419→        for (let j = 0; j < LIGHT_STEPS; j++) {
+   420→          const alpha = Mathf.curve(progress, j / LIGHT_STEPS, (j + 1) / LIGHT_STEPS);
+   421→          const offset = -(j - 1) * LIGHT_STEP;
+   422→          const edge = Geometry.d8edge[i]!;
+   423→          // Java L123: Draw.color(Pal.metalGrayDark, lightColor, alpha)
+   424→          Draw.colorLerp(Pal.metalGrayDark, LAUNCH_PAD_LIGHT_COLOR, alpha);
+   425→          Draw.rect(lightRegion, this.x + edge.x * offset, this.y + edge.y * offset, i * 90);
+   426→        }
+   427→      }
+   428→      Draw.reset();
+   429→    }
+   430→
+   431→    // Java L131-132: pod shadow + pod region
+   432→    const podRegion = findRegion(`${this.block.name}-pod`) ?? findRegion('launchpod');
+   433→    if (podRegion !== null) {
+   434→      drawfShadow(this.x, this.y, this.block.size * tilesize);
+   435→      Draw.rect(podRegion, this.x, this.y);
+   436→      Draw.reset();
+   437→    }
+   438→
+   439→    // the in-flight payload (Java: a separate world entity)
+   440→    this.payload?.draw();
+   441→  }
+   442→
+   443→  // Java L180-182 — shouldShowConfigure: state.isCampaign().
+   444→  shouldShowConfigure(): boolean {
+   445→    return state.isCampaign;
+   446→  }
+   447→
+   448→  /**
+   449→   * Java L184-203 — buildConfiguration: the Icon.upOpen button opens
+   450→   * ui.planet.showSelect(sector, ...) to pick the export destination.
+   451→   * (Port: configTapped opens it directly — module header.)
+   452→   */
+   453→  configTapped(): boolean {
+   454→    if (!state.isCampaign) return false;
+   455→    const key = parseSectorKey(state.rules.sector);
+   456→    if (key === null) return false;
+   457→    void (async () => {
+   458→      const mod = await import('@/game/mindustry/ui/dialogs-campaign');
+   459→      mod.showPlanetSectorSelect(key, (other) => {
+   460→        // Java L193-199: only same-planet destinations; re-point
+   461→        // info.destination and refresh the PREVIOUS destination's import rates
+   462→        if (!state.isCampaign || other.planet !== key.planet) return;
+   463→        const prev = sectorDestination(key.planet, key.id);
+   464→        setSectorDestination(key.planet, key.id, other);
+   465→        if (prev !== null) refreshImportRates(prev.planet, prev.id);
+   466→        refreshImportRates(other.planet, other.id);
+   467→      });
+   468→    })();
+   469→    return false;
+   470→  }
+   471→
+   472→  // Java L205-208 — version 1 (launchCounter).
+   473→  version(): number {
+   474→    return 1;
+   475→  }
+   476→
+   477→  // Java L210-214 — write: super + f(launchCounter).
+   478→  write(write: Writes): void {
+   479→    write.f(this.launchCounter);
+   480→  }
+   481→
+   482→  // Java L216-222 — read: super + launchCounter (revision >= 1).
+   483→  read(read: Reads, revision: number): void {
+   484→    if (revision >= 1) {
+   485→      this.launchCounter = read.f();
+   486→    }
+   487→  }
+   488→}
+   489→
+   490→// ===========================================================================
+   491→// LandingPadBuild — Java LandingPad.LandingPadBuild (L136-482)
+   492→// ===========================================================================
+   493→
+   494→export class LandingPadBuild extends BehaviorBuild {
+   495→  /** Java L137: public @Nullable Item config. */
+   496→  config: Item | null = null;
+   497→  /** Java L139: priority (random int; collisions possible but extremely rare). */
+   498→  priority = (Math.random() * 0x7fffffff) | 0;
+   499→  /** Java L140: cooldown / landParticleTimer. */
+   500→  cooldown = 0;
+   501→  landParticleTimer = 0;
+   502→  /** Java L142-144: arriving state. */
+   503→  arrivingTimer = 0;
+   504→  arriving: Item | null = null;
+   505→  liquidRemoved = 0;
+   506→
+   507→  private get padStats(): LandingPadStats {
+   508→    return st<LandingPadStats>(this.block);
+   509→  }
+   510→
+   511→  private get arrivalDuration(): number {
+   512→    return this.padStats.arrivalDuration ?? 150;
+   513→  }
+   514→
+   515→  private get cooldownTime(): number {
+   516→    return this.padStats.cooldownTime ?? 150;
+   517→  }
+   518→
+   519→  private get consumeLiquidAmount(): number {
+   520→    return this.padStats.consumeLiquidAmount ?? 100;
+   521→  }
+   522→
+   523→  private get consumeLiquid(): Liquid | null {
+   524→    return this.padStats.consumeLiquidType ?? null;
+   525→  }
+   526→
+   527→  // Java L146-158 — handleLanding (Call.landingPadLanded target).
+   528→  handleLanding(): void {
+   529→    if (this.config === null) return;
+   530→
+   531→    this.cooldown = 1;
+   532→    this.arriving = this.config;
+   533→    this.arrivingTimer = 0;
+   534→    this.liquidRemoved = 0;
+   535→    // Java L153: landSound.at(x, y, 1f, landSoundVolume=0.75f)
+   536→    playSound('padLand', this.x, this.y, 0.75, 1);
+   537→
+   538→    if (state.isCampaign && !this.isFake()) {
+   539→      // Java L156: sector.info.importCooldownTimers.put(config, 0f)
+   540→      setImportCooldownTimer(this.config, 0);
+   541→    }
+   542→  }
+   543→
+   544→  /** Java L160-163 — accessible(). */
+   545→  accessible(): boolean {
+   546→    // In custom games, this block can be configured by anyone except the
+   547→    // player team; this allows for enemy builder AI to use it
+   548→    return state.isEditor || state.rules.allowEditWorldProcessors || state.isCampaign
+   549→      || state.rules.infiniteResources
+   550→      || (this.team !== state.rules.defaultTeam && !state.rules.pvp && this.team !== Team.derelict);
+   551→  }
+   552→
+   553→  /** Java L348-350 — isFake(): item source pads (enemy team / non-campaign). */
+   554→  isFake(): boolean {
+   555→    return this.team !== state.rules.defaultTeam || !state.isCampaign;
+   556→  }
+   557→
+   558→  /**
+   559→   * Java L165-202 — updateTimers: once per state.updateId, advance the
+   560→   * CURRENT sector's importCooldownTimers from the import rates and land one
+   561→   * waiting pad per item (priority-sorted).
+   562→   */
+   563→  private updateTimers(): void {
+   564→    if (!state.isCampaign || lastUpdateId === state.updateId) return;
+   565→    lastUpdateId = state.updateId;
+   566→
+   567→    const key = parseSectorKey(state.rules.sector);
+   568→    if (key === null) return;
+   569→
+   570→    // Java L169-181: per-item cooldown timers from the import rates
+   571→    const imports = getImportRates(key.planet, key.id);
+   572→    for (const item of content.byType(ContentType.item) as Item[]) {
+   573→      const importedPerFrame = (imports[item.name] ?? 0) / 60;
+   574→      if (importedPerFrame > 0) {
+   575→        const framesBetweenArrival = this.block.itemCapacity / importedPerFrame;
+   576→        setImportCooldownTimer(item, getImportCooldownTimer(item) + (1 / framesBetweenArrival) * Time.delta);
+   577→      } else {
+   578→        // nothing is being imported, so reset the timer
+   579→        setImportCooldownTimer(item, 0);
+   580→      }
+   581→    }
+   582→
+   583→    // Java L183-200: land the first waiting pad per item (priority order)
+   584→    for (const [item, pads] of waiting) {
+   585→      for (let i = pads.length - 1; i >= 0; i--) {
+   586→        if (pads[i]!.config !== item) pads.splice(i, 1);
+   587→      }
+   588→      if (pads.length > 0) {
+   589→        pads.sort((a, b) => a.priority - b.priority);
+   590→
+   591→        const first = pads[0]!;
+   592→        const head = pads[pads.length - 1]!;
+   593→
+   594→        // Call.landingPadLanded(first.tile)
+   595→        first.handleLanding();
+   596→
+   597→        // swap priorities, moving this block to the end of the list
+   598→        const tmp = first.priority;
+   599→        first.priority = head.priority;
+   600→        head.priority = tmp;
+   601→
+   602→        pads.length = 0;
+   603→      }
+   604→    }
+   605→  }
+   606→
+   607→  // Java L273-345 — updateTile.
+   608→  updateTile(): void {
+   609→    this.updateTimers();
+   610→
+   611→    if (this.arriving !== null) {
+   612→      // Java L277-291: pod landing dust particles
+   613→      const tsize = Interp.pow5Out(this.arrivingTimer);
+   614→
+   615→      this.landParticleTimer += (tsize * Time.delta) / 2;
+   616→      if (this.landParticleTimer >= 1) {
+   617→        this.tile.getLinkedTiles((t) => {
+   618→          if (Math.random() < 0.1) {
+   619→            const ang = angleTo(this.x, this.y, t.worldx(), t.worldy()) + randomRange(30);
+   620→            const dustColor = t.floor.mapColor.cpy().mulFloat(1.5 + randomRange(0.15));
+   621→            Fx.podLandDust.at(t.worldx(), t.worldy(), ang, dustColor);
+   622→          }
+   623→        });
+   624→        this.landParticleTimer = 0;
+   625→      }
+   626→
+   627→      // Java L293-298: arrivingTimer advance + per-tick liquid removal
+   628→      this.arrivingTimer += Time.delta / this.arrivalDuration;
+   629→
+   630→      const toRemove = Math.min(
+   631→        (this.consumeLiquidAmount / this.arrivalDuration) * Time.delta,
+   632→        this.consumeLiquidAmount - this.liquidRemoved,
+   633→      );
+   634→      this.liquidRemoved += toRemove;
+   635→      if (this.consumeLiquid !== null && this.liquids !== null) {
+   636→        this.liquids.remove(this.consumeLiquid, toRemove);
+   637→      }
+   638→
+   639→      // Java L300-302: cooling effect chance
+   640→      // (Blocks.java landing-pad: RadialEffect(steamCoolSmoke, 4, 90f, 9.5f, 180f))
+   641→      const cooling = this.padStats.coolingEffect ?? 'none';
+   642→      const chance = (this.padStats.coolingEffectChance ?? 0.2) * Interp.pow5Out(this.arrivingTimer);
+   643→      if (cooling !== 'none' && chance > 0 && Math.random() < Math.min(chance * Time.delta, 1)) {
+   644→        for (let i = 0; i < 4; i++) {
+   645→          const a = (i / 4) * 360 + randomRange(180);
+   646→          Fx.steamCoolSmoke.at(this.x + trnsx(a, 9.5), this.y + trnsy(a, 9.5));
+   647→        }
+   648→      }
+   649→
+   650→      if (this.arrivingTimer >= 1) {
+   651→        // Java L304-320: landing complete
+   652→        // remove any leftovers to make sure it's precise
+   653→        if (this.consumeLiquid !== null && this.liquids !== null) {
+   654→          this.liquids.remove(this.consumeLiquid, this.consumeLiquidAmount - this.liquidRemoved);
+   655→        }
+   656→
+   657→        // Java L308: landEffect.at(this) — Fx.podLandShockwave
+   658→        Fx.podLandShockwave.at(this.x, this.y);
+   659→        Effect.shake(3, 3, this.x, this.y);
+   660→
+   661→        // Java L311: items.set(arriving, itemCapacity)
+   662→        this.items!.set(this.arriving, this.block.itemCapacity);
+   663→        if (!this.isFake()) {
+   664→          // receiving items counts as "production" for now (Java L314).
+   665→          // The port's Building.produced is a stub; the campaign item-unlock
+   666→          // half runs here (Control.update L717-720).
+   667→          if (!state.gameOver) unlockContent(this.arriving);
+   668→          // Java L315: state.getSector().info.handleItemImport(arriving, itemCapacity)
+   669→          handleItemImport(this.arriving, this.block.itemCapacity);
+   670→        }
+   671→
+   672→        this.arriving = null;
+   673→        this.arrivingTimer = 0;
+   674→      }
+   675→    }
+   676→
+   677→    // Java L323-325: dump accumulated items
+   678→    if (this.items !== null && this.items.total > 0) {
+   679→      this.dumpAccumulate(this.config === null || this.items.get(this.config) !== this.items.total ? null : this.config);
+   680→    }
+   681→
+   682→    // Java L327-330: cooldown decay while not arriving
+   683→    if (this.arriving === null) {
+   684→      this.cooldown -= this.delta() / this.cooldownTime;
+   685→      this.cooldown = Mathf.clamp(this.cooldown);
+   686→    }
+   687→
+   688→    // Java L332-344: queue a landing
+   689→    // (v159.7 fresh install: campaignRules.legacyLaunchPads == false — module
+   690→    // header — so the `!legacyLaunchPads` term is always true here)
+   691→    if (this.config !== null && (this.isFake() || state.isCampaign)) {
+   692→      const key = parseSectorKey(state.rules.sector);
+   693→      const importOk = key !== null && getImportRate(key.planet, key.id, this.config) > 0
+   694→        && getImportCooldownTimer(this.config) >= 1;
+   695→      // the custom consumer's binary efficiency (Java LandingPad.init L96-98):
+   696→      // liquids.get(consumeLiquid) >= amount ? 1f : 0f
+   697→      const liquidOk = this.consumeLiquid === null || this.liquids === null
+   698→        || this.liquids.get(this.consumeLiquid) >= this.consumeLiquidAmount;
+   699→
+   700→      // Java L334: cooldown <= 0f && efficiency > 0f && items.total() == 0 && (…)
+   701→      if (this.cooldown <= 0 && liquidOk && this.items !== null && this.items.total === 0
+   702→        && (this.isFake() || importOk)) {
+   703→        if (this.isFake()) {
+   704→          // there is no queue for enemy team blocks, it's all fake
+   705→          this.handleLanding();
+   706→        } else {
+   707→          // queue landing for next frame
+   708→          let pads = waiting.get(this.config);
+   709→          if (pads === undefined) {
+   710→            pads = [];
+   711→            waiting.set(this.config, pads);
+   712→          }
+   713→          pads.push(this);
+   714→        }
+   715→      }
+   716→    }
+   717→  }
+   718→
+   719→  // Java L204-265 — draw: arriving pod animation / cooldown overlay.
+   720→  draw(): void {
+   721→    if (!canDraw()) return;
+   722→
+   723→    // Java L206-211: consumeLiquid bottom tile
+   724→    if (this.consumeLiquid !== null && this.liquids !== null) {
+   725→      Draw.color(Pal.darkerMetal);
+   726→      Fill.square(this.x, this.y, this.block.size * tilesize / 2 - LIQUID_PAD);
+   727→      Draw.color();
+   728→      drawTiledFrames(this.block.size, this.x, this.y, LIQUID_PAD, LIQUID_PAD, LIQUID_PAD, LIQUID_PAD,
+   729→        this.consumeLiquid, this.liquids.get(this.consumeLiquid) / Math.max(this.block.liquidCapacity, 1));
+   730→    }
+   731→
+   732→    // Java L213: super.draw()
+   733→    const region = findRegion(this.block.name);
+   734→    if (region !== null) Draw.rect(region, this.x, this.y);
+   735→
+   736→    // Java L215-254: the arriving pod (mirror of LaunchPayload.draw)
+   737→    if (this.arriving !== null) {
+   738→      const fin = Mathf.clamp(this.arrivingTimer), fout = 1 - fin;
+   739→      const alpha = Interp.pow5Out(fin);
+   740→      const scale = (1 - alpha) * 1.3 + 1;
+   741→      const cx = this.x;
+   742→      const cy = this.y + Interp.pow4In(fout) * (100 + randomSeedRange(this.id + 2, 30));
+   743→      const rotation = fout * (90 + randomSeedRange(this.id, 50));
+   744→
+   745→      Draw.z(Layer.effect + 0.001);
+   746→
+   747→      Draw.color(Pal.engine);
+   748→      const rad = 0.15 + Interp.pow5Out(Mathf.slope(fin));
+   749→
+   750→      Fill.light(cx, cy, 10, 25 * (rad + scale - 1),
+   751→        TMP_C1.setc(Pal.engine).aof(alpha), TMP_C2.setc(Pal.engine).aof(0));
+   752→
+   753→      Draw.alpha(alpha);
+   754→      for (let i = 0; i < 4; i++) {
+   755→        Drawf.tri(cx, cy, 6, 40 * (rad + scale - 1), i * 90 + rotation);
+   756→      }
+   757→
+   758→      Draw.color();
+   759→
+   760→      Draw.z(Layer.weather - 1);
+   761→
+   762→      const podRegion = findRegion(`${this.block.name}-pod`) ?? findRegion('advanced-launch-pad-pod');
+   763→      if (podRegion !== null) {
+   764→        const rw = podRegion.width * scale, rh = podRegion.height * scale;
+   765→
+   766→        Draw.alpha(alpha);
+   767→        Drawf.shadow(podRegion, cx, cy);
+   768→        Draw.rect(podRegion, cx, cy, rw, rh, rotation);
+   769→
+   770→        const ox = trnsx(225, Interp.pow3In(fout) * 250);
+   771→        const oy = trnsy(225, Interp.pow3In(fout) * 250);
+   772→
+   773→        Draw.z(Layer.flyingUnit + 1);
+   774→        Draw.color(0, 0, 0, 0.22 * alpha);
+   775→        Draw.rect(podRegion, cx + ox, cy + oy, rw, rh, rotation);
+   776→      }
+   777→    } else if (this.cooldown > 0) {
+   778→      // Java L256-262: cooldown pod overlay
+   779→      const podRegion = findRegion(`${this.block.name}-pod`) ?? findRegion('advanced-launch-pad-pod');
+   780→      if (podRegion !== null) {
+   781→        Drawf.shadow(podRegion, this.x, this.y);
+   782→        Draw.alpha(this.cooldown);
+   783→        Draw.mixcol(Pal.accent, 1 - this.cooldown);
+   784→        Draw.rect(podRegion, this.x, this.y);
+   785→      }
+   786→    }
+   787→
+   788→    Draw.reset();
+   789→  }
+   790→
+   791→  /** Java L268-270 — drawLight (no dynamic light renderer on this port). */
+   792→  drawLight(): void { /* no-op — port has no Drawf.light pass */ }
+   793→
+   794→  /** Java L353-355 — drawSelect: drawItemSelection(config). */
+   795→  drawSelect(): void {
+   796→    if (this.config === null) return;
+   797→    const dx = this.x - (this.block.size * tilesize) / 2;
+   798→    const dy = this.y + (this.block.size * tilesize) / 2;
+   799→    const h = 24 / 4;
+   800→    const region = findRegion(this.config.icon());
+   801→    if (region === null) return;
+   802→    const s = h * (region.width / region.height);
+   803→    Draw.mixcol(Color.darkGray, 1);
+   804→    Draw.rect(region, dx, dy - 1, s, h);
+   805→    Draw.reset();
+   806→    Draw.rect(region, dx, dy, s, h);
+   807→  }
+   808→
+   809→  /** Java L362-365 — shouldShowConfigure: accessible(). */
+   810→  shouldShowConfigure(): boolean {
+   811→    return this.accessible();
+   812→  }
+   813→
+   814→  /**
+   815→   * Java L367-375 — onConfigureBuildTapped: tapping the same pad or while
+   816→   * inaccessible deselects.
+   817→   */
+   818→  onConfigureBuildTapped(other: Building): boolean {
+   819→    if (this === other || !this.accessible()) {
+   820→      this.deselect();
+   821→      return false;
+   822→    }
+   823→    return super.onConfigureBuildTapped(other);
+   824→  }
+   825→
+   826→  /** Java L443-445 — acceptItem: always false. */
+   827→  acceptItem(_source: Building, _item: Item): boolean {
+   828→    return false;
+   829→  }
+   830→
+   831→  /** Java L448-450 — config(). */
+   832→  config(): unknown {
+   833→    return this.config;
+   834→  }
+   835→
+   836→  /**
+   837→   * Java L73-83 (config handlers) + L378-401 (buildConfiguration): the item
+   838→   * selection grid + the "@sectors.redirect" button. (Port: configTapped
+   839→   * opens a dialog with the same contents — module header.)
+   840→   */
+   841→  configTapped(): boolean {
+   842→    if (!this.accessible()) return false;
+   843→    buildLandingPadConfigDialog(this);
+   844→    return false;
+   845→  }
+   846→
+   847→  // Java L452-481 — version 1 save state.
+   848→  version(): number {
+   849→    return 1;
+   850→  }
+   851→
+   852→  write(write: Writes): void {
+   853→    write.s(this.config === null ? -1 : this.config.id);
+   854→    write.i(this.priority);
+   855→    write.f(this.cooldown);
+   856→    write.s(this.arriving === null ? -1 : this.arriving.id);
+   857→    write.f(this.arrivingTimer);
+   858→    write.f(this.liquidRemoved);
+   859→  }
+   860→
+   861→  read(read: Reads, revision: number): void {
+   862→    // Java: config = TypeIO.readItem(read); priority = read.i(); cooldown = read.f();
+   863→    const configId = read.s();
+   864→    this.config = configId === -1 ? null : content.get<Item>(ContentType.item, configId) ?? null;
+   865→    this.priority = read.i();
+   866→    this.cooldown = read.f();
+   867→    if (revision >= 1) {
+   868→      const arrivingId = read.s();
+   869→      this.arriving = arrivingId === -1 ? null : content.get<Item>(ContentType.item, arrivingId) ?? null;
+   870→      this.arrivingTimer = read.f();
+   871→      this.liquidRemoved = read.f();
+   872→    }
+   873→  }
+   874→}
+   875→
+   876→// ===========================================================================
+   877→// LandingPad config dialog — Java buildConfiguration (L378-401) + the
+   878→// config(Item.class) handler (L73-77)
+   879→// ===========================================================================
+   880→
+   881→/**
+   882→ * Java LandingPad config(Item) handler (L73-77): `if(!build.accessible() ||
+   883→ * !item.isOnPlanet(state.getPlanet()) || !item.unlockedNow()) return;`
+   884→ */
+   885→function landingPadConfigure(build: LandingPadBuild, item: Item | null): void {
+   886→  if (!build.accessible()) return;
+   887→  if (item !== null) {
+   888→    if (!itemOnPlanet(item) || !contentUnlockedNow(item)) return;
+   889→  }
+   890→  build.config = item;
+   891→}
+   892→
+   893→/** Java canRedirectExports (L403-405): sector.hasBase() && sector != current
+   894→ *  && sector.info.hasExport(config) && sector.info.destination != current. */
+   895→function sectorIdsWithExports(planet: string, item: Item): number[] {
+   896→  const out: number[] = [];
+   897→  const key = parseSectorKey(state.rules.sector);
+   898→
+   899→  const ids = new Set<number>();
+   900→  for (const p of content.byType(ContentType.sector) as { planet: { name: string } | null; sector: number }[]) {
+   901→    if (p.planet !== null && p.planet.name === planet) ids.add(p.sector);
+   902→  }
+   903→  if (key !== null && key.planet === planet) ids.add(key.id);
+   904→  for (const probe of (sectorIdProvider !== null ? sectorIdProvider(planet) : [])) ids.add(probe);
+   905→
+   906→  for (const id of ids) {
+   907→    if (key !== null && key.planet === planet && key.id === id) continue;
+   908→    if (!hasSectorBase(planet, id)) continue;
+   909→    if (!sectorHasExport(planet, id, item)) continue;
+   910→    const dest = sectorDestination(planet, id);
+   911→    if (dest !== null && key !== null && dest.planet === key.planet && dest.id === key.id) continue;
+   912→    out.push(id);
+   913→  }
+   914→  return out;
+   915→}
+   916→
+   917→function buildLandingPadConfigDialog(build: LandingPadBuild): void {
+   918→  const dialog = new BaseDialog(bundleGet('block.landing-pad.name', 'Landing Pad'));
+   919→
+   920→  // Java L380: ItemSelection.buildTable(LandingPad.this, table, content.items(),
+   921→  //   () -> config, this::configure, selectionRows, selectionColumns) — 5x4
+   922→  const group = new ButtonGroup<ImageButton>();
+   923→  group.setMinCheckCount(0);
+   924→  const cont = new Table().top();
+   925→  cont.defaults().size(40);
+   926→
+   927→  const items = content.byType(ContentType.item) as Item[];
+   928→  let i = 0;
+   929→  for (const item of items) {
+   930→    if (item.hidden) continue;
+   931→    const cell = cont.button(Styles.whiteui, Styles.clearNoneTogglei, 24, () => {
+   932→      // Java L73-77 config handler (checked → configure(item), unchecked → clear)
+   933→      landingPadConfigure(build, cell.get()?.isChecked === true ? item : null);
+   934→    }).tooltip(item.localizedName);
+   935→    const button = cell.get();
+   936→    if (button != null) {
+   937→      group.add(button);
+   938→      const region = findRegion(item.icon());
+   939→      if (region != null && button.getStyle() != null) {
+   940→        button.getStyle()!.imageUp = new TextureRegionDrawable(region);
+   941→      }
+   942→      const sel = item;
+   943→      button.update(() => button.setChecked(build.config === sel));
+   944→    }
+   945→    if (i++ % 5 === 4) cont.row();
+   946→  }
+   947→
+   948→  const pane = new ScrollPane(cont, Styles.smallPane);
+   949→  pane.setScrollingDisabled(true, false);
+   950→  dialog.cont.add(pane).maxHeight(40 * 5).growX();
+   951→
+   952→  // Java L382-399: the redirect-exports row (non-fake pads only)
+   953→  if (!build.isFake()) {
+   954→    dialog.cont.row();
+   955→    dialog.cont.table((t) => {
+   956→      t.background(Styles.black6);
+   957→      const cell = t.button(Icon.downOpen, Styles.clearNonei, 40, () => {
+   958→        if (build.config === null || !state.isCampaign) return;
+   959→        const key = parseSectorKey(state.rules.sector);
+   960→        if (key === null) return;
+   961→        // Java L391-395: every sector exporting `config` elsewhere gets its
+   962→        // destination pointed at the CURRENT sector
+   963→        const planet = state.getPlanet();
+   964→        for (const sectorId of sectorIdsWithExports(planet, build.config!)) {
+   965→          setSectorDestination(planet, sectorId, { planet: key.planet, id: key.id });
+   966→        }
+   967→        // Java L396: state.getSector().info.refreshImportRates(...)
+   968→        refreshImportRates(key.planet, key.id);
+   969→      });
+   970→      cell.tooltip(bundleGet('sectors.redirect', 'Redirect exports'));
+   971→      cell.disabled(() => build.config === null || !state.isCampaign
+   972→        || sectorIdsWithExports(state.getPlanet(), build.config!) .length === 0);
+   973→    }).fillX().left();
+   974→  }
+   975→
+   976→  dialog.addCloseButton();
+   977→  dialog.closeOnBack();
+   978→  dialog.show();
+   979→}
+   980→
+   981→// ===========================================================================
+   982→// Accelerator — Java Accelerator.AcceleratorBuild (L119-645)
+   983→// ===========================================================================
+   984→
+   985→/** Java Accelerator.init (L84-93): itemCapacity = Σ launchBlock requirements;
+   986→ *  consumeItems(launchBlock.requirements); capacities per item (L86-89). */
+   987→const acceleratorCapacities = new WeakMap<Block, Map<string, number>>();
+   988→
+   989→export function initAccelerator(block: Block): void {
+   990→  const launchBlock = content.getByName<Block>(ContentType.block, st<AcceleratorStats>(block).launchBlock ?? 'core-nucleus');
+   991→  if (launchBlock === null) return;
+   992→  const capacities = new Map<string, number>();
+   993→  let capacity = 0;
+   994→  for (const stack of launchBlock.requirements) {
+   995→    capacities.set(stack.item.name, stack.amount);
+   996→    capacity += stack.amount;
+   997→  }
+   998→  block.itemCapacity = capacity;
+   999→  acceleratorCapacities.set(block, capacities);
+  1000→  block.consumeItems(launchBlock.requirements.map((r) => new ItemStack(r.item, r.amount)));
+  1001→}
+  1002→
+  1003→export class AcceleratorBuild extends BehaviorBuild {
+  1004→  // Java L120-126: animator state
+  1005→  heat = 0;
+  1006→  statusLerp = 0;
+  1007→  progress = 0;
+  1008→  time = 0;
+  1009→  launchHeat = 0;
+  1010→  launching = false;
+  1011→  launchTime = 0;
+  1012→
+  1013→  private get accStats(): AcceleratorStats {
+  1014→    return st<AcceleratorStats>(this.block);
+  1015→  }
+  1016→
+  1017→  private get launchBlock(): Block | null {
+  1018→    return content.getByName<Block>(ContentType.block, this.accStats.launchBlock ?? 'core-nucleus');
+  1019→  }
+  1020→
+  1021→  private get buildDuration(): number {
+  1022→    return this.accStats.buildDuration ?? 120;
+  1023→  }
+  1024→
+  1025→  private get powerBufferRequirement(): number {
+  1026→    return this.accStats.powerBufferRequirement ?? 0;
+  1027→  }
+  1028→
+  1029→  // Java L129-146 — updateTile.
+  1030→  updateTile(): void {
+  1031→    // Java L131: heat = lerpDelta(heat, launching ? 1f : efficiency, 0.05f)
+  1032→    this.heat = lerpDelta(this.heat, this.launching ? 1 : this.efficiency, 0.05);
+  1033→    this.statusLerp = lerpDelta(this.statusLerp, this.power !== null ? this.power.status : 0, 0.05);
+  1034→
+  1035→    if (!this.launching) {
+  1036→      this.time += Time.delta * this.efficiency;
+  1037→    } else {
+  1038→      this.time = slerpDeltaLocal(this.time, 0, 0.4);
+  1039→    }
+  1040→
+  1041→    this.launchHeat = lerpDelta(this.launchHeat, this.launching ? 1 : 0, 0.1);
+  1042→
+  1043→    // Java L142-145: if(efficiency >= 0f) progress += delta*efficiency/buildDuration
+  1044→    this.progress += (Time.delta * this.efficiency) / this.buildDuration;
+  1045→    this.progress = Math.min(this.progress, 1);
+  1046→  }
+  1047→
+  1048→  /** Java L153-155 — isCoreBuilt(). */
+  1049→  isCoreBuilt(): boolean {
+  1050→    return this.progress >= 1;
+  1051→  }
+  1052→
+  1053→  /** Java L149-151 — progress() (logic sensor LAccess.progress). */
+  1054→  progressValue(): number {
+  1055→    return this.progress;
+  1056→  }
+  1057→
+  1058→  /** Java L239-241 — canLaunch(). */
+  1059→  canLaunch(): boolean {
+  1060→    return this.isValid()
+  1061→      && state.isCampaign
+  1062→      && this.efficiency > 0
+  1063→      && this.power !== null
+  1064→      && this.power.graph.getBatteryStored() >= this.powerBufferRequirement - 0.00001
+  1065→      && this.progress >= 1
+  1066→      && !this.launching;
+  1067→  }
+  1068→
+  1069→  // Java L258-290 — buildConfiguration (port: configTapped, module header).
+  1070→  configTapped(): boolean {
+  1071→    this.deselect();
+  1072→    if (!this.canLaunch()) return false;
+  1073→
+  1074→    void (async () => {
+  1075→      const mod = await import('@/game/mindustry/ui/dialogs-campaign');
+  1076→      const key = parseSectorKey(state.rules.sector);
+  1077→      if (key === null) return;
+  1078→      mod.showPlanetLaunchDialog(key, (sector) => {
+  1079→        if (!this.canLaunch() || !this.isValid()) return;
+  1080→        // Java L265-271
+  1081→        this.consume();
+  1082→        const resources: Record<string, number> = {};
+  1083→        this.items!.each((item, amount) => {
+  1084→          if (amount > 0) resources[item.name] = amount;
+  1085→        });
+  1086→        this.items!.clear();
+  1087→
+  1088→        if (this.power !== null) this.power.graph.useBatteries(this.powerBufferRequirement);
+  1089→        this.progress = 0;
+  1090→
+  1091→        // Java L273: renderer.showLaunch(this)
+  1092→        const animator = new AcceleratorLaunchAnimator(this);
+  1093→        renderer.showLaunch(animator);
+  1094→
+  1095→        // Java L275-285: Time.runTask(launchDuration() - 6f, ...) — the
+  1096→        // destination loads just before the cutscene ends (game-time task:
+  1097→        // Time.clear() on world reset drops it, like Java's entity task).
+  1098→        Time.run(animator.launchDuration() - 6, () => {
+  1099→          // unlock right before launch (Java L277-279)
+  1100→          this.launching = false;
+  1101→          const planet = content.getByName<Planet>(ContentType.planet, sector.planet);
+  1102→          for (const name of planet?.unlockedOnLand ?? []) {
+  1103→            const c = resolveContent(name);
+  1104→            if (c !== null) unlockContent(c);
+  1105→          }
+  1106→
+  1107→          // Java L280-282: universe.clearLoadoutInfo() is NOT called here —
+  1108→          // the Accelerator OVERRIDES the loadout with the launchBlock core
+  1109→          // and the payload resources (updateLaunchResources/updateLoadout).
+  1110→          updateLaunchResources(resources);
+  1111→          updateLoadout(this.launchBlock?.name ?? 'core-nucleus');
+  1112→
+  1113→          // Java L284: control.playSector(sector) — web equivalent
+  1114→          void mod.playSectorFromAccelerator(sector);
+  1115→        });
+  1116→      });
+  1117→    })();
+  1118→    return false;
+  1119→  }
+  1120→
+  1121→  // Java L293-295 — getMaximumAccepted.
+  1122→  getMaximumAccepted(item: Item): number {
+  1123→    const capacities = acceleratorCapacities.get(this.block);
+  1124→    const cap = capacities?.get(item.name) ?? 0;
+  1125→    return cap + (this.isCoreBuilt() ? (this.launchBlock?.itemCapacity ?? 0) : 0);
+  1126→  }
+  1127→
+  1128→  // Java L298-300 — acceptItem.
+  1129→  acceptItem(_source: Building, item: Item): boolean {
+  1130→    return this.items!.get(item) < this.getMaximumAccepted(item);
+  1131→  }
+  1132→
+  1133→  // Java L158-232 — draw: corner arrows + rotating rings + the constructed core.
+  1134→  draw(): void {
+  1135→    if (!canDraw()) return;
+  1136→    const region = findRegion(this.block.name);
+  1137→    if (region !== null) Draw.rect(region, this.x, this.y);
+  1138→
+  1139→    const arrowRegion = findRegion('launch-arrow');
+  1140→    const chargeDuration = this.accStats.chargeDuration ?? 220;
+  1141→
+  1142→    // Java L161-169: the 4×4 corner arrows (absin shade)
+  1143→    for (let l = 0; l < 4; l++) {
+  1144→      const length = 7 + l * 5;
+  1145→      Draw.colorLerp(TMP_C1.setc(Pal.darkMetal).lerp(this.team.color, this.statusLerp), Pal.darkMetal,
+  1146→        Mathf.absin(Time.time + l * 50, 10, 1));
+  1147→
+  1148→      for (let i = 0; i < 4; i++) {
+  1149→        const rot = i * 90 + 45;
+  1150→        if (arrowRegion !== null) {
+  1151→          Draw.rect(arrowRegion, this.x + trnsx(rot, length), this.y + trnsy(rot, length), rot + 180);
+  1152→        }
+  1153→      }
+  1154→    }
+  1155→
+  1156→    // Java L171-205: the core being constructed / launching
+  1157→    const launchBlock = this.launchBlock;
+  1158→    if (launchBlock !== null) {
+  1159→      const coreRegion = findRegion(launchBlock.name);
+  1160→      if (this.launching) {
+  1161→        Draw.reset();
+  1162→        // Java L176-184: additive light + the core under construction
+  1163→        if (coreRegion !== null) {
+  1164→          Fill.light(this.x, this.y, 15, launchBlock.size * tilesize,
+  1165→            TMP_C1.setc(Pal.accent).aof(this.launchTime / chargeDuration),
+  1166→            TMP_C2.setc(Pal.accent).aof(0));
+  1167→          Draw.rect(coreRegion, this.x, this.y);
+  1168→          Draw.mixcol(Pal.accent, Mathf.clamp(this.launchTime / chargeDuration));
+  1169→          Draw.color(1, 1, 1, Interp.pow2In(Mathf.clamp((this.launchTime / chargeDuration) * 0.7)));
+  1170→          Draw.rect(coreRegion, this.x, this.y);
+  1171→          Draw.reset();
+  1172→        }
+  1173→      } else if (coreRegion !== null) {
+  1174→        // Java L186-201: shadow + the blockbuild-shader construct ghost.
+  1175→        // No blockbuild shader on this port: progress-reveal sprite draw with
+  1176→        // an accent tint (visual approximation, documented).
+  1177→        drawfShadow(this.x, this.y, launchBlock.size * tilesize * 2 * this.progress);
+  1178→        drawZ(Layer.blockBuilding, () => {
+  1179→          Draw.color(Pal.accent, this.heat);
+  1180→          const h = coreRegion.height * this.progress;
+  1181→          const y0 = this.y - coreRegion.height / 2;
+  1182→          if (h > 0.001) Draw.rect(coreRegion, this.x, y0 + h / 2, coreRegion.width, h);
+  1183→          Draw.color();
+  1184→          Draw.alpha(1);
+  1185→        });
+  1186→      }
+  1187→      Draw.reset();
+  1188→    }
+  1189→
+  1190→    // Java L207-231: the rotating charge rings
+  1191→    if (this.heat < 0.0001) return;
+  1192→
+  1193→    const rad = (this.block.size * tilesize) / 2 * 0.74 * Mathf.lerp(1, 1.3, this.launchHeat);
+  1194→    const scl = 2;
+  1195→
+  1196→    Draw.z(Layer.bullet - 0.0001);
+  1197→    Lines.stroke(1.75 * this.heat, Pal.accent);
+  1198→    Lines.square(this.x, this.y, rad * 1.22, Mathf.lerp(45, 0, this.launchHeat));
+  1199→
+  1200→    // TODO(Java): lock time when launching (Java L216 note)
+  1201→    Lines.stroke(3 * this.heat, Pal.accent);
+  1202→    Lines.square(this.x, this.y, rad * Mathf.lerp(1, 1.3, this.launchHeat), 45 + this.time / scl);
+  1203→    Lines.square(this.x, this.y, rad * Mathf.lerp(1, 1.8, this.launchHeat), Mathf.lerp(45, 0, this.launchHeat) - this.time / scl);
+  1204→
+  1205→    Draw.color(this.team.color);
+  1206→    Draw.alpha(Mathf.clamp(this.heat * 3));
+  1207→
+  1208→    for (let i = 0; i < 4; i++) {
+  1209→      const rot = i * 90 + 45 + (-this.time / 3) % 360;
+  1210→      const length = 26 * this.heat * Mathf.lerp(1, 1.5, this.launchHeat);
+  1211→      if (arrowRegion !== null) {
+  1212→        Draw.rect(arrowRegion, this.x + trnsx(rot, length), this.y + trnsy(rot, length), rot + 180);
+  1213→      }
+  1214→    }
+  1215→
+  1216→    Draw.reset();
+  1217→  }
+  1218→
+  1219→  /** Java L235-237 — drawLight (no dynamic light renderer on this port). */
+  1220→  drawLight(): void { /* no-op */ }
+  1221→
+  1222→  // Java L302-320 — version 1 save state (progress).
+  1223→  version(): number {
+  1224→    return 1;
+  1225→  }
+  1226→
+  1227→  write(write: Writes): void {
+  1228→    write.f(this.progress);
+  1229→  }
+  1230→
+  1231→  read(read: Reads, revision: number): void {
+  1232→    if (revision >= 1) {
+  1233→      this.progress = read.f();
+  1234→    }
+  1235→  }
+  1236→}
+  1237→
+  1238→/** Java Accelerator.launchDuration (L324-326): launchDuration + chargeDuration. */
+  1239→function acceleratorLaunchDuration(stats: AcceleratorStats): number {
+  1240→  return (stats.launchDuration ?? 120) + (stats.chargeDuration ?? 220);
+  1241→}
+  1242→
+  1243→// ===========================================================================
+  1244→// AcceleratorLaunchAnimator — Java AcceleratorBuild launch methods (L322-643)
+  1245→// ===========================================================================
+  1246→
+  1247→/** Java CoreBlock constants reused by Accelerator.drawLanding (CoreBlock L39-64). */
+  1248→const cloudScaling = 1700, cfinScl = -2, cfinOffset = 0.3, calphaFinOffset = 0.25, cloudAlpha = 0.81;
+  1249→const cloudAlphas = [0, 0.5, 1, 0.1, 0, 0];
+  1250→const thrusterSizes = [0, 0, 0, 0, 0.3, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+  1251→const accLandZoomFrom = 0.02, accLandZoomTo = 4, accChargeZoomTo = 5;
+  1252→
+  1253→/** Java Accelerator fields (L50-66). */
+  1254→const LAUNCH_LIGHTNING = 20, LIGHTNING_OFFSET = 24;
+  1255→const RING_RAD_BASE = 60, RING_RAD_SPACING = 25, RING_RAD_POW = 1.6, CHARGE_RINGS = 4, CHARGE_RING_MERGE = 2, RING_SPEEDUP = 1.4;
+  1256→
+  1257→/**
+  1258→ * The Accelerator's LaunchAnimator implementation (Java AcceleratorBuild
+  1259→ * implements LaunchAnimator — beginLaunch/endLaunch/updateLaunch/zoomLaunch/
+  1260→ * drawLaunch). Java's drawLaunchGlobalZ rings (L496-517) are folded into
+  1261→ * drawLaunch: the port renderer only calls drawLaunch (renderer.ts L766-771).
+  1262→ */
+  1263→class AcceleratorLaunchAnimator implements LaunchAnimator {
+  1264→  private cloudSeed = 0;
+  1265→
+  1266→  constructor(private readonly build: AcceleratorBuild) {}
+  1267→
+  1268→  private get stats(): AcceleratorStats {
+  1269→    return st<AcceleratorStats>(this.build.block);
+  1270→  }
+  1271→
+  1272→  private get chargeDuration(): number {
+  1273→    return this.stats.chargeDuration ?? 220;
+  1274→  }
+  1275→
+  1276→  launchDuration(): number {
+  1277→    return acceleratorLaunchDuration(this.stats);
+  1278→  }
+  1279→
+  1280→  // Java L334-389 — beginLaunch(true).
+  1281→  beginLaunch(launching: boolean): void {
+  1282→    if (!launching) return;
+  1283→
+  1284→    this.build.launching = true;
+  1285→    Fx.coreLaunchConstruct.at(this.build.x, this.build.y, this.build.launchBlock?.size ?? 5);
+  1286→
+  1287→    // Java L340: cloudSeed = Mathf.random(1f)
+  1288→    this.cloudSeed = Math.random();
+  1289→    const margin = 30;
+  1290→
+  1291→    // Java L343-355: the fade-IN foreground image (delay → fadeIn → remove)
+  1292→    fadeOverlayIn((this.launchDuration() - margin) / 60, margin / 60, 6 / 60);
+  1293→
+  1294→    playSound('acceleratorCharge', this.build.x, this.build.y, 1, 1);
+  1295→    playSound('acceleratorConstruct', this.build.x, this.build.y, 1, 1);
+  1296→
+  1297→    // Java L359-388: charge completion — launch fx, lightning, dust rings
+  1298→    Time.run(this.chargeDuration, () => {
+  1299→      if (!this.build.isValid()) return;
+  1300→      Fx.coreLaunchConstruct.at(this.build.x, this.build.y, this.build.launchBlock?.size ?? 5);
+  1301→      Fx.launchAccelerator.at(this.build.x, this.build.y);
+  1302→      Effect.shake(10, 14, this.build.x, this.build.y);
+  1303→      playSound('acceleratorLaunch', this.build.x, this.build.y, 1, 1);
+  1304→
+  1305→      // Java L365-368: lightning bolts (visual-only on this port — documented)
+  1306→      for (let i = 0; i < LAUNCH_LIGHTNING; i++) {
+  1307→        createLightning(this.build.x, this.build.y, a2());
+  1308→      }
+  1309→
+  1310→      // Java L370-387: radial coreLandDust rings
+  1311→      const spacing = 12;
+  1312→      for (let i = 0; i < 13; i++) {
+  1313→        const fi = i;
+  1314→        Time.run(i * 2, () => {
+  1315→          if (!this.build.isValid()) return;
+  1316→          const radius = this.build.block.size / 2 + 1 + spacing * fi;
+  1317→          const rays = Math.ceil((radius * Math.PI * 2) / 6);
+  1318→          for (let r = 0; r < rays; r++) {
+  1319→            if (Math.random() < 0.7 - fi * 0.02) {
+  1320→              const angle = (r * 360) / rays;
+  1321→              const ox = trnsx(angle, radius), oy = trnsy(angle, radius);
+  1322→              const t = world.tileWorld(this.build.x + ox, this.build.y + oy);
+  1323→              if (t != null) {
+  1324→                Fx.coreLandDust.at(t.worldx(), t.worldy(), angle + randomRange(30),
+  1325→                  t.floor.mapColor.cpy().mulFloat(1.7 + randomRange(0.15)));
+  1326→              }
+  1327→            }
+  1328→          }
+  1329→        });
+  1330→      }
+  1331→    });
+  1332→  }
+  1333→
+  1334→  // Java L391-395 — endLaunch.
+  1335→  endLaunch(): void {
+  1336→    this.build.launching = false;
+  1337→    this.build.launchTime = 0;
+  1338→  }
+  1339→
+  1340→  // Java L397-414 — zoomLaunch.
+  1341→  zoomLaunch(): number {
+  1342→    const rawTime = this.launchDuration() - renderer.getLandTime();
+  1343→    const shake = rawTime < this.chargeDuration ? Interp.pow10In(Mathf.clamp(rawTime / this.chargeDuration)) : 0;
+  1344→
+  1345→    // Java L402: Core.camera.position.set(x, y).add(randomDirection * shake*2)
+  1346→    renderer.camera.position.set(this.build.x + randomRange(1) * shake * 2, this.build.y + randomRange(1) * shake * 2);
+  1347→
+  1348→    if (rawTime < this.chargeDuration) {
+  1349→      const fin = rawTime / this.chargeDuration;
+  1350→      return Interp.pow4In(Mathf.lerp(Scl.scl(accLandZoomTo), Scl.scl(accChargeZoomTo), fin));
+  1351→    }
+  1352→    const rawFin = renderer.getLandTimeIn();
+  1353→    const fin = 1 - Mathf.clamp((1 - rawFin) - this.chargeDuration / this.launchDuration())
+  1354→      / (1 - this.chargeDuration / this.launchDuration());
+  1355→    return Interp.pow4In(Mathf.lerp(Scl.scl(accLandZoomFrom), Scl.scl(accLandZoomTo), fin));
+  1356→  }
+  1357→
+  1358→  // Java L416-433 — updateLaunch.
+  1359→  updateLaunch(): void {
+  1360→    const inTime = renderer.getLandTimeIn() * this.launchDuration();
+  1361→    this.build.launchTime = this.launchDuration() - inTime;
+  1362→
+  1363→    const rawFin = renderer.getLandTimeIn();
+  1364→    const chargeFin = 1 - Mathf.clamp((1 - rawFin) / (this.chargeDuration / this.launchDuration()));
+  1365→    const chargeFout = 1 - chargeFin;
+  1366→
+  1367→    if (inTime > (this.stats.launchDuration ?? 120)) {
+  1368→      // Java L426-431: random launch lightning (lightningLaunchChance = 0.8)
+  1369→      const chance = 0.8 * Interp.pow3In(chargeFout);
+  1370→      if (chance > 0 && Math.random() < Math.min(chance * Time.delta, 1)) {
+  1371→        playSound(Math.random() < 0.5 ? 'acceleratorLightning1' : 'acceleratorLightning2',
+  1372→          this.build.x, this.build.y, 0.85, 1 + randomRange(0.1));
+  1373→        createLightning(this.build.x, this.build.y, a2());
+  1374→      }
+  1375→    }
+  1376→  }
+  1377→
+  1378→  // Java L436-517 — drawLaunch (+ drawLaunchGlobalZ L496-517 folded in).
+  1379→  drawLaunch(): void {
+  1380→    const launchBlock = this.build.launchBlock;
+  1381→    if (launchBlock === null) return;
+  1382→
+  1383→    const rawFin = renderer.getLandTimeIn();
+  1384→    const rawTime = this.launchDuration() - renderer.getLandTime();
+  1385→    const fin = 1 - Mathf.clamp((1 - rawFin) - this.chargeDuration / this.launchDuration())
+  1386→      / (1 - this.chargeDuration / this.launchDuration());
+  1387→
+  1388→    const chargeFin = 1 - Mathf.clamp((1 - rawFin) / (this.chargeDuration / this.launchDuration()));
+  1389→    const chargeFout0 = 1 - chargeFin;
+  1390→
+  1391→    const cameraScl = renderer.getDisplayScale();
+  1392→    const fout = 1 - fin;
+  1393→    const scl = Scl.scl(4) / cameraScl;
+  1394→    const pfin = Interp.pow3Out(fin), pf = Interp.pow2In(fout);
+  1395→
+  1396→    // Java L453-458: light trail particles
+  1397→    Draw.color(Pal.lightTrail);
+  1398→    drawTrailParticles(this.build.x, this.build.y, pfin, scl, pf);
+  1399→    Draw.color();
+  1400→
+  1401→    if (rawTime >= this.chargeDuration) {
+  1402→      this.drawLanding(fin, scl);
+  1403→    }
+  1404→
+  1405→    Draw.color();
+  1406→    Draw.mixcol(Color.white, Interp.pow5In(fout));
+  1407→
+  1408→    // accent tint indicating that the core was just constructed
+  1409→    if (renderer.isLaunching()) {
+  1410→      const f = Mathf.clamp(1 - fout * 12);
+  1411→      if (f > 0.001) {
+  1412→        Draw.mixcol(Pal.accent, f);
+  1413→      }
+  1414→    }
+  1415→
+  1416→    // Java L476-493: the cloud layer (rules.cloudColor)
+  1417→    if (state.rules.cloudColor.a > 0.0001) {
+  1418→      drawLaunchClouds(fin, cameraScl, this.cloudSeed);
+  1419→    }
+  1420→
+  1421→    // Java drawLaunchGlobalZ (L496-517): the charge rings
+  1422→    const ringFout = Mathf.clamp(chargeFout0 - fout * 2);
+  1423→    const spacing = 1 / (CHARGE_RINGS + CHARGE_RING_MERGE);
+  1424→    const selectArrow = findRegion('select-arrow-small');
+  1425→    for (let i = 0; i < CHARGE_RINGS; i++) {
+  1426→      const cfin = Mathf.clamp((ringFout * RING_SPEEDUP - spacing * i) / (spacing * (1 + CHARGE_RING_MERGE)));
+  1427→      if (cfin > 0) {
+  1428→        this.drawRing(RING_RAD_BASE + RING_RAD_SPACING * Math.pow(i, RING_RAD_POW), cfin, selectArrow);
+  1429→      }
+  1430→    }
+  1431→    Draw.reset();
+  1432→  }
+  1433→
+  1434→  /** Java drawRing (L519-556). */
+  1435→  private drawRing(radius: number, fin: number, selectArrow: TextureRegion | null): void {
+  1436→    Draw.z(Layer.effect);
+  1437→
+  1438→    const fout = 1 - fin;
+  1439→    const rotate = Interp.pow4In(fout) * 90;
+  1440→    const rad = radius + 20 * Interp.pow4In(fout);
+  1441→
+  1442→    Lines.stroke(3 * fin, Pal.accent);
+  1443→    Draw.colorLerp(Pal.command, Pal.accent, fin);
+  1444→
+  1445→    // handles (Java L531-539): 4 line hooks
+  1446→    for (let i = 0; i < 4; i++) {
+  1447→      const angle = i * 90 + 45 + rotate;
+  1448→      const handleLen = 30, handleTilt = 0.8;
+  1449→      Lines.beginLine();
+  1450→      Lines.linePoint(this.build.x + trnsx(angle - handleLen, rad * handleTilt), this.build.y + trnsy(angle - handleLen, rad * handleTilt));
+  1451→      Lines.linePoint(this.build.x + trnsx(angle, rad), this.build.y + trnsy(angle, rad));
+  1452→      Lines.linePoint(this.build.x + trnsx(angle + handleLen, rad * handleTilt), this.build.y + trnsy(angle + handleLen, rad * handleTilt));
+  1453→      Lines.endLine(false);
+  1454→    }
+  1455→
+  1456→    // selection triangles (Java L544-549: select-arrow-small sprites)
+  1457→    if (selectArrow !== null) {
+  1458→      for (let i = 0; i < 4; i++) {
+  1459→        const angle = i * 90 + rotate;
+  1460→        Draw.rect(selectArrow, this.build.x + trnsx(angle, rad), this.build.y + trnsy(angle, rad), angle + 180 + 45);
+  1461→      }
+  1462→    }
+  1463→    Draw.reset();
+  1464→  }
+  1465→
+  1466→  /** Java drawLanding (L558-616) — the flying core with thrusters. */
+  1467→  private drawLanding(fin: number, scl: number): void {
+  1468→    const launchBlock = this.build.launchBlock!;
+  1469→    const rawTime = this.launchDuration() - renderer.getLandTime();
+  1470→    const fout = 1 - fin;
+  1471→
+  1472→    const useScl = rawTime < this.chargeDuration ? 1 : Scl.scl(4) / renderer.getDisplayScale();
+  1473→    const region = findRegion(launchBlock.name);
+  1474→    if (region === null) return;
+  1475→
+  1476→    const x = this.build.x, y = this.build.y;
+  1477→    const s = region.width * useScl * scl * 3.6 * Interp.pow2Out(fout);
+  1478→    const rotation = Interp.pow2In(fout) * 135;
+  1479→    const thrustOpen = 0.25;
+  1480→    let thrusterFrame = fin >= thrustOpen ? 1 : fin / thrustOpen;
+  1481→    let thrusterSize = sampleAlphas(thrusterSizes, fin);
+  1482→
+  1483→    // when launching, thrusters stay out the entire time (Java L573-577)
+  1484→    if (renderer.isLaunching()) {
+  1485→      thrusterFrame = Interp.pow2Out(Mathf.clamp(fout * 13));
+  1486→      thrusterSize = Interp.pow2Out(Mathf.clamp(fout * 9));
+  1487→    }
+  1488→
+  1489→    Draw.color(Pal.lightTrail);
+  1490→    const circleShadow = findRegion('circle-shadow');
+  1491→    if (circleShadow !== null) Draw.rect(circleShadow, x, y, s, s);
+  1492→
+  1493→    // thruster flame (Java L586-599)
+  1494→    const strength = (1 + (launchBlock.size - 3) / 2.5) * useScl * thrusterSize * (0.95 + Mathf.absin(2, 0.1));
+  1495→    const offset = (launchBlock.size - 3) * 3 * useScl;
+  1496→
+  1497→    for (let i = 0; i < 4; i++) {
+  1498→      const ang = i * 90 + rotation;
+  1499→      const len1 = (launchBlock.size * tilesize / 2 + 1) * useScl + strength * 2 + offset;
+  1500→      Draw.color(this.build.team.color);
+  1501→      Fill.circle(x + trnsx(ang, len1), y + trnsy(ang, len1), 6 * strength);
+  1502→
+  1503→      const len2 = (launchBlock.size * tilesize / 2 + 1) * useScl + strength * 0.5 + offset;
+  1504→      Draw.color(Color.white);
+  1505→      Fill.circle(x + trnsx(ang, len2), y + trnsy(ang, len2), 3.5 * strength);
+  1506→    }
+  1507→    void thrusterFrame;
+  1508→
+  1509→    Drawf.spinSprite(region, x, y, rotation);
+  1510→
+  1511→    // (Java L605-607: thruster sprites at pow4In alpha — the port draws the
+  1512→    // core thruster regions during the CORE landing cutscene only; the flame
+  1513→    // circles above carry the visual, documented approximation)
+  1514→    Draw.alpha(1);
+  1515→
+  1516→    const teamRegion = findRegion(`${launchBlock.name}-team`);
+  1517→    if (teamRegion !== null) {
+  1518→      Draw.color(this.build.team.color);
+  1519→      Drawf.spinSprite(teamRegion, x, y, rotation);
+  1520→    }
+  1521→
+  1522→    Draw.color();
+  1523→    Draw.reset();
+  1524→  }
+  1525→}
+  1526→
+  1527→/** random angle helper (Java Mathf.random(360f)). */
+  1528→function a2(): number {
+  1529→  return Math.random() * 360;
+  1530→}
+  1531→
+  1532→/** Java Lightning.create (Accelerator L367): visual bolt at the offset. */
+  1533→function createLightning(x: number, y: number, angle: number): void {
+  1534→  Fx.lightning.at(x + trnsx(angle, LIGHTNING_OFFSET), y + trnsy(angle, LIGHTNING_OFFSET), angle, Pal.accent);
+  1535→}
+  1536→
+  1537→/** Java Angles.randLenVectors(1, pfin, 100, 800*scl*pfin, cons) — trail lines. */
+  1538→function drawTrailParticles(x: number, y: number, pfin: number, scl: number, pf: number): void {
+  1539→  for (let i = 0; i < 24; i++) {
+  1540→    const a = (i / 24) * 360 + randomSeedRange(i, 180);
+  1541→    const len = (randomSeedRange(i + 50, 1) + 1) * 400 * scl * pfin;
+  1542→    const ax = x + trnsx(a, len), ay = y + trnsy(a, len);
+  1543→    Lines.stroke(scl * pfin * pf * 3);
+  1544→    Lines.lineAngle(ax, ay, a, (pfin * 20 + 1) * scl);
+  1545→  }
+  1546→}
+  1547→
+  1548→/** Java clouds draw (Accelerator L476-493, CoreBlock constants). */
+  1549→function drawLaunchClouds(fin: number, cameraScl: number, cloudSeed: number): void {
+  1550→  const clouds = findRegion('clouds');
+  1551→  if (clouds === null) return;
+  1552→  const scaling = cloudScaling;
+  1553→  const sscl = Math.max(1 + Mathf.clamp(fin + cfinOffset) * cfinScl, 0) * cameraScl;
+  1554→  const cam = renderer.camera;
+  1555→
+  1556→  // Java scrolls the cloud UVs (Tmp.tr1.scroll(10*cloudSeed, 10*cloudSeed));
+  1557→  // the port has no UV scroller — the same seed offsets the rect center.
+  1558→  const w = cam.width * sscl, h = cam.height * sscl;
+  1559→  Draw.alpha(sampleAlphas(cloudAlphas, fin + calphaFinOffset) * cloudAlpha);
+  1560→  Draw.colorLerp(Color.white, state.rules.cloudColor, state.rules.cloudColor.a);
+  1561→  Draw.rect(clouds, cam.position.x + cloudSeed * 10, cam.position.y + cloudSeed * 10, w, h);
+  1562→  Draw.reset();
+  1563→  void scaling;
+  1564→}
+  1565→
+  1566→/** arc Mathf.sample(float[], float) — windowed lerp. */
+  1567→function sampleAlphas(values: number[], time: number): number {
+  1568→  const t = Mathf.clamp(time);
+  1569→  const pos = t * (values.length - 1);
+  1570→  const cur = Math.min(Math.trunc(pos), values.length - 1);
+  1571→  const next = Math.min(cur + 1, values.length - 1);
+  1572→  return Mathf.lerp(values[cur]!, values[next]!, pos - cur);
+  1573→}
+  1574→
+  1575→// ===========================================================================
+  1576→// fade overlay — Java Accelerator.beginLaunch L343-355 (arc Image + Actions;
+  1577→// same inline-tween pattern as launchanim's FadeOverlay, whiteui tinted)
+  1578→// ===========================================================================
+  1579→
+  1580→class LaunchFadeOverlay extends Element {
+  1581→  private elapsed = 0;
+  1582→  private removed = false;
+  1583→
+  1584→  constructor(
+  1585→    /** seconds before the fade starts (Java Actions.delay). */
+  1586→    private readonly delayS: number,
+  1587→    /** fade duration in seconds (Java fadeIn, pow2In). */
+  1588→    private readonly fadeS: number,
+  1589→    /** seconds to hold after the fade (Java trailing delay). */
+  1590→    private readonly holdS: number,
+  1591→  ) {
+  1592→    super();
+  1593→    this.touchable = 'disabled';
+  1594→    this.setFillParent(true);
+  1595→    this.color.a = 0;
+  1596→  }
+  1597→
+  1598→  act(delta: number): void {
+  1599→    super.act(delta);
+  1600→    if (this.parent !== null) this.setSize(this.parent.width, this.parent.height);
+  1601→    // Java image.update(): toFront() every frame; removed on state.isMenu()
+  1602→    this.toFront();
+  1603→    if (state.isMenu) {
+  1604→      this.remove();
+  1605→      return;
+  1606→    }
+  1607→    this.elapsed += delta;
+  1608→    const t = this.elapsed;
+  1609→    if (t < this.delayS) {
+  1610→      this.color.a = 0;
+  1611→    } else if (t < this.delayS + this.fadeS) {
+  1612→      this.color.a = Interp.pow2In(Mathf.clamp((t - this.delayS) / this.fadeS));
+  1613→    } else if (t < this.delayS + this.fadeS + this.holdS) {
+  1614→      this.color.a = 1;
+  1615→    } else if (!this.removed) {
+  1616→      this.removed = true;
+  1617→      this.remove();
+  1618→    }
+  1619→  }
+  1620→
+  1621→  draw(): void {
+  1622→    if (this.color.a <= 0.001) return;
+  1623→    // Java `new Image()` → whiteui WHITE drawable tinted color(1,1,1,a)
+  1624→    const c = Draw.getColor();
+  1625→    Draw.color(this.color.r, this.color.g, this.color.b, this.color.a * this.parentAlpha);
+  1626→    Fill.crect(this.x, this.y, this.width, this.height);
+  1627→    Draw.color(c);
+  1628→  }
+  1629→}
+  1630→
+  1631→function fadeOverlayIn(delayS: number, fadeS: number, holdS: number): void {
+  1632→  const scene = Core.scene;
+  1633→  if (scene === null) return;
+  1634→  scene.add(new LaunchFadeOverlay(delayS, fadeS, holdS));
+  1635→}
+  1636→
+  1637→// ===========================================================================
+  1638→// Java LandingPad.init consumer (L88-104): ConsumeLiquid(consumeLiquid,
+  1639→// consumeLiquidAmount) with update(false) and a BINARY efficiency check.
+  1640→// ===========================================================================
+  1641→
+  1642→export class ConsumeLiquidPad extends ConsumeLiquid {
+  1643→  constructor(liquid: Liquid, amount: number) {
+  1644→    super(liquid, amount);
+  1645→    this.update = false;
+  1646→  }
+  1647→
+  1648→  /** Java L96-98: build.liquids.get(consumeLiquid) >= amount ? 1f : 0f. */
+  1649→  efficiency(build: Building): number {
+  1650→    return build.liquids !== null && build.liquids.get(this.liquid) >= this.amount ? 1 : 0;
+  1651→  }
+  1652→}
+  1653→
+  1654→/** Attaches the pad's liquid consumer (called from content/blocks.ts). */
+  1655→export function initLandingPad(block: Block): void {
+  1656→  const stats = st<LandingPadStats>(block);
+  1657→  const liquid = stats.consumeLiquidType ?? null;
+  1658→  if (liquid === null) return;
+  1659→  block.consume(new ConsumeLiquidPad(liquid, stats.consumeLiquidAmount ?? 100));
+  1660→}
+  1661→

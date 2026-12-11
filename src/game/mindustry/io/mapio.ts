@@ -56,6 +56,9 @@ import {
   skipChunk,
   wrapBytes,
 } from './saveio';
+// campaign sector-save resume (W20-A2) — game/sector-save.ts has no import
+// edge back into io/** so this adds no cycle (it imports saveio, not mapio).
+import { tryResumeSectorSave } from '@/game/mindustry/game/sector-save';
 
 /** Minimal shape MapIO needs from a map (GameMap satisfies this structurally). */
 export interface PreviewableMap {
@@ -367,6 +370,19 @@ export const MapIO = {
    * touching saveio.ts).
    */
   async loadMap(fi: Fi, context: WorldContext): Promise<void> {
+    // W20-A2 — Java Control.playSector (Control.java L452-458): when a sector
+    // being launched has a save slot, `slot.load(...)` REPLACES the fresh map
+    // load (buildings, resources, units and the player position all come back
+    // from the save; no logic.play, so no landing cutscene/loadout either).
+    // Java makes this decision in Control.playSector before world.loadSector;
+    // the port's launch flow (dialogs-campaign.launchSector → startGame) has
+    // no Control layer, so the decision lives here — state.rules.sector is
+    // only ever non-null for campaign launches, and only the launched
+    // sector's own preset map file (maps/<planet>/<preset>.msav) resumes.
+    // Corrupt/core-less saves are deleted inside and fall through to the
+    // fresh load (Java's SaveException branch, Control.java L553-559).
+    if (await tryResumeSectorSave(fi)) return;
+
     let useContext: WorldContext = context;
     if (context === world.context && !state.isEditor) {
       const { tags } = await this.createMap(fi, false);

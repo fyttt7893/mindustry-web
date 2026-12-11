@@ -1,6 +1,7 @@
 /**
  * Vars + Version + Platform — port of mindustry.Vars, mindustry.core.Version
- * and mindustry.core.Platform (v159.7), with the web Platform implementation.
+ * and mindustry.core.Platform, with the web Platform implementation.
+ * Version data upgraded to the official v160.8 release (W20-A4).
  *
  * `Vars` mirrors the Java static field subset used by the port: player info,
  * platform flags, directories and version. Values that Java assigns in
@@ -17,9 +18,11 @@ import { state } from './state';
 import { Team } from './teams';
 
 // ===========================================================================
-// Version (mindustry.core.Version) — fixed values for the official v159.7
+// Version (mindustry.core.Version) — fixed values for the official v160.8
 // release (gradle: versionNumber '8', versionType 'official', versionModifier
-// 'release'; build id "159.7" -> build 159, revision 7).
+// 'release'; build id "160.8" -> build 160, revision 8).
+// Java: v160.8 tag 19a0f40 "Fixed #12776" (2026-11-18 release); gradle
+// versionNumber/versionModifier/versionType unchanged from v159.7.
 // ===========================================================================
 
 export const Version = {
@@ -27,26 +30,26 @@ export const Version = {
   type: 'official' as string,
   /** Build modifier, e.g. 'alpha' or 'release'. */
   modifier: 'release' as string,
-  /** Git commit hash (short). */
-  commitHash: 'c9686eb5',
+  /** Git commit hash (short). v160.8 release commit. */
+  commitHash: '19a0f40d',
   /** Date that this version was built. */
   buildDate: 'unknown',
-  /** Full version number string, e.g. '159.7'. */
-  number: '159.7',
+  /** Full version number string, e.g. '160.8'. */
+  number: '160.8',
   /** Major version number (Java Version.number, from gradle versionNumber). */
   major: 8,
   /** Build number, e.g. '43'. set to '-1' for custom builds. */
-  build: 159,
+  build: 160,
   /** Revision number. Used for hotfixes. Does not affect server compatibility. */
-  revision: 7,
+  revision: 8,
   /** Whether the Steam version of the game is requested. */
   isSteam: false,
   /** Whether version loading is enabled. */
   enabled: true,
 
-  /** Java reads version.properties at runtime; this port ships the official v159.7 values fixed. */
+  /** Java reads version.properties at runtime; this port ships the official v160.8 values fixed. */
   init(): void {
-    // no-op: values above are the v159.7 release values
+    // no-op: values above are the v160.8 release values
   },
 
   /** @return whether the current game version is greater than the specified version string, e.g. "120.1". */
@@ -258,6 +261,30 @@ function readForcedDevice(): ForcedDevice {
 
 /** The forced mode from `?device=` (null = auto-detect). */
 export const forcedDevice: ForcedDevice = readForcedDevice();
+
+/**
+ * W20-A3 (New Req 1): `?mdtx=true` — enable the MindustryX client-QoL mod
+ * layer (src/game/mods/mdtx, ported from TinyLake/MindustryX). Same pattern
+ * as `?device=` above: read ONCE at module load (reload-only). The mod is a
+ * DYNAMIC import in boot/launcher.ts gated on this flag, so when it is
+ * false/absent none of the mod code is fetched, imported or executed — zero
+ * behavior difference and zero import side effects for vanilla play.
+ * Accepted truthy values: "true", "1", "yes" (case-insensitive).
+ */
+function readMdtxEnabled(): boolean {
+  if (typeof window === 'undefined' || window.location == null) return false;
+  try {
+    const value = new URLSearchParams(window.location.search).get('mdtx');
+    if (value === null) return false;
+    const v = value.toLowerCase();
+    return v === 'true' || v === '1' || v === 'yes';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the MindustryX mod layer activates for this page load (W20-A3). */
+export const mdtxEnabled: boolean = readMdtxEnabled();
 
 /**
  * Auto-detection (used only when `?device=` is absent). Java: `mobile` is a

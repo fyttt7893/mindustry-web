@@ -41,6 +41,7 @@ import { Team } from '@/game/mindustry/core/teams';
 import { state } from '@/game/mindustry/core/state';
 import { fogControl } from '@/game/mindustry/game/fogcontrol';
 import { Predict } from '@/game/mindustry/entities/predict';
+import { Fire, Fires } from '../../entities/fires';
 import { Building } from '../building';
 import type { Block } from '../block';
 import { BlockStatus } from '../block';
@@ -206,6 +207,12 @@ export interface TurretStats {
    *  default true — Turret.java L105; scathe sets false, Blocks.java L5215:
    *  its missiles home, prediction double-leads them). */
   predictTarget?: boolean;
+  /** Java Turret.unitSort (Turret.java L107, UnitSorts.java) — 'closest'
+   *  (default) or 'strongest' (foreshadow/lustre/scathe/malign). */
+  unitSort?: string;
+  /** Java Turret.trackingRange (Turret.java L72) — lock-on range beyond the
+   *  firing range (smite/malign 1.4×; clamped to >= range at init L217). */
+  trackingRange?: number;
 }
 
 /** TractorBeamTurret fields (TractorBeamTurret.java L24-26 — parallax). */
@@ -659,7 +666,10 @@ export class TurretBuild extends BehaviorBuild {
   get range(): number {
     const base = st<TurretStats>(this.block).range ?? 80;
     const ammo = this.peekAmmo();
-    return ammo != null && ammo.rangeChange > 0 ? base + ammo.rangeChange : base;
+    // Java: TurretBuild.range (Turret.java L341-347) — UNCONDITIONAL
+    // `range + peekAmmo().rangeChange` (negative rangeChange SHORTENS the
+    // range: disperse-thorium −120, Blocks.java L4871).
+    return ammo != null ? base + ammo.rangeChange : base;
   }
 
   get reload(): number {
@@ -881,8 +891,7 @@ export class TurretBuild extends BehaviorBuild {
     if (this.hasAmmo()) {
       if (Number.isNaN(this.reloadCounter)) this.reloadCounter = 0;
 
-      const stats = st<TurretStats>(this.block);
-      if (this.timer(Timers.target, this.target != null ? (stats.newTargetInterval ?? stats.targetInterval ?? 20) : (stats.targetInterval ?? 20))) {
+      if (this.timer(Timers.target, this.targetIntervalFor(this.target != null))) {
         this.findTarget();
       }
 
@@ -917,6 +926,21 @@ export class TurretBuild extends BehaviorBuild {
     }
   }
 
+  /** Java: the target-timer interval — `target != null ? newTargetInterval :
+   *  targetInterval` (Turret.java L565). newTargetInterval resolves to
+   *  targetInterval when <= 0 at init (Turret.java L210) — the content default
+   *  is -1 (blocks-def.ts), which the old `??` chain passed through VERBATIM,
+   *  making Interval.check(-1) always-true → findTarget ran EVERY FRAME for
+   *  any turret holding a target (W20-B1). */
+  protected targetIntervalFor(hasTarget: boolean): number {
+    const stats = st<TurretStats>(this.block);
+    const base = stats.targetInterval ?? 20;
+    if (!hasTarget) return base;
+    const newInterval = stats.newTargetInterval;
+    // Java init L210: if(newTargetInterval <= 0f) newTargetInterval = targetInterval;
+    return newInterval != null && newInterval > 0 ? newInterval : base;
+  }
+
   protected validateTarget(): boolean {
     // Java: !Units.invalidateTarget(target, team, x, y) || controlled() ||
     // logicControlled(). The 4-arg invalidateTarget overload passes
@@ -943,7 +967,23 @@ export class TurretBuild extends BehaviorBuild {
 
   /** find a target (units via the bridge, buildings via world scan). */
   protected findTarget(): void {
-    this.target = this.findEnemy(this.range);
+    // Java: TurretBuild.findTarget (Turret.java L647-659) — search the firing
+    // range first; if (and only if) nothing is found and the block extends its
+    // tracking range (smite/malign: trackingRange = range * 1.4f, Blocks.java
+    // L5914/L6257), search again so the turret LOCKS ON (rotates + warms up)
+    // toward distant targets it cannot yet shoot. The block field is clamped
+    // to >= range at init (Turret.java L217); the runtime pass adds the ammo
+    // range bonus (trackingRange() = range() + trackingRange - range, L349-351).
+    const stats = st<TurretStats>(this.block);
+    const range = this.range;
+    this.target = this.findEnemy(range);
+
+    const trackBase = Math.max(stats.range ?? 80, stats.trackingRange ?? 0);
+    const trackRange = trackBase + (this.peekAmmo()?.rangeChange ?? 0);
+    // Java L652: !Mathf.equal(trackRange, range) && target == null
+    if (Math.abs(trackRange - range) > 0.0001 && this.target == null) {
+      this.target = this.findEnemy(trackRange);
+    }
   }
 
   /** Java Angles.trnsx(angle, x, y) — x component of the (x,y) vector rotated by angle. */
@@ -987,12 +1027,24 @@ export class TurretBuild extends BehaviorBuild {
     return building != null ? this.buildTarget(building) : null;
   }
 
-  /** Java Units.bestEnemy (closest + targetPriority) over the bridge query. */
+  /** Java Units.bestEnemy (Units.java L318-340) over the bridge query — sort
+   *  cost from Turret.unitSort (UnitSorts.java: closest = dst², strongest =
+   *  −maxHealth + dst²/6400 — foreshadow/lustre/scathe/malign set 'strongest',
+   *  Blocks.java L4236/L5206/L5634/L6245), targetPriority first, plus the
+   *  fog-visibility filter (Java L328 `e.inFogTo(team)`). */
   protected findBestUnit(range: number, missiles: boolean): UnitRef | null {
     if (!this.shootsAir && !this.shootsGround) return null;
 
+    // Java UnitSorts.cost — 'closest' is the default (blocks-def L2401).
+    const sort = st<TurretStats>(this.block).unitSort ?? 'closest';
+    const costOf = (u: UnitRef, dx: number, dy: number): number => {
+      const dst2 = dx * dx + dy * dy;
+      // Java UnitSorts.java L13: strongest = (u,x,y) -> -u.maxHealth + Mathf.dst2(u.x,u.y,x,y)/6400f
+      return sort === 'strongest' ? -u.maxHealth() + dst2 / 6400 : dst2;
+    };
+
     let best: UnitRef | null = null;
-    let bestDst = 0;
+    let bestCost = 0;
     let bestPriority = -99999;
 
     const units = queryUnits(null, this.x, this.y, range, (u) => {
@@ -1005,6 +1057,9 @@ export class TurretBuild extends BehaviorBuild {
       if (u.isGrounded() && !this.shootsGround) return false;
       if (!u.isGrounded() && !this.shootsAir) return false;
       if (!missiles && (u as unknown as { type?: { isMissile?: boolean } }).type?.isMissile === true) return false;
+      // Java bestEnemy L328: e.inFogTo(team) — units hidden by dynamic fog are
+      // never targeted (duck-typed: absent on fake units = always visible).
+      if ((u as unknown as { inFogTo?: (t: unknown) => boolean }).inFogTo?.(this.team) === true) return false;
       // Java bestEnemy margin: within(x, y, range + hitSize/2)
       const dx = u.x - this.x, dy = u.y - this.y;
       const r = range + u.hitSize / 2;
@@ -1013,12 +1068,12 @@ export class TurretBuild extends BehaviorBuild {
 
     for (const u of units) {
       const dx = u.x - this.x, dy = u.y - this.y;
-      const dst = dx * dx + dy * dy;
+      const cost = costOf(u, dx, dy);
       const priority = (u as unknown as { type?: { targetPriority?: number } }).type?.targetPriority ?? 0;
       // Java: (result == null || cost < cdist || priority > cpriority) && priority >= cpriority
-      if ((best === null || dst < bestDst || priority > bestPriority) && priority >= bestPriority) {
+      if ((best === null || cost < bestCost || priority > bestPriority) && priority >= bestPriority) {
         best = u;
-        bestDst = dst;
+        bestCost = cost;
         bestPriority = priority;
       }
     }
@@ -1873,6 +1928,27 @@ export class ItemTurretBuild extends TurretBuild {
 // LiquidTurret (wave, tsunami)
 // ===========================================================================
 
+/** Adapter team for fire targets — Java Fire is NOT a Teamc, so
+ * Units.invalidateTarget's team check is skipped for it (instanceof-gated);
+ * id -1 never matches a real team, reproducing that. */
+const fireTargetTeam = { id: -1 };
+
+/** Java: a Fire entity as a TurretBuild target (LiquidTurret.java L111
+ * `target = result` — Posc, not Sized → hitSize 0 in the range check,
+ * Turret.java L581). */
+function fireTarget(fire: Fire): TargetPos {
+  return {
+    x: fire.x,
+    y: fire.y,
+    hitSize: 0,
+    team: fireTargetTeam,
+    get dead(): boolean {
+      return fire.dead || !fire.added;
+    },
+    isValid: (): boolean => fire.added && !fire.dead,
+  };
+}
+
 export class LiquidTurretBuild extends TurretBuild {
   /** normalized [liquid, AmmoData][] pairs. */
   ammoTypes(): [Liquid, AmmoDataRef][] {
@@ -1884,6 +1960,52 @@ export class LiquidTurretBuild extends TurretBuild {
       if (l === liquid) return data;
     }
     return null;
+  }
+
+  /** Java LiquidTurretBuild.findTarget (LiquidTurret.java L91-118) —
+   *  extinguisher turrets (extinguish defaults TRUE, L20; wave/tsunami carry
+   *  BlockFlag.extinguisher, Blocks.java L3558/L3912) target the NEAREST fire
+   *  in range when the current liquid can extinguish (water: flammability
+   *  < 0.1 && temperature <= 0.5, Liquid.java L115), instead of enemies. The
+   *  water bullets themselves extinguish on hit (LiquidBulletType.update —
+   *  bullets.ts), so this is what makes wave/tsunami actively fight fires. */
+  protected override findTarget(): void {
+    const stats = st<LiquidTurretStats>(this.block);
+    if (
+      stats.extinguish !== false && this.liquids !== null &&
+      this.liquids.currentAmount() > 0 && this.liquids.current().canExtinguish()
+    ) {
+      // Java: World.toTile = round(coord / tilesize) (World.java L174).
+      const tx = Math.round(this.x / tilesize);
+      const ty = Math.round(this.y / tilesize);
+      const tr = Math.trunc(this.range / tilesize);
+      const range2 = this.range * this.range;
+      let result: Fire | null = null;
+      let mindst = 0;
+      for (let x = -tr; x <= tr; x++) {
+        for (let y = -tr; y <= tr; y++) {
+          const other = world.tile(x + tx, y + ty);
+          const fire = Fires.getAt(x + tx, y + ty);
+          const dst = fire == null ? 0 : this.dst2(fire.x, fire.y);
+          // Java L103: other != null && fire != null && other.build != this &&
+          // Fires.has(...) && dst <= range² && closest-so-far &&
+          // (no build or SAME team build — never extinguish enemy fires).
+          if (
+            other != null && fire != null && other.build !== this && Fires.has(other.x, other.y) &&
+            dst <= range2 && (result == null || dst < mindst) &&
+            (other.build == null || other.build.team === this.team)
+          ) {
+            result = fire;
+            mindst = dst;
+          }
+        }
+      }
+      if (result != null) {
+        this.target = fireTarget(result);
+        return; // don't run standard targeting
+      }
+    }
+    super.findTarget();
   }
 
   peekAmmo(): BulletType | null {

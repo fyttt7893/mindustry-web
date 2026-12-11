@@ -1,0 +1,663 @@
+     1→/**
+     2→ * Physics — unit collision physics pass. Port of mindustry/async/PhysicsProcess
+     3→ * (unit-vs-unit push-apart with mass-ratio separation) plus the tile-overlap
+     4→ * component updates that belong to the same "unit physics" domain in Java:
+     5→ * TankComp (crush damage, crushFragile plowing, wall slowdown, tread time) and
+     6→ * CrawlComp (crush damage, crawl slowdown, crawl dust), and the GroundAI
+     7→ * stuck-detection state machine.
+     8→ *
+     9→ * SOURCES (Java v159.7):
+    10→ *  - mindustry/async/PhysicsProcess.java (whole file) — layers, PhysicRef /
+    11→ *    PhysicsBody, spatial broadphase + push resolution with mass ratio, scl
+    12→ *    softening and random un-stack direction; driven by AsyncCore.
+    13→ *  - mindustry/async/AsyncCore.java L14-17, L25-38, L40-77 — process list and
+    14→ *    lifecycle: WorldLoadEvent → init(), ResetEvent → reset(), begin/end wrap
+    15→ *    the whole client frame, gated on state.isPlaying().
+    16→ *  - mindustry/ClientLauncher.java L254-260 — asyncCore.begin() before
+    17→ *    super.update(), asyncCore.end() after it.
+    18→ *  - mindustry/entities/comp/UnitComp.java L477-480 — collisionLayer().
+    19→ *  - mindustry/entities/comp/UnderwaterMoveComp.java L24-27 — collisionLayer()
+    20→ *    @Override → layerUnderwater (naval units, UnitTypes.java L74:
+    21→ *    risso…navanax are WaterMovec; W20-A8 correction).
+    22→ *  - mindustry/Vars.java L121 — unitCollisionRadiusScale = 0.6f.
+    23→ *  - mindustry/entities/comp/TankComp.java L26-143 — tank overlap update
+    24→ *    (crushFragile L60-68, crush damage L87-97, slowdown L105, treads L107-112).
+    25→ *  - mindustry/entities/comp/CrawlComp.java L55-105 — crawler overlap update
+    26→ *    (crush damage L81-83, dust L85-87, slowdown L100).
+    27→ *  - mindustry/entities/comp/HitboxComp.java L41-54 — updateLastPosition /
+    28→ *    deltaLen tracking (invoked per frame from EntityCollisions.java L123-131).
+    29→ *  - mindustry/ai/types/GroundAI.java L14-85 — stuckTime/stuckX/stuckY,
+    30→ *    stuckRange = tilesize * 1.5f (L18), threshold (L24), crossing propagation
+    31→ *    to nearby GroundAI units (L63-81), reset semantics (L77-84).
+    32→ *  - mindustry/world/blocks/ConstructBlock.java L59-69 — deconstructFinish
+    33→ *    (break effect/sound → BlockBuildEndEvent → tile.remove()).
+    34→ *
+    35→ * DEVIATIONS (documented; all resolution math is 1:1):
+    36→ *  - Threading/timing: Java splits begin() (capture) / process() (background
+    37→ *    thread) / end() (apply) around the entire frame update. The web port is
+    38→ *    single-threaded: updatePhysics() runs the whole cycle in ONE call, placed
+    39→ *    after logic.update() in the frame chain (see report insertion point).
+    40→ *    Positions are captured post-update instead of pre-update — strictly
+    41→ *    fresher, same overlap math, identical convergence.
+    42→ *  - Broadphase: Java uses one QuadTree per layer (PhysicsWorld.trees); this
+    43→ *    port uses a per-layer uniform spatial hash (32px cells). The candidate
+    44→ *    set of an AABB query is identical (two AABBs overlap ⇔ they share a
+    45→ *    hash cell), so the resolved-pair set is 1:1. Iteration order: Java's
+    46→ *    refs/bodies Seqs are UNORDERED (Seq(false) — swap-remove on entity
+    47→ *    death, arc Seq.java L689-700), so Java's own body order is an artifact
+    48→ *    of death history; this port keeps stable insertion order. The pair set
+    49→ *    and the `collided` one-pass skip are order-independent — only the
+    50→ *    sequential-update micro-order inside a tangled cluster differs, the
+    51→ *    same class of variation Java exhibits between runs.
+    52→ *  - The TankComp `walked` flag is set from Unit.moveAt()/approach() in Java;
+    53→ *    the equivalent one-line hooks `markUnitWalked(this)` landed in
+    54→ *    entities/unit.ts moveAt()/approach() (W10-C3 report §2a, applied).
+    55→ *  - The tank/crawl slowdown multiplies UnitComp.floorSpeedMultiplier via a
+    56→ *    @Replace in Java; the hook `unitSlowdown(this)` is applied in
+    57→ *    entities/unit.ts floorSpeedMultiplier() (W10-C3 report §2b, applied).
+    58→ *  - Crawl segment child units (SegmentComp, collisionLayer -1) are not
+    59→ *    spawned by the port yet; the head unit carries the update. The port
+    60→ *    already excludes future segments via the layer < 0 guard, like Java.
+    61→ *  - Tank tread dust/sound (TankComp L34-55) is a visual/audio concern and
+    62→ *    stays with the renderer wave; treadTime is tracked here for it.
+    63→ *  - GroundAI stuck detection lives in ai/types/ground-ai.ts (full 1:1 state
+    64→ *    machine, Java GroundAI.java L14-85). An interim self-driven proxy used
+    65→ *    to live here; W20-A8 removed it (dead code — zero consumers).
+    66→ *  - AvoidanceProcess (flow-field unit avoidance) is NOT ported here: it has
+    67→ *    no consumer until the pathfinder grows avoidance fields (pathfinder.ts
+    68→ *    header explicitly lists them as unported). See W10-C3 report.
+    69→ */
+    70→import { Time } from '../../arc/util/time';
+    71→import { Mathf } from '../../arc/util/math';
+    72→import { state } from '../core/state';
+    73→import { Events, ResetEvent, WorldLoadEvent, BlockBuildEndEvent } from '../core/events';
+    74→import { Vars } from '../core/vars';
+    75→import { Groups } from './groups';
+    76→import { world } from '../world/world';
+    77→import { Geometry, type FloorBlock, type Tile } from '../world/tile';
+    78→import type { Block } from '../world/block';
+    79→import { lerpDelta, chanceDelta, runEffect, playSound } from '../world/blocks/behavior-bridge';
+    80→import type { Unit } from './unit';
+    81→
+    82→// ---------------------------------------------------------------------------
+    83→// Constants (Java: PhysicsProcess.java L13-18, Vars.java L121, L125)
+    84→// ---------------------------------------------------------------------------
+    85→
+    86→/** Java: PhysicsProcess.layers. */
+    87→export const layers = 4;
+    88→// Java: PhysicsProcess.java L14-18
+    89→export const layerGround = 0;
+    90→export const layerLegs = 1;
+    91→export const layerFlying = 2;
+    92→export const layerUnderwater = 3;
+    93→
+    94→/** Java: Vars.java L121 — `public static final float unitCollisionRadiusScale = 0.6f;` */
+    95→export const unitCollisionRadiusScale = 0.6;
+    96→
+    97→/** Java: PhysicsProcess.PhysicsWorld scl (L125) — movement softening divisor. */
+    98→const pushScl = 1.25;
+    99→
+   100→/** Java: PhysicsWorld uses per-layer QuadTrees; this port uses spatial hash cells. */
+   101→const cellSize = 32;
+   102→
+   103→// ---------------------------------------------------------------------------
+   104→// Collision layer (Java: UnitComp.java L477-480)
+   105→// ---------------------------------------------------------------------------
+   106→
+   107→/**
+   108→ * The collision layer to use for unit physics (Java UnitComp.collisionLayer,
+   109→ * with the UnderwaterMoveComp override). Legged units with legPhysicsLayer
+   110→ * sit on the legs layer, other grounded units on the ground layer, flyers on
+   111→ * the flying layer; naval units (WaterMovec → UnderwaterMoveComp) are
+   112→ * unconditionally on the underwater layer — they only push other naval units,
+   113→ * never ground ones. (SegmentComp returns -1 for child segments; no v159.7
+   114→ * vanilla unit spawns segments, and the layer<0 guard covers future ones.)
+   115→ */
+   116→export function collisionLayer(unit: Unit): number {
+   117→  // Java: UnderwaterMoveComp.java L24-27 — `return PhysicsProcess.layerUnderwater;`
+   118→  // (replaces UnitComp.collisionLayer for WaterMovec entities: risso, minke,
+   119→  // bryde, sei, omura, retusa, oxynoe, cyerce, aegires, navanax — UnitTypes L74).
+   120→  if (unit.type.naval) return layerUnderwater;
+   121→  // Java: UnitComp.java L479 — type.allowLegStep && type.legPhysicsLayer ?
+   122→  //       layerLegs : isGrounded() ? layerGround : layerFlying
+   123→  return unit.type.allowLegStep && unit.type.legPhysicsLayer
+   124→    ? layerLegs
+   125→    : unit.isGrounded()
+   126→      ? layerGround
+   127→      : layerFlying;
+   128→}
+   129→
+   130→// ---------------------------------------------------------------------------
+   131→// Push-apart physics (Java: PhysicsProcess.java L20-219)
+   132→// ---------------------------------------------------------------------------
+   133→
+   134→/** Java: PhysicsProcess.PhysicsWorld.PhysicsBody (L209-218). */
+   135→interface PhysicsBody {
+   136→  x: number;
+   137→  y: number;
+   138→  radius: number;
+   139→  mass: number;
+   140→  layer: number;
+   141→  collided: boolean;
+   142→  local: boolean;
+   143→  /** Broadphase dedupe stamp (replaces QuadTree's one-insert-per-body). */
+   144→  stamp: number;
+   145→}
+   146→
+   147→/** Java: PhysicsProcess.PhysicRef (L111-120). */
+   148→interface PhysicRef {
+   149→  unit: Unit;
+   150→  body: PhysicsBody;
+   151→}
+   152→
+   153→/** Java: PhysicsProcess.refs — insertion order is the resolution order. */
+   154→const refs: PhysicRef[] = [];
+   155→/** Java: entity.physref back-pointer. */
+   156→const physrefs = new WeakMap<Unit, PhysicRef>();
+   157→
+   158→/** Per-layer spatial hash standing in for Java's QuadTree[] trees. */
+   159→const layerGrids: Map<number, PhysicsBody[]>[] = [];
+   160→for (let i = 0; i < layers; i++) layerGrids.push(new Map());
+   161→
+   162→let queryStamp = 0;
+   163→
+   164→function cellKey(cx: number, cy: number): number {
+   165→  return cx * 1000003 + cy;
+   166→}
+   167→
+   168→/** Insert a body into every cell its AABB covers (Java: trees[layer].insert). */
+   169→function insertBody(body: PhysicsBody): void {
+   170→  const grid = layerGrids[body.layer];
+   171→  const minX = Math.floor((body.x - body.radius) / cellSize);
+   172→  const maxX = Math.floor((body.x + body.radius) / cellSize);
+   173→  const minY = Math.floor((body.y - body.radius) / cellSize);
+   174→  const maxY = Math.floor((body.y + body.radius) / cellSize);
+   175→  for (let cx = minX; cx <= maxX; cx++) {
+   176→    for (let cy = minY; cy <= maxY; cy++) {
+   177→      const key = cellKey(cx, cy);
+   178→      let arr = grid.get(key);
+   179→      if (arr === undefined) {
+   180→        arr = [];
+   181→        grid.set(key, arr);
+   182→      }
+   183→      arr.push(body);
+   184→    }
+   185→  }
+   186→}
+   187→
+   188→/**
+   189→ * Java: PhysicsWorld.update L163-206 — resolve overlaps for every local body
+   190→ * against same-layer candidates, in bodies insertion order.
+   191→ */
+   192→function stepBodies(): void {
+   193→  for (const grid of layerGrids) grid.clear();
+   194→
+   195→  // Java: process() L74-78 force-sets body position from the captured ref
+   196→  // position; the single-call port captures the current position instead.
+   197→  // Java: update L156-161 — reset collided, insert into the layer tree.
+   198→  for (const ref of refs) {
+   199→    const body = ref.body;
+   200→    body.x = ref.unit.x;
+   201→    body.y = ref.unit.y;
+   202→    body.collided = false;
+   203→    if (body.layer >= 0) insertBody(body);
+   204→  }
+   205→
+   206→  queryStamp++;
+   207→  const candidates: PhysicsBody[] = [];
+   208→
+   209→  for (const ref of refs) {
+   210→    const body = ref.body;
+   211→    // Java: L166 — clients only resolve their local body; the port is
+   212→    // singleplayer, so every body is local. layer < 0 = never collides
+   213→    // (segment children, Java SegmentComp L98).
+   214→    if (!body.local || body.layer < 0) continue;
+   215→
+   216→    // Java: L168-171 — hitbox rect intersect against the layer tree. The
+   217→    // spatial hash returns the same AABB-overlap candidate set (a shared
+   218→    // cell is necessary for overlapping AABBs), deduped by stamp.
+   219→    candidates.length = 0;
+   220→    const grid = layerGrids[body.layer];
+   221→    const minX = Math.floor((body.x - body.radius) / cellSize);
+   222→    const maxX = Math.floor((body.x + body.radius) / cellSize);
+   223→    const minY = Math.floor((body.y - body.radius) / cellSize);
+   224→    const maxY = Math.floor((body.y + body.radius) / cellSize);
+   225→    for (let cx = minX; cx <= maxX; cx++) {
+   226→      for (let cy = minY; cy <= maxY; cy++) {
+   227→        const arr = grid.get(cellKey(cx, cy));
+   228→        if (arr === undefined) continue;
+   229→        for (let k = 0; k < arr.length; k++) {
+   230→          const other = arr[k];
+   231→          if (other.stamp !== queryStamp) {
+   232→            other.stamp = queryStamp;
+   233→            candidates.push(other);
+   234→          }
+   235→        }
+   236→      }
+   237→    }
+   238→
+   239→    for (let j = 0; j < candidates.length; j++) {
+   240→      const other = candidates[j];
+   241→      // Java: L178 — skip self and bodies already resolved as the outer loop.
+   242→      if (other === body || other.collided) continue;
+   243→
+   244→      const rs = body.radius + other.radius;
+   245→      const dx = body.x - other.x;
+   246→      const dy = body.y - other.y;
+   247→      const dst = Math.sqrt(dx * dx + dy * dy);
+   248→
+   249→      if (dst < rs) {
+   250→        let vx: number;
+   251→        let vy: number;
+   252→        if (dx === 0 && dy === 0) {
+   253→          // Java: L186-187 — exact stacked bodies move apart in a random
+   254→          // direction (arc Vec2.isZero() is an exact == 0 test, Vec2.java
+   255→          // L674-676; rand.random(360f) → uniform angle).
+   256→          const ang = Math.random() * 360;
+   257→          vx = Mathf.cosDeg(ang) * (rs - dst);
+   258→          vy = Mathf.sinDeg(ang) * (rs - dst);
+   259→        } else {
+   260→          // Java: L188-189 — vec.setLength(rs - dst).
+   261→          const s = (rs - dst) / dst;
+   262→          vx = dx * s;
+   263→          vy = dy * s;
+   264→        }
+   265→
+   266→        // Java: L192-193 — mass ratio split.
+   267→        const ms = body.mass + other.mass;
+   268→        const m1 = other.mass / ms;
+   269→        const m2 = body.mass / ms;
+   270→
+   271→        // Java: L196-202 — the outer body always moves; the other body only
+   272→        // when local (always true here), softened by scl.
+   273→        body.x += (vx * m1) / pushScl;
+   274→        body.y += (vy * m1) / pushScl;
+   275→        other.x -= (vx * m2) / pushScl;
+   276→        other.y -= (vy * m2) / pushScl;
+   277→      }
+   278→    }
+   279→    // Java: L205 — this body has been resolved; later bodies skip it.
+   280→    body.collided = true;
+   281→  }
+   282→}
+   283→
+   284→/** Java: PhysicsProcess.begin (L26-67) — sync the ref/body list with Groups.unit. */
+   285→function beginPhysics(): void {
+   286→  // Java: L31-38 — remove stale entities.
+   287→  for (let i = refs.length - 1; i >= 0; i--) {
+   288→    const ref = refs[i];
+   289→    if (!ref.unit.added) {
+   290→      physrefs.delete(ref.unit);
+   291→      refs.splice(i, 1);
+   292→    }
+   293→  }
+   294→
+   295→  // Java: L41-66 — assign bodies to units without one, refresh layer/local.
+   296→  const units = Groups.unit.all;
+   297→  for (let i = 0; i < units.length; i++) {
+   298→    const unit = units[i];
+   299→    // Java: entity == null || entity.type == null || !entity.type.physics
+   300→    if (!unit.type.physics) continue;
+   301→
+   302→    let ref = physrefs.get(unit);
+   303→    if (ref === undefined) {
+   304→      // Java: L45-49 — body mass/radius are captured ONCE at creation.
+   305→      const body: PhysicsBody = {
+   306→        x: unit.x,
+   307→        y: unit.y,
+   308→        mass: unit.mass(),
+   309→        radius: unit.hitSize * unitCollisionRadiusScale,
+   310→        layer: layerGround,
+   311→        collided: false,
+   312→        local: true,
+   313→        stamp: -1,
+   314→      };
+   315→      ref = { unit, body };
+   316→      physrefs.set(unit, ref);
+   317→      refs.push(ref);
+   318→    }
+   319→
+   320→    // Java: L62-65.
+   321→    ref.body.layer = collisionLayer(unit);
+   322→    ref.body.local = true; // singleplayer: local = !net.client() (Java L28)
+   323→  }
+   324→}
+   325→
+   326→/** Java: PhysicsProcess.end (L84-94) — apply accumulated pushes via move(). */
+   327→function endPhysics(): void {
+   328→  for (let i = 0; i < refs.length; i++) {
+   329→    const ref = refs[i];
+   330→    ref.unit.move(ref.body.x - ref.unit.x, ref.body.y - ref.unit.y);
+   331→  }
+   332→}
+   333→
+   334→// ---------------------------------------------------------------------------
+   335→// Per-unit physics state (TankComp/CrawlComp transients + GroundAI stuck)
+   336→// ---------------------------------------------------------------------------
+   337→
+   338→/** Java transients merged: TankComp L26-30, CrawlComp L24-26, GroundAI L15-16. */
+   339→interface UnitPhysState {
+   340→  /** HitboxComp L15: lastX/lastY/deltaX/deltaY (per-frame displacement). */
+   341→  lastX: number;
+   342→  lastY: number;
+   343→  deltaX: number;
+   344→  deltaY: number;
+   345→  /** HitboxComp L52-54: len(deltaX, deltaY). */
+   346→  deltaLen: number;
+   347→  /** TankComp L29/L132: walked flag (set from moveAt/approach). */
+   348→  walked: boolean;
+   349→  /** TankComp L28: tread animation time (renderer wave consumes this). */
+   350→  treadTime: number;
+   351→  /** TankComp L26/L105 — wall-overlap slowdown multiplier. */
+   352→  lastSlowdown: number;
+   353→  /** TankComp L30 / CrawlComp L24 — last deep floor under the unit (drown). */
+   354→  lastDeepFloor: Block | null;
+   355→  /** CrawlComp L25/L100 — crawl slowdown multiplier. */
+   356→  lastCrawlSlowdown: number;
+   357→  /** Component identity (Java instanceof Tankc/Crawlc). */
+   358→  isTank: boolean;
+   359→  isCrawl: boolean;
+   360→}
+   361→
+   362→const unitStates = new WeakMap<Unit, UnitPhysState>();
+   363→
+   364→function unitPhysState(unit: Unit): UnitPhysState {
+   365→  let ps = unitStates.get(unit);
+   366→  if (ps === undefined) {
+   367→    const comps = unit.type.entityComponents;
+   368→    ps = {
+   369→      lastX: unit.x,
+   370→      lastY: unit.y,
+   371→      deltaX: 0,
+   372→      deltaY: 0,
+   373→      deltaLen: 0,
+   374→      walked: false,
+   375→      treadTime: 0,
+   376→      lastSlowdown: 1,
+   377→      lastDeepFloor: null,
+   378→      lastCrawlSlowdown: 1,
+   379→      isTank: comps.includes('Tankc'),
+   380→      isCrawl: comps.includes('Crawlc'),
+   381→    };
+   382→    unitStates.set(unit, ps);
+   383→  }
+   384→  return ps;
+   385→}
+   386→
+   387→/**
+   388→ * TankComp.moveAt/approach hook (Java L130-143) — call when the unit moves in
+   389→ * a controlled manner. INSERTION POINT (unowned file entities/unit.ts): at the
+   390→ * top of Unit.moveAt() and Unit.approach(), `if (len > 0.001) markUnitWalked(this);`
+   391→ * — see the W10-C3 report for the exact lines.
+   392→ */
+   393→export function markUnitWalked(unit: Unit): void {
+   394→  unitPhysState(unit).walked = true;
+   395→}
+   396→
+   397→// W17-R3: MechComp walked flag (MechComp.java L21/L26/L30 — set from
+   398→// Unit.moveAt/approach, consumed+cleared by MechComp.update each frame).
+   399→// Same flag the TankComp hooks above use; no unit is both Mechc and Tankc
+   400→// (UnitTypes.java L34-45), so the consume/reset is race-free.
+   401→export function consumeUnitWalked(unit: Unit): boolean {
+   402→  const ps = unitStates.get(unit);
+   403→  if (ps === undefined || !ps.walked) return false;
+   404→  ps.walked = false;
+   405→  return true;
+   406→}
+   407→
+   408→/**
+   409→ * Floor-speed slowdown from tiles under the unit (Java TankComp.floorSpeedMultiplier
+   410→ * @Replace L115-121 × lastSlowdown; CrawlComp L35-40 × lastCrawlSlowdown).
+   411→ * INSERTION POINT (unowned file entities/unit.ts): floorSpeedMultiplier() return
+   412→ * becomes `mult * this.speedMultiplier * unitSlowdown(this)` — see the report.
+   413→ */
+   414→export function unitSlowdown(unit: Unit): number {
+   415→  const ps = unitStates.get(unit);
+   416→  if (ps === undefined) return 1;
+   417→  return ps.isCrawl ? ps.lastCrawlSlowdown : ps.lastSlowdown;
+   418→}
+   419→
+   420→/**
+   421→ * Last deep floor under a tank/crawler (Java TankComp.drownFloor @Replace
+   422→ * L123-127 / CrawlComp.drownFloor L48-52) — for the drowning check.
+   423→ */
+   424→export function drownFloor(unit: Unit): Block | null {
+   425→  const ps = unitStates.get(unit);
+   426→  return ps === undefined ? null : ps.lastDeepFloor;
+   427→}
+   428→
+   429→/** Tread animation accumulator (Java TankComp L107-112) — renderer wave hook. */
+   430→export function treadTime(unit: Unit): number {
+   431→  const ps = unitStates.get(unit);
+   432→  return ps === undefined ? 0 : ps.treadTime;
+   433→}
+   434→
+   435→// ---------------------------------------------------------------------------
+   436→// ConstructBlock.deconstructFinish (Java: ConstructBlock.java L59-69)
+   437→// ---------------------------------------------------------------------------
+   438→
+   439→/**
+   440→ * Tank-crushed unitMoveBreakable blocks (props) are deconstructed: break
+   441→ * effect + sound, BlockBuildEndEvent, then the tile goes to air.
+   442→ * W17-R3: exported — entities/legs.ts leg-splash crush (LegsComp.java
+   443→ * L199-201) calls the same ConstructBlock.deconstructFinish.
+   444→ */
+   445→export function deconstructFinish(tile: Tile, block: Block, builder: Unit): void {
+   446→  // Java: L63-66 — effect/sound gated on fog visibility (fog unported →
+   447→  // always visible, matching the rest of this port).
+   448→  if (block.breakEffect !== null) {
+   449→    runEffect(block.breakEffect, tile.drawx(), tile.drawy(), block.size, block.mapColor.packRgba());
+   450→  }
+   451→  if (block.breakSound !== null) {
+   452→    playSound(block.breakSound, tile.drawx(), tile.drawy(), 1, 1);
+   453→  }
+   454→  // Java: L67-68.
+   455→  Events.fire(new BlockBuildEndEvent(tile, builder, tile.team(), true, null));
+   456→  tile.remove();
+   457→}
+   458→
+   459→// ---------------------------------------------------------------------------
+   460→// TankComp.update (Java: TankComp.java L33-113)
+   461→// ---------------------------------------------------------------------------
+   462→
+   463→function updateTankPhysics(unit: Unit, ps: UnitPhysState): void {
+   464→  const type = unit.type;
+   465→  const tilesize = Vars.tilesize;
+   466→
+   467→  // Java: L60-68 — instantly crush enemy 'fragile' blocks in the 8-neighborhood.
+   468→  if (type.crushFragile && !unit.disarmed) {
+   469→    for (let i = 0; i < 8; i++) {
+   470→      const offset = Geometry.d8[i];
+   471→      const other = world.buildWorld(unit.x + offset.x * tilesize, unit.y + offset.y * tilesize);
+   472→      if (other !== null && other.team !== unit.team && other.block !== null && other.block.crushFragile) {
+   473→        other.damage(999999999); // Java: other.damage(team, 999999999f)
+   474→      }
+   475→    }
+   476→  }
+   477→
+   478→  // Java: L71 — tiles overlapping the tank (r from hitSize).
+   479→  const r = Math.max(Math.trunc((unit.hitSize * 0.75) / tilesize), 0);
+   480→  const total = (r * 2 + 1) * (r * 2 + 1);
+   481→  let solids = 0;
+   482→  let anyNonDeep = false;
+   483→
+   484→  for (let dx = -r; dx <= r; dx++) {
+   485→    for (let dy = -r; dy <= r; dy++) {
+   486→      const t = world.tileWorld(unit.x + dx * tilesize, unit.y + dy * tilesize);
+   487→      if (t === null || t.solid()) solids++;
+   488→
+   489→      if (t !== null && (t.floor as FloorBlock).isDeep?.() === true) {
+   490→        ps.lastDeepFloor = t.floor;
+   491→      } else {
+   492→        anyNonDeep = true;
+   493→      }
+   494→
+   495→      // Java: L87-97 — crush damage to enemy buildings under the treads
+   496→      // (requires motion; radius 1 tile smaller than the slowdown scan).
+   497→      if (
+   498→        type.crushDamage > 0 && !unit.disarmed && (ps.walked || ps.deltaLen >= 0.01) && t !== null &&
+   499→        Math.max(Math.abs(dx), Math.abs(dy)) <= r - 1
+   500→      ) {
+   501→        if (t.build !== null && t.build.team !== unit.team) {
+   502→          // Java: t.build.damage(team, crushDamage * delta * crushDamageMultiplier
+   503→          //      * unitDamage(team) * ((speedMultiplier - 1) / 5 + 1))
+   504→          t.build.damage(
+   505→            type.crushDamage * Time.delta * t.block.crushDamageMultiplier *
+   506→            state.rules.unitDamage(unit.team) *
+   507→            ((unit.speedMultiplier - 1) / 5 + 1)
+   508→          );
+   509→        } else if (t.block.unitMoveBreakable) {
+   510→          deconstructFinish(t, t.block, unit);
+   511→        }
+   512→      }
+   513→    }
+   514→  }
+   515→
+   516→  if (anyNonDeep) ps.lastDeepFloor = null;
+   517→
+   518→  // Java: L105 — slowdown from the fraction of solid tiles under the tank
+   519→  // (plain Mathf.lerp — instant, NOT delta-scaled in Java).
+   520→  ps.lastSlowdown = Mathf.lerp(
+   521→    1, type.crawlSlowdown,
+   522→    Mathf.clamp(solids / total / type.crawlSlowdownFrac, 0, 1)
+   523→  );
+   524→
+   525→  // Java: L107-112 — tread animation advances by distance walked.
+   526→  if (ps.walked) {
+   527→    ps.treadTime += ps.deltaLen;
+   528→    ps.walked = false;
+   529→  }
+   530→}
+   531→
+   532→// ---------------------------------------------------------------------------
+   533→// CrawlComp.update (Java: CrawlComp.java L55-105)
+   534→// ---------------------------------------------------------------------------
+   535→
+   536→function updateCrawlPhysics(unit: Unit, ps: UnitPhysState): void {
+   537→  const type = unit.type;
+   538→  const tilesize = Vars.tilesize;
+   539→
+   540→  // Java: L56 — only while moving (VelComp.moving = !vel.isZero(0.01f),
+   541→  // arc per-component |v| < 0.01 test).
+   542→  const moving = Math.abs(unit.vel.x) >= 0.01 || Math.abs(unit.vel.y) >= 0.01;
+   543→  if (!moving) return;
+   544→
+   545→  // Java: L59 — (int)max(0, hitSize / tilesize * 2f).
+   546→  const radius = Math.trunc(Math.max(0, (unit.hitSize / tilesize) * 2));
+   547→  let count = 0;
+   548→  let solids = 0;
+   549→  let deeps = 0;
+   550→  ps.lastDeepFloor = null;
+   551→
+   552→  for (let cx = -radius; cx <= radius; cx++) {
+   553→    for (let cy = -radius; cy <= radius; cy++) {
+   554→      // Java: L66 — NOTE the vanilla comparison cx²+cy² <= radius (radius is
+   555→      // NOT squared upstream); replicated verbatim.
+   556→      if (cx * cx + cy * cy <= radius) {
+   557→        count++;
+   558→        const t = world.tileWorld(unit.x + cx * tilesize, unit.y + cy * tilesize);
+   559→        if (t !== null) {
+   560→          if (t.solid()) solids++;
+   561→
+   562→          if ((t.floor as FloorBlock).isDeep?.() === true) {
+   563→            deeps++;
+   564→            ps.lastDeepFloor = t.floor;
+   565→          }
+   566→
+   567→          // Java: L81-83 — crawlers deal plain crush damage under their body
+   568→          // (no crushDamageMultiplier, no disarmed check in vanilla).
+   569→          if (t.build !== null && t.build.team !== unit.team) {
+   570→            t.build.damage(type.crushDamage * Time.delta * state.rules.unitDamage(unit.team));
+   571→          }
+   572→
+   573→          // Java: L85-87 — Fx.crawlDust with the floor color.
+   574→          if (chanceDelta(0.025)) {
+   575→            runEffect('crawlDust', t.worldx(), t.worldy(), 0, t.getFloorColor());
+   576→          }
+   577→        } else {
+   578→          solids++;
+   579→        }
+   580→      }
+   581→    }
+   582→  }
+   583→
+   584→  // Java: L96-98 — drown only when >= 75% of the tiles below are deep.
+   585→  if (deeps / count < 0.75) ps.lastDeepFloor = null;
+   586→
+   587→  // Java: L100 — crawl slowdown (Mathf.lerpDelta — delta-scaled, unlike tanks).
+   588→  ps.lastCrawlSlowdown = lerpDelta(
+   589→    1, type.crawlSlowdown,
+   590→    Mathf.clamp(solids / count / type.crawlSlowdownFrac, 0, 1)
+   591→  );
+   592→}
+   593→
+   594→// ---------------------------------------------------------------------------
+   595→// Frame entry point
+   596→// ---------------------------------------------------------------------------
+   597→// W20-A8: the GroundAI stuck-detection interim proxy that used to live here
+   598→// (isGroundAI/isGroundStuck/updateGroundStuck, self-driven per frame) was
+   599→// removed — ai/types/ground-ai.ts has the full 1:1 GroundAI state machine
+   600→// (stuckTime/stuckX/stuckY + propagation, Java GroundAI.java L14-85), so the
+   601→// proxy had zero consumers and only burned per-frame bookkeeping.
+   602→
+   603→/**
+   604→ * One frame of unit physics — the merge of AsyncCore.begin() → (frame) →
+   605→ * AsyncCore.end() for PhysicsProcess, plus the per-unit TankComp/CrawlComp
+   606→ * overlap updates.
+   607→ *
+   608→ * WIRED (since W10-C3 + orchestrator): src/game/boot/launcher.ts calls this
+   609→ * in `update: () => { ... }` on the line AFTER `logic.update();` — the Java
+   610→ * ClientLauncher.java L254-260 position (asyncCore.begin() before
+   611→ * super.update(), asyncCore.end() after it).
+   612→ *
+   613→ * Guard mirrors Java AsyncCore.begin/end (L41, L69): only while playing
+   614→ * (paused/menu/editor do not simulate, like vanilla).
+   615→ */
+   616→export function updatePhysics(_dt?: number): void {
+   617→  if (!state.isPlaying) return;
+   618→
+   619→  // Component updates first: Java runs TankComp/CrawlComp.update() inside
+   620→  // Groups.unit.update() (Logic.updateEntities) and applies the physics
+   621→  // pushes afterwards in asyncCore.end() — same relative order here.
+   622→  const units = Groups.unit.all;
+   623→  for (let i = 0; i < units.length; i++) {
+   624→    const unit = units[i];
+   625→    if (unit.dead || !unit.added) continue;
+   626→
+   627→    const ps = unitPhysState(unit);
+   628→
+   629→    // Java: HitboxComp.updateLastPosition (EntityCollisions.java L127-130).
+   630→    ps.deltaX = unit.x - ps.lastX;
+   631→    ps.deltaY = unit.y - ps.lastY;
+   632→    ps.lastX = unit.x;
+   633→    ps.lastY = unit.y;
+   634→    ps.deltaLen = Math.hypot(ps.deltaX, ps.deltaY);
+   635→
+   636→    if (ps.isTank) {
+   637→      updateTankPhysics(unit, ps);
+   638→    } else if (ps.isCrawl) {
+   639→      updateCrawlPhysics(unit, ps);
+   640→    }
+   641→  }
+   642→
+   643→  // PhysicsProcess begin → process → end (merged; see DEVIATIONS).
+   644→  beginPhysics();
+   645→  stepBodies();
+   646→  endPhysics();
+   647→}
+   648→
+   649→/**
+   650→ * Java: PhysicsProcess.reset (L96-102) + AsyncCore lifecycle (L25-38) —
+   651→ * clear all bodies/state on world load and full reset.
+   652→ */
+   653→export function resetPhysics(): void {
+   654→  refs.length = 0;
+   655→  for (const grid of layerGrids) grid.clear();
+   656→  // WeakMap entries die with their units; nothing else holds per-unit state.
+   657→}
+   658→
+   659→// Java: AsyncCore constructor (L24-38) — WorldLoadEvent → init(), ResetEvent
+   660→// → reset(). init() only rebuilds the (bounds-less) broadphase here.
+   661→Events.on(WorldLoadEvent, () => resetPhysics());
+   662→Events.on(ResetEvent, () => resetPhysics());
+   663→

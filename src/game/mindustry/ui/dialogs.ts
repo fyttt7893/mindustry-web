@@ -82,6 +82,8 @@ import type { SectorPreset, Planet } from '@/game/mindustry/type/types';
 import type { Building } from '@/game/mindustry/world/building';
 import { parseSectorKey, TechTree, clearUnlockContent } from '@/game/mindustry/game/research';
 import type { TechNode } from '@/game/mindustry/game/research';
+// W20-A2 — campaign sector saves (Esc-quit / autosave / re-entry resume).
+import { saveCurrentSector } from '@/game/mindustry/game/sector-save';
 import { ByteBuf, CRC32, writeUTFBytes, readUTFBytes, base64Encode } from '@/game/arc/util/io';
 import { inflateRaw } from '@/game/arc/util/inflate';
 import { Planets } from '@/game/mindustry/content/planets';
@@ -2204,6 +2206,12 @@ async function listSaves(): Promise<SaveSlotInfo[]> {
     if (fi.name().includes('-backup')) continue;
     try {
       const meta = await SaveIO.loadMeta(fi);
+      // W20-A2 — Java SaveSlot.isHidden (Saves.java L381-383: isSector() =
+      // meta.rules.sector != null) and LoadDialog.java L100 (`if(slot.isHidden())
+      // continue`): campaign sector saves never show in the load list (they
+      // are managed by the campaign itself, and loading one as a custom game
+      // would double-manage its state).
+      if (parseSectorKey(meta.rules.sector) !== null) continue;
       out.push({ fi, meta, autosave: false });
     } catch { /* not a save */ }
   }
@@ -2696,12 +2704,14 @@ class PausedDialogImpl extends BaseDialog {
 
     // Java L110-112: quit — colspan(2).width(dw+10); the text updates to
     // "@save.quit" when the current save slot is an autosave (Java
-    // control.saves.getCurrent()). The port has no current-save-slot
-    // tracking (documented gap — see dialogs-gameover.ts header), so the
-    // label stays "@quit" (Java's else-branch, what campaign + fresh
-    // custom games show in vanilla).
+    // control.saves.getCurrent()). Campaign sector slots are ALWAYS autosave
+    // (Saves.saveSector L259 setAutosave(true)), so a campaign game shows the
+    // save-and-quit label; custom games have no current slot on this port
+    // (documented gap — see dialogs-gameover.ts header) and keep "@quit"
+    // (Java's else-branch). Label fixed at rebuild time: rebuild runs on
+    // every show, and the campaign state cannot change while paused.
     this.cont.row();
-    javaTextIconButton(this.cont, bundleGet('quit'), Icon.exit, Styles.defaultt as TextButtonStyle, () => {
+    javaTextIconButton(this.cont, bundleGet(state.isCampaign ? 'save.quit' : 'quit'), Icon.exit, Styles.defaultt as TextButtonStyle, () => {
       this.showQuitConfirm();
     }).colspan(2).width(dw + 10).name('quit');
   }
@@ -2784,6 +2794,18 @@ class PausedDialogImpl extends BaseDialog {
           logic.reset();
           const { resumeAfterPlaytest } = await import('@/game/mindustry/ui/dialogs-editor');
           if (await resumeAfterPlaytest(testing)) return;
+        }
+        // W20-A2 — Java PausedDialog.runExitSave (PausedDialog.java L196-210):
+        // the campaign sector's save slot is an autosave slot (Saves.java
+        // L253-263), so quitting writes the FULL SaveIO state — map/buildings,
+        // core resources, units and the player position ("viewpos" meta tag,
+        // SaveVersion.java L144) — BEFORE logic.reset() clears the world.
+        // Java wraps this in ui.loadAnd("@saving", ...) — the port awaits
+        // inline (the write is a single-frame snapshot + async deflate).
+        // Skipped on a lost run (Java L196: state.gameOver — the sector
+        // re-enters fresh; sector-save.ts deletes the stale slot at reset).
+        if (state.isCampaign && !state.gameOver) {
+          await saveCurrentSector('quit');
         }
         logic.reset();
         await quitToMenu();

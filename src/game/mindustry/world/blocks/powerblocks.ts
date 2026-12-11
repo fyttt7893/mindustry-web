@@ -26,7 +26,7 @@ import { queueZDraw } from '../../graphics/blockrenderer'; // W12-F1 R3
 import { Mathf } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { Reads, Writes } from '@/game/arc/util/io';
-import { Draw, Lines } from '@/game/arc/graphics/batch';
+import { Draw, Fill, Lines } from '@/game/arc/graphics/batch';
 import { Color } from '@/game/arc/graphics/color';
 import { TextureRegion } from '@/game/arc/graphics/region';
 import { content, ContentType } from '@/game/mindustry/core/content';
@@ -40,13 +40,19 @@ import { PowerGraph } from '../power';
 import { Geometry, Point2, Tile } from '../tile';
 import { world } from '../world';
 import type { Item, Liquid } from '../../type/types';
-import { Pal } from '../../entities/effects';
+import { Pal, Effect } from '../../entities/effects';
+import { Damage } from '../../entities/bullets';
+import { Events, Trigger, GeneratorPressureExplodeEvent } from '@/game/mindustry/core/events';
+import { LAccess } from '../../logic/logic';
+import type { LAccessE } from '../../logic/logic';
 import { Layer } from '../../graphics/layer';
 import { Drawf, Lod } from '../../graphics/drawf';
 import { renderer } from '../../graphics/renderer';
 import {
   Timers,
+  approachDelta,
   canDraw,
+  chanceDelta,
   randomRange,
   findRegion,
   lerpDelta,
@@ -152,13 +158,33 @@ export interface ThermalGeneratorStats {
   outputLiquid?: { liquid: Liquid; amount: number } | null;
 }
 
-/** NuclearReactor.java fields. */
+/** NuclearReactor.java fields (blocks-def NuclearReactorBlock carries the
+ *  full set; ctor-only explosion values fall back to Java defaults in the
+ *  build class — W20-B2). */
 export interface NuclearReactorStats {
   powerProduction?: number;
   heating?: number;
   coolantPower?: number;
   itemDuration?: number;
   fuelItem?: Item | string;
+  /** Java L33 heatOutput = 15. */
+  heatOutput?: number;
+  /** Java L36 heatWarmupRate = 1. */
+  heatWarmupRate?: number;
+  /** Java L38 ambientCooldownTime = 60f * 20f. */
+  ambientCooldownTime?: number;
+  /** Java L40 smokeThreshold = 0.3. */
+  smokeThreshold?: number;
+  /** Java L42 flashThreshold = 0.46. */
+  flashThreshold?: number;
+  coolColor?: Color;
+  hotColor?: Color;
+  explosionRadius?: number;
+  explosionDamage?: number;
+  explodeEffect?: string;
+  explodeSound?: string;
+  explosionShake?: number;
+  explosionShakeDuration?: number;
 }
 
 // ===========================================================================
@@ -1243,6 +1269,10 @@ export class BeamNodeBuild extends BehaviorBuild {
 // Battery
 // ===========================================================================
 
+/** Java Battery.java L16 emptyLightColor (f8c266) / L17 fullLightColor (fb9567). */
+const BATTERY_EMPTY_LIGHT = new Color().setHex('f8c266');
+const BATTERY_FULL_LIGHT = new Color().setHex('fb9567');
+
 export class BatteryBuild extends BehaviorBuild {
   warmupValue(): number {
     return this.power!.status;
@@ -1270,14 +1300,24 @@ export class BatteryBuild extends BehaviorBuild {
     if (!canDraw()) return;
     const region = findRegion(this.block.name);
     if (region !== null) Draw.rect(region, this.x, this.y);
-    if (this.power!.status > 0.01) {
-      const lights = findRegion(`${this.block.name}-lights`);
-      if (lights !== null) {
-        Draw.color('#fefd7f');
-        Draw.rect(lights, this.x, this.y);
-        Draw.color();
-      }
+
+    // Java DrawPower.draw (DrawPower.java L37-50; Battery.checkDrawDefault
+    // L39-46 wires empty f8c266 / full fb9567): the '-power' overlay is drawn
+    // UNCONDITIONALLY, lerped empty→full by power.status (no 0.01 gate — the
+    // old '-lights' + #fefd7f variant never drew: vanilla has no -lights
+    // region; W20-B2). Fill.square fallback when the region is missing.
+    const powerRegion = findRegion(`${this.block.name}-power`);
+    Draw.colorLerp(BATTERY_EMPTY_LIGHT, BATTERY_FULL_LIGHT, this.power!.status);
+    if (powerRegion !== null) {
+      Draw.rect(powerRegion, this.x, this.y);
+    } else {
+      Fill.square(this.x, this.y, ((tilesize * this.block.size) / 2 - 1) * Draw.xscl);
     }
+    Draw.color();
+
+    // Java DrawRegion("-top") (Battery.checkDrawDefault L44).
+    const top = findRegion(`${this.block.name}-top`);
+    if (top !== null) Draw.rect(top, this.x, this.y);
   }
 }
 
@@ -1369,7 +1409,9 @@ export class ConsumeGeneratorBuild extends GeneratorBuild {
     this.productionEfficiency = this.efficiency * this.efficiencyMultiplier;
     this.totalTime += this.warmupv * Time.delta;
 
-    if (valid && (stats.effectChance ?? 0) > 0 && Math.random() < (stats.effectChance ?? 0) * Time.delta) {
+    // Java L120 (W20-B2): Mathf.chanceDelta(effectChance) with the class
+    // default 0.01 — exact clamp semantics instead of the ad-hoc form.
+    if (valid && chanceDelta(stats.effectChance ?? 0.01)) {
       runEffect(stats.generateEffect, this.x + randomRange(stats.generateEffectRange ?? 3), this.y + randomRange(stats.generateEffectRange ?? 3));
     }
 
@@ -1397,6 +1439,8 @@ export class ConsumeGeneratorBuild extends GeneratorBuild {
 
       if (stats.explodeOnFull === true && this.liquids!.get(stats.outputLiquid.liquid) >= this.block.liquidCapacity - 0.01) {
         this.kill();
+        // Java ConsumeGenerator L143: Events.fire(new GeneratorPressureExplodeEvent(this)).
+        Events.fire(new GeneratorPressureExplodeEvent(this));
       }
     }
 
@@ -1408,6 +1452,11 @@ export class ConsumeGeneratorBuild extends GeneratorBuild {
 
   consumeTriggerValid(): boolean {
     return this.generateTime > 0;
+  }
+
+  override totalProgress(): number {
+    // Java ConsumeGeneratorBuild.totalProgress (L162-164).
+    return this.totalTime;
   }
 
   // Java ConsumeGeneratorBuild does not override write/read: only the two
@@ -1424,9 +1473,15 @@ export class ThermalGeneratorBuild extends GeneratorBuild {
 
   updateTile(): void {
     const stats = st<ThermalGeneratorStats>(this.block);
-    this.productionEfficiency = this.sum;
+    // Java ThermalGenerator.java L79: productionEfficiency = sum + attribute.env()
+    // — env() is the map-rules environmental attribute value (Attribute.java
+    // env() → state.rules.attributes.get(attribute)). W20-B2: the env term
+    // was missing (thermal generators on maps with environmental heat
+    // attributes produced nothing).
+    this.productionEfficiency = this.sum + state.rules.attributes.get(stats.attribute ?? 'heat');
 
-    if (this.productionEfficiency > 0.1 && Math.random() < Math.min(stats.effectChance ?? 0.06, 1) * Time.delta) {
+    // Java L81: Mathf.chanceDelta(effectChance) (class default 0.05).
+    if (this.productionEfficiency > 0.1 && chanceDelta(stats.effectChance ?? 0.05)) {
       runEffect(stats.generateEffect, this.x + randomRange(3), this.y + randomRange(3));
     }
 
@@ -1438,6 +1493,12 @@ export class ThermalGeneratorBuild extends GeneratorBuild {
       this.liquids!.add(stats.outputLiquid.liquid, added);
       this.dumpLiquid(stats.outputLiquid.liquid);
     }
+  }
+
+  override totalProgress(): number {
+    // Java ThermalGeneratorBuild.totalProgress (L99-101): 0 unless enabled
+    // and on a hot tile.
+    return this.enabled && this.sum > 0 ? super.totalProgress() : 0;
   }
 
   afterPickedUp(): void {
@@ -1497,8 +1558,20 @@ export class PowerSourceBuild extends PowerNodeBuild {
 // NuclearReactor (thorium-reactor)
 // ===========================================================================
 
+/** Java NuclearReactor.java L27 coolColor (transparent white). */
+const NUCLEAR_COOL_COLOR = new Color(1, 1, 1, 0);
+/** Java NuclearReactor.java L28 hotColor (ff9575a3). */
+const NUCLEAR_HOT_COLOR = new Color().setHex('ff9575a3');
+
 export class NuclearReactorBuild extends GeneratorBuild {
-  heat = 0;
+  /** Java field `heat` (renamed: the HeatBlock method heat() takes the name —
+   *  same convention as heat.ts HeatConductorBuild.heatv). */
+  heatv = 0;
+  /** Java NuclearReactorBuild.heatProgress (L91) — the smoothed HeatBlock
+   *  output (heat() returns this, NOT the raw heat; W20-B2). */
+  heatProgress = 0;
+  /** Java NuclearReactorBuild.flash (L92) — overheat light strobe clock. */
+  flash = 0;
 
   get fuelItem(): Item | null {
     const f = st<NuclearReactorStats>(this.block).fuelItem ?? null;
@@ -1516,38 +1589,146 @@ export class NuclearReactorBuild extends GeneratorBuild {
     this.productionEfficiency = fullness;
 
     if (fuel > 0 && this.enabled) {
-      this.heat += fullness * (stats.heating ?? 0.001) * Math.min(this.delta(), 4);
+      this.heatv += fullness * (stats.heating ?? 0.001) * Math.min(this.delta(), 4);
 
       if (this.timer(Timers.fuel, (stats.itemDuration ?? 120) / this.timeScaleValue())) {
         this.consume();
       }
     } else {
       this.productionEfficiency = 0;
-      this.heat = Math.max(0, this.heat - Time.delta / 30);
+      // Java NuclearReactor.java L109: heat - Time.delta / ambientCooldownTime
+      // (field L38 default 60f*20f = 1200). W20-B2: the old hardcoded /30
+      // cooled the reactor 40× faster than vanilla once its fuel ran out.
+      this.heatv = Math.max(0, this.heatv - Time.delta / (stats.ambientCooldownTime ?? 1200));
     }
 
-    if (this.heat > 0) {
-      const maxUsed = Math.min(this.liquids!.currentAmount(), this.heat / (stats.coolantPower ?? 0.15));
-      this.heat -= maxUsed * (stats.coolantPower ?? 0.15);
+    if (this.heatv > 0) {
+      const maxUsed = Math.min(this.liquids!.currentAmount(), this.heatv / (stats.coolantPower ?? 0.15));
+      this.heatv -= maxUsed * (stats.coolantPower ?? 0.15);
       this.liquids!.remove(this.liquids!.current(), maxUsed);
     }
 
-    this.heat = Mathf.clamp(this.heat);
+    // Java L118-124: reactor smoke once heat passes smokeThreshold (0.3),
+    // chance smoke/20 per tick (smoke ranges 1..2).
+    const smokeThreshold = stats.smokeThreshold ?? 0.3;
+    if (this.heatv > smokeThreshold) {
+      const smoke = 1.0 + (this.heatv - smokeThreshold) / (1 - smokeThreshold);
+      if (chanceDelta(smoke / 20)) {
+        runEffect('reactorsmoke',
+          this.x + randomRange((this.block.size * tilesize) / 2),
+          this.y + randomRange((this.block.size * tilesize) / 2));
+      }
+    }
 
-    if (this.heat >= 0.999) {
-      runEffect('blastExplosion', this.x, this.y);
-      playSound('bigExplosion', this.x, this.y);
+    this.heatv = Mathf.clamp(this.heatv);
+
+    // Java L127: HeatBlock output smoothing (heatOutput 15 × heat, rate 1).
+    const heatOutput = stats.heatOutput ?? 15;
+    this.heatProgress = heatOutput > 0
+      ? approachDelta(this.heatProgress, this.heatv * heatOutput * (this.enabled ? 1 : 0), (stats.heatWarmupRate ?? 1) * this.delta())
+      : 0;
+
+    if (this.heatv >= 0.999) {
+      Events.fireTrigger(Trigger.thoriumReactorOverheat);
       this.kill();
     }
   }
 
+  // Java L136-143: NuclearReactorBuild implements HeatBlock — heat() returns
+  // the SMOOTHED heatProgress (structural typing: heat.ts calculateHeat picks
+  // this up via its method-shaped duck check, no import needed).
+  heat(): number {
+    return this.heatProgress;
+  }
+
+  heatFrac(): number {
+    return this.heatProgress / (st<NuclearReactorStats>(this.block).heatOutput ?? 15);
+  }
+
+  override sense(sensor: LAccessE): number {
+    // Java L146-149: logic @heat reads the RAW heat.
+    if (sensor === LAccess.heat) return this.heatv;
+    return super.sense(sensor);
+  }
+
+  // ---- Java PowerGenerator.GeneratorBuild L108-142 (reactor explosion) ----
+
+  shouldExplode(): boolean {
+    // Java NuclearReactor L151-154: base gate (warmup >= explosionMinWarmup,
+    // 0 here) + (≥5 fuel left || heat ≥ 0.5).
+    return this.warmup() >= 0 && ((this.fuelItem !== null && this.items!.get(this.fuelItem) >= 5) || this.heatv >= 0.5);
+  }
+
+  createExplosion(): void {
+    // Java PowerGenerator L121-142 + NuclearReactor ctor L64-71.
+    if (!this.shouldExplode()) return;
+    const stats = st<NuclearReactorStats>(this.block);
+
+    // Java ctor L68: explosionDamage = 1250 * 4 (blocks-def still carries the
+    // PowerGenerator base 0 — A4 handover; the Java ctor value applies here).
+    const damage = (stats.explosionDamage ?? 0) > 0 ? stats.explosionDamage! : 1250 * 4;
+    if (damage > 0) {
+      // Java L124: Damage.damage(x, y, radius, damage) — no team, hits everyone.
+      Damage.damage(null, this.x, this.y, (stats.explosionRadius ?? 19) * tilesize, damage);
+    }
+
+    runEffect(stats.explodeEffect ?? 'reactorExplosion', this.x, this.y);
+    playSound(stats.explodeSound ?? 'explosionReactor', this.x, this.y);
+
+    const shake = stats.explosionShake ?? 6;
+    if (shake > 0) {
+      Effect.shake(shake, stats.explosionShakeDuration ?? 16, this.x, this.y);
+    }
+    // Java L130-136: explosionPuddleLiquid is null for NuclearReactor — none.
+  }
+
+  override onDestroyed(): void {
+    // Java PowerGenerator L109-115 — kill() routes here; the old inline
+    // blastExplosion/bigExplosion effect pair (wrong names, no damage, no
+    // shake) is replaced by the real explosion (W20-B2).
+    super.onDestroyed();
+    if (state.rules.reactorExplosions) {
+      this.createExplosion();
+    }
+  }
+
+  draw(): void {
+    if (!canDraw()) return;
+    // Java super.draw() (DrawDefault region).
+    const region = findRegion(this.block.name);
+    if (region !== null) Draw.rect(region, this.x, this.y);
+
+    const stats = st<NuclearReactorStats>(this.block);
+
+    // Java L164-182: heat tint fill + coolant top + overheat strobe.
+    Draw.colorLerp(stats.coolColor ?? NUCLEAR_COOL_COLOR, stats.hotColor ?? NUCLEAR_HOT_COLOR, this.heatv);
+    Fill.rect(this.x, this.y, this.block.size * tilesize, this.block.size * tilesize);
+
+    const cur = this.liquids!.current();
+    Draw.color(cur.color);
+    Draw.alpha(this.liquids!.currentAmount() / this.block.liquidCapacity);
+    const top = findRegion(`${this.block.name}-top`);
+    if (top !== null) Draw.rect(top, this.x, this.y);
+
+    const flashThreshold = stats.flashThreshold ?? 0.46;
+    if (this.heatv > flashThreshold) {
+      this.flash += (1 + ((this.heatv - flashThreshold) / (1 - flashThreshold)) * 5.4) * Time.delta;
+      Draw.colorLerp(Color.red, Color.yellow, Mathf.absin(this.flash, 9, 1));
+      Draw.alpha(0.3);
+      const lights = findRegion(`${this.block.name}-lights`);
+      if (lights !== null) Draw.rect(lights, this.x, this.y);
+    }
+
+    Draw.reset();
+  }
+
   write(write: Writes): void {
     super.write(write);
-    write.f(this.heat);
+    write.f(this.heatv);
   }
 
   read(read: Reads, revision: number): void {
     super.read(read, revision);
-    this.heat = read.f();
+    this.heatv = read.f();
   }
 }
