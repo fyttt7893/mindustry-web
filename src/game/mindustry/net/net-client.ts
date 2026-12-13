@@ -1291,7 +1291,7 @@ export function joinNet(
         // (PacketSerializer.read L493-541; UdpConnection.readObject L79-96).
         // Entity snapshots (the bulk of the traffic) stay future work — the
         // first byte is peeked so only the unreliable @Remote message family
-        // (infoPopup 60/61, setHudText 116) pays the decode (W22-N3).
+        // (infoPopup 60/61, setHudText 115) pays the decode (W22-N3).
         join.lastTcpRead = Date.now();
         const dgram = framed.subarray(1);
         if (dgram.length > 4 && dgram[0] !== FRAMEWORK_TAG && inWorldDispatcher !== null) {

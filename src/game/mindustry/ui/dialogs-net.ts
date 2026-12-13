@@ -17,11 +17,13 @@
  *   - Call.followUpMenu / hideFollowUpMenu (L150-163 + L210-232).
  *   - Call.textInput(…) → ui.showTextInput → Call.textInputResult
  *     (L244-260 + UI.java L309-357).
- *   - Call.sendMessage (chat; NetClient L306-329) — votekick votes are plain
- *     chat lines: NetServer.VoteSession (NetServer.java L1435-1470) formats
- *     them with Call.sendMessage, and voting is typed as /vote <y/n>
- *     (NetServer clientCommands L463-506). No dedicated vote UI exists in
- *     vanilla — recorded as-is, marked in the progress file.
+ *   - Call.sendMessage (chat; NetClient L306-329 — both overloads are
+ *     reliable-TCP server→client broadcast; no unreliable flag on either):
+ *     votekick votes are plain chat lines: NetServer.VoteSession
+ *     (NetServer.java L1435-1476) formats them with Call.sendMessage, and
+ *     voting is typed as /vote <y/n> (NetServer clientCommands L463-506).
+ *     No dedicated vote UI exists in vanilla — recorded as-is, marked in the
+ *     progress file.
  *   - Call.setHudText / hideHudText (L272-288), Call.openURI (L368-373),
  *     Call.copyToClipboard (L375-380).
  *
@@ -494,17 +496,19 @@ export function handleNetMessagePacket(id: number, data: Uint8Array): boolean {
         // 7-arg overload with allowEmpty (Menus.java L249-260).
         callTextInput(read.i(), read.str(), read.str(), read.i(), read.str(), read.bool(), read.bool());
         return true;
-      case PACKET_SEND_MESSAGE: {
-        // [message][unformatted][playersender: i32 id, -1 = null]
+      case PACKET_SEND_MESSAGE:
+        // SendMessageCallPacket (id 106) — 1-arg (L322-329): [message].
+        callSendMessage1(read.str());
+        return true;
+      case PACKET_SEND_MESSAGE_2: {
+        // SendMessageCallPacket2 (id 107) — 3-arg (L306-320):
+        // [message][unformatted][playersender: i32 id, -1 = null].
         const message = read.str();
         const unformatted = read.str();
         const playersender = read.i();
         callSendMessage3(message, unformatted, playersender);
         return true;
       }
-      case PACKET_SEND_MESSAGE_2:
-        callSendMessage1(read.str());
-        return true;
       case PACKET_OPEN_URI:
         callOpenURI(read.str());
         return true;

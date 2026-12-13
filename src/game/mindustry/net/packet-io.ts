@@ -87,8 +87,10 @@ export const PACKET_KICK_REASON = 66;
 //   85 PingLocationCallPacket     — chat "x,y [text]" map ping (since v158)
 //   105 SendChatMessageCallPacket  — client→server chat (ChatFragment L236)
 //   106 SendMessageCallPacket      — NetClient.sendMessage(msg) 1-arg broadcast
+//                                   (both sendMessage packets are reliable TCP —
+//                                   no unreliable=true on either NetClient L306/L323)
 //   107 SendMessageCallPacket2     — NetClient.sendMessage(msg, unformatted,
-//                                   playersender) chat relay, UNRELIABLE(UDP)
+//                                   playersender) chat relay
 //   115 SetHudTextCallPacket       — Menus.setHudText(msg) UNRELIABLE(UDP)
 //   116 SetHudTextReliableCallPacket — same, TCP
 //   144 TextInputCallPacket        — Menus.textInput(6-arg)
@@ -139,12 +141,15 @@ export const PACKET_PING_LOCATION = 85;
 /** NetClient.sendChatMessage (L332-336) — client→server chat send.
  *  v160.8 id 105. */
 export const PACKET_SEND_CHAT_MESSAGE = 105;
-/** NetClient.sendMessage(msg) 1-arg broadcast, reliable TCP (L322-329).
- *  v160.8 id 106. */
-export const PACKET_SEND_MESSAGE_2 = 106;
-/** NetClient.sendMessage(msg, unformatted, playersender) chat relay,
- *  UNRELIABLE → arrives as a UDP datagram (L306-320). v160.8 id 107. */
-export const PACKET_SEND_MESSAGE = 107;
+/** SendMessageCallPacket — NetClient.sendMessage(msg) 1-arg broadcast
+ *  (L322-329; @Remote(targets=Loc.server, called=Loc.server) → reliable TCP).
+ *  v160.8 id 106. The 1-arg overload sorts before the 3-arg one
+ *  (RemoteProcess name(paramTypes) sort) → the UNSUFFIXED packet name. */
+export const PACKET_SEND_MESSAGE = 106;
+/** SendMessageCallPacket2 — NetClient.sendMessage(msg, unformatted,
+ *  playersender) chat relay (L306-320; @Remote(targets=Loc.server,
+ *  variants=Variant.both) → reliable TCP). v160.8 id 107. */
+export const PACKET_SEND_MESSAGE_2 = 107;
 /** Menus.setHudText (L272-277), unreliable/UDP. v160.8 id 115. */
 export const PACKET_SET_HUD_TEXT = 115;
 /** Menus.setHudTextReliable (L284-288). v160.8 id 116. */
