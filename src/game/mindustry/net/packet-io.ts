@@ -435,15 +435,16 @@ export function readTypeIOString(data: Uint8Array, pos: { p: number }): string |
 // order; these cursor classes reproduce Reads/Writes over Uint8Array).
 // ---------------------------------------------------------------------------
 
-/** TypeIO.readStringArray (TypeIO.java L1363-1385): [ub rows][ub cols][string]… */
-export function readStringArray(read: PacketReader): string[][] {
+/** TypeIO.readStringArray (TypeIO.java L1363-1385): [ub rows][ub cols][string]…
+ *  — cell strings may be null (Menus skips null option buttons). */
+export function readStringArray(read: PacketReader): (string | null)[][] {
   const rows = read.ub();
-  const strings: string[][] = [];
+  const strings: (string | null)[][] = [];
   for (let i = 0; i < rows; i++) {
     const columns = read.ub();
-    const row: string[] = [];
+    const row: (string | null)[] = [];
     for (let j = 0; j < columns; j++) {
-      row.push(read.str() ?? '');
+      row.push(read.str());
     }
     strings.push(row);
   }

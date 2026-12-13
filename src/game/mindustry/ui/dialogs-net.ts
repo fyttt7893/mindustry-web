@@ -107,7 +107,7 @@ const netPopups = new Map<string, Table>();
 function newMenuDialog(
   title: string,
   message: string,
-  options: string[][],
+  options: (string | null)[][],
   buttonListener: (option: number, dialog: Dialog) => void,
 ): Dialog {
   const dialog = new Dialog(title);
@@ -146,8 +146,7 @@ function newMenuDialog(
 
       for (let i = 0; i < optionsRow.length; i++) {
         if (optionsRow[i] == null) continue;
-
-        const optionName = optionsRow[i];
+        const optionName = optionsRow[i] ?? '';
         const finalOption = option;
         const isLast = i === optionsRow.length - 1;
         buttonRow.button(optionName, Styles.defaultt as TextButtonStyle, () => {
@@ -161,7 +160,9 @@ function newMenuDialog(
 }
 
 /** Menus.showMenu (L200-208): one-shot menu; every exit reports the option. */
-function showMenu(title: string, message: string, options: string[][], callback: (option: number) => void): void {
+function showMenu(
+  title: string, message: string, options: (string | null)[][], callback: (option: number) => void,
+): void {
   const dialog = newMenuDialog(title, message, options, (option, myself) => {
     callback(option);
     myself.hide();
@@ -176,7 +177,7 @@ function showMenu(title: string, message: string, options: string[][], callback:
  * removes it and reports -1.
  */
 function showFollowUpMenu(
-  menuId: number, title: string, message: string, options: string[][], callback: (option: number) => void,
+  menuId: number, title: string, message: string, options: (string | null)[][], callback: (option: number) => void,
 ): void {
   const dialog = newMenuDialog(title, message, options, (option, myself) => {
     callback(option);
@@ -341,7 +342,9 @@ function callHideHudText(): void {
 }
 
 /** Menus.menu (L141-148) — the server "selection box". */
-function callMenu(menuId: number, title: string | null, message: string | null, options: string[][] | null): void {
+function callMenu(
+  menuId: number, title: string | null, message: string | null, options: (string | null)[][] | null,
+): void {
   // Java L143-145: null-normalize like the server-side handler.
   const safeTitle = title ?? '';
   const safeMessage = message ?? '';
@@ -351,7 +354,7 @@ function callMenu(menuId: number, title: string | null, message: string | null, 
 
 /** Menus.followUpMenu (L150-157). */
 function callFollowUpMenu(
-  menuId: number, title: string | null, message: string | null, options: string[][] | null,
+  menuId: number, title: string | null, message: string | null, options: (string | null)[][] | null,
 ): void {
   showFollowUpMenu(menuId, title ?? '', message ?? '', options ?? [], (option) => netMenuChoose(menuId, option));
 }
