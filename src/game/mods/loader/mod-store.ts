@@ -207,6 +207,8 @@ export interface ModLoadState {
   /** content registration report (null when not loaded) */
   content: import('./content-parser').ContentParseResult | null;
   error: string | null;
+  /** Non-fatal load notes, e.g. the Java-mod shim downgrade message (W22-J2). */
+  notes?: string[];
 }
 
 const loadStates = new Map<string, ModLoadState>();

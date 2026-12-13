@@ -185,6 +185,8 @@ interface ModRow {
   manifest: ModManifest;
   loadError: string | null;
   contentCounts: string | null;
+  /** non-fatal load notes (Java-mod shim downgrade message etc.). */
+  notes: string[];
 }
 
 class ModsDialogImpl extends BaseDialog {
@@ -236,10 +238,11 @@ class ModsDialogImpl extends BaseDialog {
       if (loadError == null && state != null && !state.loaded && mod.enabled) {
         loadError = bundleGet('mod.disabled');
       }
+      const notes = state?.notes ?? [];
       const counts = state?.content != null
         ? `${state.content.items}i ${state.content.liquids}l ${state.content.blocks}b ${state.content.bullets}bl`
         : null;
-      return { stored: mod, manifest, loadError, contentCounts: counts };
+      return { stored: mod, manifest, loadError, contentCounts: counts, notes };
     });
   }
 
@@ -308,12 +311,18 @@ class ModsDialogImpl extends BaseDialog {
                 const stateText = row.loadError != null && row.stored.enabled
                   ? `\n[scarlet]${row.loadError}[]`
                   : '';
+                // W22-J2: shim-loaded Java mods carry non-fatal notes (shown
+                // orange, not scarlet — resources loaded fine).
+                const notesText = row.notes.length > 0 && row.stored.enabled
+                  ? row.notes.map((n) => `\n[orange]${n}[]`).join('')
+                  : '';
                 const label = text.add(
                   `[accent]${stripColors(row.stored.displayName)}[]\n`
                   + (shortDesc.length > 0 ? `[lightgray]${shortDesc}[]\n` : '')
                   + `[gray]v${row.stored.version}[] `
                   + (row.stored.enabled ? '' : `${bundleGet('mod.disabled')}[]`)
-                  + stateText,
+                  + stateText
+                  + notesText,
                 );
                 label.wrap().top().width(300).growX().left();
               }).top().growX();
@@ -398,6 +407,13 @@ class ModsDialogImpl extends BaseDialog {
         desc.row();
         desc.add(row.contentCounts).growX().wrap().padTop(2);
         desc.row();
+      }
+      // W22-J2: java-shim downgrade notes (orange, non-fatal).
+      if (row.notes.length > 0) {
+        for (const note of row.notes) {
+          desc.add(`[orange]${note}[]`).growX().wrap().padTop(2);
+          desc.row();
+        }
       }
       if (row.loadError != null) {
         desc.add(`[scarlet]${row.loadError}[]`).growX().wrap().padTop(10);

@@ -12,6 +12,13 @@
  *  /content names are read lazily by the UI, so the order is equivalent.
  * - Scripts L805-815: scripts/*.js — a single script runs alone, otherwise
  *   scripts/main.js. P1 subset (global API shim, no-op Call).
+ * - Java class mods (W22-J2 shim): Java mods never execute bytecode — the
+ *   archive's resources (content/ JSON, sprites, bundles) load through the
+ *   normal J1 path while .class files are scanned statically for metadata
+ *   (see java-shim.ts); logic is skipped with an explicit log line. Java
+ *   Mods#loadMod L1165-1192 initializes a main class only on JVM platforms;
+ *   the web port is in the iOS bucket ("Java class mods are not supported",
+ *   L1183-1185) but still loads the zip resources.
  *
  * `initMods()` is idempotent and headless-safe (bun smoke runs import it
  * after the content graph; IndexedDB falls back to memory).
@@ -35,12 +42,20 @@ import {
   importZipBytes, listMods, removeMod, setModEnabled,
   recordLoadState, getLoadStates, type StoredMod, type ModLoadState,
 } from './mod-store';
+import {
+  detectJavaMod, scanJavaClasses, javaShimNotes, JAVA_SHIM_NOTE,
+} from './java-shim';
 
 export { importZipBytes, listMods, removeMod, setModEnabled, getLoadStates, persistenceAvailable } from './mod-store';
 export { readZip, ZipArchive } from './zip-reader';
 export { parseManifest, isSupported, shortDescription, stripColors, ModLoadException, type ModManifest } from './manifest';
 export { parseModContent, modSpriteRegionName, type ContentParseResult } from './content-parser';
 export type { StoredMod, ModLoadState } from './mod-store';
+export {
+  detectJavaMod, scanClassFile, scanJavaClasses, javaShimNotes,
+  javaShimRegistry, JavaModStub, ShimItem, ShimBlock, JAVA_SHIM_NOTE,
+  type JavaModDetection, type JavaClassScan, type ClassFileScan,
+} from './java-shim';
 
 // ---------------------------------------------------------------------------
 // script runner (P1) — global API shim subset
@@ -209,11 +224,8 @@ async function doInitMods(): Promise<void> {
       recordLoadState({ manifest, enabled: false, loaded: false, content: null, error: null });
       continue;
     }
-    if (stored.java) {
-      recordLoadState({ manifest, enabled: true, loaded: false, content: null, error: 'Java class mods are not supported on the web port' });
-      Log.info('mods', `skipping Java mod '${stored.displayName}' (not supported)`);
-      continue;
-    }
+    // The version gate applies to Java mods as well: Java loadMod L1177
+    // initializes a main class only when Version.isAtLeast(minGameVersion).
     if (!isSupported(manifest)) {
       recordLoadState({ manifest, enabled: true, loaded: false, content: null, error: `requires game version ${stored.minGameVersion}+ (port base: 159.7)` });
       Log.info('mods', `skipping '${stored.displayName}': minGameVersion ${stored.minGameVersion}`);
@@ -225,23 +237,40 @@ async function doInitMods(): Promise<void> {
       // meta re-verification (Java loadMod L1085-1090)
       const metaEntry = findManifestEntry(archive);
       if (metaEntry == null) throw new Error('Invalid file: No mod.json found.');
-      void parseManifest(parseModJson(metaEntry.text));
+      const verified = parseManifest(parseModJson(metaEntry.text));
 
-      // bundles first, then sprites, then content (see file header)
+      // Java mod detection (W22-J2): manifest java/main flags + .class/.dex
+      // presence (LoadedMod.isJava L1280 + loadMod L1165-1173).
+      const detection = detectJavaMod(verified, archive);
+
+      // bundles first, then sprites, then content (see file header) — the
+      // resource stage runs identically for Java mods (resource passthrough).
       const contentResult = parseModContent(stored.internalName, archive);
       applyModBundles(archive, contentResult);
       await registerModSprites(stored.internalName, archive, contentResult);
-      runModScripts(manifest, archive, contentResult);
 
-      recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null });
-      Log.info(
-        'mods',
-        `loaded '${stored.displayName}' ${stored.version}: `
-        + `${contentResult.items} items, ${contentResult.liquids} liquids, ${contentResult.blocks} blocks, `
-        + `${contentResult.bullets} bullets, ${contentResult.sprites} sprites, ${contentResult.bundleKeys} bundle keys`
-        + (contentResult.patched.length > 0 ? `, patched: ${contentResult.patched.join(', ')}` : '')
-        + (contentResult.errors.length > 0 ? ` (${contentResult.errors.length} file errors)` : ''),
-      );
+      if (detection.java) {
+        // Java shim path (experimental): static class metadata extraction,
+        // no bytecode execution. Scripts never run for class mods (Java runs
+        // scripts only for non-class mods — Scripts vs ClassLoader split).
+        const scan = scanJavaClasses(archive, detection);
+        const notes = javaShimNotes(verified, scan, contentResult);
+        contentResult.warnings.push(JAVA_SHIM_NOTE);
+        recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null, notes });
+        Log.info('mods', `loaded '${stored.displayName}' ${stored.version}: ${notes.join('; ')}`);
+      } else {
+        runModScripts(manifest, archive, contentResult);
+
+        recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null });
+        Log.info(
+          'mods',
+          `loaded '${stored.displayName}' ${stored.version}: `
+          + `${contentResult.items} items, ${contentResult.liquids} liquids, ${contentResult.blocks} blocks, `
+          + `${contentResult.bullets} bullets, ${contentResult.sprites} sprites, ${contentResult.bundleKeys} bundle keys`
+          + (contentResult.patched.length > 0 ? `, patched: ${contentResult.patched.join(', ')}` : '')
+          + (contentResult.errors.length > 0 ? ` (${contentResult.errors.length} file errors)` : ''),
+        );
+      }
       for (const err of contentResult.errors) {
         console.warn(`[mods] ${stored.displayName}: ${err.file}: ${err.error}`);
       }

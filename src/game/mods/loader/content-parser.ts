@@ -79,8 +79,8 @@ import {
   MissileBulletType,
   FlakBulletType,
 } from '@/game/mindustry/entities/bullets';
-import { parseModJson } from './manifest';
-import type { ZipArchive } from './zip-reader';
+import { parseModJson, type ModManifest } from './manifest';
+import type { ZipArchive, ZipEntry } from './zip-reader';
 
 // ---------------------------------------------------------------------------
 // result types
@@ -104,6 +104,10 @@ export interface ContentParseResult {
   sprites: number;
   bundleKeys: number;
   scripts: string[];
+  /** sounds/<name>.ogg|.mp3 inventory (Java: DataAssetType.sound, v160.8
+   *  mod/data/DataAssetType.java L12 — mp3+ogg; lazy FileTree.loadSound).
+   *  W22-J1: inventory + best-effort WebAudio decode; playback is a stub. */
+  sounds: string[];
   errors: ContentFileError[];
   warnings: string[];
 }
@@ -111,7 +115,7 @@ export interface ContentParseResult {
 export function emptyParseResult(): ContentParseResult {
   return {
     items: 0, liquids: 0, blocks: 0, bullets: 0,
-    patched: [], skipped: {}, sprites: 0, bundleKeys: 0, scripts: [],
+    patched: [], skipped: {}, sprites: 0, bundleKeys: 0, scripts: [], sounds: [],
     errors: [], warnings: [],
   };
 }
@@ -917,6 +921,124 @@ export function applyModBundles(archive: ZipArchive, result: ContentParseResult)
 }
 
 // ---------------------------------------------------------------------------
+// W22-J1 — .jar (Java) mod detection + sounds inventory
+// ---------------------------------------------------------------------------
+
+/** Java mod detection result (Mods.loadMod L1121-1176 + LoadedMod.isJava
+ *  L1280-1282). */
+export interface JavaModInfo {
+  /** true when the jar carries Java code: meta.java, meta.main, the main
+   *  class file being present, or ANY .class entry (W22-J1 lenient scan of
+   *  META-INF/ + package roots — Java checks only the main class path,
+   *  L1175-1176 `(mainFile.exists() || meta.java)`). */
+  java: boolean;
+  /** the fully-qualified main class (L1121-1122: meta.main, or the default
+   *  `<camelized-lowercase>.<camelized>Mod`). */
+  mainClass: string;
+  /** zip entry of the main class file when present (L1165:
+   *  mainClass.replace('.', '/') + ".class"), else null. */
+  mainClassFile: string | null;
+  /** every .class entry in the archive (root, packages, META-INF). */
+  classFiles: string[];
+}
+
+/**
+ * Detects a Java-class mod (jar). Mirrors Mods.loadMod L1121-1123 + L1165-1183:
+ * the main class defaults to `<name>.<CamelizedName>Mod` and is only
+ * initialized when its .class entry exists (or meta.java forces it); the
+ * isJava() definition (L1280-1282) adds meta.main != null. W22-J1 adds a
+ * generic .class scan so jars without a mod.json main still count.
+ */
+export function detectJavaMod(archive: ZipArchive, manifest: ModManifest): JavaModInfo {
+  // L1121-1122
+  const camelized = manifest.name.replaceAll(' ', '');
+  const mainClass = manifest.main == null
+    ? `${camelized.toLowerCase()}.${camelized}Mod`
+    : manifest.main;
+  // L1165: (mainClass.replace('.', '/') + ".class")
+  const mainClassPath = `${mainClass.replaceAll('.', '/')}.class`;
+  const mainClassFile = archive.getRooted(mainClassPath) != null || archive.get(mainClassPath) != null
+    ? mainClassPath
+    : null;
+
+  const classFiles = archive.names().filter((n) => n.toLowerCase().endsWith('.class'));
+
+  // (mainFile.exists() || meta.java) — L1175-1176 — plus isJava()'s
+  // meta.main != null (L1280-1282) and the W22-J1 lenient .class scan.
+  const java = manifest.java
+    || manifest.main != null
+    || mainClassFile != null
+    || classFiles.length > 0;
+
+  return { java, mainClass, mainClassFile, classFiles };
+}
+
+/** Decoded mod sound buffers: mod internalName → (sound name → AudioBuffer). */
+const modSoundBuffers = new Map<string, Map<string, AudioBuffer>>();
+
+/** All decoded sounds of one mod (for the J2 bridge / later playback work). */
+export function getModSounds(internalName: string): Map<string, AudioBuffer> | undefined {
+  return modSoundBuffers.get(internalName);
+}
+
+/** sounds/<name> → entry map, .ogg preferred over same-name .mp3 (Java
+ *  FileTree.getAudioPath L94-101). */
+function soundEntriesByName(archive: ZipArchive): Map<string, ZipEntry> {
+  const byName = new Map<string, ZipEntry>();
+  for (const entry of archive.entriesUnder('sounds')) {
+    if (!/\.(ogg|mp3)$/i.test(entry.name)) continue;
+    const name = entry.name.slice('sounds/'.length).replace(/\.[^.]*$/, '');
+    const existing = byName.get(name);
+    if (existing == null || /\.ogg$/i.test(entry.name)) byName.set(name, entry);
+  }
+  return byName;
+}
+
+/**
+ * Inventories + optionally decodes sounds/*.ogg|.mp3 (Java: the sounds/
+ * folder is NOT in Mods.specialFolders L48, so buildFiles() adds those files
+ * to the FileTree; FileTree.loadSound L56-71 resolves them lazily by
+ * extension-less name, preferring .ogg over .mp3 — getAudioPath L94-101.
+ * v160.8 also models it as DataAssetType.sound("sounds", ["mp3","ogg"])).
+ *
+ * W22-J1: the port inventories every sound (result.sounds) and best-effort
+ * decodes via WebAudio (OfflineAudioContext fallback — see
+ * arc/audio/audio.ts decodeSoundBytes); playback itself is a stub.
+ * Headless (bun): inventory only. Returns the number of decoded buffers.
+ */
+export async function registerModSounds(
+  internalName: string, archive: ZipArchive, result: ContentParseResult,
+): Promise<number> {
+  const byName = soundEntriesByName(archive);
+  // idempotent inventory (parseModContent fills the same list for the report)
+  result.sounds.length = 0;
+  result.sounds.push(...[...byName.keys()].sort());
+  if (byName.size === 0) return 0;
+
+  // decode only when WebAudio exists (browser)
+  let decoded = 0;
+  let decode: ((bytes: ArrayBuffer) => Promise<AudioBuffer>) | null = null;
+  if (typeof AudioBuffer !== 'undefined') {
+    try {
+      ({ decodeSoundBytes: decode } = await import('@/game/arc/audio/audio'));
+    } catch { decode = null; }
+  }
+  if (decode == null) return 0;
+
+  const registry = new Map<string, AudioBuffer>();
+  for (const [name, entry] of byName) {
+    try {
+      registry.set(name, await decode(entry.data.slice().buffer as ArrayBuffer));
+      decoded++;
+    } catch (e) {
+      warnOnce(result, `Failed to decode sound '${entry.name}': ${e instanceof Error ? e.message : e}`);
+    }
+  }
+  if (registry.size > 0) modSoundBuffers.set(internalName, registry);
+  return decoded;
+}
+
+// ---------------------------------------------------------------------------
 // main entry: parseModContent
 // ---------------------------------------------------------------------------
 
@@ -947,6 +1069,9 @@ export function parseModContent(modInternalName: string, archive: ZipArchive): C
   for (const entry of archive.entriesUnder('scripts')) {
     if (entry.name.toLowerCase().endsWith('.js')) result.scripts.push(entry.name);
   }
+
+  // sounds inventory (decoded by registerModSounds, index.ts — W22-J1)
+  result.sounds.push(...[...soundEntriesByName(archive).keys()].sort());
 
   // skipped content folders (out of scope — counted only)
   for (const folder of SKIPPED_FOLDERS) {

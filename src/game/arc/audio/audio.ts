@@ -184,6 +184,13 @@ function decodeAudio(bytes: ArrayBuffer): Promise<AudioBuffer> {
   return ctx.decodeAudioData(bytes);
 }
 
+/** Public bytes variant of decodeAudio — for mod jar sounds (W22-J1: the mod
+ *  loader decodes sounds/*.ogg|mp3 out of zip archives with no URL involved).
+ *  Rejects when no audio context exists yet (headless). */
+export function decodeSoundBytes(bytes: ArrayBuffer): Promise<AudioBuffer> {
+  return decodeAudio(bytes);
+}
+
 // ---------------------------------------------------------------- Sound
 
 /** One active playback instance of a Sound (arc/SoLoud "voice"). */
