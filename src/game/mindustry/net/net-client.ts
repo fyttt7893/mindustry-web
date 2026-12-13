@@ -37,9 +37,11 @@
  *    the server only answers via the UDP discovery handler, arc Server.java
  *    L311-317). TCP-only bridges can never obtain it → server cards show the
  *    vanilla unpingable states ("@host.invalid" / header-only cards).
- *  - In-world entity sync (UDP ClientSnapshot/StateSnapshot exchange) — the
- *    datagrams are relayed by the bridge (tag 0x02) but not yet consumed;
- *    joining renders the server world without live unit updates.
+ *  - In-world entity sync (UDP entity/block snapshots — live unit updates)
+ *    is future work; the stateSnapshot broadcast (wave/enemies/tps/paused/
+ *    core items, NetClient.java L613-655) and the ping round-trip (L402-410)
+ *    landed in W22-L1r — the joined client renders the server world with a
+ *    live wave counter/resources but without moving units.
  */
 
 import { settings as sharedSettings } from '@/game/arc/settings';
@@ -62,6 +64,8 @@ import {
   PACKET_WORLD_STREAM,
   PACKET_KICK_REASON,
   PACKET_KICK_STRING,
+  PACKET_PING_RESPONSE,
+  PACKET_STATE_SNAPSHOT,
   KICK_REASONS,
   TcpFrameDecoder,
   buildGamePacketFrame,
@@ -72,9 +76,17 @@ import {
   readStreamChunk,
   readTypeIOString,
   inflateZlib,
+  PacketReader,
   PacketWriter,
 } from '@/game/mindustry/net/packet-io';
 import { loadWorldFromZlib, netViewPos } from '@/game/mindustry/net/network-io';
+import { Time } from '@/game/arc/util/time';
+import { Reads } from '@/game/arc/util/io';
+import { wrapBytes } from '@/game/mindustry/io/saveio';
+import { Team } from '@/game/mindustry/core/teams';
+import { Events, WaveEvent } from '@/game/mindustry/core/events';
+import { ItemModule } from '@/game/mindustry/type/types';
+import { logicRand } from '@/game/mindustry/logic/logic';
 import { state, State } from '@/game/mindustry/core/state';
 import {
   getId as protocolGetId,
@@ -717,6 +729,9 @@ interface ActiveJoin {
   udpRegisterTimer: ReturnType<typeof setInterval> | null;
   /** net.setClientLoaded — true once the world stream finished loading. */
   clientLoaded: boolean;
+  /** W22-L1r: NetClient.sync() pingTime loop (NetClient.java L45/L784-786) —
+   *  1s Call.ping RTT probes, started after the world load. */
+  pingTimer: ReturnType<typeof setInterval> | null;
   cancelled: boolean;
   failed: boolean;
   streams: Map<number, StreamBuilder>;
@@ -733,6 +748,14 @@ interface ActiveJoin {
 
 /** The single live connection (Java Net.active — one client connection). */
 let activeJoin: ActiveJoin | null = null;
+
+/** NetClient.ping (L69-71/L407-410): last pingResponse round-trip, ms. */
+let netPingValue = 0;
+
+/** Java NetClient.getPing (L698-700). */
+export function netPing(): number {
+  return netPingValue;
+}
 
 // ===========================================================================
 // W22-N3: in-world packet dispatch (Net.handleClientReceived L322-334) + the
@@ -1062,6 +1085,17 @@ function handleFrame(join: ActiveJoin, frame: import('./packet-io').TcpFrame): v
     handlers.onKickString(text);
     return;
   }
+  if (id === PACKET_PING_RESPONSE) {
+    // W22-L1r — Java PingResponseCallPacket (NetClient.java L407-410): the
+    // server echoes Call.ping's [i64 Time.millis()]; netClient.ping =
+    // Time.timeSinceMillis(time). Normal priority → queued pre-load in Java
+    // (Net.java L325-333); the ping loop below only starts after the world
+    // load, so pre-load responses cannot occur.
+    if (data.length >= 8) {
+      netPingValue = Time.timeSinceMillis(Number(new PacketReader(data).l()));
+    }
+    return;
+  }
   // W22-N3: the message/dialog packet family (Menus.java + NetClient.java
   // chat handlers). Net.handleClientReceived L322-334: run once clientLoaded,
   // queued before that (the rest of the in-world sync layer is future work —
@@ -1290,11 +1324,11 @@ export function joinNet(
         // PacketSerializer body as a TCP frame minus the u16 length prefix
         // (PacketSerializer.read L493-541; UdpConnection.readObject L79-96).
         // Entity snapshots (the bulk of the traffic) stay future work — the
-        // first byte is peeked so only the unreliable @Remote message family
-        // (infoPopup 60/61, setHudText 115) pays the decode (W22-N3).
+        // first byte is peeked so only the unreliable @Remote families
+        // (stateSnapshot + the message family, W22-N3) pay the decode.
         join.lastTcpRead = Date.now();
         const dgram = framed.subarray(1);
-        if (dgram.length > 4 && dgram[0] !== FRAMEWORK_TAG && inWorldDispatcher !== null) {
+        if (dgram.length > 4 && dgram[0] !== FRAMEWORK_TAG) {
           let mappedId: number;
           try {
             mappedId = protocolMapId(dgram[0]);
@@ -1302,7 +1336,26 @@ export function joinNet(
             return; // protocol-mismatch id — a TCP frame would fail the join;
             // UDP only logs (entity sync is unported anyway).
           }
-          if (inWorldDispatcher.knows(mappedId)) {
+          // W22-L1r — StateSnapshotCallPacket: NetClient.stateSnapshot
+          // (NetClient.java L613-655), the server's ~1s broadcast
+          // (NetServer.sync L1319-1322 → writeStateSnapshot L1130-1150).
+          // PacketPriority.low → dropped pre-load (Net.java L331-333: high
+          // runs, normal queues, low drops).
+          if (mappedId === PACKET_STATE_SNAPSHOT) {
+            if (!join.clientLoaded) return;
+            try {
+              const decoded = decodeFrameBody(dgram);
+              if (decoded !== null && decoded.kind === 'packet') {
+                handleStateSnapshotPacket(decoded.data);
+              }
+            } catch (e) {
+              // Java L652-654: a malformed snapshot only logs (the
+              // RuntimeException is caught upstream, no disconnect).
+              console.warn(`[net-rx] stateSnapshot decode failed (${e instanceof Error ? e.message : String(e)})`);
+            }
+            return;
+          }
+          if (inWorldDispatcher !== null && inWorldDispatcher.knows(mappedId)) {
             try {
               const decoded = decodeFrameBody(dgram);
               if (decoded !== null && decoded.kind === 'packet') {

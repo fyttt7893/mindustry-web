@@ -732,6 +732,13 @@ class RendererImpl {
    *                                  UNDER flying units (Java Renderer.java
    *                                  L356-358 — W12-R8 D3)
    *   8. unitrenderer.drawBullets() — bullets (100)
+   *  8b. BLOOM BRACKET (W22-R6, Java Renderer.java L391-397): bloom.capture()
+   *                                  at Layer.bullet-0.02 (99.98) → bullets +
+   *                                  100.01 beams + FX [99.98, 110.02) render
+   *                                  into the full-res capture FBO →
+   *                                  bloom.render() composites them (threshold
+   *                                  → blur → alpha-blend) back onto the screen
+   *                                  at Layer.effect+0.02 (110.02)
    *  10. unitrenderer.drawFlying()— flying units (115)
    *  11. drawOverlays callbacks   — input handler world overlays (120)
    *  12. flushZ()                 — queued z-sorted draws (Layer module):
@@ -967,8 +974,9 @@ class RendererImpl {
         // above the overlays. The sub-60 entries (blockAdditive 31 glows,
         // blockOver 35, blockBuilding 40) flush even earlier since W22-R3 — at
         // the blockProp/groundUnit boundaries above, their exact Java slots —
-        // so this boundary now only releases the [60, 115) range (bullet-100
-        // tractor beams, launch effect 110.001).
+        // and since W22-R6 the z<110.02 remainder (launch effect 110.001) is
+        // captured into the bloom buffer by the flushZUpTo(effect+0.02) above,
+        // so this boundary only releases [110.02, 115).
         flushZUpTo(Layer.flyingUnit);
         this.units.drawFlying();       // flying units (Layer.flyingUnit)
         // FX 115..120 — over flying units, under the overlayUI pass.

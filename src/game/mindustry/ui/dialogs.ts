@@ -1564,7 +1564,10 @@ export function settingsDialog(): BaseDialog {
   graphics.checkPref('showweather', true, () => applyGraphicsSettings());
   graphics.checkPref('animatedwater', true);
   graphics.checkPref('animatedshields', true); // Java: present when Shaders.shield != null
-  graphics.checkPref('bloom', true); // Java: changed → renderer.toggleBloom (bloom pipeline unported — gap)
+  // Java SettingsMenuDialog.java L531: `graphics.checkPref("bloom", true, val
+  // -> renderer.toggleBloom(val))` — W22-R6 wired (graphics/bloom.ts port of
+  // arc Bloom.java; Renderer.init L103-105 creates it at boot when on).
+  graphics.checkPref('bloom', true, (val) => renderer.toggleBloom(val));
   graphics.checkPref('pixelate', false); // Pixelator unported — gap
   // Java L545-547: iOS/Android GPUs handle nearest filtering better — the
   // linear filter DEFAULT is desktop-only. L540-545: the changed-handler

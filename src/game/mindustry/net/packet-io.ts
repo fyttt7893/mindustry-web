@@ -138,6 +138,12 @@ export const PACKET_OPEN_URI = 80;
 /** Call.pingLocation (InputHandler.java L285-296) — chat "x,y [text]" map ping,
  *  client→server, since v158. v160.8 id 85. */
 export const PACKET_PING_LOCATION = 85;
+/** NetClient.ping (NetClient.java L402-405) — client→server RTT probe over
+ *  TCP ([i64 Time.millis()]; unreliable not set → reliable). v160.8 id 84. */
+export const PACKET_PING = 84;
+/** NetClient.pingResponse (L407-410) — the server's echoed probe
+ *  ([i64 time] → netClient.ping = timeSinceMillis). v160.8 id 86. */
+export const PACKET_PING_RESPONSE = 86;
 /** NetClient.sendChatMessage (L332-336) — client→server chat send.
  *  v160.8 id 105. */
 export const PACKET_SEND_CHAT_MESSAGE = 105;
@@ -154,6 +160,10 @@ export const PACKET_SEND_MESSAGE_2 = 107;
 export const PACKET_SET_HUD_TEXT = 115;
 /** Menus.setHudTextReliable (L284-288). v160.8 id 116. */
 export const PACKET_SET_HUD_TEXT_RELIABLE = 116;
+/** NetClient.stateSnapshot (NetClient.java L613-655) — the server's 1s
+ *  broadcast (NetServer.sync L1319-1322 → writeStateSnapshot L1130-1150);
+ *  @Remote(priority=low, unreliable) → UDP only. v160.8 id 141. */
+export const PACKET_STATE_SNAPSHOT = 141;
 /** Menus.textInput 6-arg (L244-247). v160.8 id 144. */
 export const PACKET_TEXT_INPUT = 144;
 /** Menus.textInput 7-arg (allowEmpty), since v153 (L249-260). v160.8 id 145. */
@@ -499,6 +509,10 @@ export class PacketReader {
   ub(): number { return this.view.getUint8(this.pos++); }
   /** Reads.i. */
   i(): number { const v = this.view.getInt32(this.pos); this.pos += 4; return v; }
+  /** Reads.s (signed short — TypeIO.writeBytes' length prefix, TypeIO.java L1280-1287). */
+  s(): number { const v = this.view.getInt16(this.pos); this.pos += 2; return v; }
+  /** Reads.l (i64 → bigint, exact — NetClient.stateSnapshot rand seeds). */
+  l(): bigint { const v = this.view.getBigInt64(this.pos); this.pos += 8; return v; }
   /** Reads.f. */
   f(): number { const v = this.view.getFloat32(this.pos); this.pos += 4; return v; }
   /** Reads.bool. */
@@ -510,6 +524,13 @@ export class PacketReader {
     this.pos = pos.p;
     return s;
   }
+  /** Raw bytes slice (Reads.b(byte[]) — TypeIO.readBytes payload). */
+  bytes(len: number): Uint8Array {
+    const out = this.data.subarray(this.pos, this.pos + len);
+    this.pos += len;
+    return out;
+  }
+
   /** Remaining unread bytes (sanity guard for trailing garbage). */
   get remaining(): number { return this.data.length - this.pos; }
 }
@@ -537,6 +558,13 @@ export class PacketWriter {
   /** Writes.b. */
   b(v: number): this {
     this.out.push(v & 0xff);
+    return this;
+  }
+  /** Writes.l (i64 — Call.ping's Time.millis(), NetClient.java L761-786). */
+  l(v: number | bigint): this {
+    const scratch = new DataView(new ArrayBuffer(8));
+    scratch.setBigInt64(0, BigInt(v));
+    for (let k = 0; k < 8; k++) this.out.push(scratch.getUint8(k));
     return this;
   }
   /** TypeIO.writeString (TypeIO.java L1241-1248): [b exists][u16 len][utf8]. */
