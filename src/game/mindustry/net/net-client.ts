@@ -56,6 +56,7 @@ import {
   UDP_REGISTER_TIMEOUT_MS,
   FRAMEWORK_REGISTER_TCP,
   FRAMEWORK_REGISTER_UDP,
+  FRAMEWORK_TAG,
   PACKET_STREAM_BEGIN,
   PACKET_STREAM_CHUNK,
   PACKET_WORLD_STREAM,
@@ -63,12 +64,15 @@ import {
   PACKET_KICK_STRING,
   KICK_REASONS,
   TcpFrameDecoder,
+  buildGamePacketFrame,
   buildRegisterUdpDatagram,
+  decodeFrameBody,
   lz4CompressLiterals,
   readStreamBegin,
   readStreamChunk,
   readTypeIOString,
   inflateZlib,
+  PacketWriter,
 } from '@/game/mindustry/net/packet-io';
 import { loadWorldFromZlib, netViewPos } from '@/game/mindustry/net/network-io';
 import { state, State } from '@/game/mindustry/core/state';
@@ -717,6 +721,9 @@ interface ActiveJoin {
   failed: boolean;
   streams: Map<number, StreamBuilder>;
   worldStreamId: number;
+  /** Net.packetQueue (Net.java L36-38, L331-333): normal-priority packets
+   *  received before setClientLoaded, flushed by setClientLoaded (L148-159). */
+  packetQueue: { id: number; data: Uint8Array }[];
   lastTcpWrite: number;
   lastTcpRead: number;
   lastUdpWrite: number;
@@ -726,6 +733,102 @@ interface ActiveJoin {
 
 /** The single live connection (Java Net.active — one client connection). */
 let activeJoin: ActiveJoin | null = null;
+
+// ===========================================================================
+// W22-N3: in-world packet dispatch (Net.handleClientReceived L322-334) + the
+// client→server Call sends (generated Call wrappers for chat/menu/textInput)
+// ===========================================================================
+
+/** The message-family dispatcher, registered by ui/dialogs-net.ts (Java
+ *  needs no registration — packets dispatch to the @Remote methods direct). */
+export interface InWorldPacketDispatcher {
+  /** Java handleClientReceived: run one packet's client handler. Returns
+   *  whether the id belonged to the message family. */
+  handle(id: number, data: Uint8Array): boolean;
+  /** Whether the id is one of the family (drives the pre-load packetQueue). */
+  knows(id: number): boolean;
+}
+
+let inWorldDispatcher: InWorldPacketDispatcher | null = null;
+
+/** Registers the dispatcher (called once from initNetMessagesUI). */
+export function registerInWorldPacketHandler(dispatcher: InWorldPacketDispatcher): void {
+  inWorldDispatcher = dispatcher;
+}
+
+/** Dispatches one already-decoded packet to the registered handler. */
+function dispatchInWorld(join: ActiveJoin, id: number, data: Uint8Array): void {
+  if (inWorldDispatcher === null) return;
+  let handled = false;
+  try {
+    handled = inWorldDispatcher.handle(id, data);
+  } catch (e) {
+    // dialogs-net swallows parse errors itself; this guards dispatcher bugs.
+    console.warn(`[net-rx] in-world handler id=${id} threw (${e instanceof Error ? e.message : String(e)})`);
+    return;
+  }
+  if (!handled && NET_RX_DEBUG) {
+    console.log(`[net-rx] unhandled packet id=${id} len=${data.length}`);
+  }
+}
+
+/** Net.java L322-334: clientLoaded → handle now; else queue (normal priority). */
+function routeInWorldPacket(join: ActiveJoin, id: number, data: Uint8Array): void {
+  if (join.clientLoaded) {
+    dispatchInWorld(join, id, data);
+    return;
+  }
+  join.packetQueue.push({ id, data });
+  if (NET_RX_DEBUG) {
+    console.log(`[net-rx] queued pre-load packet id=${id} len=${data.length}`);
+  }
+}
+
+/** Sends one client→server Call packet over TCP (net.send(packet, reliable)).
+ *  Net.getPacketId → ProtocolMap.getId gives the wire id under the mocked
+ *  protocol (MindustryX 0063 hunk; identical to the raw v160.8 id when not
+ *  mocking). Returns false when not connected — the generated Call wrapper
+ *  gates on net.client() and sends nothing. */
+function sendCallPacket(packetName: string, payload: Uint8Array): boolean {
+  const join = activeJoin;
+  if (join === null || join.cancelled || join.failed || !join.gameConnected) return false;
+  sendTcp(join, buildGamePacketFrame(protocolGetId(packetName), payload));
+  return true;
+}
+
+/**
+ * Call.sendChatMessage(message) — the client chat send (ChatFragment.java
+ * L236). The generated client writer skips the leading Player param
+ * (where = Loc.client, CallGenerator.makeWriter L114-116: first arg is the
+ * caller and is never serialized by the sender), so the payload is just
+ * TypeIO.writeString(message). The server substitutes the connection's
+ * player and echoes the formatted line back via SendMessageCallPacket.
+ */
+export function netSendChatMessage(message: string): boolean {
+  return sendCallPacket('SendChatMessageCallPacket', new PacketWriter().str(message).build());
+}
+
+/**
+ * Call.menuChoose(player, menuId, option) — Menus.java L234-242 (the menu
+ * dialog option callback, Menus.java L147/L156). targets = Loc.both → the
+ * client writer omits the player (CallGenerator L128-133 writes it only on
+ * the server); the server handleServer substitutes con.player.
+ */
+export function netMenuChoose(menuId: number, option: number): boolean {
+  return sendCallPacket('MenuChooseCallPacket', new PacketWriter().i(menuId).i(option).build());
+}
+
+/**
+ * Call.textInputResult(player, textInputId, text) — Menus.java L262-270 (sent
+ * by the text-input dialog's confirmed/closed callbacks, L255-259). Client
+ * writer omits the player → payload [i32 textInputId][string|null text].
+ */
+export function netTextInputResult(textInputId: number, text: string | null): boolean {
+  return sendCallPacket(
+    'TextInputResultCallPacket',
+    new PacketWriter().i(textInputId).str(text).build(),
+  );
+}
 
 function closeActiveJoin(): void {
   const join = activeJoin;
@@ -939,6 +1042,14 @@ function handleFrame(join: ActiveJoin, frame: import('./packet-io').TcpFrame): v
     handlers.onKickString(text);
     return;
   }
+  // W22-N3: the message/dialog packet family (Menus.java + NetClient.java
+  // chat handlers). Net.handleClientReceived L322-334: run once clientLoaded,
+  // queued before that (the rest of the in-world sync layer is future work —
+  // entity snapshots are priorityLow there and are dropped pre-load).
+  if (inWorldDispatcher !== null && inWorldDispatcher.knows(id)) {
+    routeInWorldPacket(join, id, data);
+    return;
+  }
   // Other CallPackets (setRules, setPosition, labels, snapshots...) belong to
   // the in-world sync layer (future work) — queued in Java until
   // setClientLoaded, so discarding them here matches the pre-loaded window.
@@ -987,7 +1098,15 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
   confirm[4] = 0;
   confirm[5] = 0; // no compression
   sendTcp(join, confirm);
+  // Net.setClientLoaded(true) (Net.java L148-159): queue flush BEFORE the
+  // confirm is posted in Java (finishConnecting L702-707 posts it a frame
+  // later); the port sends inline above and flushes here in the same order.
   join.clientLoaded = true;
+  const queued = join.packetQueue.splice(0);
+  for (const q of queued) {
+    routeInWorldPacket(join, q.id, q.data);
+    if (activeJoin !== join || join.cancelled || join.failed) return;
+  }
   join.handlers.onWorldLoaded(netViewPos !== null ? { ...netViewPos } : { x: 0, y: 0 });
 }
 
@@ -1027,6 +1146,7 @@ export function joinNet(
     failed: false,
     streams: new Map(),
     worldStreamId: -1,
+    packetQueue: [],
     lastTcpWrite: Date.now(),
     lastTcpRead: Date.now(),
     lastUdpWrite: Date.now(),
@@ -1146,9 +1266,37 @@ export function joinNet(
           if (activeJoin !== join || join.cancelled || join.failed) return;
         }
       } else if (framed[0] === 0x02) {
-        // server UDP datagram (entity snapshots — in-world sync is future
-        // work; arc would notifyReceived here).
+        // server UDP datagram — arc UdpConnection.readObject runs the SAME
+        // PacketSerializer body as a TCP frame minus the u16 length prefix
+        // (PacketSerializer.read L493-541; UdpConnection.readObject L79-96).
+        // Entity snapshots (the bulk of the traffic) stay future work — the
+        // first byte is peeked so only the unreliable @Remote message family
+        // (infoPopup 60/61, setHudText 116) pays the decode (W22-N3).
         join.lastTcpRead = Date.now();
+        const dgram = framed.subarray(1);
+        if (
+          dgram.length > 4 && dgram[0] !== FRAMEWORK_TAG && inWorldDispatcher !== null
+          && (join.clientLoaded || join.packetQueue.length > 0)
+        ) {
+          let mappedId: number;
+          try {
+            mappedId = protocolMapId(dgram[0]);
+          } catch {
+            return; // protocol-mismatch id — a TCP frame would fail the join;
+            // UDP only logs (entity sync is unported anyway).
+          }
+          if (inWorldDispatcher.knows(mappedId)) {
+            try {
+              const decoded = decodeFrameBody(dgram);
+              if (decoded !== null && decoded.kind === 'packet') {
+                routeInWorldPacket(join, mappedId, decoded.data);
+              }
+            } catch (e) {
+              console.warn(`[net-rx] udp message packet decode failed (${e instanceof Error ? e.message : String(e)})`);
+            }
+            return;
+          }
+        }
         if (NET_RX_DEBUG) {
           console.log(`[net-rx] udp datagram len=${framed.length - 1}`);
         }
