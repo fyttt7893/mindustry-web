@@ -830,6 +830,26 @@ export function netTextInputResult(textInputId: number, text: string | null): bo
   );
 }
 
+/**
+ * Call.pingLocation(player, x, y, text) — InputHandler.java L285-296, sent by
+ * ChatFragment.checkPing (L202-219) when a chat message parses as "x,y [text]"
+ * and world.tiles.in(x,y). targets = Loc.both → the client writer omits the
+ * player (CallGenerator L128-133 writes it only on the server) → payload
+ * [f32 x][f32 y][string|null text]. Packet exists since v158 (packets.jsonl),
+ * so a v146-mocked forceJoin cannot send it — getId throws there and this
+ * returns false (v146 clients had no checkPing either).
+ */
+export function netPingLocation(x: number, y: number, text: string | null): boolean {
+  try {
+    return sendCallPacket(
+      'PingLocationCallPacket',
+      new PacketWriter().f(x).f(y).str(text).build(),
+    );
+  } catch {
+    return false; // ProtocolMap.getId: packet absent in the mocked protocol
+  }
+}
+
 function closeActiveJoin(): void {
   const join = activeJoin;
   activeJoin = null;

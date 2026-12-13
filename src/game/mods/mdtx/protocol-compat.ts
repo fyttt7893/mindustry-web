@@ -100,15 +100,25 @@ export function probeServerVersion(ip: string, port: number): Promise<number | n
     const candidates = bridgeWsUrlCandidates();
     let index = 0;
     let settled = false;
+    const timer = setTimeout(() => finish(null), PROBE_TOTAL_TIMEOUT_MS);
+    const sockets: WebSocket[] = [];
+
     const finish = (result: number | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { ws?.close(); } catch { /* already closed */ }
+      for (const s of sockets) {
+        try { s.close(); } catch { /* already closed */ }
+      }
       resolve(result);
     };
-    const timer = setTimeout(() => finish(null), PROBE_TOTAL_TIMEOUT_MS);
-    let ws: WebSocket | null = null;
+
+    /** Advances to the next bridge candidate, detaching the current socket. */
+    const advance = (): void => {
+      if (settled) return;
+      index++;
+      attempt();
+    };
 
     const attempt = (): void => {
       if (settled) return;
@@ -120,11 +130,10 @@ export function probeServerVersion(ip: string, port: number): Promise<number | n
       try {
         socket = new WebSocket(candidates[index]);
       } catch {
-        index++;
-        attempt();
+        advance();
         return;
       }
-      ws = socket;
+      sockets.push(socket);
       let opened = false;
       socket.onopen = () => {
         opened = true;
@@ -142,25 +151,21 @@ export function probeServerVersion(ip: string, port: number): Promise<number | n
           } else if (msg.type === 'error') {
             // genuine probe failure (target denied / unreachable / unknown
             // control type on an older bridge) — try the next candidate.
-            index++;
-            attempt();
+            advance();
           }
         } catch {
-          index++;
-          attempt();
+          advance();
         }
       };
       socket.onerror = () => {
         if (settled) return;
         if (!opened) {
-          index++;
-          attempt();
+          advance();
         }
       };
       socket.onclose = () => {
         if (settled) return;
-        index++;
-        attempt();
+        advance();
       };
     };
 
