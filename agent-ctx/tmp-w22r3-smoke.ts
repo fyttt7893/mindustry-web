@@ -86,6 +86,32 @@ flushStaticZ(Layer.block - 0.09);
 assert(zOrder.join(',') === 'blend29.5,body29.8,cracks29.85,items29.9',
   'under-pass z order 29.5→29.8→29.85→29.9, got: ' + zOrder.join(','));
 
+// ---- 5. processBlocks tileview margin (Java BlockRenderer.java L554+L909-911) ----
+// headless world: resize() creates the tile array; cameraProvider stub.
+const { world } = await import('@/game/mindustry/world/world');
+const { Camera } = await import('@/game/arc/graphics/camera');
+world.resize(200, 200);
+const cam = new Camera();
+cam.width = 8 * 80; // 640 → half 320
+cam.height = 8 * 60; // 480 → half 240
+cam.position.set(800, 800);
+cam.update();
+const { blockrenderer } = await import('@/game/mindustry/graphics/blockrenderer');
+blockrenderer.cameraProvider = () => cam;
+blockrenderer.invalidate();
+blockrenderer.processBlocks();
+// exact-margin math (grow 16 + clipSize/2 hitbox, arc Rect.overlaps strict):
+// grown bounds x [464, 1136] / y [544, 1056]; tile hitbox [8x±4] joins when
+// 8x+4 > 464 (x ≥ 58) and 8x-4 < 1136 (x ≤ 142) → 85 columns; y ∈ [68, 132]
+// → 65 rows. The OLD ±2-tile box would give (100+5)×(75+5) = 8400 tiles with
+// columns from avgx-rangex-2 = 58?? — 8*58=464 center-only (464 > 464 ✗
+// strict) → 59: the old box missed column 58/row 68 (their hitbox pokes 4u
+// past center into the grown bounds).
+const expected = (142 - 58 + 1) * (132 - 68 + 1); // 85 × 63+2 = 85×65
+assert(blockrenderer.visibleTileCount() === expected,
+  `tileview margin: expected ${expected} tiles (Java grow16+clipSize/2), got ${blockrenderer.visibleTileCount()}`);
+console.log(`tileview count=${blockrenderer.visibleTileCount()} (expected ${expected})`);
+
 console.log(`W22-R3 smoke: ${passed} passed, ${failed} failed`);
 if (failures.length > 0) {
   console.log('FAILURES:\n' + failures.join('\n'));

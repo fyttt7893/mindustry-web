@@ -32,10 +32,9 @@
  * window registers in index.ts (registration order = upstream L38).
  */
 import { Table, Spacer } from '@/game/arc/scene/table';
-import { Button, Image, Label, TextButton } from '@/game/arc/scene/widgets';
+import { Button, Image, Label } from '@/game/arc/scene/widgets';
 import { BaseDialog } from '@/game/arc/scene/dialog';
 import { Align } from '@/game/arc/scene/element';
-import { Color } from '@/game/arc/graphics/color';
 import type { TextureRegion } from '@/game/arc/graphics/region';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { Interval } from '@/game/mindustry/world/building';
@@ -111,6 +110,8 @@ const teams: TeamData[] = [];
 let showStat = true;
 let showItem = true;
 let showUnit = true;
+/** The display table (for the ResetEvent clear — kt L41-44). */
+let displayTable: Table | null = null;
 
 /** Structural view of a watched team (TeamsStatDisplay accesses the same
  * fields through Teams.TeamData). */
@@ -321,6 +322,7 @@ export function buildTeamsStatPanel(): Table {
 
   // kt L50 — the display table (growX, childrenOnly touchable)
   const display = new Table(Styles.black6);
+  displayTable = display;
   display.touchable = 'childrenOnly';
   // kt L37-39 — update { if (timer.get(120f)) rebuild() }
   display.update(() => {
@@ -360,5 +362,6 @@ export function buildTeamsStatPanel(): Table {
 export function initTeamsStats(): void {
   Events.on(ResetEvent, () => {
     teams.length = 0;
+    if (displayTable != null) displayTable.clearChildren();
   });
 }
