@@ -53,6 +53,8 @@ import {
   state, State, GameRules, Gamemode, GamemodeAll, valid as gamemodeValid, hidden as gamemodeHidden,
 } from '@/game/mindustry/core/state';
 import { Vars, Version, platform } from '@/game/mindustry/core/vars';
+// W22-N4 — MindustryX cross-version compat state (reset on safeConnect).
+import { resetMockProtocol } from '@/game/mindustry/net/protocol-map';
 import { isPortrait } from './mobileui'; // W15-P1: MapPlayDialog preview L72 (hoisted fn — cycle-safe vs mobileui's dialogs import)
 import { ResetEvent } from '@/game/mindustry/core/events';
 import { maps } from '@/game/mindustry/maps/maps';
@@ -3956,16 +3958,82 @@ class JoinDialogImpl extends BaseDialog {
     });
   }
 
-  /** Java safeConnect (L637-644). */
+  /**
+   * Java safeConnect (L637-644) + MindustryX forceJoin (0047 patch).
+   *
+   * Vanilla: known-mismatch → the scarlet KickReason.clientOutdated/
+   * serverOutdated info dialog with `server.versions`; else connect.
+   * MindustryX 0047 (only when the mdtx hook is installed — `?mdtx=true`):
+   *   - safeConnect FIRST resets the spoofed protocol (LogicExt.mockProtocol =
+   *     Version.build) on every fresh attempt;
+   *   - the mismatch dialog becomes the forceJoin dialog (server.versions +
+   *     forceJoin.tips + a 强制加入 button that sets mockProtocol=version and
+   *     connects);
+   *   - an unknown pre-connect version (-1, the browser default — no UDP
+   *     host ping) is PROBED through the hook first; a probe failure falls
+   *     back to the plain vanilla connect path (探测失败 → 降级).
+   */
   private safeConnect(ip: string, port: number, version: number): void {
-    if (version !== Version.build && Version.build !== -1 && version !== -1) {
-      // Java L639-640: KickReason.clientOutdated/serverOutdated + server.versions
-      const reason = version > Version.build ? 'server.kicked.clientOutdated' : 'server.kicked.serverOutdated';
-      UI.showInfo(`[scarlet]${bundleGet(reason)}[]\n${bundleFormat('server.versions', [Version.build, version])}`);
-    } else {
-      this.connect(ip, port);
+    // MindustryX 0047 (JoinDialog.safeConnect first line).
+    resetMockProtocol();
+    const proceed = (serverVersion: number): void => {
+      if (serverVersion !== Version.build && Version.build !== -1 && serverVersion !== -1) {
+        if (joinVersionCompatHook !== null) {
+          // MindustryX 0047: the mismatch dialog with the force-join option.
+          joinVersionCompatHook.showForceJoinDialog(ip, port, serverVersion, (i, p) => this.connect(i, p));
+          return;
+        }
+        // Java L639-640: KickReason.clientOutdated/serverOutdated + server.versions
+        const reason = serverVersion > Version.build ? 'server.kicked.clientOutdated' : 'server.kicked.serverOutdated';
+        UI.showInfo(`[scarlet]${bundleGet(reason)}[]\n${bundleFormat('server.versions', [Version.build, serverVersion])}`);
+      } else {
+        this.connect(ip, port);
+      }
+    };
+    if (joinVersionCompatHook !== null && version === -1) {
+      // mdtx 探测: vanilla knows host.version from the UDP info ping (impossible
+      // in a browser); the mdtx layer probes through the bridge instead.
+      void joinVersionCompatHook.probeServerVersion(ip, port).then(
+        (probed) => proceed(probed === null ? -1 : probed),
+        () => proceed(-1),
+      );
+      return;
     }
+    proceed(version);
   }
+}
+
+// ---------------------------------------------------------------------------
+// W22-N4 cross-version compat hook (MindustryX patches/client/0047)
+// ---------------------------------------------------------------------------
+
+/**
+ * The MindustryX join-version extension surface. Installed ONLY by the mdtx
+ * mod layer (mods/mdtx/protocol-compat.ts, `?mdtx=true`); a null hook is the
+ * pure vanilla behavior (no probe, no forceJoin dialog — normal mode is
+ * untouched by the whole feature).
+ */
+export interface JoinVersionCompatHook {
+  /**
+   * Server-version probe — vanilla ArcNetProvider.pingHostImpl (L281-296)
+   * routed through the bridge. Resolves the server build, or null when the
+   * probe failed (unknown/unreachable/unsupported): the caller then degrades
+   * to the plain vanilla connect path.
+   */
+  probeServerVersion(ip: string, port: number): Promise<number | null>;
+  /**
+   * The forceJoin dialog (JoinDialog.safeConnect 0047 patch): mismatch title
+   * + server.versions + forceJoin.tips with 强制加入/取消; the 强制加入
+   * button sets mockProtocol=version and invokes `connect`.
+   */
+  showForceJoinDialog(ip: string, port: number, version: number, connect: (ip: string, port: number) => void): void;
+}
+
+let joinVersionCompatHook: JoinVersionCompatHook | null = null;
+
+/** Installs/clears the compat hook (mdtx activate() / teardown). */
+export function setJoinVersionCompatHook(hook: JoinVersionCompatHook | null): void {
+  joinVersionCompatHook = hook;
 }
 
 /** Java Pal.lightishGray (Pal.java L58). */
