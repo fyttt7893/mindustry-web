@@ -9,8 +9,10 @@
  *   - L67-95: activation — upstream is a KEYBIND (BindingExt.arcDetail,
  *     default unset) with a mode slider (arcExtra.radarMode 1..30, default 1 →
  *     extendSpd 0.2 < 6 = hold-to-scan branch: scanRate approaches 1 at
- *     1*extendSpd/(60*scanTime) while held, decays at 3x when released) plus a
- *     ">> 雷达扫描中 <<" banner table;
+ *     1*extendSpd/(60*scanTime) while held, decays at 3x when released; mode
+ *     30 → extendSpd 6 = the instant tap branch) plus a ">> 雷达扫描中 <<"
+ *     banner table; W22-M4 wires the mode/size sliders (ArcRadar.java L51-54)
+ *     — the toolbar toggle (mdtx.radar pref) drives both branches (edge = tap).
  *   - L97-124: ring layout math (playerToBorder, worldSize, sizeRate,
  *     rRatio, expandRate, radarCir) + the labeled range rings at 30/150/270°;
  *   - L126-154: scan edge circle, full-map rect + pulsing rings, the rotating
@@ -21,8 +23,9 @@
  *
  * Deviations (documented):
  *   - Activation: the upstream arcDetail KEYBIND is replaced by the toolbar
- *     toggle (mdtx.radar pref) — same scanRate animation math (mode slider
- *     fixed at its default 1, size slider at its default 0 → sizeRate 1).
+ *     toggle (mdtx.radar pref) — same scanRate animation math; the mode/size
+ *     sliders (arcExtra.radarMode/radarSize, ArcRadar.java L51-54) are wired
+ *     since W22-M4 (settings dialog + the radar button's quick panel).
  *   - The searched-block markers (UIExt.advanceBuildTool.buildingSeq — the
  *     multiplayer build-search tool) and the arc chat markers (MarkerType)
  *     are not ported (no multiplayer).
@@ -55,7 +58,7 @@ import { UI } from '@/game/mindustry/ui/ui';
 import { drawWorldText } from './drawtext';
 import { withUnfilteredUnits } from './renderext';
 import { mdt } from './mdtx-bundle';
-import { radarPref } from './settings';
+import { radarPref, radarModePref, radarSizePref } from './settings';
 
 /** ArcRadar L28-30 constants. */
 const RATIO = 10;
@@ -65,9 +68,11 @@ const BASIC_RADAR_CIR = 25;
 /** L44 scanSpeed. */
 const SCAN_SPEED = -0.02;
 
-/** L40-48 state. */
+/** L40-48 state (working = the L48 activation flag; W22-M4). */
 let scanTime = 5;
 let scanRate = 0;
+let working = false;
+let prevActive = false;
 let rRatio = 1;
 let rMarkerSize = 0;
 let radarCir = 25;
@@ -133,7 +138,7 @@ function ensureBanner(): void {
   banner.margin(8);
   banner.add(mdt('mdtx.radar.scanning')).color(Pal.accent);
   banner.pack();
-  banner.setVisible(() => radarPref.get() && scanRate > 0);
+  banner.setVisible(() => working && scanRate > 0);
   banner.update(() => {
     const g = Core.graphics;
     if (g != null) {
@@ -143,20 +148,35 @@ function ensureBanner(): void {
   UI.hudGroup.addChild(banner);
 }
 
-/** ArcRadar.draw L67-218 (arcDetail keybind → toolbar pref). */
+/** ArcRadar.draw L67-218 (arcDetail keybind → toolbar pref; mode/size
+ * sliders wired per L68-84/L103-107). */
 function drawRadar(): void {
   const player = playerUnit();
   if (player == null) return;
 
-  // L68-84: mode=1 default (slider not ported) → extendSpd 0.2 < 6 = the
-  // hold-key branch: scanRate approaches 1 while working (1*extendSpd/(60*
-  // scanTime)) and 0 while released (3x)
-  const extendSpd = 1 * 0.2;
-  if (radarPref.get()) {
-    scanRate = Mathf.approachDelta(scanRate, 1, 1 * extendSpd / (60 * scanTime));
+  // L68: extendSpd = mode * 0.2 — ArcRadar.java L51 SliderPref
+  // arcExtra.radarMode (1..30, default 1)
+  const mode = radarModePref.get();
+  const extendSpd = mode * 0.2;
+  const active = radarPref.get();
+  if (extendSpd >= 6) {
+    // L70-75: the instant tap branch — keyTap || mobileRadar flips `working`
+    // and jumps scanRate (the port: the pref false→true edge is the tap)
+    if (active !== prevActive) {
+      working = !working;
+      scanRate = working ? 1 : 0;
+    }
   } else {
-    scanRate = Mathf.approachDelta(scanRate, 0, 3 * extendSpd / (60 * scanTime));
+    // L77-84: the hold branch — scanRate approaches 1 at 1*extendSpd/(60*
+    // scanTime) while active, 0 at 3x when released
+    working = active;
+    if (active) {
+      scanRate = Mathf.approachDelta(scanRate, 1, 1 * extendSpd / (60 * scanTime));
+    } else {
+      scanRate = Mathf.approachDelta(scanRate, 0, 3 * extendSpd / (60 * scanTime));
+    }
   }
+  prevActive = active;
   if (scanRate <= 0) return;
   ensureBanner();
 
@@ -175,12 +195,14 @@ function drawRadar(): void {
   // L100: player marker size
   const playerSize = Math.min(world.width(), world.height()) * ts * 0.03;
 
-  // L103-107: sizeRate (size slider default 0 → 1) scaled by the scene/map
-  // fit ratio; rRatio/rUnitSize/rMarkerSize
+  // L103-107: sizeRate — ArcRadar.java L53 SliderPref arcExtra.radarSize
+  // (0..50, default 0): 0 → 1, else value*0.1/displayScale; then scaled by
+  // the scene/map fit ratio; rRatio/rUnitSize/rMarkerSize
   const g = Core.graphics;
   const sceneW = g != null ? g.width : 1;
   const sceneH = g != null ? g.height : 1;
-  let sizeRate = 1;
+  const sizeVal = radarSizePref.get();
+  let sizeRate = sizeVal === 0 ? 1 : sizeVal * 0.1 / renderer.getDisplayScale();
   sizeRate *= Math.min(sceneH / (world.height() * ts), sceneW / (world.width() * ts)) * 2;
   rRatio = RATIO / sizeRate;
   const rUnitSize = UNIT_SIZE * sizeRate;

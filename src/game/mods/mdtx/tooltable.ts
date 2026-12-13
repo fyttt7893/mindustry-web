@@ -60,7 +60,7 @@
  */
 import { Table } from '@/game/arc/scene/table';
 import { CheckBox, Slider, TextButton } from '@/game/arc/scene/widgets';
-import { ClickListener } from '@/game/arc/scene/listener';
+import { ClickListener } from '@/game/arc/scene/element';
 import { Dialog } from '@/game/arc/scene/dialog';
 import { Core } from '@/game/core';
 import { Color } from '@/game/arc/graphics/color';
@@ -161,7 +161,7 @@ function sliderRow(category: string, title: string, pref: SliderPref): SettingRo
       contentTable.touchable = 'disabled';
       contentTable.add(title).left().growX();
       contentTable.label(() => pref.labelMap(pref.get()))
-        .styleLabel(Styles.outlineLabel).padLeft(10).right();
+        .padLeft(10).right();
 
       t.stack(slider, contentTable).minWidth(220).growX();
       resetButton(t, () => pref.set(pref.getDefault()), () => !pref.isModified());
@@ -304,7 +304,9 @@ function bindQuickSettings(button: Table, settings: SliderPref[]): void {
       if (shift || Time.timeSinceMillis(startTime) > 500) {
         showFloatPanel((t) => {
           for (const pref of settings) {
-            const row = sliderRow('arcExtra', '', pref);
+            // upstream L403-407: settings.forEach { add(it.ui.buildUI()) } —
+            // the full slider row (title + labelMap value)
+            const row = sliderRow('arcExtra', pref.title(), pref);
             row.build(t);
             t.row();
           }
@@ -344,9 +346,10 @@ export function buildNewToolTable(): Table {
   toggleButton(grid, '块', mdt('mdtx.tool.blockRender'),
     () => blockRenderLevelPref.get() > 0,
     () => {
-      // RenderExt.blockRenderLevel0.cycle(): (get()+1) % 3
+      // RenderExt.blockRenderLevel0.cycle(): (get()+1) % 3 (no upstream
+      // announce — the port keeps the level announcement from W20)
       blockRenderLevelPref.cycle();
-      UI.announce(mdt('mdtx.blockLevelAnnounce', blockRenderLevelPref.labelMap(blockRenderLevelPref.get())), 2);
+      UI.announce(mdt(`mdtx.blockLevel.${blockRenderLevelPref.get()}`), 2);
     });
   toggleButton(grid, '兵', mdt('mdtx.tool.unitShow'),
     () => !unitHidePref.get(), () => unitHidePref.toggle());

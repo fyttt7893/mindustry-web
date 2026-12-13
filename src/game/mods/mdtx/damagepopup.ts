@@ -36,9 +36,12 @@
  *     filters to player-caused damage only).
  *   - Splash popups (L125-131, blasted emoji) need the isSplash event flag
  *     — not ported.
- *   - minHealth slider (L45, default 600 HP) not ported: popups show for
- *     ALL units (the browser demo's wave enemies are mostly < 600 HP, the
- *     upstream default would suppress nearly everything).
+ *   - minHealth (L45 SliderPref damagePopup.minHealth 0..4000 step 50):
+ *     WIRED since W22-M4 (L65 `if(event.entity.maxHealth() < minHealth.get())
+ *     return`), but the port default is 0 instead of the upstream 600 — the
+ *     W20-A3 port-wide default policy (the port previously showed popups
+ *     for ALL units; 600 would suppress nearly every demo wave enemy). The
+ *     slider restores the full upstream range.
  *   - Buildings are not polled (no global building list; upstream pops
  *     building damage too via the same event).
  */
@@ -54,7 +57,7 @@ import { renderer } from '@/game/mindustry/graphics/renderer';
 import { Pal } from '@/game/mindustry/entities/effects';
 import { Layer } from '@/game/mindustry/graphics/layer';
 import { drawWorldText } from './drawtext';
-import { damagePopupPref, healPopupPref } from './settings';
+import { damagePopupPref, healPopupPref, damagePopupMinHealthPref } from './settings';
 
 /** Structural view of a unit (unit.ts fields used here). */
 interface UnitLike {
@@ -148,6 +151,9 @@ function makePopup(unit: UnitLike, amount: number, heal: boolean): Popup {
 
 /** HealthChangedEvent handler equivalent (L63-75): popup for a health delta. */
 function handleDelta(unit: UnitLike, delta: number): void {
+  // DamagePopup.java L65 — `if(event.entity.maxHealth() < minHealth.get())
+  // return` (the popup min-HP threshold)
+  if (unit.maxHealth < damagePopupMinHealthPref.get()) return;
   const heal = delta > 0;
   // DamagePopup.java L66: `if(amount > 0 && !showHeal.get()) return` — heal
   // popups are suppressed unless the showHeal pref is on
