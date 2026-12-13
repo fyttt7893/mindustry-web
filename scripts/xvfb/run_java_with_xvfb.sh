@@ -23,7 +23,7 @@ XVFB_PIDFILE="$JAVA_DIR/xvfb.pid"
 ts() { date '+%m-%d %H:%M:%S'; }
 
 xvfb_up() { pgrep -f "Xvfb $DISPLAY_ID" >/dev/null 2>&1; }
-game_up() { pgrep -f "java -jar $JAR" >/dev/null 2>&1; }
+game_up() { pgrep -f "Mindustry.jar" >/dev/null 2>&1; }
 
 start_xvfb() {
   if xvfb_up; then echo "$(ts) xvfb already up"; return 0; fi
@@ -68,8 +68,8 @@ shot() {
 case "${1:-}" in
   start) start_xvfb; start_game; wait_boot "${2:-60}" ;;
   shot) shot "${2:-shot}" ;;
-  stop) pkill -f "java -jar $JAR" 2>/dev/null; echo "$(ts) game stopped" ;;
-  stopx) pkill -f "java -jar $JAR" 2>/dev/null; pkill -f "Xvfb $DISPLAY_ID" 2>/dev/null; echo "$(ts) all stopped" ;;
+  stop) pkill -f "Mindustry.jar" 2>/dev/null; echo "$(ts) game stopped" ;;
+  stopx) pkill -f "Mindustry.jar" 2>/dev/null; pkill -f "Xvfb $DISPLAY_ID" 2>/dev/null; echo "$(ts) all stopped" ;;
   status) xvfb_up && echo "xvfb: UP" || echo "xvfb: DOWN"; game_up && echo "game: UP" || echo "game: DOWN" ;;
   run)
     start_xvfb; start_game; wait_boot "${2:-60}"
