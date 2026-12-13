@@ -80,7 +80,7 @@ const checks: [string, boolean][] = [
   ['state.serverTps = 60', state.serverTps === 60],
   ['core items copper=5', coreItems.get(Items.copper) === 5],
   ['core items lead=7', coreItems.get(Items.lead) === 7],
-  ['core total=12', coreItems.total() === 12],
+  ['core total=12', coreItems.total === 12],
   ['netPing untouched', netPing() === 0],
   ['item ids stable (copper=0)', Items.copper.id === 0],
 ];
