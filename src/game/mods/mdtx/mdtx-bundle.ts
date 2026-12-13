@@ -103,6 +103,9 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.wave.loadMore': ['加载更多波次', 'Load More Waves'],
 
   // -- SettingsV2 (bundle settingV2.*.name, category titles) ----------------
+  // W22-M4b — the vanilla settings-menu category label (bundle-mdtx.properties
+  // L63 settings.category.settingV2)
+  'settings.category.settingV2': ['[gold]MindustryX', '[gold]MindustryX'],
   'mdtx.settings.onlyModified': ['只看已修改的设置', 'Only show modified settings'],
   // bundle-mdtx.properties L64 settingV2.reset
   'mdtx.settings.reset': ['[red]恢复默认设置', '[red]Reset to Default'],
@@ -113,6 +116,8 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.settings.cat.arc': ['学术功能', 'ARC Features'],
   // bundle settingV2.arcExtra.category (W22-M4)
   'mdtx.settings.cat.arcExtra': ['ARC-扩展功能', 'ARC - Extended Features'],
+  // bundle settingV2.debug.category (bundle-mdtx.properties L191; W22-M4b)
+  'mdtx.settings.cat.debug': ['特殊设置(不保证稳定性)', 'Special Settings (Unstable)'],
   'mdtx.settings.entityRender.unitHide': ['隐藏单位', 'Hide Units'],
   'mdtx.settings.entityRender.unitHideExcludePlayers': ['始终显示玩家单位', 'Always Show Player Units'],
   'mdtx.settings.entityRender.noBulletShow': ['隐藏弹丸[grey]显著降低渲染(DW)开销', 'Hide Bullets [grey]Significantly reduces render (DW) cost'],
@@ -121,6 +126,8 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.settings.gameUI.overlayButton': ['OverlayUI按钮[grey]推荐PC使用快捷键Z', 'OverlayUI Button [grey]PC recommended shortcut: Z'],
   'mdtx.settings.damagePopup.enable': ['开启血量跳字显示', 'Enable Health Popups'],
   'mdtx.settings.damagePopup.showHeal': ['回血跳字[grey](否则只显示伤害)', 'Show Heal Popups [grey](Otherwise Only Shows Damage)'],
+  // bundle settingV2.damagePopup.playerOnly.name (W22-M4b)
+  'mdtx.settings.damagePopup.playerOnly': ['仅玩家自己的(包括控制的)', 'Player Only (Includes Controlled)'],
   // bundle settingV2.damagePopup.minHealth.name (W22-M4)
   'mdtx.settings.damagePopup.minHealth': ['最低血量限制', 'Minimum Health Threshold'],
   'mdtx.settings.block.renderLevel': ['建筑渲染等级', 'Block Render Level'],
@@ -130,6 +137,24 @@ const STRINGS: Record<string, MdtxEntry> = {
   // bundle settingV2.arcExtra.*.name (W22-M4)
   'mdtx.settings.arcExtra.radarMode': ['雷达扫描速度', 'Radar Scan Speed'],
   'mdtx.settings.arcExtra.radarSize': ['雷达大小', 'Radar Size'],
+  // -- W22-M4b P0 additions (bundle-mdtx.properties L94-193 zh +
+  //    bundle-mdtx_en.properties L94-192 en, verbatim) -----------------------
+  'mdtx.settings.gameUI.invertMapClick': ['反转小地图的左右键点击', 'Invert Mini-map Clicks'],
+  'mdtx.settings.gameUI.itemSelectionHeight': ['建筑选择框(右下角)行数', 'Build Menu Rows (Bottom Right)'],
+  'mdtx.settings.gameUI.itemSelectionWidth': ['建筑选择框(右下角)列数', 'Build Menu Columns (Bottom Right)'],
+  'mdtx.settings.additionInventoryColumns': ['更宽的选择栏(额外列数)', 'Additional building inventory and item configuration columns'],
+  'mdtx.settings.minimapSize': ['小地图大小', 'Minimap Size'],
+  'mdtx.settings.staticShieldsBorder': ['静止力墙边界', 'Static Shield Border'],
+  'mdtx.settings.allUnlocked': ['显示所有内容(含隐藏)', 'Show All Content (Including Hidden)'],
+  'mdtx.settings.arcTurretPlaceCheck': ['炮台放置时显示禁建范围', 'Show No-Build Zones When Placing Turrets'],
+  'mdtx.settings.arcTurretPlacementItem': ['炮台显示不同弹药射程', 'Show Different Ammo Ranges for Turrets'],
+  'mdtx.settings.maxSchematicSize': ['最大选择框(蓝图)大小', 'Max Selection (Schematic) Size'],
+  'mdtx.settings.autoSelectSchematic': ['蓝图自动选择      [gray]打开蓝图时自动筛选', 'Auto Schematic Select      [gray]Auto-filters when opening schematics'],
+  'mdtx.settings.block.hiddenItemTransparency': ['带桥/交叉器内物品的不透明度', 'Bridge/Junction Item Opacity'],
+  'mdtx.settings.block.overdriveZoneTransparency': ['超速范围的不透明度', 'Overdrive Zone Opacity'],
+  'mdtx.settings.block.mendZoneTransparency': ['修复范围的不透明度', 'Repair Zone Opacity'],
+  'mdtx.settings.block.logicDisplayNoBorder': ['去除显示屏边框', 'Remove Display Screen Border'],
+  'mdtx.settings.debug.renderSort': ['渲染排序', 'Render Sorting'],
   // old ARC settings shown by MindustryX (bundle setting.*.name)
   'mdtx.settings.blockBars': ['建筑属性', 'Building Attributes'],
   'mdtx.settings.blockBarsMend': ['修复：进度条', 'Repair: Progress Bar'],
@@ -147,6 +172,10 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.label.radarSpeed.mult': ['[lightgray]x[white]{0}倍搜索速度', '[lightgray]x[white]{0}x scan speed'],
   'mdtx.label.radarSize.fixed': ['固定大小', 'Fixed size'],
   'mdtx.label.radarSize.mult': ['[lightgray]x[white]{0}倍', '[lightgray]x[white]{0}x'],
+  // W22-M4b — VarsX.kt L86-93 labelMaps + the zhToEn "无限制"→"Unlimited" (L287)
+  'mdtx.label.rows': ['行', 'rows'],
+  'mdtx.label.columns': ['列', 'columns'],
+  'mdtx.label.unlimited': ['无限制', 'Unlimited'],
 
   // -- NewCoreItemsDisplay window settings (bundle settingV2.coreItems.*) ----
   'mdtx.coreItems.showItem': ['显示核心物品', 'Show Core Items'],

@@ -271,7 +271,11 @@ function buildSettingsTable(): Table {
     // kt L370: categories.entries.sortedBy { it.key }
     for (const [key, rows] of [...categories.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       contentTable.table((cat) => {
-        categoryHeader(cat, mdt(`mdtx.settings.cat.${key}`));
+        // CategoryUI.buildUI (kt L335-337): the header renders only for a
+        // NON-empty category key — the VarsX flat keys (no dot → "") skip it.
+        if (key.length > 0 && rows.length > 0) {
+          categoryHeader(cat, mdt(`mdtx.settings.cat.${key}`));
+        }
         for (const row of rows) {
           cat.table((r) => row.build(r)).growX().padBottom(4).row();
         }
@@ -310,6 +314,34 @@ export function showMindustryXSettings(): void {
   dialog.update(() => {
     dialog.setWidth(Math.min(scene.getWidth(), 600));
     dialog.setHeight(Math.min(scene.getHeight(), 800));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Settings.addSettings (Settings.java L12-27) — the vanilla settings-menu entry
+// ---------------------------------------------------------------------------
+
+/**
+ * Settings.java L13-25: registers the "MindustryX" category (bundle
+ * settings.category.settingV2 = "[gold]MindustryX", Icon.box) into the
+ * vanilla settings menu (ui.settings.getCategories().add) — the SAME
+ * SettingsV2 table the quickTool gear dialog shows, plus the L20
+ * `add().width(500).row()` spacer. The port registers through the dialogs.ts
+ * category registry (vanilla SettingsMenuDialog.addCategory, L318-333);
+ * only ?mdtx=true sessions call this (index.ts activate() — UIExt.java L37
+ * calls Settings.addSettings() right after UIExtKt.init()), so vanilla
+ * sessions keep the unmodified vanilla menu.
+ */
+export function initSettingsEntry(): void {
+  addSettingsCategory({
+    name: mdt('settings.category.settingV2'),
+    icon: Icon.box,
+    build: () => {
+      const table = buildSettingsTable();
+      // Settings.java L20 — the 500-width spacer row under the settings table.
+      table.add().width(500).row();
+      return table;
+    },
   });
 }
 

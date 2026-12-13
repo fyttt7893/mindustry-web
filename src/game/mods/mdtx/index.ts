@@ -34,6 +34,8 @@
  *   shiftreplace.ts patch 0062            — shift-drag conveyor replacement
  *   overlayui.ts    OverlayUI.kt          — the window manager (entry UI)
  *   tooltable.ts    NewToolTable.kt + SettingsV2.kt + AdvanceToolTable.kt
+ *                    (+ Settings.java L12-27 — the vanilla settings-menu
+ *                    "MindustryX" category entry, W22-M4b)
  *   teamsstats.ts   TeamsStatDisplay.kt + Format.kt — multi-team resource
  *                    display (W22-M4: the teamsStats OverlayUI window)
  *   protocol-compat.ts patches 0047+0063 — cross-version server compat
@@ -58,7 +60,7 @@ import { initMinimapExt } from './minimapext';
 import { initCoreItems } from './coreitems';
 import { initShiftReplace } from './shiftreplace';
 import { initOverlayUI, registerWindow } from './overlayui';
-import { buildNewToolTable, buildAdvanceToolTable } from './tooltable';
+import { buildNewToolTable, buildAdvanceToolTable, initSettingsEntry } from './tooltable';
 import { buildWaveInfoPanel } from './waveinfo';
 import { buildCoreItemsPanel, coreItemsWindowSettings } from './coreitems';
 import { buildTeamsStatPanel, initTeamsStats } from './teamsstats';
@@ -110,6 +112,12 @@ export function activate(): void {
     settings: coreItemsWindowSettings(),
   });
   registerWindow('waveInfo', buildWaveInfoPanel(), { availability: inGameOnly });
+
+  // UIExt.java L36-37 — UIExtKt.init() then Settings.addSettings(): the
+  // "MindustryX" category in the vanilla settings menu (W22-M4b — the
+  // missing entry ① of the M4a matrix; the same SettingsV2 table the
+  // quickTool gear shows, now reachable from Settings → MindustryX).
+  initSettingsEntry();
 
   // no load announcement: upstream has none either (the entry is the
   // OverlayUI gear button + the Z key)
