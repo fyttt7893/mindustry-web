@@ -36,7 +36,7 @@
  *   - MenuBuilder* packets 76-78 (since v160; Menus.java L48-139) — the
  *     streamed NodeBuilder UI-tree subsystem (UiTreeBuilder) is a large
  *     unported system of its own.
- *   - label*/removeWorldLabel packets (L324-352) + warningToast (L361-366) —
+ *   - label* / removeWorldLabel packets (L324-352) + warningToast (L361-366) —
  *     world-positioned text needs the entity/world-label layer.
  */
 

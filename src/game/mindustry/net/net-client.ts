@@ -1274,10 +1274,7 @@ export function joinNet(
         // (infoPopup 60/61, setHudText 116) pays the decode (W22-N3).
         join.lastTcpRead = Date.now();
         const dgram = framed.subarray(1);
-        if (
-          dgram.length > 4 && dgram[0] !== FRAMEWORK_TAG && inWorldDispatcher !== null
-          && (join.clientLoaded || join.packetQueue.length > 0)
-        ) {
+        if (dgram.length > 4 && dgram[0] !== FRAMEWORK_TAG && inWorldDispatcher !== null) {
           let mappedId: number;
           try {
             mappedId = protocolMapId(dgram[0]);

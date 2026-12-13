@@ -131,6 +131,14 @@ import { ConstructBuild } from '@/game/mindustry/world/blocks/buildblock';
 import { objectivesRuntime } from '@/game/mindustry/logic/mapobjectives';
 import { setBlockfragRebuild } from '@/game/mindustry/logic/env-binding';
 import { initMessagesUI } from './dialogs-messages';
+// W22-N3: server-driven dialogs/messages (Menus.java client half) — the net
+// packet dispatcher registration + chat send hook live in dialogs-net.ts; its
+// module body only defines functions (runtime-only reads of the cyclic
+// hud/ui exports, same TDZ-safe pattern as dialogs-messages above).
+import { initNetMessagesUI } from './dialogs-net';
+// W22-N3: Call.sendChatMessage when connected (net-client has no ui imports —
+// no cycle; the local-echo fallback below stays the singleplayer path).
+import { netSendChatMessage } from '@/game/mindustry/net/net-client';
 // W14-M2b: the Java-1:1 mobile UI builders (HudFragment mobile buttons row,
 // MobileInput buildPlacementUI/buildUI overlays). Import position matters for
 // module-eval order: this sits AFTER the inputhandler import above, so
@@ -1320,6 +1328,10 @@ class HudFragment {
     // ui.*/renderer are global — the port wires its hooks once here, when the
     // HUD group exists).
     initMessagesUI();
+    // W22-N3: same wiring for the SERVER-driven dialogs/messages
+    // (ui/dialogs-net.ts — the Menus.java/NetClient client half): registers
+    // the in-world packet dispatcher with net-client.
+    initNetMessagesUI();
 
     // Java InputHandler.add (InputHandler.java L2252-2256): the active input
     // handler's own UI group is added to ui.hudGroup and sent toBack, then
@@ -3486,6 +3498,11 @@ class ChatFragmentImpl extends Table {
     if (message.length === 0) return;
     this.history.splice(1, 0, message);
     if (this.history.length > 20) this.history.pop();
+
+    // W22-N3: Java ChatFragment.sendMessage L236 — Call.sendChatMessage(message)
+    // when connected (the server validates + echoes the formatted line back
+    // via SendMessageCallPacket; no local echo on a real client).
+    if (netSendChatMessage(message)) return;
 
     // singleplayer echo (the net wave fires ClientChatEvent + remote sync)
     this.addMessage(`[accent]${Vars.player.name}:[white] ${message}`);
