@@ -52,6 +52,9 @@ const PACKETS_JSONL = `
 {"name":"StreamChunk"}
 {"name":"WorldStream"}
 {"name":"ConnectPacket"}
+{"name":"AssetRequirementStream","since":159}
+{"name":"AssetStream","since":159}
+{"name":"TextureStream","since":160}
 {"name":"AdminRequestCallPacket"}
 {"name":"AnnounceCallPacket"}
 {"name":"AssemblerDroneSpawnedCallPacket"}
@@ -361,11 +364,6 @@ function protocolVersion(): ProtocolVersion {
     // else: kt logs "New packet type" — current-only packet, absent in the
     // mocked protocol (writing it is an error surfaced by getId).
   });
-  for (let i = 0; i < mapping.length; i++) {
-    if (!idMapping.has(i)) {
-      // kt logs "Deleted packet" — an old-space id with no current analog.
-    }
-  }
   const built: ProtocolVersion = { version, mapping, packetToId, idMapping };
   protocolMapCache = built;
   return built;
@@ -381,7 +379,7 @@ function protocolVersion(): ProtocolVersion {
 export function getId(name: string): number {
   if (mockProtocolValue >= Version.build) return currentIdOf(name);
   const id = protocolVersion().packetToId.get(name);
-  if (id === undefined) throw new Error(`Unknown packet for v${mockProtocolValue()}: ${name}`);
+  if (id === undefined) throw new Error(`Unknown packet for v${mockProtocolValue}: ${name}`);
   return id;
 }
 
@@ -390,10 +388,11 @@ export function getId(name: string): number {
  *  surfaces it as a protocol mismatch, like a Java ArcNetException). */
 export function mapId(oldId: number): number {
   if (mockProtocolValue >= Version.build) return oldId;
-  const id = protocolVersion().idMapping.get(oldId);
+  const version = protocolVersion();
+  const id = version.idMapping.get(oldId);
   if (id === undefined) {
     throw new Error(
-      `Deleted packet for v${mockProtocolValue()}: ${protocolVersion().mapping[oldId] ?? '???'}(${oldId})`,
+      `Deleted packet for v${mockProtocolValue}: ${version.mapping[oldId] ?? '???'}(${oldId})`,
     );
   }
   return id;

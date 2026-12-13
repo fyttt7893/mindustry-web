@@ -607,7 +607,8 @@ export function getUsid(ip: string): string {
 }
 
 // ===========================================================================
-// The arcnet join client (W17-A8) — vanilla Net + NetClient over the bridge
+// The arc join client (W17-A8; W22-N1 client-side registration) — vanilla
+// Net + NetClient over the bridge
 // ===========================================================================
 
 /** Handlers for one join attempt; every vanilla UI reaction is a callback.
@@ -954,10 +955,12 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
 }
 
 /**
- * net.connect(ip, port) for the browser: WebSocket → proxy :3001 (arcnet
- * handshake mode) → server TCP+UDP. The proxy performs the arc UDP
- * registration on our behalf (mini-services/proxy/src/arcnet.ts); everything
- * above the transport is byte-exact vanilla.
+ * net.connect(ip, port) for the browser: WebSocket → proxy :3001 → server
+ * TCP socket + UDP datagram relay (options.udp on the bridge connect). The
+ * proxy is a pure byte relay (W22-N1 — no game protocol knowledge); the
+ * browser client performs the arc UDP registration itself (see
+ * startUdpRegisterLoop) and everything above the transport is byte-exact
+ * vanilla.
  *
  * A previous connection is closed first (JoinDialog.connect calls net.reset()
  * before net.connect in vanilla — same effect; double-join is safe).

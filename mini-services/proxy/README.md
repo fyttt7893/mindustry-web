@@ -1,14 +1,18 @@
 # mindustry-web-proxy (mini-service)
 
-TCP reverse proxy for the Mindustry web port: relays a browser WebSocket to a
-Mindustry server's TCP socket, with sandboxed JS middleware, security checks
-and traffic metrics. Runs on **Bun**, port **3001**, zero runtime dependencies.
+**Pure WebSocket ↔ TCP/UDP byte-stream relay** for the Mindustry web port
+(W22-N1). Bun service on port **3001**, zero runtime dependencies. The proxy
+never parses the game protocol — Mindustry/arc packet framing, the arc
+RegisterTCP/RegisterUDP registration handshake and keepalives are all
+implemented by the browser client (`src/game/mindustry/net/`). This service
+only manages connections and passes bytes through.
 
 ```bash
 cd mini-services/proxy
 bun install            # dev deps only (bun-types)
 bun run dev            # bun --hot index.ts
 bun run start          # production
+bun run typecheck      # tsc --noEmit
 ```
 
 Browsers connect through the sandbox gateway (Caddy): the WebSocket URL is
@@ -31,7 +35,7 @@ Client -> proxy:
 { "type": "connect",
   "target": { "host": "example.com", "port": 6567, "protocol": "tcp" },
   "options": { "compression": false, "timeoutMs": 10000,
-               "middleware": ["log-packets"], "auth": { "token": "..." } } }
+               "udp": true, "auth": { "token": "..." } } }
 { "type": "close", "sessionId": "<uuid>", "reason": "optional" }
 { "type": "ping" }
 ```
@@ -45,21 +49,28 @@ Proxy -> client:
 { "type": "pong" }
 ```
 
-`connect` validation order: protocol check (UDP -> `"udp not supported on this
-transport"`) -> auth -> per-IP connection rate limit -> target check
-(allowlist + private-IP block + DNS) -> middleware `onConnect` (may veto) ->
-TCP connect.
+`connect` validation order: protocol check (UDP-only transport -> `"udp not
+supported on this transport"`) -> auth -> per-IP connection rate limit ->
+target check (allowlist + private-IP block + DNS) -> TCP connect -> optional
+UDP relay socket.
 
 ## Binary framing
 
 Binary WS frames carry a 1-byte **channel tag** first:
 
-- `0x01` TCP data. client->proxy = client-to-server payload; proxy->client =
-  server-to-client payload. Mindustry's own TCP packet framing is relayed
-  **unchanged** (the proxy never re-frames the byte stream).
-- `0x02` UDP data - reserved; this transport is TCP-only, such frames (and
-  `protocol:"udp"` connects) are answered with `udp not supported on this
-  transport`.
+- `0x01` TCP data — raw stream bytes. client->proxy = client-to-server
+  stream; proxy->client = server-to-client stream. Mindustry's own TCP
+  packet framing inside the stream is relayed **unchanged** (the proxy never
+  re-frames or inspects it).
+- `0x02` UDP datagram — a whole datagram, relayed only for sessions opened
+  with `options.udp: true`. client->proxy = datagram for the server (sent
+  verbatim to the target host:port); proxy->client = datagram received on
+  the session's UDP socket. No datagram contents are inspected.
+
+The game client uses both channels to run the vanilla arc handshake itself:
+it parses the TCP stream (tag 0x01) for RegisterTCP, sends RegisterUDP
+datagrams (tag 0x02) every 100ms until the server confirms over TCP, then
+uses UDP for game datagrams and keepalives (`fe 02` after 19s idle).
 
 A WebSocket routes binary frames to its **most recently connected session**;
 open one WebSocket per session for unambiguous routing. Sessions can be closed
@@ -67,21 +78,30 @@ individually with `close` + sessionId.
 
 ## Sessions
 
-- id = uuid, created per `connect`. Stats: bytesIn (from client), bytesOut (to
-  client), createdAt, state (`connecting|connected|closed`).
+- id = uuid, created per `connect`. Stats: bytesIn (from client, TCP+UDP
+  payload bytes), bytesOut (to client), createdAt, state
+  (`connecting|connected|closed`).
 - **Reconnection**: a closed session id can never be reattached; a new
-  `connect` always creates a new session id + new TCP connection. Mindustry
-  clients re-run the whole handshake after reconnecting anyway.
+  `connect` always creates a new session id + new TCP connection (and a new
+  UDP socket). Mindustry clients re-run the whole handshake after
+  reconnecting anyway.
 - **Idle timeout**: a session with no data frames in either direction for
   `PROXY_IDLE_TIMEOUT_MS` (default 30s) is closed with reason `idle timeout`.
 - **Heartbeat**: the proxy sends WS protocol-level pings every 15s and
   terminates websockets that fail to pong for 45s (browsers auto-pong).
   Application-level `{type:"ping"}` is answered with `{type:"pong"}`.
 - **Backpressure**: when the WS send buffer exceeds 1 MiB the TCP socket is
-  paused; it resumes below 512 KiB (WS drain event + 1s maintenance tick). The
-  client->server direction honors TCP write backpressure via `write()`/`drain`.
+  paused; it resumes below 512 KiB (WS drain event + 1s maintenance tick).
+  The client->server direction uses node's socket write buffering.
 - Client data that arrives before the TCP connect finishes is buffered
   (max 64 frames / 64 KiB) and flushed once connected.
+- One UDP socket per session, bound when `options.udp` is set and closed with
+  the session. The socket is the datagram source address the server sees, so
+  registration and later game datagrams share the same port (matching arc's
+  per-connection `UdpConnection`).
+- Datagrams are relayed to/from the resolved target IP; the proxy does not
+  filter the datagram source (any datagram landing on the session socket is
+  forwarded to the browser).
 
 ## Security
 
@@ -95,56 +115,19 @@ individually with `close` + sessionId.
   fc00::/7, fe80::/10, ::ffff:0:0/96`. DNS names are resolved first and every
   resolved IP must be public (anti-SSRF / anti-rebinding: the socket dials the
   resolved IP). `LOCAL_DEV=1` disables the private block (local Mindustry test
-  servers).
+  servers; see `.env`).
 - **Rate limits (per client IP, token bucket)**: 30 connections/min and
   10 MiB inbound/min by default. Violations reject/close with an error message
   (WS close code 1008).
 - **Ports**: any integer port 1-65535 is allowed (Mindustry default 6567).
-  Ports 22/23/25 are NOT specially handled - use the allowlist to restrict.
 - The client IP is taken from `X-Forwarded-For` (gateway sets it to the real
   remote) and falls back to the socket address for direct connections.
-
-## Middleware
-
-User-defined JS files in `./middleware/*.js` (override dir with
-`PROXY_MIDDLEWARE_DIR`), CommonJS style:
-
-```js
-module.exports = {
-  name: 'my-middleware',
-  priority: 10, // higher runs first (default 0)
-  onConnect(ctx) { /* return {reject:"reason"} to veto the connection */ },
-  onClose(ctx) {},
-  transform(payload, ctx) { return payload; /* new Uint8Array, or null to drop */ },
-  inspect(payload, ctx) {}, // read-only, fire-and-forget
-};
-```
-
-- `ctx` = `{ sessionId, direction: 'client-to-server'|'server-to-client'|'session', channel: 'tcp'|'udp', timestamp, log(...args) }`
-- A middleware runs for a session only when the connect `options.middleware`
-  array contains its name (`"*"` = all loaded middlewares).
-- Chains run by priority; `transform` output feeds the next middleware.
-- Errors and timeouts (100ms per hook, `PROXY_MW_TIMEOUT_MS`) are logged +
-  counted in `/stats` and the **original payload passes through** - middleware
-  can never crash the proxy or break a session. A deliberate `onConnect`
-  rejection uses `return { reject: "reason" }`.
-- **Sandbox**: each file executes inside an isolated function scope
-  (`new Function('module','exports', code)`, vm-like). It is a soft boundary -
-  ambient globals (process, fetch...) remain reachable; containerize the proxy
-  when running untrusted middleware.
-
-Bundled examples: `log-packets` (hex dump, inspect), `traffic-stats`
-(per-direction byte counts + 10s summaries), `block-commands` (drop
-client->server frames by first byte; illustrative - WS frame boundaries do not
-align with Mindustry packet boundaries), `modify-player-name` (byte find /
-replace in ConnectPacket; keep find/replace same length - length-prefixed
-string), `chat-logger` (printable-run chat extraction heuristic, server->client).
 
 ## Stats (`GET /stats`)
 
 ```jsonc
 { "uptimeSec": 12, "connectionsTotal": 1, "connectionsCurrent": 1,
-  "bytesIn": 1234, "bytesOut": 5678, "middlewareErrors": 0,
+  "bytesIn": 1234, "bytesOut": 5678,
   "sessions": [ { "sessionId": "...", "target": {"host": "...", "port": 6567},
                   "ip": "...", "state": "connected", "bytesIn": 0, "bytesOut": 0,
                   "connectedAt": 0, "closedAt": null, "closeReason": null } ] }
@@ -165,15 +148,26 @@ ids and byte counts. Closed session records are pruned after 5 minutes.
 | `PROXY_RATE_BYTES_PER_MIN` | `10485760` | per-IP inbound bytes/min (0 = off) |
 | `PROXY_IDLE_TIMEOUT_MS` | `30000` | session idle close |
 | `PROXY_CONNECT_TIMEOUT_MS` | `10000` | TCP connect timeout (per-connect override `options.timeoutMs`, 100..120000) |
-| `PROXY_MIDDLEWARE_DIR` | `./middleware` | middleware load dir (absolute recommended) |
-| `PROXY_MW_TIMEOUT_MS` | `100` | per-hook middleware timeout |
 | `PROXY_COMPRESSION` | unset | `1` = enable WS per-message-deflate (server-wide; `options.compression` is accepted and logged) |
 
 ## Known limitations
 
-- UDP is not relayed (Mindustry servers are TCP; tag `0x02` exists for future use).
+- `protocol:"udp"`-only connects are rejected: a datagram transport has no
+  "connect" lifecycle. UDP is offered as a per-session datagram relay
+  (`options.udp`) alongside the TCP stream, which is what the arc client
+  (one TCP + one UDP socket to the same endpoint) needs.
+- The UDP relay socket is `udp4` (IPv4 datagrams only), matching the
+  previous relay implementation.
 - WS compression is a server-level Bun setting, so `options.compression` maps
   to `PROXY_COMPRESSION=1` rather than a per-session negotiation.
-- `block-commands`-style first-byte matching is unreliable on a TCP stream
-  (see its header comment).
 - Rate limiting trusts `X-Forwarded-For` when present (gateway-set).
+
+## History (W22-N1 refactor)
+
+Previously this proxy contained game-protocol logic: a sandboxed JS middleware
+system (`middleware/` + `src/middleware/loader.ts`) that could inspect/transform
+"packets", and an arc handshake relay (`src/arcnet.ts`) that parsed the server
+TCP stream for RegisterTCP/RegisterUDP and ran the UDP registration loop itself.
+All of that was removed — the proxy is now a dumb pipe and the full protocol
+lives in the game client (`src/game/mindustry/net/net-client.ts` +
+`packet-io.ts`), per the user's design: "具体协议由游戏客户端实现".
