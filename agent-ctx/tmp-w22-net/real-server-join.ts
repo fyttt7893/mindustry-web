@@ -99,10 +99,14 @@ async function main(): Promise<void> {
     options: { udp: true },
   }));
 
+  // listen for control responses from the very start
+  ws.addEventListener('message', (ev) => {
+    if (typeof ev.data === 'string') { console.log('  [ctrl]', ev.data.slice(0, 200)); }
+  });
   // 2) once relayed TCP is up, send the vanilla ConnectPacket
-  await new Promise((r) => setTimeout(r, 1200));
+  await new Promise((r) => setTimeout(r, 6000));
   const connectBytes = buildConnectPacketInline('W22Probe');
-  ws.send(connectBytes);
+  const tagged = new Uint8Array(1 + connectBytes.length); tagged[0] = 0x01; tagged.set(connectBytes, 1); ws.send(tagged);
   console.log(`[tx] ConnectPacket ${connectBytes.length}B -> proxy -> ${SERVER_HOST}:${SERVER_PORT}`);
 
   // 3) drive frames; collect server packets
@@ -147,7 +151,7 @@ async function main(): Promise<void> {
   }
 
   const chat = buildGamePacketFrame(PACKET_SEND_CHAT_MESSAGE, writeStringBytes('hello from W22 probe'));
-  ws.send(chat);
+  const taggedChat = new Uint8Array(1 + chat.length); taggedChat[0] = 0x01; taggedChat.set(chat, 1); ws.send(taggedChat);
   console.log('[tx] SendChatMessageCallPacket (105) "hello from W22 probe"');
   await new Promise((r) => setTimeout(r, 3000));
   check('chat-round-trip', chatEchoSeen, chatEchoSeen ? 'SendMessage echo observed' : `no echo; kinds: ${JSON.stringify(packetKinds)}`);
