@@ -91,6 +91,7 @@ assert(zOrder.join(',') === 'blend29.5,body29.8,cracks29.85,items29.9',
 const { world } = await import('@/game/mindustry/world/world');
 const { Camera } = await import('@/game/arc/graphics/camera');
 world.resize(200, 200);
+world.tiles.fill(); // materialize air Tile objects (Java loadGenerator's fill)
 const cam = new Camera();
 cam.width = 8 * 80; // 640 → half 320
 cam.height = 8 * 60; // 480 → half 240
