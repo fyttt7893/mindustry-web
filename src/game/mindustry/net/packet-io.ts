@@ -429,6 +429,104 @@ export function readTypeIOString(data: Uint8Array, pos: { p: number }): string |
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// W22-N3: Reads/Writes over a raw packet payload (TypeIO semantics — the
+// generated CallPacket read/write bodies call TypeIO helpers in parameter
+// order; these cursor classes reproduce Reads/Writes over Uint8Array).
+// ---------------------------------------------------------------------------
+
+/** TypeIO.readStringArray (TypeIO.java L1363-1385): [ub rows][ub cols][string]… */
+export function readStringArray(read: PacketReader): string[][] {
+  const rows = read.ub();
+  const strings: string[][] = [];
+  for (let i = 0; i < rows; i++) {
+    const columns = read.ub();
+    const row: string[] = [];
+    for (let j = 0; j < columns; j++) {
+      row.push(read.str() ?? '');
+    }
+    strings.push(row);
+  }
+  return strings;
+}
+
+/** Cursor reader over one decompressed packet payload (arc Reads). */
+export class PacketReader {
+  private view: DataView;
+  pos = 0;
+
+  constructor(private readonly data: Uint8Array) {
+    this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  }
+
+  /** Reads.b (signed byte). */
+  b(): number { return this.view.getInt8(this.pos++); }
+  /** Reads.ub (unsigned byte — the array-length prefix in TypeIO). */
+  ub(): number { return this.view.getUint8(this.pos++); }
+  /** Reads.i. */
+  i(): number { const v = this.view.getInt32(this.pos); this.pos += 4; return v; }
+  /** Reads.f. */
+  f(): number { const v = this.view.getFloat32(this.pos); this.pos += 4; return v; }
+  /** Reads.bool. */
+  bool(): boolean { return this.b() !== 0; }
+  /** TypeIO.readString → [b exists][u16 len][modified-UTF8]. */
+  str(): string | null {
+    const pos = { p: this.pos };
+    const s = readTypeIOString(this.data, pos);
+    this.pos = pos.p;
+    return s;
+  }
+  /** Remaining unread bytes (sanity guard for trailing garbage). */
+  get remaining(): number { return this.data.length - this.pos; }
+}
+
+/** Cursor writer producing one packet payload (arc Writes + TypeIO writers). */
+export class PacketWriter {
+  private out: number[] = [];
+
+  /** Writes.i. */
+  i(v: number): this {
+    this.out.push((v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
+    return this;
+  }
+  /** Writes.b. */
+  b(v: number): this {
+    this.out.push(v & 0xff);
+    return this;
+  }
+  /** TypeIO.writeString (TypeIO.java L1241-1248): [b exists][u16 len][utf8]. */
+  str(s: string | null): this {
+    if (s == null) {
+      this.out.push(0);
+      return this;
+    }
+    // Java DataOutput.writeUTF byte length: +1 ASCII, +2 U+0000/U+0080..U+07FF, +3 ≥U+0800.
+    let utflen = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0x1 && c <= 0x7f) utflen += 1;
+      else if (c >= 0x800) utflen += 3;
+      else utflen += 2;
+    }
+    this.out.push((utflen >> 8) & 0xff, utflen & 0xff);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0x80 || c === 0) {
+        if (c >= 0x800) {
+          this.out.push(0xe0 | ((c >> 12) & 0x0f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+        } else {
+          this.out.push(0xc0 | ((c >> 6) & 0x1f), 0x80 | (c & 0x3f));
+        }
+      } else {
+        this.out.push(c);
+      }
+    }
+    return this;
+  }
+  build(): Uint8Array { return new Uint8Array(this.out); }
+}
+
+
 /** zlib inflate of a completed world stream (NetClient.java L149-154). */
 export { inflate as inflateZlib };
 

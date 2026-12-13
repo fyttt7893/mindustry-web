@@ -37,6 +37,7 @@ import { ProxySession, type ProxyWebSocket } from './session';
 import { checkAuth } from './security/auth';
 import { checkTarget } from './security/allowlist';
 import { rateLimiter } from './security/rate-limit';
+import { logServerPing, serverPing } from './serverping';
 
 export interface ConnectOptions {
   compression?: boolean;
@@ -65,7 +66,18 @@ export interface PingMessage {
   type: 'ping';
 }
 
-export type ControlMessage = ConnectMessage | CloseMessage | PingMessage;
+/**
+ * W22-N4 serverping: the vanilla host info probe (ArcNetProvider.pingHostImpl
+ * — the UDP DiscoverHost exchange browsers cannot run). Stateless: no
+ * session, one probe datagram + one reply, then the socket closes. Reply:
+ * {type:'serverinfo', ...} (see serverping.ts) or {type:'error'}.
+ */
+export interface ServerPingMessage {
+  type: 'serverping';
+  target: { host: string; port: number };
+}
+
+export type ControlMessage = ConnectMessage | CloseMessage | PingMessage | ServerPingMessage;
 
 export type ParseResult = { ok: true; msg: ControlMessage } | { ok: false; error: string };
 
@@ -128,9 +140,32 @@ export function parseControlMessage(text: string): ParseResult {
     }
     case 'connect':
       return parseConnect(obj);
+    case 'serverping':
+      return parseServerPing(obj);
     default:
       return { ok: false, error: `unknown control message type "${obj.type}"` };
   }
+}
+
+function parseTarget(obj: Record<string, unknown>, kind: string): { host: string; port: number } | { error: string } {
+  const target = obj.target;
+  if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+    return { error: `${kind} requires a "target" object` };
+  }
+  const t = target as Record<string, unknown>;
+  if (typeof t.host !== 'string' || t.host.trim().length === 0 || t.host.length > 253) {
+    return { error: `${kind} target requires a "host" string (1-253 chars)` };
+  }
+  if (typeof t.port !== 'number' || !Number.isInteger(t.port) || t.port < 1 || t.port > 65535) {
+    return { error: `${kind} target requires an integer "port" between 1 and 65535` };
+  }
+  return { host: t.host, port: t.port };
+}
+
+function parseServerPing(obj: Record<string, unknown>): ParseResult {
+  const target = parseTarget(obj, 'serverping');
+  if ('error' in target) return { ok: false, error: target.error };
+  return { ok: true, msg: { type: 'serverping', target: { host: target.host, port: target.port } } };
 }
 
 function parseConnect(obj: Record<string, unknown>): ParseResult {
@@ -225,6 +260,56 @@ export async function handleControlText(ws: ProxyWebSocket, text: string): Promi
     case 'connect':
       await handleConnect(ws, msg);
       return;
+    case 'serverping':
+      await handleServerPing(ws, msg);
+      return;
+  }
+}
+
+/**
+ * serverping handler (W22-N4): same validation chain as connect (auth →
+ * rate limit → target check), then the stateless vanilla pingHostImpl probe
+ * toward the RESOLVED address (no session, socket closed after the reply).
+ */
+async function handleServerPing(ws: ProxyWebSocket, msg: ServerPingMessage): Promise<void> {
+  const ip = ws.data.ip;
+
+  // 1. Auth (constant-time check) before any DNS work.
+  const auth = checkAuth(undefined);
+  if (!auth.ok) {
+    stats.logError(null, `unauthorized serverping attempt from ${ip} (target ${msg.target.host}:${msg.target.port})`);
+    sendError(ws, 'unauthorized');
+    return;
+  }
+
+  // 2. Per-IP connection rate limit (the probe is as cheap as a connect).
+  const connRate = rateLimiter.tryAcquireConnection(ip);
+  if (!connRate.ok) {
+    stats.logError(null, connRate.reason);
+    sendError(ws, connRate.reason);
+    return;
+  }
+
+  // 3. Target validation: allowlist, private/loopback block, DNS resolution.
+  const targetCheck = await checkTarget(msg.target.host, msg.target.port);
+  if (!targetCheck.allowed) {
+    stats.logError(
+      null,
+      `serverping to ${msg.target.host}:${msg.target.port} from ${ip} denied: ${targetCheck.reason}`,
+    );
+    sendError(ws, `target not allowed: ${targetCheck.reason}`);
+    return;
+  }
+
+  // 4. The vanilla probe: UDP {-2,1} + 2000ms read timeout (serverping.ts).
+  const target = `${msg.target.host}:${msg.target.port}`;
+  try {
+    const info = await serverPing(targetCheck.connectHost, msg.target.port);
+    logServerPing(target, info);
+    sendJson(ws, { type: 'serverinfo', ...info });
+  } catch (err) {
+    logServerPing(target, null, (err as Error).message);
+    sendError(ws, `serverping failed: ${(err as Error).message}`);
   }
 }
 
