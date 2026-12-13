@@ -64,7 +64,6 @@ function assertEq(actual: unknown, expected: unknown, message: string): void {
 }
 
 // ---- vanilla baseline ------------------------------------------------------
-const baseItems = content.byType(ContentType.item).length;
 Items.load(); StatusEffects.load(); Liquids.load(); Bullets.load(); UnitTypes.load();
 Blocks.load(); Weathers.load(); Planets.load(); SectorPresets.load(); applyBlockBehaviors();
 
@@ -75,7 +74,7 @@ assert(archive.get('mod.json') != null, 'jar root mod.json readable');
 assert(archive.get('sprites/test.png') != null, 'sprites/test.png entry present');
 assert(archive.get('bundles/bundle.properties') != null, 'bundles/bundle.properties entry present');
 assert(archive.get('sounds/test.ogg') != null, 'sounds/test.ogg entry present');
-assert(archive.get('testjavamod/TestJavaMod.class') != null, 'package .class entry present');
+assert(archive.get('testjavamod/TestJavaModMod.class') != null, 'package .class entry present (default main-class name, loadMod L1121-1122)');
 assert(archive.get('META-INF/_aux.class') != null, 'META-INF .class entry present');
 assert(archive.get('META-INF/MANIFEST.MF') != null, 'META-INF/MANIFEST.MF entry present');
 assert(archive.rootPrefix() === '', 'no zipball wrapper (all files at root)');
@@ -105,8 +104,8 @@ assertEq(manifest.dependencies.length, 0, 'ModMeta.dependencies default empty');
 // ---- 3. Java detection --------------------------------------------------------
 const detection = detectJavaMod(archive, manifest);
 assertEq(detection.java, true, '.jar with .class payload detected as Java mod');
-assertEq(detection.mainClass, 'testjavamod.TestJavaMod', 'default main class <camelized-lower>.<Camelized>Mod (loadMod L1121-1122)');
-assertEq(detection.mainClassFile, 'testjavamod/TestJavaMod.class', 'main class file path (loadMod L1165)');
+assertEq(detection.mainClass, 'testjavamod.TestJavaModMod', 'default main class <camelized-lower>.<Camelized>Mod (loadMod L1121-1122 — note the doubled Mod suffix is Java-faithful!)');
+assertEq(detection.mainClassFile, 'testjavamod/TestJavaModMod.class', 'main class file path (loadMod L1165)');
 assertEq(detection.classFiles.length, 2, 'both .class entries inventoried (testjavamod + META-INF)');
 
 // control zip without classes → not a Java mod
@@ -147,8 +146,6 @@ assertEq(outcome.mod.java, true, 'StoredMod.java = manifest.java || class detect
 assertEq(outcome.mod.fileName, 'test-java-mod.jar', '.jar file name persisted');
 assertEq(outcome.mod.internalName, 'test-java-mod', 'internalName in store');
 assert(outcome.replaced === false || outcome.replaced === true, 'import outcome present');
-// baseline recorded for the report
-console.log(`vanilla baseline: ${baseItems} items`);
 
 // ---- 6. initMods() end-to-end (java shim path) -----------------------------------
 modsDebug.resetInit();
@@ -162,7 +159,8 @@ assertEq(state!.error, null, 'no error — java is not a rejection anymore');
 assert(state!.notes != null && state!.notes!.includes(JAVA_SHIM_NOTE), `java shim note present: ${state!.notes!.join(' | ')}`);
 assertEq(state!.content!.items, 1, 'item registered via initMods');
 assertEq(state!.content!.sounds.length, 1, 'sounds inventoried via initMods');
-assertEq(state!.content!.bundleKeys, applied, 'bundle keys applied via initMods');
+assertEq(state!.content!.bundleKeys, 0, 'bundle keys re-applied via initMods count 0 (already applied by the direct-path asserts — shared bundle map)');
+assertEq(bundle.get('mod.testjava.greeting'), 'Hello from the jar bundle layer', 'bundle value still queryable after initMods');
 // content lookup: item name = <internalName>-<fileName> (parser L1110)
 const modItem = content.getByName<Item>(ContentType.item, 'test-java-mod-testore');
 assert(modItem != null, 'content.getByName finds the jar-registered item');

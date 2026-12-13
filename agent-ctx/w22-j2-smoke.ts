@@ -5,9 +5,18 @@
  * initMods() and asserts the downgrade contract:
  *   resources loaded, class metadata scanned, logic skipped, no crash.
  */
+// ---- boot-order imports (browser-real entry order; same as W22-J1 smoke) ----
+import '@/game/boot/launcher';
+import '@/game/mindustry/ui/ui';
 import { Items } from '@/game/mindustry/content/items';
 import { StatusEffects } from '@/game/mindustry/content/statuses';
 import { Liquids } from '@/game/mindustry/content/liquids';
+import { Bullets } from '@/game/mindustry/entities/bullets';
+import { UnitTypes } from '@/game/mindustry/content/units';
+import { Blocks } from '@/game/mindustry/content/blocks';
+import { Weathers } from '@/game/mindustry/content/weathers';
+import { Planets, SectorPresets } from '@/game/mindustry/content/planets';
+import { applyBlockBehaviors } from '@/game/mindustry/world/blocks/apply';
 import {
   initMods, importZipBytes, getLoadStates, persistenceAvailable,
   detectJavaMod, readZip, scanJavaClasses, scanClassFile, javaShimRegistry,
@@ -15,11 +24,9 @@ import {
 } from '@/game/mods/loader/index';
 import { parseManifest, parseModJson } from '@/game/mods/loader/manifest';
 
-// ---- base content graph (minimal: items/statuses/liquids — enough for the
-// item content path; the loader's own imports evaluate the rest) ----
-Items.load();
-StatusEffects.load();
-Liquids.load();
+// ---- base content graph (launcher.ts L301-309 order) ----
+Items.load(); StatusEffects.load(); Liquids.load(); Bullets.load(); UnitTypes.load();
+Blocks.load(); Weathers.load(); Planets.load(); SectorPresets.load(); applyBlockBehaviors();
 
 // ---- zip writer (STORED entries, CRC32) ----
 const CRC_TABLE = (() => {
@@ -67,26 +74,30 @@ function zip(files: [string, Uint8Array][]): Uint8Array {
     cv.setUint32(16, crc, true);
     cv.setUint32(20, data.length, true);
     cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameB.length, true);
     cv.setUint32(42, offset, true);
     central.set(nameB, 46);
     centrals.push(central);
     offset += local.length;
   }
-  const out = new Uint8Array(offset + centrals.reduce((s, c) => s + c.length, 0) + 22);
+  const cdSize = centrals.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(offset + cdSize + 22);
   let p = 0;
   for (const chunk of [...locals, ...centrals]) { out.set(chunk, p); p += chunk.length; }
+  const eocd = p; // EOCD starts here (end of central directory)
   const ev = new DataView(out.buffer);
-  ev.setUint32(p, 0x06054B50, true);
-  ev.setUint16(8, files.length, true);
-  ev.setUint16(10, files.length, true);
-  ev.setUint32(12, out.length - 22 - offset, true);
+  ev.setUint32(eocd, 0x06054B50, true);
+  ev.setUint16(eocd + 8, files.length, true);
+  ev.setUint16(eocd + 10, files.length, true);
+  ev.setUint32(eocd + 12, cdSize, true);
+  ev.setUint32(eocd + 16, offset, true);
   return out;
 }
 
 // ---- hand-crafted .class file (JVM constant pool, JVMS §4) ----
 function synthClass(): Uint8Array {
   const enc = new TextEncoder();
-  const utf8 = (s: string): Uint8Array => { const b = enc.encode(s); const out = new Uint8Array(b.length + 3); new DataView(out.buffer).setUint16(0, b.length); out.set(b, 2); out[2 + b.length] = 0; return out; };
+  const utf8 = (s: string): Uint8Array => { const b = enc.encode(s); const out = new Uint8Array(b.length + 2); new DataView(out.buffer).setUint16(0, b.length); out.set(b, 2); return out; };
   // tag-prefixed pool entries: [tag, ...payload]
   const entries: [number, ...Uint8Array[]][] = [
     [1, utf8('com/test/TestMod')],        // 1: this class name
@@ -135,6 +146,7 @@ const jar = zip([
   ['com/test/Broken.class', enc.encode('not a class file')], // malformed → unreadable path
   ['content/items/test-ore.json', itemJson],
 ]);
+await Bun.write('/tmp/w22j2-test.jar', jar);
 
 let failures = 0;
 function check(label: string, ok: boolean, detail?: unknown): void {
