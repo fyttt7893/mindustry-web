@@ -16,9 +16,9 @@
  *    added. W21-A8 extracted the registry of BOTH release jars by reflection
  *    (mindustry.net.Net.packetToId dump; evidence:
  *    /tmp/W21-A8-v160.8-packet-ids.txt, 173 entries):
- *      v159.7: 33 ConnectConfirm, 60 Kick(KickReason), 61 Kick(String);
- *      v160.8: 33 ConnectCall, 34 ConnectConfirm, 65 Kick(KickReason),
- *              66 Kick(String) — base ids 0..6 unchanged in both.
+ *      v159.7: 33 ConnectConfirm, 60/61 kick pair;
+ *      v160.8: 33 ConnectCall, 34 ConnectConfirm, 65/66 kick pair —
+ *      base ids 0..6 unchanged in both.
  *    The port advertises v160.8 (core/vars.ts Version.build 160), so the
  *    v160.8 registry is authoritative here.
  *    (28 ClientSnapshot, 117 SetPosition, 133 StateSnapshot are v159.7 ids —
@@ -45,15 +45,31 @@ export const PACKET_ASSET_STREAM = 5;
  *  v160.8 id 34 (v159.7 was 33; sending the stale 33 makes the server parse a
  *  ConnectCallPacket whose payload is missing → read error → disconnect). */
 export const PACKET_CONNECT_CONFIRM = 34;
-/** Call.kick(KickReason) — 1 byte ordinal (TypeIO.writeKick L939-941 v160.8). */
-export const PACKET_KICK_REASON = 65;
-/** Call.kick(String) — TypeIO.writeString payload. v160.8 id 66 (v159.7: 61). */
-export const PACKET_KICK_STRING = 66;
+/**
+ * Kick packet ↔ method mapping is FIELD-VERIFIED (W22-N2) from three release
+ * jars' bytecode (registerPackets order + constant-pool field descriptors):
+ * v146 KickCallPacket@47 / v159.x@61 — KickCallPacket.reason is
+ * java.lang.String, KickCallPacket2.reason is net.Packets$KickReason. The
+ * annotation processor sorts by `name(qualifiedParamTypes)` (RemoteProcess.java
+ * L36-37), so kick(java.lang.String) < kick(mindustry.net.Packets.KickReason)
+ * ('j' < 'm') → the FIRST id is always kick(String). (The old W21-A8 note
+ * “65 Kick(KickReason), 66 Kick(String)” had the pair swapped — the ids were
+ * right, the method mapping was not.)
+ */
+/** Call.kick(String) — TypeIO.writeString payload. v160.8 id 65 (v159.x: 61, v146: 47). */
+export const PACKET_KICK_STRING = 65;
+/** Call.kick(KickReason) — 1 byte ordinal (TypeIO.writeKick L939-941).
+ *  v160.8 id 66 (v159.x: 62, v146: 48). */
+export const PACKET_KICK_REASON = 66;
 
 // ---------------------------------------------------------------------------
 // Server→client message/dialog packets (W22-N3). Ids from the v160.8 registry
 // (Call packets registered alphabetically — see header + mindustryx/assets/
-// packets.jsonl, which matches this port's advertised Version.build 160):
+// packets.jsonl, which matches this port's advertised Version.build 160).
+// W22-N2 correction: the original W22-N3 count included ObjectiveCompletedCall
+// Packets.jsonl entry (`"until":153` — INACTIVE at build 160), shifting every
+// id after MenuChoose by +1. Ids below re-verified against the jsonl
+// active@160 filter AND the bytecode registry of the v146/v159.x jars:
 //   8  AnnounceCallPacket          — Menus.announce(String) → ui.announce
 //   36 CopyToClipboardCallPacket  — Menus.copyToClipboard → ui.showConfirm
 //   53 FollowUpMenuCallPacket      — Menus.followUpMenu(menuId, title, msg, opts)
@@ -67,21 +83,26 @@ export const PACKET_KICK_STRING = 66;
 //   64 InfoToastCallPacket        — Menus.infoToast(msg, dur) → ui.showInfoToast
 //   75 MenuCallPacket              — Menus.menu(menuId, title, msg, String[][])
 //   79 MenuChooseCallPacket        — Menus.menuChoose(player, menuId, option)
-//   81 OpenURICallPacket           — Menus.openURI → ui.showConfirm
-//   106 SendChatMessageCallPacket  — client→server chat (ChatFragment L236)
-//   107 SendMessageCallPacket      — NetClient.sendMessage(msg, unformatted, sender)
-//   108 SendMessageCallPacket2     — NetClient.sendMessage(msg) (server-only)
-//   116 SetHudTextCallPacket       — Menus.setHudText(msg) UNRELIABLE(UDP)
-//   117 SetHudTextReliableCallPacket — same, TCP
-//   145 TextInputCallPacket        — Menus.textInput(6-arg)
-//   146 TextInputCallPacket2 (153) — Menus.textInput(7-arg, allowEmpty)
-//   147 TextInputResultCallPacket  — client→server textInputResult(id, text)
+//   80 OpenURICallPacket           — Menus.openURI → ui.showConfirm
+//   85 PingLocationCallPacket     — chat "x,y [text]" map ping (since v158)
+//   105 SendChatMessageCallPacket  — client→server chat (ChatFragment L236)
+//   106 SendMessageCallPacket      — NetClient.sendMessage(msg) 1-arg broadcast
+//   107 SendMessageCallPacket2     — NetClient.sendMessage(msg, unformatted,
+//                                   playersender) chat relay, UNRELIABLE(UDP)
+//   115 SetHudTextCallPacket       — Menus.setHudText(msg) UNRELIABLE(UDP)
+//   116 SetHudTextReliableCallPacket — same, TCP
+//   144 TextInputCallPacket        — Menus.textInput(6-arg)
+//   145 TextInputCallPacket2 (153) — Menus.textInput(7-arg, allowEmpty)
+//   146 TextInputResultCallPacket  — client→server textInputResult(id, text)
 // Overload → packet-name mapping (declaration-sorted): the packet ids are
 // assigned in RemoteProcess' `sortComparing(Selement::toString)` order; for
 // same-name overloads the sorter compares the parameter type lists, e.g.
 // `infoPopup(java.lang.String,f…)` (7-arg, no id) sorts BEFORE
 // `infoPopup(java.lang.String,java.lang.String,f…)` (8-arg) → 60 = no-id
 // variant, 61 = id variant (matches its `since:158` registry entry).
+// Same rule puts kick(java.lang.String) before kick(mindustry.net.…KickReason)
+// and sendMessage(java.lang.String) before sendMessage(…,Player) → 1-arg
+// overloads always take the unsuffixed packet name.
 // ---------------------------------------------------------------------------
 
 /** Menus.announce (mindustry/ui/Menus.java L290-295). */
@@ -110,24 +131,31 @@ export const PACKET_INFO_TOAST = 64;
 export const PACKET_MENU = 75;
 /** Menus.menuChoose (L234-242; client→server variant omits the player). */
 export const PACKET_MENU_CHOOSE = 79;
-/** Menus.openURI (L368-373). */
-export const PACKET_OPEN_URI = 81;
-/** NetClient.sendChatMessage (L332-336) — client→server chat send. */
-export const PACKET_SEND_CHAT_MESSAGE = 106;
-/** NetClient.sendMessage(msg, unformatted, playersender) (L306-320). */
+/** Menus.openURI (L368-373). v160.8 id 80. */
+export const PACKET_OPEN_URI = 80;
+/** Call.pingLocation (InputHandler.java L285-296) — chat "x,y [text]" map ping,
+ *  client→server, since v158. v160.8 id 85. */
+export const PACKET_PING_LOCATION = 85;
+/** NetClient.sendChatMessage (L332-336) — client→server chat send.
+ *  v160.8 id 105. */
+export const PACKET_SEND_CHAT_MESSAGE = 105;
+/** NetClient.sendMessage(msg) 1-arg broadcast, reliable TCP (L322-329).
+ *  v160.8 id 106. */
+export const PACKET_SEND_MESSAGE_2 = 106;
+/** NetClient.sendMessage(msg, unformatted, playersender) chat relay,
+ *  UNRELIABLE → arrives as a UDP datagram (L306-320). v160.8 id 107. */
 export const PACKET_SEND_MESSAGE = 107;
-/** NetClient.sendMessage(msg) server-only overload (L322-329). */
-export const PACKET_SEND_MESSAGE_2 = 108;
-/** Menus.setHudText (L272-277), unreliable/UDP. */
-export const PACKET_SET_HUD_TEXT = 116;
-/** Menus.setHudTextReliable (L284-288). */
-export const PACKET_SET_HUD_TEXT_RELIABLE = 117;
-/** Menus.textInput 6-arg (L244-247). */
-export const PACKET_TEXT_INPUT = 145;
-/** Menus.textInput 7-arg (allowEmpty), since v153 (L249-260). */
-export const PACKET_TEXT_INPUT_2 = 146;
-/** Menus.textInputResult (L262-270; client→server variant omits the player). */
-export const PACKET_TEXT_INPUT_RESULT = 147;
+/** Menus.setHudText (L272-277), unreliable/UDP. v160.8 id 115. */
+export const PACKET_SET_HUD_TEXT = 115;
+/** Menus.setHudTextReliable (L284-288). v160.8 id 116. */
+export const PACKET_SET_HUD_TEXT_RELIABLE = 116;
+/** Menus.textInput 6-arg (L244-247). v160.8 id 144. */
+export const PACKET_TEXT_INPUT = 144;
+/** Menus.textInput 7-arg (allowEmpty), since v153 (L249-260). v160.8 id 145. */
+export const PACKET_TEXT_INPUT_2 = 145;
+/** Menus.textInputResult (L262-270; client→server variant omits the player).
+ *  v160.8 id 146. */
+export const PACKET_TEXT_INPUT_RESULT = 146;
 
 /** Framework message tag (signed -2 on the wire). */
 export const FRAMEWORK_TAG = 0xfe;
