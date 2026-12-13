@@ -46,8 +46,15 @@
  * remains as the Java-compatible entry (maintenance + draw).
  *
  * ─── Not ported (documented deviations) ────────────────────────────────────
- *  - Launch/landing cutscene (LaunchAnimator), bloom, Pixelator, weather
- *    system, env renderers (space background) — other waves.
+ *  - Launch/landing cutscene (LaunchAnimator) — W14-A3 hooked; Pixelator,
+ *    weather system, env renderers (space background) — other waves.
+ *    Bloom post-processing IS ported (W22-R6, graphics/bloom.ts — arc
+ *    Bloom.java 1:1): capture at Layer.bullet-0.02 / composite at
+ *    Layer.effect+0.02 inside draw(). Remaining bloom gap: the MENU planet
+ *    view's own Bloom instance (PlanetRenderer.java L24) — unported with the
+ *    rest of the planet renderer; Java's Renderer.resume() → bloom.resume()
+ *    has no port (desktop context is never lost; resume only re-binds
+ *    uniforms that this port re-sets on every change).
  *  - Fog of war (FogRenderer + FogControl): Java draws it LAST among world
  *    passes at Layer.fogOfWar=155 (Renderer.java L405 `Draw.draw(Layer.
  *    fogOfWar, fog::drawFog)`), covering everything below 155 incl. effects
@@ -90,6 +97,7 @@ import { addCustomChunk } from '../io/saveio';
 import { settings } from '@/game/arc/settings'; // W17-A5: Java Renderer.update L165-167 per-frame reads
 import type { TextureFilterName } from '@/game/arc/graphics/region'; // W21-A2: atlas filter setting (SettingsMenuDialog L545-557)
 import { drawGroundLegsPass } from '../entities/legs'; // W17-R3: legged/mech unit legs pre-pass
+import { Bloom } from './bloom'; // W22-R6: Java Renderer.bloom (arc Bloom.java port)
 
 // ---------------------------------------------------------------------------
 // world-pass atlas region flip (see module header)
@@ -152,6 +160,11 @@ class RendererImpl {
   laserOpacity = 0.5;
   unitLaserOpacity = 1;
   bridgeOpacity = 0.75;
+
+  /** Java Renderer.java L39: `public @Nullable Bloom bloom` — created by
+   * setupBloom() (L277-289) when the "bloom" setting is on (default true),
+   * disposed by toggleBloom(false) (L291-302). W22-R6. */
+  bloom: Bloom | null = null;
 
   /** toggles mirrored by settings (wired by the UI wave). */
   drawStatus = false;
@@ -260,6 +273,14 @@ class RendererImpl {
     if (this.inited) return;
     this.inited = true;
 
+    // Java Renderer.init() L103-105: `if(settings.getBool("bloom", true))
+    // setupBloom()` — desktop default ON (the settings checkbox,
+    // SettingsMenuDialog.java L531). Headless mode (gl null) never creates
+    // it; draw() no-ops without GL anyway (W22-R6).
+    if (gl !== null && settings.getBool('bloom', true)) {
+      this.setupBloom();
+    }
+
     // Java ClientLauncher: Draw.scl = 1 / atlas.find("scale_marker").width
     // (the release atlas is packed at 4× → Draw.scl 0.25, so a 32px block
     // region draws at 8 world units).
@@ -325,6 +346,39 @@ class RendererImpl {
     if (world.width() > 0) {
       this.camera.position.set(world.unitWidth() / 2, world.unitHeight() / 2);
       this.camera.update();
+    }
+  }
+
+  /** Java Renderer.setupBloom (Renderer.java L277-289): create/replace the
+   * Bloom(true) instance; on failure disable the setting + log (Java also
+   * shows the "@error.bloom" modal — no cycle-free UI import exists from the
+   * renderer, documented deviation, the path is practically unreachable on
+   * WebGL2). */
+  private setupBloom(): void {
+    try {
+      if (this.bloom !== null) {
+        this.bloom.dispose();
+        this.bloom = null;
+      }
+      this.bloom = new Bloom(this.gl as GL, true);
+    } catch (e) {
+      settings.put('bloom', false);
+      Log.err('renderer', `bloom setup failed (Java setupBloom L284-287): ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /** Java Renderer.toggleBloom (Renderer.java L291-302) — the settings
+   * checkbox changed-handler (SettingsMenuDialog.java L531). */
+  toggleBloom(enabled: boolean): void {
+    if (enabled) {
+      if (this.bloom === null) {
+        this.setupBloom();
+      }
+    } else {
+      if (this.bloom !== null) {
+        this.bloom.dispose();
+        this.bloom = null;
+      }
     }
   }
 
@@ -861,18 +915,50 @@ class RendererImpl {
         // before the 80..100 FX sub-pass (itemTransfer 85 stays above, Java
         // sorted order). The old z=59 shadow was painted under all of them.
         this.units.drawFlyingShadows();
-        // FX 80..100 (flyingUnitLow-5=85 itemTransfer, airBubble=91,
-        // bullet-2/-1/-0.01/-0.001 muzzle smoke + neoplasmHeal) — over the
-        // darkness overlay, UNDER bullets and the z=100 tractor beams.
-        Effect.renderRange(Layer.darkness, Layer.bullet);
+        // W22-R6 (Java Renderer.java L391-397): per-frame bloom maintenance —
+        // resize to the full graphics size, intensity from the
+        // "bloomintensity" slider (default 6 → 6/4+1 = 2.5), blur passes from
+        // "bloomblur" (registered default 2, Renderer fallback 1). Java
+        // registers capture at Layer.bullet-0.02 (99.98) and the composite at
+        // Layer.effect+0.02 (110.02) in the single z-sorted batch; the port
+        // splits its pass boundaries at exactly those z values below.
+        if (this.bloom !== null) {
+          this.bloom.resize(graphicsWidth(), graphicsHeight());
+          this.bloom.setBloomIntensity(settings.getInt('bloomintensity', 6) / 4 + 1);
+          this.bloom.blurPasses = settings.getInt('bloomblur', 1);
+        }
+        // FX 80..99.98 — under the capture hook (Java z<99.98 → screen).
+        // (flyingUnitLow-5=85 itemTransfer, airBubble=91, bullet-2/-1 muzzle
+        // smoke) — over the darkness overlay, UNDER bullets and the z=100
+        // tractor beams.
+        Effect.renderRange(Layer.darkness, Layer.bullet - 0.02);
+        // Java Renderer.java L395: Draw.draw(Layer.bullet - 0.02f,
+        // bloom::capture) — everything from here to the render hook goes
+        // into the full-res capture buffer instead of the screen.
+        if (this.bloom !== null) this.bloom.capture();
+        // FX 99.98..100 (bullet-0.01/-0.001 muzzle smoke + neoplasmHeal) —
+        // captured, exactly like Java (z ≥ 99.98 inside the bracket).
+        Effect.renderRange(Layer.bullet - 0.02, Layer.bullet);
         // queued z=100 draws (parallax tractor beam — Java TractorBeamTurret.java
         // L159 Draw.z(Layer.bullet), above ALL blocks/turrets/ground units/darkness);
         // +0.01 because flushStaticZ is strictly z < upTo (W13-A2 P1)
         flushStaticZ(Layer.bullet + 0.01);
         this.units.drawBullets();      // bullets (Layer.bullet)
-        // FX 100..115 — most effects (Layer.effect=110): over bullets, under
-        // flying units (the pre-W14-A8 single-pass position).
-        Effect.renderRange(Layer.bullet, Layer.flyingUnit);
+        // FX 100..110.02 — most effects (Layer.effect=110) land INSIDE the
+        // capture bracket (Java: 100 ≤ z < 110.02): over bullets, under the
+        // composite.
+        Effect.renderRange(Layer.bullet, Layer.effect + 0.02);
+        // queued z<110.02 (launch effect 110.001) — captured as well.
+        flushZUpTo(Layer.effect + 0.02);
+        // Java Renderer.java L396: Draw.draw(Layer.effect + 0.02f,
+        // bloom::render) — threshold → blur ping-pong → composite blit back
+        // onto the screen (srcAlpha/oneMinusSrcAlpha); content below 99.98
+        // stays on the screen underneath it.
+        if (this.bloom !== null) this.bloom.render();
+        // FX 110.02..115 — OVER the composite, under flying units (Java:
+        // z > 110.02 sorts after the render hook; the pre-W14-A8
+        // single-pass position when bloom is off).
+        Effect.renderRange(Layer.effect + 0.02, Layer.flyingUnit);
         // W20-F2 (R9-11): flush the layer.ts z-queue below flyingUnit at the
         // exact Java boundary — Layer.effect(110) ability draws (the
         // SuppressionField orb — navanax/quell/disrupt) land between the
@@ -956,8 +1042,18 @@ class RendererImpl {
         // both z-queues here so a mid-frame exception can never hide the
         // lasers, and stale entries can't accumulate across frames. On a
         // healthy frame both queues are empty at this point (no-op).
+        // W22-R6: FIRST end a stuck bloom capture — a pass that threw between
+        // bloom.capture()/bloom.render() would otherwise leave every later
+        // draw (this net included) rendering into the dead capture FBO.
         // Must run BEFORE setWorldFlip(false) — the queued draws are
         // world-space.
+        if (this.bloom !== null) {
+          try {
+            this.bloom.captureAbort();
+          } catch {
+            // the safety net itself must never break the frame
+          }
+        }
         if (Draw.batch !== null) {
           try {
             Draw.reset();
