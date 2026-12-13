@@ -344,7 +344,9 @@ export function buildTeamsStatPanel(): Table {
       showStat = !showStat;
       rebuild(display);
     }).checked(() => showStat);
-    buttons.button(getUnicodeStr(content.byType(ContentType.item)[0]?.name ?? 'copper'),
+    // kt L64 — `Vars.content.items().get(0).emoji()` (item[0] = copper)
+    const firstItem = (content.byType(ContentType.item) as Item[])[0];
+    buttons.button(getUnicodeStr(firstItem?.name ?? 'copper'),
       Styles.flatTogglet, () => {
         showItem = !showItem;
         rebuild(display);

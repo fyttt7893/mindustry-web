@@ -113,6 +113,24 @@ assert(blockrenderer.visibleTileCount() === expected,
   `tileview margin: expected ${expected} tiles (Java grow16+clipSize/2), got ${blockrenderer.visibleTileCount()}`);
 console.log(`tileview count=${blockrenderer.visibleTileCount()} (expected ${expected})`);
 
+// non-aligned camera (799.9, 799.9): grown bounds x [463.9, 1135.9] → Java
+// membership x ∈ [58, 142]. The OLD ±2-tile box (avgx=99) gave [57, 141] —
+// MISSING column 142 (right screen edge: its hitbox [1132, 1140] overlaps the
+// grown bounds) — the belt/item "clipped at screen edge" case — and
+// over-including 57. Verify membership by content.
+cam.position.set(799.9, 799.9);
+cam.update();
+blockrenderer.invalidate();
+blockrenderer.processBlocks();
+let sawX142 = false;
+let sawX57 = false;
+for (const t of (blockrenderer as unknown as { tileview: { x: number }[] }).tileview) {
+  if (t.x === 142) sawX142 = true;
+  if (t.x === 57) sawX57 = true;
+}
+assert(sawX142, 'non-aligned camera: right-edge column 142 present (Java hitbox)');
+assert(!sawX57, 'non-aligned camera: left over-inclusion column 57 absent');
+
 console.log(`W22-R3 smoke: ${passed} passed, ${failed} failed`);
 if (failures.length > 0) {
   console.log('FAILURES:\n' + failures.join('\n'));
