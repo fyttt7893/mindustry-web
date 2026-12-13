@@ -11,18 +11,22 @@
  *    fallback chain; identical here via fetch() (raw.githubusercontent.com and
  *    jsdelivr both send `Access-Control-Allow-Origin: *`), cached in settings
  *    like vanilla's serverCacheFile for outages.
- *  - Connect attempt (W17-A8, full join): WebSocket → bridge (:3001, arcnet
- *    handshake mode) → server TCP socket. The bridge performs the arc UDP
- *    registration loop on the browser's behalf (mini-services/proxy/src/
- *    arcnet.ts — vanilla v7 servers close TCP-only connections, arc
- *    Server.java L225-230); above the transport everything is byte-exact
- *    vanilla: ConnectPacket (NetClient.java L78-126 + Packets.java L147-168 +
- *    ArcNetProvider.PacketSerializer), WorldStream assembly (StreamBegin id 2
- *    + StreamChunks, zlib → NetworkIO.loadWorld in net/network-io.ts),
- *    Call.connectConfirm (packet 33), kicks (60/61), and the arc keepAlive
- *    cadence (TCP fe 02 after 8s idle, UDP datagram after 19s, server-side
- *    12s read timeout). Failures map 1:1 through Net.showError (Java
- *    net/Net.java L96-142) into the bundle `connectfail` dialog.
+ *  - Connect attempt (W17-A8, full join; W22-N1 pure relay): WebSocket →
+ *    bridge (:3001, options.udp datagram relay) → server TCP socket + UDP
+ *    socket. The bridge is a dumb byte pipe (no game protocol knowledge:
+ *    vanilla v7 servers close TCP-only connections — arc Server.java
+ *    L225-230 — and browsers have no UDP, so the browser client implements
+ *    the whole arc handshake itself here: RegisterTCP id parsed from the TCP
+ *    stream → RegisterUDP datagram (tag 0x02) every 100ms until the server
+ *    confirms over TCP — Client.java L156-181); above the transport everything
+ *    is byte-exact vanilla: ConnectPacket (NetClient.java L78-126 + Packets.java
+ *    L147-168 + ArcNetProvider.PacketSerializer), WorldStream assembly
+ *    (StreamBegin id 2 + StreamChunks, zlib → NetworkIO.loadWorld in
+ *    net/network-io.ts), Call.connectConfirm (packet 33), kicks (60/61), and
+ *    the arc keepAlive cadence (TCP fe 02 after 8s idle, UDP datagram after
+ *    19s, server-side 12s read timeout). Failures map 1:1 through
+ *    Net.showError (Java net/Net.java L96-142) into the bundle `connectfail`
+ *    dialog.
  *
  * What is IMPOSSIBLE in the browser (vanilla ground truth kept):
  *  - LAN discovery: UDP broadcast/multicast (Java ArcNetProvider.discoverServers
@@ -48,6 +52,8 @@ import {
   TCP_KEEPALIVE_MS,
   UDP_KEEPALIVE_MS,
   TCP_TIMEOUT_MS,
+  UDP_REGISTER_INTERVAL_MS,
+  UDP_REGISTER_TIMEOUT_MS,
   FRAMEWORK_REGISTER_TCP,
   FRAMEWORK_REGISTER_UDP,
   PACKET_STREAM_BEGIN,
@@ -58,6 +64,7 @@ import {
   PACKET_KICK_STRING,
   KICK_REASONS,
   TcpFrameDecoder,
+  buildRegisterUdpDatagram,
   lz4CompressLiterals,
   readStreamBegin,
   readStreamChunk,
@@ -679,6 +686,8 @@ interface ActiveJoin {
   tcpRegistered: boolean;
   udpRegistered: boolean;
   gameConnected: boolean;
+  /** Client-side arc UDP registration loop (W22-N1; was the proxy's job). */
+  udpRegisterTimer: ReturnType<typeof setInterval> | null;
   /** net.setClientLoaded — true once the world stream finished loading. */
   clientLoaded: boolean;
   cancelled: boolean;
@@ -704,6 +713,10 @@ function closeActiveJoin(): void {
   if (join === null) return;
   for (const t of join.timers) clearTimeout(t);
   join.timers.length = 0;
+  if (join.udpRegisterTimer !== null) {
+    clearInterval(join.udpRegisterTimer);
+    join.udpRegisterTimer = null;
+  }
   if (join.keepAliveTimer !== null) {
     clearInterval(join.keepAliveTimer);
     join.keepAliveTimer = null;
@@ -739,13 +752,48 @@ function sendTcp(join: ActiveJoin, framed: Uint8Array): void {
 function sendUdpDatagram(join: ActiveJoin, datagram: Uint8Array): void {
   if (activeJoin !== join || join.cancelled || join.failed) return;
   const out = new Uint8Array(datagram.length + 1);
-  out[0] = 0x02; // bridge channel tag: UDP datagram (proxy arcnet relay)
+  out[0] = 0x02; // bridge channel tag: UDP datagram (proxy UDP relay)
   out.set(datagram, 1);
   try {
     join.ws.send(out);
     join.lastUdpWrite = Date.now();
   } catch {
     finishDisconnected(join, 'closed');
+  }
+}
+
+/**
+ * Client-side arc UDP registration loop (W22-N1; 1:1 arc Client.connect
+ * L166-181): send the RegisterUDP datagram through the bridge's UDP relay,
+ * every 100ms, until the server's RegisterUDP confirmation arrives over TCP
+ * (or the join fails/times out - the ARC_CONNECT_TIMEOUT_MS timer in joinNet
+ * fails the join with the exact Java message "Connected, but timed out
+ * during UDP registration").
+ */
+function startUdpRegisterLoop(join: ActiveJoin, connectionId: number): void {
+  if (join.udpRegisterTimer !== null) return;
+  const datagram = buildRegisterUdpDatagram(connectionId);
+  const started = Date.now();
+  const tick = (): void => {
+    if (activeJoin !== join || join.cancelled || join.failed || join.udpRegistered) {
+      stopUdpRegisterLoop(join);
+      return;
+    }
+    if (Date.now() - started > UDP_REGISTER_TIMEOUT_MS) {
+      // safety cap only - the ARC_CONNECT_TIMEOUT_MS join timer fires first
+      stopUdpRegisterLoop(join);
+      return;
+    }
+    sendUdpDatagram(join, datagram);
+  };
+  tick();
+  join.udpRegisterTimer = setInterval(tick, UDP_REGISTER_INTERVAL_MS);
+}
+
+function stopUdpRegisterLoop(join: ActiveJoin): void {
+  if (join.udpRegisterTimer !== null) {
+    clearInterval(join.udpRegisterTimer);
+    join.udpRegisterTimer = null;
   }
 }
 
@@ -780,14 +828,20 @@ function handleFrame(join: ActiveJoin, frame: import('./packet-io').TcpFrame): v
   }
   if (frame.kind === 'framework') {
     if (frame.fwid === FRAMEWORK_REGISTER_TCP && !join.tcpRegistered) {
-      // arc Client L270-282: RegisterTCP received; the UDP registration loop
-      // is performed by the proxy's arcnet relay (browsers have no UDP).
+      // arc Client L261-271: id = ((RegisterTCP)object).connectionID;
+      // tcpRegistered = true. W22-N1: browsers have no UDP sockets, so the
+      // registration datagrams travel through the bridge's UDP relay (tag
+      // 0x02) - the loop below is the client's port of arc Client.connect
+      // L166-181 (send RegisterUDP, wait 100ms, resend until confirmed).
       join.tcpRegistered = true;
+      startUdpRegisterLoop(join, frame.id);
       return;
     }
     if (frame.fwid === FRAMEWORK_REGISTER_UDP && !join.udpRegistered) {
-      // arc Client L283-291: setConnected + notifyConnected → Mindustry
-      // Connect event → NetClient handler sends the ConnectPacket.
+      // arc Client L274-284: setConnected + notifyConnected → Mindustry
+      // Connect event → NetClient handler sends the ConnectPacket. The server
+      // confirms over TCP (arc Server.java L301-307) - the loop stops here.
+      stopUdpRegisterLoop(join);
       join.udpRegistered = true;
       join.gameConnected = true;
       sendTcp(join, buildConnectPacket(join.packet));
@@ -927,6 +981,7 @@ export function joinNet(
     tcpRegistered: false,
     udpRegistered: false,
     gameConnected: false,
+    udpRegisterTimer: null,
     clientLoaded: false,
     cancelled: false,
     failed: false,
@@ -981,12 +1036,13 @@ export function joinNet(
         clearTimeout(wsOpenTimer);
         wsOpenTimer = null;
       }
-      // bridge control frame — arcnet:true makes the proxy run the arc UDP
-      // registration loop and relay UDP datagrams (see proxy/src/arcnet.ts).
+      // bridge control frame — options.udp makes the proxy open a UDP
+      // datagram relay socket toward the same server (pure passthrough; the
+      // arc registration protocol below is entirely client-side, W22-N1).
       ws.send(JSON.stringify({
         type: 'connect',
         target: { host: ip, port, protocol: 'tcp' },
-        options: { transport: 'websocket', timeoutMs: ARC_CONNECT_TIMEOUT_MS, arcnet: true },
+        options: { transport: 'websocket', timeoutMs: ARC_CONNECT_TIMEOUT_MS, udp: true },
       }));
     };
 

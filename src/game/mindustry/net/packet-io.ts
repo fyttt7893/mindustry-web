@@ -66,6 +66,14 @@ export const UDP_KEEPALIVE_MS = 19000;
 /** arc server-side TCP read timeout (TcpConnection.java L18 timeoutMillis). */
 export const TCP_TIMEOUT_MS = 12000;
 
+/** arc Client UDP registration loop cadence: send RegisterUDP, then wait(100)
+ *  and resend until the server confirms over TCP (Client.java L166-181). */
+export const UDP_REGISTER_INTERVAL_MS = 100;
+/** Safety cap for the client-side registration loop (the handshake finishes
+ *  in <2s; the join has already failed via ARC_CONNECT_TIMEOUT_MS long before
+ *  this - kept so a stalled loop can never outlive the connection). */
+export const UDP_REGISTER_TIMEOUT_MS = 20_000;
+
 /** Packets ≥ this length are LZ4-compressed (PacketSerializer.java L565). */
 export const LZ4_MIN_LENGTH = 36;
 
@@ -74,6 +82,29 @@ export const TCP_KEEPALIVE_FRAME = new Uint8Array([0x00, 0x02, FRAMEWORK_TAG, FR
 
 /** The bare UDP keepAlive datagram `fe 02`. */
 export const UDP_KEEPALIVE_DATAGRAM = new Uint8Array([FRAMEWORK_TAG, FRAMEWORK_KEEPALIVE]);
+
+/**
+ * The RegisterUDP datagram `fe 03 <i32 connectionID>` the client sends over
+ * UDP to register its UDP address with the server (arc Client.java L169-171:
+ * `registerUDP.connectionID = id; udp.send(registerUDP, udpAddress)`).
+ *
+ * Wire bytes: ArcNetProvider.PacketSerializer.write puts the framework tag
+ * `0xfe` (L552), then writeFramework RegisterUDP puts id byte 3 + i32
+ * connectionID (ArcNetProvider.java L603-605). A UDP datagram is a whole
+ * un-framed message — UdpConnection.send serializes straight into the
+ * datagram (no arc u16 length prefix; that prefix exists only on the TCP
+ * stream, NetSerializer.writeLength).
+ */
+export function buildRegisterUdpDatagram(connectionId: number): Uint8Array {
+  const datagram = new Uint8Array(6);
+  datagram[0] = FRAMEWORK_TAG;
+  datagram[1] = FRAMEWORK_REGISTER_UDP;
+  datagram[2] = (connectionId >> 24) & 0xff;
+  datagram[3] = (connectionId >> 16) & 0xff;
+  datagram[4] = (connectionId >> 8) & 0xff;
+  datagram[5] = connectionId & 0xff;
+  return datagram;
+}
 
 // ---------------------------------------------------------------------------
 // KickReason (net/Packets.java L17-22, ordinal order)
