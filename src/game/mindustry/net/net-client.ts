@@ -1191,7 +1191,7 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
  * timeout (L666-672, armed by entitySnapshot L562) is NOT armed — without
  * the entity layer it would disconnect a live client mid-session.
  */
-function handleStateSnapshotPacket(data: Uint8Array): void {
+export function netStateSnapshot(data: Uint8Array): void {
   const read = new PacketReader(data);
   const waveTime = read.f();
   const wave = read.i();
@@ -1438,7 +1438,7 @@ export function joinNet(
             try {
               const decoded = decodeFrameBody(dgram);
               if (decoded !== null && decoded.kind === 'packet') {
-                handleStateSnapshotPacket(decoded.data);
+                netStateSnapshot(decoded.data);
               }
             } catch (e) {
               // Java L652-654: a malformed snapshot only logs (the
