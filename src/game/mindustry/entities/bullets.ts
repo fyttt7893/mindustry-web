@@ -1019,9 +1019,17 @@ export abstract class BulletType extends Content {
     fireEffectShake(this.despawnShake, b.x, b.y);
   }
 
-  /** Java removed(Bullet b) — called for ANY removal. */
-  removedBullet(_b: Bullet): void {
-    // trail fade effect: TODO effects wave
+  /** Java removed(Bullet b) — called for ANY removal. Java BulletType.java L664-672. */
+  removedBullet(b: Bullet): void {
+    // Java L665-667: trail fade (Fx.trailFade) when trailLength > 0 && b.trail non-empty.
+    // TODO effects wave: JS Bullet entity has no Trail instance field yet (Java
+    // BulletComp.trail only exists when trailLength > 0), so this branch is a no-op.
+    // Java L669-671: frag-on-despawn — bullets that never spawned frags (e.g.
+    // afflict frags with fragOnHit=false, or any bullet expiring at max range)
+    // release their fragBullet here.
+    if (b.frags === 0 && this.fragOnDespawn && this.fragBullet != null) {
+      this.createFrags(b, b.x, b.y);
+    }
   }
 
   // -----------------------------------------------------------------------
