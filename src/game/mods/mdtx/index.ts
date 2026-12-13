@@ -36,6 +36,9 @@
  *   tooltable.ts    NewToolTable.kt + SettingsV2.kt + AdvanceToolTable.kt
  *   teamsstats.ts   TeamsStatDisplay.kt + Format.kt — multi-team resource
  *                    display (W22-M4: the teamsStats OverlayUI window)
+ *   protocol-compat.ts patches 0047+0063 — cross-version server compat
+ *                    (W22-N4: mockProtocol/ProtocolMap forceJoin + the
+ *                    JoinDialog server-version probe hook)
  *
  * The UI entry is the MindustryX OverlayUI (UIExtKt.init): a left-edge gear
  * button (or the Z key) opens the window manager; the feature panels are

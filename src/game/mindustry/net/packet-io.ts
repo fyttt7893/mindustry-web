@@ -501,6 +501,7 @@ export class PacketWriter {
       this.out.push(0);
       return this;
     }
+    this.out.push(1);
     // Java DataOutput.writeUTF byte length: +1 ASCII, +2 U+0000/U+0080..U+07FF, +3 ≥U+0800.
     let utflen = 0;
     for (let i = 0; i < s.length; i++) {
