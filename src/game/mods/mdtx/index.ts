@@ -59,6 +59,8 @@ import { buildNewToolTable, buildAdvanceToolTable } from './tooltable';
 import { buildWaveInfoPanel } from './waveinfo';
 import { buildCoreItemsPanel, coreItemsWindowSettings } from './coreitems';
 import { buildTeamsStatPanel, initTeamsStats } from './teamsstats';
+// W22-N4: cross-version server compatibility (JoinDialog forceJoin hook).
+import { initProtocolCompat } from './protocol-compat';
 
 let activated = false;
 
@@ -83,6 +85,11 @@ export function activate(): void {
   initCoreItems();
   // W22-M4: TeamsStatDisplay (multi-team resource display)
   initTeamsStats();
+  // W22-N4: JoinDialog cross-version compat hook (server-version probe +
+  // forceJoin dialog — protocol-map.ts mockProtocol/ProtocolMap state).
+  // Upstream: the 0047/0063 patches are client-wide; the mdtx layer is the
+  // port's opt-in boundary, so the hook installs only in ?mdtx=true sessions.
+  initProtocolCompat();
 
   // UIExtKt.init L23-65: OverlayUI.init() first, then window registration.
   // `val inGameOnly = Prov { Vars.state.isGame }`

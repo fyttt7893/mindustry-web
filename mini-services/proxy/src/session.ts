@@ -330,11 +330,6 @@ export class ProxySession {
     }
   }
 
-  /** True once close() ran (method call so TS does not narrow across awaits). */
-  isClosed(): boolean {
-    return this.state === 'closed';
-  }
-
   // ------------------------------------------------------------------ private
 
   private onTcpData(chunk: Buffer): void {

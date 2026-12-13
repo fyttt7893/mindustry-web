@@ -154,6 +154,13 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.coreItems.showPlan': ['显示建筑中数量', 'Show Building Count'],
   'mdtx.coreItems.showPower': ['显示电网信息', 'Show Power Grid Info'],
 
+  // -- W22-N4 forceJoin (bundle-mdtx.properties L16 + L389; JoinDialog 0047) --
+  'forceJoin.tips': [
+    '[gold]MDTX[]: 目标版本可能兼容，你可以选择伪装版本强制加入。\n如果出现[red]网络错误[]或其他问题，表示无法兼容。\n\nTIPS: 向下兼容(v146-当前版本)是MDTX独有特性哦。',
+    '[gold]MDTX[]: The target version may be compatible, you can choose to disguise the version to force join.\nIf [red]network error[] or other problems occur, it means incompatible.\n\nTIPS: Backward compatibility (v146-current version) is an MDTX exclusive feature.',
+  ],
+  'mdtx.join.forceJoin': ['强制加入', 'Force Join'],
+
   // -- ArcSpawnerShow.java (countdown label) ----------------------------------
   'mdtx.spawner.ground': ['地面', 'ground'],
   'mdtx.spawner.air': ['空军', 'air'],

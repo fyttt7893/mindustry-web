@@ -50,6 +50,85 @@ export const PACKET_KICK_REASON = 65;
 /** Call.kick(String) — TypeIO.writeString payload. v160.8 id 66 (v159.7: 61). */
 export const PACKET_KICK_STRING = 66;
 
+// ---------------------------------------------------------------------------
+// Server→client message/dialog packets (W22-N3). Ids from the v160.8 registry
+// (Call packets registered alphabetically — see header + mindustryx/assets/
+// packets.jsonl, which matches this port's advertised Version.build 160):
+//   8  AnnounceCallPacket          — Menus.announce(String) → ui.announce
+//   36 CopyToClipboardCallPacket  — Menus.copyToClipboard → ui.showConfirm
+//   53 FollowUpMenuCallPacket      — Menus.followUpMenu(menuId, title, msg, opts)
+//   56 HideFollowUpMenuCallPacket  — Menus.hideFollowUpMenu(menuId)
+//   57 HideHudTextCallPacket      — Menus.hideHudText → hudfrag.toggleHudText(false)
+//   59 InfoMessageCallPacket      — Menus.infoMessage(msg) → ui.showText("", msg)
+//   60 InfoPopupCallPacket         — infoPopup(msg, dur, align, pads) UNRELIABLE(UDP)
+//   61 InfoPopupCallPacket2 (158)  — infoPopup(msg, id, dur, align, pads) UNRELIABLE
+//   62 InfoPopupReliableCallPacket — infoPopupReliable(…) same wire as 60 (TCP)
+//   63 InfoPopupReliableCallPacket2 (158) — …with id, same wire as 61 (TCP)
+//   64 InfoToastCallPacket        — Menus.infoToast(msg, dur) → ui.showInfoToast
+//   75 MenuCallPacket              — Menus.menu(menuId, title, msg, String[][])
+//   79 MenuChooseCallPacket        — Menus.menuChoose(player, menuId, option)
+//   81 OpenURICallPacket           — Menus.openURI → ui.showConfirm
+//   106 SendChatMessageCallPacket  — client→server chat (ChatFragment L236)
+//   107 SendMessageCallPacket      — NetClient.sendMessage(msg, unformatted, sender)
+//   108 SendMessageCallPacket2     — NetClient.sendMessage(msg) (server-only)
+//   116 SetHudTextCallPacket       — Menus.setHudText(msg) UNRELIABLE(UDP)
+//   117 SetHudTextReliableCallPacket — same, TCP
+//   145 TextInputCallPacket        — Menus.textInput(6-arg)
+//   146 TextInputCallPacket2 (153) — Menus.textInput(7-arg, allowEmpty)
+//   147 TextInputResultCallPacket  — client→server textInputResult(id, text)
+// Overload → packet-name mapping (declaration-sorted): the packet ids are
+// assigned in RemoteProcess' `sortComparing(Selement::toString)` order; for
+// same-name overloads the sorter compares the parameter type lists, e.g.
+// `infoPopup(java.lang.String,f…)` (7-arg, no id) sorts BEFORE
+// `infoPopup(java.lang.String,java.lang.String,f…)` (8-arg) → 60 = no-id
+// variant, 61 = id variant (matches its `since:158` registry entry).
+// ---------------------------------------------------------------------------
+
+/** Menus.announce (mindustry/ui/Menus.java L290-295). */
+export const PACKET_ANNOUNCE = 8;
+/** Menus.copyToClipboard (L375-380; packet since v158). */
+export const PACKET_COPY_TO_CLIPBOARD = 36;
+/** Menus.followUpMenu (L150-157). */
+export const PACKET_FOLLOW_UP_MENU = 53;
+/** Menus.hideFollowUpMenu (L159-163). */
+export const PACKET_HIDE_FOLLOW_UP_MENU = 56;
+/** Menus.hideHudText (L279-282). */
+export const PACKET_HIDE_HUD_TEXT = 57;
+/** Menus.infoMessage (L297-302). */
+export const PACKET_INFO_MESSAGE = 59;
+/** Menus.infoPopup 7-arg, unreliable/UDP (L314-317). */
+export const PACKET_INFO_POPUP = 60;
+/** Menus.infoPopup 8-arg (with id), unreliable/UDP, since v158 (L304-307). */
+export const PACKET_INFO_POPUP_2 = 61;
+/** Menus.infoPopupReliable 7-arg (L319-322). */
+export const PACKET_INFO_POPUP_RELIABLE = 62;
+/** Menus.infoPopupReliable 8-arg (with id), since v158 (L309-312). */
+export const PACKET_INFO_POPUP_RELIABLE_2 = 63;
+/** Menus.infoToast (L354-359). */
+export const PACKET_INFO_TOAST = 64;
+/** Menus.menu (L141-148). */
+export const PACKET_MENU = 75;
+/** Menus.menuChoose (L234-242; client→server variant omits the player). */
+export const PACKET_MENU_CHOOSE = 79;
+/** Menus.openURI (L368-373). */
+export const PACKET_OPEN_URI = 81;
+/** NetClient.sendChatMessage (L332-336) — client→server chat send. */
+export const PACKET_SEND_CHAT_MESSAGE = 106;
+/** NetClient.sendMessage(msg, unformatted, playersender) (L306-320). */
+export const PACKET_SEND_MESSAGE = 107;
+/** NetClient.sendMessage(msg) server-only overload (L322-329). */
+export const PACKET_SEND_MESSAGE_2 = 108;
+/** Menus.setHudText (L272-277), unreliable/UDP. */
+export const PACKET_SET_HUD_TEXT = 116;
+/** Menus.setHudTextReliable (L284-288). */
+export const PACKET_SET_HUD_TEXT_RELIABLE = 117;
+/** Menus.textInput 6-arg (L244-247). */
+export const PACKET_TEXT_INPUT = 145;
+/** Menus.textInput 7-arg (allowEmpty), since v153 (L249-260). */
+export const PACKET_TEXT_INPUT_2 = 146;
+/** Menus.textInputResult (L262-270; client→server variant omits the player). */
+export const PACKET_TEXT_INPUT_RESULT = 147;
+
 /** Framework message tag (signed -2 on the wire). */
 export const FRAMEWORK_TAG = 0xfe;
 
