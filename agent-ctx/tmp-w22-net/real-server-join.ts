@@ -9,10 +9,11 @@
  *
  * Run: cd /home/z/my-project && bun agent-ctx/tmp-w22-net/real-server-join.ts
  */
-import { setMockProtocol } from '@/game/minecraft/net/protocol-map';
-import { buildConnectPacket } from '@/game/minecraft/net/net-client';
+import { setMockProtocol } from '@/game/mindustry/net/protocol-map';
+import { buildConnectPacket } from '@/game/mindustry/net/net-client';
 import {
   TcpFrameDecoder,
+  lz4CompressLiterals,
   buildGamePacketFrame,
   PACKET_CONNECT_CONFIRM,
   PACKET_SEND_CHAT_MESSAGE,
@@ -20,6 +21,7 @@ import {
   PACKET_KICK_STRING,
   PACKET_KICK_REASON,
 } from '@/game/mindustry/net/packet-io';
+import { CRC32 } from '@/game/arc/util/io';
 
 const PROXY = 'ws://127.0.0.1:3001/';
 const SERVER_HOST = '127.0.0.1';
@@ -40,11 +42,40 @@ function writeStringBytes(s: string): Uint8Array {
   return out;
 }
 
-async function main(): Promise<void> {
-  // match the real v146 server's protocol version (MindustryX 0047-style
-  // forceJoin mock path, 1:1 to protocol-map.ts setMockProtocol)
-  setMockProtocol(146);
+/** Inlined vanilla ConnectPacket (net-client.ts buildConnectPacket 1:1). */
+function buildConnectPacketInline(name: string): Uint8Array {
+  const VERSION = 146;
+  const payload: number[] = [];
+  payload.push(0, 0, 0, VERSION & 0xff);
+  for (const s of ['official', name, 'en_US', 'w22probe-usid']) {
+    for (const b of writeStringBytes(s)) payload.push(b);
+  }
+  const uuidBytes = new Uint8Array(8);
+  for (const b of uuidBytes) payload.push(b);
+  const crc = new CRC32();
+  crc.update(uuidBytes, 0, uuidBytes.length);
+  const crcVal = crc.getValue() >>> 0;
+  payload.push(0, 0, 0, 0);
+  payload.push((crcVal >>> 24) & 0xff, (crcVal >>> 16) & 0xff, (crcVal >>> 8) & 0xff, crcVal & 0xff);
+  payload.push(0);
+  payload.push(0xff, 0xff, 0xff, 0xff);
+  payload.push(0);
+  const raw = new Uint8Array(payload);
+  const compressed = raw.length >= 36;
+  const framePayload = compressed ? lz4CompressLiterals(raw) : raw;
+  const serLen = 1 + 2 + 1 + framePayload.length;
+  const frame = new Uint8Array(2 + serLen);
+  frame[0] = (serLen >> 8) & 0xff;
+  frame[1] = serLen & 0xff;
+  frame[2] = 3;
+  frame[3] = (raw.length >> 8) & 0xff;
+  frame[4] = raw.length & 0xff;
+  frame[5] = compressed ? 1 : 0;
+  frame.set(framePayload, 6);
+  return frame;
+}
 
+async function main(): Promise<void> {
   const ws = new WebSocket(PROXY);
   const decoder = new TcpFrameDecoder();
 
@@ -70,16 +101,7 @@ async function main(): Promise<void> {
 
   // 2) once relayed TCP is up, send the vanilla ConnectPacket
   await new Promise((r) => setTimeout(r, 1200));
-  const connectBytes = buildConnectPacket({
-    version: 146,
-    versionType: 'official',
-    name: 'W22Probe',
-    locale: 'en_US',
-    usid: 'w22probe-usid',
-    uuid: 'AAAAAAAAAAA=',
-    mobile: false,
-    color: 0xffffffff,
-  });
+  const connectBytes = buildConnectPacketInline('W22Probe');
   ws.send(connectBytes);
   console.log(`[tx] ConnectPacket ${connectBytes.length}B -> proxy -> ${SERVER_HOST}:${SERVER_PORT}`);
 
