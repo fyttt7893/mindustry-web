@@ -1,9 +1,15 @@
 /**
  * Control protocol: JSON text frames (parse + handle) and binary data frames.
  *
+ * W22-N1: the proxy is a PURE ws<->tcp/udp byte-stream relay. All game
+ * protocol logic (Mindustry packet framing, arc RegisterTCP/RegisterUDP
+ * registration, keepalives) lives in the browser client —
+ * src/game/mindustry/net/ (net-client.ts / packet-io.ts). This module only
+ * manages connections and passes bytes through.
+ *
  * Client -> proxy (JSON text):
- *   {type:"connect", target:{host, port, protocol:"tcp"|"udp"},
- *    options?:{compression?, timeoutMs?, middleware?:string[], auth?:{token}}}
+ *   {type:"connect", target:{host, port, protocol:"tcp"},
+ *    options?:{compression?, timeoutMs?, udp?, auth?:{token}}}
  *   {type:"close", sessionId, reason?}
  *   {type:"ping"}
  *
@@ -13,17 +19,18 @@
  *   {type:"error", message, sessionId?}
  *   {type:"pong"}
  *
- * Binary frames (both directions): [1-byte channel tag][payload] where tag
- * 0x01 = TCP data (see packet-framer.ts). Binary frames are routed to the
- * most recently connected session on the WebSocket (open one WebSocket per
- * session for unambiguous routing).
+ * Binary frames (both directions): [1-byte channel tag][payload]:
+ *   0x01 = TCP stream data (raw bytes, passed through unchanged)
+ *   0x02 = UDP datagram (raw datagram, relayed only when the session was
+ *          opened with options.udp) - see packet-framer.ts.
+ * Binary frames are routed to the most recently connected session on the
+ * WebSocket (open one WebSocket per session for unambiguous routing).
  *
  * connect validation order (cheapest/structural first):
  *   protocol check -> auth -> per-IP connection rate limit -> target check
- *   (allowlist + private-IP block + DNS) -> middleware onConnect (may veto)
- *   -> TCP connect.
+ *   (allowlist + private-IP block + DNS) -> TCP connect -> optional UDP
+ *   relay socket.
  */
-import { loadedMiddlewareNames, resolveMiddlewares } from './middleware/loader';
 import { logLine, stats } from './metrics/stats';
 import { TCP_DATA, UDP_DATA, decodeFrame } from './packet-framer';
 import { ProxySession, type ProxyWebSocket } from './session';
@@ -34,11 +41,12 @@ import { rateLimiter } from './security/rate-limit';
 export interface ConnectOptions {
   compression?: boolean;
   timeoutMs?: number;
-  middleware?: string[];
+  /** Relay UDP datagrams (tag 0x02) on a per-session socket toward the same
+   *  target host/port. Pure passthrough — the game client implements the arc
+   *  UDP registration itself (it parses the TCP stream for RegisterTCP and
+   *  sends RegisterUDP datagrams until the server confirms over TCP). */
+  udp?: boolean;
   auth?: { token?: string };
-  /** W17-A8 arcnet handshake mode (see src/arcnet.ts): the proxy performs
-   *  the arc UDP registration for this session and relays UDP datagrams. */
-  arcnet?: boolean;
 }
 
 export interface ConnectMessage {
@@ -167,15 +175,9 @@ function parseConnect(obj: Record<string, unknown>): ParseResult {
       }
       options.timeoutMs = o.timeoutMs;
     }
-    if (o.middleware !== undefined) {
-      if (
-        !Array.isArray(o.middleware) ||
-        o.middleware.length > 32 ||
-        o.middleware.some((m) => typeof m !== 'string' || m.length === 0 || m.length > 64)
-      ) {
-        return { ok: false, error: 'options.middleware must be an array of middleware names (max 32)' };
-      }
-      options.middleware = (o.middleware as string[]).slice();
+    if (o.udp !== undefined) {
+      if (typeof o.udp !== 'boolean') return { ok: false, error: 'options.udp must be a boolean' };
+      options.udp = o.udp;
     }
     if (o.auth !== undefined) {
       if (typeof o.auth !== 'object' || o.auth === null || Array.isArray(o.auth)) {
@@ -188,10 +190,6 @@ function parseConnect(obj: Record<string, unknown>): ParseResult {
         auth.token = a.token;
       }
       options.auth = auth;
-    }
-    if (o.arcnet !== undefined) {
-      if (typeof o.arcnet !== 'boolean') return { ok: false, error: 'options.arcnet must be a boolean' };
-      options.arcnet = o.arcnet;
     }
   }
 
@@ -233,7 +231,9 @@ export async function handleControlText(ws: ProxyWebSocket, text: string): Promi
 async function handleConnect(ws: ProxyWebSocket, msg: ConnectMessage): Promise<void> {
   const ip = ws.data.ip;
 
-  // 1. Transport protocol: Mindustry servers are TCP; UDP is not offered here.
+  // 1. Transport protocol: Mindustry servers are TCP with an optional UDP
+  //    datagram relay on the same target (options.udp); there is no
+  //    UDP-only transport here (a datagram has no "connect" lifecycle).
   if (msg.target.protocol === 'udp') {
     logLine('proxy', `udp relay requested (${msg.target.host}:${msg.target.port}) - udp not supported on this transport`);
     sendError(ws, 'udp not supported on this transport');
@@ -268,19 +268,16 @@ async function handleConnect(ws: ProxyWebSocket, msg: ConnectMessage): Promise<v
     return;
   }
 
-  // 5. Create session + resolve middleware chain.
-  const middlewareNames = msg.options?.middleware ?? [];
+  // 5. Create session.
   const session = new ProxySession(
     ws,
     { host: msg.target.host, port: msg.target.port },
     targetCheck.connectHost,
     {
       timeoutMs: msg.options?.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
-      middlewareNames,
+      udp: msg.options?.udp ?? false,
       compression: msg.options?.compression ?? false,
-      arcnet: msg.options?.arcnet ?? false,
     },
-    resolveMiddlewares(middlewareNames),
   );
   ws.data.sessions.set(session.id, session);
   ws.data.activeSessionId = session.id;
@@ -292,17 +289,7 @@ async function handleConnect(ws: ProxyWebSocket, msg: ConnectMessage): Promise<v
     );
   }
 
-  // 6. Middleware onConnect (may veto).
-  const veto = await session.runConnectMiddlewares();
-  if (veto) {
-    const reason = `connection rejected by middleware "${veto.name}": ${veto.reason}`;
-    stats.logError(session.id, reason);
-    session.close(reason, false);
-    sendError(ws, reason, session.id);
-    return;
-  }
-
-  // 7. TCP connect.
+  // 6. TCP connect.
   try {
     await session.connectTCP();
   } catch (err) {
@@ -313,13 +300,14 @@ async function handleConnect(ws: ProxyWebSocket, msg: ConnectMessage): Promise<v
     return;
   }
 
+  // 7. Optional UDP datagram relay (same target; pure passthrough).
+  if (msg.options?.udp === true) session.openUdpRelay();
+
   logLine(
     'proxy',
     `session ${session.id} relaying ${ws.data.ip} <-> ${msg.target.host}:${msg.target.port}` +
-      (middlewareNames.length > 0 ? ` (middleware: ${middlewareNames.join(',')})` : '') +
-      (msg.options?.arcnet === true ? ' (arcnet handshake mode)' : ''),
+      (msg.options?.udp === true ? ' (+udp datagram relay)' : ''),
   );
-  if (msg.options?.arcnet === true) session.attachArcnet();
   sendJson(ws, { type: 'connected', sessionId: session.id });
 }
 
@@ -329,17 +317,17 @@ export function handleBinaryFrame(ws: ProxyWebSocket, data: Uint8Array): void {
   if (!frame) return;
   const { tag, payload } = frame;
 
+  const activeId = ws.data.activeSessionId;
+  const session = activeId ? ws.data.sessions.get(activeId) : undefined;
+
   if (tag === UDP_DATA) {
-    // W17-A8 arcnet mode: forward the datagram through the session's UDP relay.
-    const activeId = ws.data.activeSessionId;
-    const session = activeId ? ws.data.sessions.get(activeId) : undefined;
-    if (session && session.arcnet !== null && session.state !== 'closed') {
-      session.arcnet.sendClientDatagram(payload);
-      return;
+    if (session && session.state !== 'closed') {
+      if (session.handleClientUdp(payload)) return;
+      // no UDP relay on this session
     }
     if (!ws.data.udpNoticeLogged) {
       ws.data.udpNoticeLogged = true;
-      logLine('proxy', 'udp frame on a non-arcnet session (binary frame with tag 0x02 dropped)');
+      logLine('proxy', 'udp frame without an open udp relay (binary frame with tag 0x02 dropped)');
     }
     return;
   }
@@ -348,10 +336,8 @@ export function handleBinaryFrame(ws: ProxyWebSocket, data: Uint8Array): void {
     return;
   }
 
-  const activeId = ws.data.activeSessionId;
-  const session = activeId ? ws.data.sessions.get(activeId) : undefined;
   if (!session || session.state === 'closed') {
-    sendError(ws, `no active session - send {"type":"connect"} first (loaded middleware: ${loadedMiddlewareNames().join(',') || 'none'})`);
+    sendError(ws, 'no active session - send {"type":"connect"} first');
     return;
   }
 

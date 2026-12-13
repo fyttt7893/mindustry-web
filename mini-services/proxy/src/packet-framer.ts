@@ -1,19 +1,22 @@
 /**
- * Binary frame channel tags for the WebSocket<->TCP relay wire format.
+ * Binary frame channel tags for the WebSocket <-> TCP/UDP relay wire format.
  *
  * Every binary WebSocket frame carries a 1-byte channel tag as its first byte;
  * the remaining bytes are the raw payload:
  *
- *   client -> proxy : [tag:1][payload...]   tag 0x01 = TCP data (client to server)
- *   proxy -> client : [tag:1][payload...]   tag 0x01 = TCP data (server to client)
+ *   client -> proxy : [tag:1][payload...]   tag 0x01 = TCP data (client to server stream bytes)
+ *   proxy -> client : [tag:1][payload...]   tag 0x01 = TCP data (server to client stream bytes)
+ *   both directions  : [tag:1][payload...]   tag 0x02 = UDP datagram (whole datagram)
  *
- * Tag 0x02 is reserved for UDP data. This transport does not implement UDP
- * (browsers get a TCP relay for Mindustry servers, which are TCP-only); frames
- * with tag 0x02 are answered with the control error
- * "udp not supported on this transport".
+ * Tag 0x02 is relayed only for sessions opened with `options.udp` — the
+ * datagram is forwarded to the target host:port unchanged, and every
+ * datagram received on the session's UDP socket goes back to the client
+ * unchanged (src/udp-relay.ts). No datagram contents are inspected.
  *
- * Mindustry's own TCP framing (packet type byte + length-prefixed fields) is
- * passed through UNCHANGED - the proxy never re-frames the TCP byte stream.
+ * Mindustry's own TCP framing (u16 length prefix + packet structure) and the
+ * arc framework messages inside it are passed through UNCHANGED - the proxy
+ * never parses or re-frames the byte stream. All game protocol handling is
+ * client-side (src/game/mindustry/net/).
  */
 export const TCP_DATA = 0x01;
 export const UDP_DATA = 0x02;
@@ -37,16 +40,4 @@ export function encodeFrame(tag: number, payload: Uint8Array): Uint8Array {
 export function decodeFrame(data: Uint8Array): WireFrame | null {
   if (data.length === 0) return null;
   return { tag: data[0], payload: data.subarray(1) };
-}
-
-/** Human readable channel tag name (used for logging). */
-export function tagName(tag: number): string {
-  switch (tag) {
-    case TCP_DATA:
-      return 'tcp-data';
-    case UDP_DATA:
-      return 'udp-data';
-    default:
-      return `unknown(0x${tag.toString(16).padStart(2, '0')})`;
-  }
 }

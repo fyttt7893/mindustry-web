@@ -1,6 +1,14 @@
 /**
- * mindustry-web-proxy - TCP reverse proxy mini-service for the Mindustry web
- * port. Bun service on port 3001 (PROXY_PORT), zero runtime dependencies.
+ * mindustry-web-proxy - pure WebSocket <-> TCP/UDP byte-stream relay
+ * mini-service for the Mindustry web port. Bun service on port 3001
+ * (PROXY_PORT), zero runtime dependencies.
+ *
+ * W22-N1: the proxy is a dumb pipe - it never parses the game protocol
+ * (Mindustry/arc framing, registration, keepalives are all client-side in
+ * src/game/mindustry/net/). It relays:
+ *   - tag 0x01 frames <-> raw TCP stream bytes to the target server
+ *   - tag 0x02 frames <-> raw UDP datagrams (sessions with options.udp)
+ * plus connection lifecycle, security checks and metrics.
  *
  * Routes:
  *   /        WebSocket upgrade (the relay + control protocol; browsers connect
@@ -11,7 +19,6 @@
  * See README.md for the full protocol and env vars.
  */
 import { handleBinaryFrame, handleControlText } from './src/control';
-import { loadMiddlewares, loadedMiddlewareNames } from './src/middleware/loader';
 import { logLine, stats } from './src/metrics/stats';
 import { rateLimiter, CONN_LIMIT_PER_MIN, BYTES_LIMIT_PER_MIN } from './src/security/rate-limit';
 import { authEnabled } from './src/security/auth';
@@ -112,8 +119,6 @@ function resumeSessions(ws: ProxyWebSocket): void {
 // ---------------------------------------------------------------------------
 // HTTP routes + WebSocket server
 // ---------------------------------------------------------------------------
-
-await loadMiddlewares();
 
 const server = Bun.serve({
   port: PORT,
@@ -253,7 +258,7 @@ if (!globalState.__mindustryProxySignals) {
 // ---------------------------------------------------------------------------
 
 const sec = securitySummary();
-logLine('proxy', `mindustry-web-proxy v1 listening on port ${server.port} (bun ${Bun.version})`);
+logLine('proxy', `mindustry-web-proxy v2 (pure relay) listening on port ${server.port} (bun ${Bun.version})`);
 logLine(
   'proxy',
   `security: LOCAL_DEV=${sec.localDev ? '1' : '0'} allowlistEntries=${sec.allowlistEntries} authToken=${authEnabled() ? 'required' : 'off'}`,
@@ -262,4 +267,3 @@ logLine(
   'proxy',
   `limits: conn=${CONN_LIMIT_PER_MIN}/min bytes=${BYTES_LIMIT_PER_MIN}/min idleTimeout=${IDLE_TIMEOUT_MS}ms connectTimeout=${process.env.PROXY_CONNECT_TIMEOUT_MS ?? '10000'}ms compression=${ENABLE_COMPRESSION ? 'on' : 'off'}`,
 );
-logLine('proxy', `middleware loaded: ${loadedMiddlewareNames().join(', ') || '(none)'}`);

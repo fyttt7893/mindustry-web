@@ -1,12 +1,12 @@
 /**
  * Traffic metrics + structured console logging for the proxy.
  *
- * Global counters: total/current connections, bytes in/out, middleware errors,
- * uptime. Per-session records are kept in a map (closed records are pruned
- * after 5 minutes so /stats stays bounded).
+ * Global counters: total/current connections, bytes in/out, uptime.
+ * Per-session records are kept in a map (closed records are pruned after 5
+ * minutes so /stats stays bounded).
  *
- * bytesIn  = bytes received from the browser client (client -> server direction)
- * bytesOut = bytes sent to the browser client   (server -> client direction)
+ * bytesIn  = bytes received from the browser client (client -> server direction, TCP + UDP payloads)
+ * bytesOut = bytes sent to the browser client  (server -> client direction, TCP + UDP payloads)
  */
 
 export interface SessionRecord {
@@ -27,7 +27,6 @@ export interface StatsSnapshot {
   connectionsCurrent: number;
   bytesIn: number;
   bytesOut: number;
-  middlewareErrors: number;
   sessions: SessionRecord[];
 }
 
@@ -41,7 +40,6 @@ class Metrics {
   private totalConnections = 0;
   private totalBytesIn = 0;
   private totalBytesOut = 0;
-  private mwErrors = 0;
   private readonly sessions = new Map<string, SessionRecord>();
 
   sessionCreated(sessionId: string, target: { host: string; port: number }, ip: string): void {
@@ -91,10 +89,6 @@ class Metrics {
     );
   }
 
-  noteMiddlewareError(): void {
-    this.mwErrors++;
-  }
-
   /** Proxy-level or session-level error log line. */
   logError(sessionId: string | null, message: string): void {
     if (sessionId) logLine(`session:${sessionId}`, `error: ${message}`);
@@ -114,7 +108,6 @@ class Metrics {
       connectionsCurrent: this.connectionsCurrent(),
       bytesIn: this.totalBytesIn,
       bytesOut: this.totalBytesOut,
-      middlewareErrors: this.mwErrors,
       sessions: [...this.sessions.values()],
     };
   }
