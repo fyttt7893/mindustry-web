@@ -438,6 +438,15 @@ function evScroll(amountX: number, amountY: number): QueueEvent {
   return { type: Ev.Scrolled, key: null, character: '', x: 0, y: 0, pointer: 0, button: null, amountX, amountY };
 }
 
+/** Java Core.app.isMobile() for the input layer — the same boot global the
+ * scene reads (arc/scene/scene.ts sceneIsMobile, set from Vars.mobile in
+ * mindustry/core/vars.ts L501); the arc layer must not import mindustry/vars.
+ * Used by acquirePointerIndex: on mobile the first touch finger takes pointer
+ * index 0 (AndroidInput.getFreePointerIndex, AndroidInput.java L720-724). */
+function inputIsMobile(): boolean {
+  return (globalThis as unknown as { __mindustryMobile__?: boolean }).__mindustryMobile__ === true;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // WebInput
 // ─────────────────────────────────────────────────────────────────────────────
@@ -459,6 +468,9 @@ export class WebInput implements InputApi {
   private readonly touched = new Map<number, { x: number; y: number; button: KeyCode }>();
   private justTouchedFlag = false;
   private readonly pointerIds = new Map<number, number>(); // DOM pointerId → index
+  // touch-type pointerIds (fingers) — W22-M3: they may hold pointer 0 in
+  // mobile mode and need distinct eviction handling from mouse pointers
+  private readonly touchPointerIds = new Set<number>();
   // mouse-type pointerIds that lost pointer 0 to a newer mouse/pen while a
   // button was held — their later pointerups still release button key state
   private readonly evictedMousePids = new Set<number>();
@@ -710,6 +722,7 @@ export class WebInput implements InputApi {
     this.justReleased.clear();
     this.touched.clear();
     this.pointerIds.clear();
+    this.touchPointerIds.clear();
     this.evictedMousePids.clear();
     this.justTouchedFlag = false;
     this.wheelAccX = 0;
@@ -746,15 +759,21 @@ export class WebInput implements InputApi {
           p?.keyTyped(e.character);
           break;
         case Ev.TouchDown: {
-          // mouse buttons count as keys too (arc KeyboardDevice.touchDown)
-          // — but ONLY for the mouse/pen pointer, which is always index 0
-          // here. The desktop backend (SdlInput.java L61-64) queues every
-          // button event with pointer 0, so KeyboardDevice never saw a
-          // non-zero pointer inject key state; the port's touch fingers are
-          // index ≥ 1. Gating on 0 preserves desktop exactly and keeps a
-          // touch tap from wedging mouseLeft — the TouchUp release below
-          // only runs for pointer 0, so a non-zero-pointer press could
-          // never be released (W14-R4 R4-R1: permanent shooting on touch).
+          // mouse buttons count as keys too (arc KeyboardDevice.touchDown,
+          // KeyboardDevice.java L52-54 injects for ANY pointer; touchUp L58-61
+          // releases only pointer 0). Gating both sides on pointer 0:
+          //  - desktop: the only pointer-0 events are the mouse's
+          //    (SdlInput.java L61-64 queues every button with pointer 0; the
+          //    port's desktop touch fingers are index ≥ 1) — exactly Java SDL;
+          //  - mobile (W22-M3): the FIRST finger is pointer 0
+          //    (AndroidInput.getFreePointerIndex L720-724), so a finger tap
+          //    injects mouseLeft and its TouchUp below releases it — the
+          //    same symmetric inject/release Java's Android backend performs
+          //    (a non-zero second finger is not injected, like Java's
+          //    pointer-0-only release path).
+          //  This is safe from the W14-R4 R4-R1 wedge (permanent shooting on
+          //  touch): every pointer-0 press gets its pointer-0 release
+          //  (pointerup/pointercancel both emit TouchUp; blur resets state).
           if (e.button != null && e.pointer === 0) {
             this.pressed.add(e.button);
             this.justPressed.add(e.button);
@@ -816,9 +835,21 @@ export class WebInput implements InputApi {
       for (const [pid, idx] of this.pointerIds) {
         if (idx === 0 && pid !== pointerId) {
           this.pointerIds.delete(pid);
-          // remember it: a still-held button on that pointer must still be
-          // released (its pointerup now maps to no index → stuck key state)
-          this.evictedMousePids.add(pid);
+          // W22-M3: in mobile mode a touch finger can hold pointer 0 (see the
+          // non-mouse branch below). When the mouse pins itself to 0, end that
+          // finger's press NOW — the queued TouchUp releases its scene
+          // touchFocus and button key state; its real pointerup later finds no
+          // index and is dropped, so nothing double-fires.
+          if (this.touchPointerIds.delete(pid)) {
+            const st = this.touched.get(0);
+            this.touched.delete(0);
+            if (st != null) this.queue.push(evTouch(Ev.TouchUp, st.x, st.y, 0, st.button));
+          } else {
+            // mouse/pen pointer — remember it: a still-held button on that
+            // pointer must still be released (its pointerup now maps to no
+            // index → stuck key state)
+            this.evictedMousePids.add(pid);
+          }
         }
       }
       this.evictedMousePids.delete(pointerId);
@@ -827,7 +858,7 @@ export class WebInput implements InputApi {
     }
     let idx = this.pointerIds.get(pointerId);
     if (idx === undefined) {
-      // W19-B3 R10 (W18-B2 F1): touch fingers take the LOWEST FREE index ≥ 1
+      // W19-B3 R10 (W18-B2 F1): touch fingers take the LOWEST FREE index
       // (SDL touch semantics — freed indices are reused), instead of a
       // monotonically growing counter. The growing counter made every
       // consecutive tap a NEW pointer index, so GestureDetector-style
@@ -835,16 +866,28 @@ export class WebInput implements InputApi {
       // accumulate — and it wedged scene.pointerTouched[20] growth. Indices
       // stay unique among currently-held pointers, which is all any consumer
       // (scene touchFocus, isTouched) keys on.
+      //
+      // W22-M3: in MOBILE mode fingers number FROM 0 — Java Android:
+      // AndroidInput.getFreePointerIndex() (backend-android/…/AndroidInput.java
+      // L720-724) returns the lowest free realId slot and realId[0] is where
+      // the FIRST finger lands, so on a phone the first finger IS pointer 0.
+      // That is exactly what the mobile `pointer != 0` guards key on
+      // (MindustryX OverlayUI.kt L131-152 DragListener; arc Element.java
+      // L213/L222 dragged): the first finger drags, a second finger does not.
+      // Desktop keeps the old ≥ 1 — the mouse is pinned to 0 there.
+      const start = inputIsMobile() ? 0 : 1;
       const used = new Set(this.pointerIds.values());
-      idx = 1;
+      idx = start;
       while (used.has(idx)) idx++;
       this.pointerIds.set(pointerId, idx);
+      this.touchPointerIds.add(pointerId);
     }
     return idx;
   }
 
   private releasePointerIndex(pointerId: number): void {
     this.pointerIds.delete(pointerId);
+    this.touchPointerIds.delete(pointerId);
   }
 
   private preventDefaultIfGameKey(e: KeyboardEvent): void {

@@ -44,7 +44,7 @@
 
 import { Table, WidgetGroup } from '@/game/arc/scene/table';
 import {
-  Element, InputListener, InputEvent, Align,
+  Element, InputListener, InputEvent, Align, isMobileApp,
 } from '@/game/arc/scene/element';
 import { TextButton, Label, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import { Core } from '@/game/core';
@@ -181,7 +181,10 @@ export class OverlayWindow extends Table {
 
   private data: WindowData;
   private titleLabel: Label;
+  /** OverlayUI.kt L236 `state = State.Stable` / L134 `State.Dragging`. */
   private dragging = false;
+  /** OverlayUI.kt L150 `State.EndDrag` — act() (L298-303) persists the center. */
+  private endDrag = false;
 
   constructor(name: string, title: string, content: Table) {
     super();
@@ -284,20 +287,47 @@ export class OverlayWindow extends Table {
       });
       this.addChild(border);
 
-      // drag by header (OverlayUI.kt L129-152 DragListener); the drag end
-      // persists the window center (OverlayUI.kt L298-303)
-      header.dragged((dx, dy) => {
-        this.dragging = true;
-        this.moveBy(dx, dy);
-        this.keepInStage();
-      });
+      // drag by header — OverlayUI.kt L129-152 DragListener, ONE InputListener
+      // with touchDown returning TRUE: Element.notify only registers the scene
+      // touchFocus (which delivers the later touchDragged/touchUp) for
+      // listeners whose touchDown was accepted, so a separate touchUp-only
+      // listener would never fire (W22-M3 fix). Mouse and touch flow through
+      // the same listener/move path — on mobile the input layer numbers the
+      // FIRST finger as pointer 0 (AndroidInput.getFreePointerIndex,
+      // AndroidInput.java L720-724), so the Kotlin mobile guard
+      // `Core.app.isMobile && pointer != 0` (first finger drags, second does
+      // not) holds 1:1; on desktop pointer 0 is the mouse. The drag END is
+      // State.EndDrag here and act() below persists the window center
+      // (OverlayUI.kt L297-303 "Save Drag Result").
+      let grabX = 0;
+      let grabY = 0;
       header.addListener(new class extends InputListener {
-        touchUp(): void {
-          if (!self.dragging) return;
-          self.dragging = false;
-          self.data.cx = self.getX(Align.center);
-          self.data.cy = self.getY(Align.center);
-          self.persist();
+        touchDown(event: InputEvent, _x: number, _y: number, pointer: number, _button: KeyCode | null): boolean {
+          // OverlayUI.kt L131-132 — mobile: only the first finger (pointer 0)
+          if (isMobileApp() && pointer !== 0) return false;
+          // L133: offset = stage coords − window origin (kept in stage space,
+          // like the Kotlin Vec2 offset)
+          grabX = event.stageX - self.x;
+          grabY = event.stageY - self.y;
+          self.dragging = true;
+          self.toFront(); // L136 — the grabbed window comes to the front
+          return true;
+        }
+
+        touchDragged(event: InputEvent, _x: number, _y: number, pointer: number): void {
+          // OverlayUI.kt L140-146
+          if (isMobileApp() && pointer !== 0) return;
+          // L142: setPosition(stage − offset) — absolute, so finger and mouse
+          // share ONE move path (the applyScale/unapplyScale pair L143-145 is
+          // dropped with the not-ported window scale — header deviation)
+          self.setPosition(event.stageX - grabX, event.stageY - grabY);
+          self.keepInStage();
+        }
+
+        touchUp(_event: InputEvent, _x: number, _y: number, pointer: number, _button: KeyCode | null): void {
+          // OverlayUI.kt L148-151 — State.EndDrag (persisted in act())
+          if (isMobileApp() && pointer !== 0) return;
+          self.endDrag = true;
         }
       }());
     } else {
@@ -326,6 +356,16 @@ export class OverlayWindow extends Table {
       }
     }
     this.keepInStage();
+
+    // OverlayUI.kt L297-303 — "Save Drag Result": EndDrag → Stable, persist
+    // the window CENTER (and upstream adsorption constraints — not ported).
+    if (this.endDrag) {
+      this.endDrag = false;
+      this.dragging = false;
+      this.data.cx = this.getX(Align.center);
+      this.data.cy = this.getY(Align.center);
+      this.persist();
+    }
   }
 }
 
