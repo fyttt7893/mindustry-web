@@ -299,11 +299,11 @@ function showInfoPopup(
     }
   });
   // Java L443: table.align(align).table(Styles.black3, t -> …).pad(top, left, bottom, right)
-  const cell: Cell<Table> = table.align(align).table(Styles.black3, (t) => {
+  table.align(align).table(Styles.black3, (t) => {
     t.margin(4);
-    t.add(info).style(Styles.outlineLabel);
+    // Java: t.margin(4).add(info).style(Styles.outlineLabel)
+    labelStyle(t.add(info), Styles.outlineLabel);
   }).pad(top, left, bottom, right);
-  void cell;
   Core.scene?.add(table);
 }
 
