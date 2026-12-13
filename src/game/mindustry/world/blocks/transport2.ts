@@ -37,6 +37,7 @@ import { Damage } from '../../entities/damage';
 import { Effect, Fx, Pal } from '../../entities/effects';
 import { Angles2 } from '../../entities/groups';
 import { Layer, drawZ } from '../../graphics/layer';
+import { queueZDraw, blockrenderer, crackRegions, maxCrackSize } from '../../graphics/blockrenderer';
 import { LAccess } from '../../logic/logic';
 import type { LAccessE } from '../../logic/logic';
 import { DuctRouterBuild, ConveyorBuild, blockSquareSprite } from './distribution';
@@ -534,12 +535,33 @@ export class StackConveyorBuild extends BehaviorBuild {
 
   // ---- draw (drawCached L124-148 + draw L151-191) ----
 
+  /**
+   * W22-R3 (Issue 1/3 root fix): Java StackConveyor ctor (StackConveyor.java
+   * L56-57) is `drawCached=true, buildingCacheLayer=BuildingCacheLayer.under`
+   * — the BASE sprites (regions[state] + edges + load/unload slices, drawn by
+   * drawCached L124-148) replay at z=29.5, and only the dynamic crater (draw
+   * L151-191) runs at z=29.9/31. The old port drew both halves inline in the
+   * block pass (base at 30, crater at 30/31.01): the crater's leading half
+   * slid UNDER the next tile's base (Java: 29.9 > 29.5, crater ABOVE base)
+   * — craters clipped at every tile boundary — and the base covered
+   * neighboring under-z sprites. This port's batch is pass-ordered, so the
+   * halves are split the ConveyorBuild way (distribution.ts): drawCached via
+   * blockrenderer's under pre-pass (29.5), the crater via drawUnderDynamic
+   * (29.9 / 31.01), exactly the Java sorted order.
+   */
   override draw(): void {
-    if (!canDraw()) return;
-    // Java splits this into drawCached (static base) and draw (dynamic stack);
-    // this port's renderer only calls draw(), so both halves run here.
+    // EMPTY — everything draws below Layer.block (29.5/29.9) or queues at
+    // blockAdditive (31): drawCached() + drawUnderDynamic() below.
+  }
 
-    // --- drawCached L124-148 ---
+  /** Java StackConveyorBuild.drawCached (StackConveyor.java L124-148) — the
+   *  static base at BuildingCacheLayer.under (29.5): state region + edge
+   *  ring + load/unload half-slices. Called by blockrenderer's under pre-pass
+   *  (queueBuildingUnderPass cached wave, z=29.5 — Java SpriteCache replay).
+   *  Recalled every frame, so state changes take effect immediately (Java
+   *  re-caches the chunk via recache() on state change instead). */
+  drawCached(): void {
+    if (!canDraw()) return;
     const region = findRegion(`${this.block.name}-${this.state}`);
     if (region !== null) Draw.rect(region, this.x, this.y, this.rotdeg());
 
@@ -572,11 +594,30 @@ export class StackConveyorBuild extends BehaviorBuild {
         }
       }
     }
+  }
 
-    // --- draw L151-191 ---
-    const from = world.tile(this.link);
+  /**
+   * W22-R3 hook: the under-z portions of Java StackConveyorBuild.draw
+   * (StackConveyor.java L151-191) — glow at Layer.blockAdditive (L157), the
+   * crater + item at Layer.block-0.1 (L152; 29.9, ABOVE every 29.5 base and
+   * BELOW plain blocks at 30) or at blockAdditive+0.01 (L182, 31.01) when the
+   * glow region exists (surge-alloy variant). The 29.9 entries go through
+   * queueZDraw (flushed by blockrenderer's under pre-pass before the walls
+   * layer); the 31/31.01 entries go through layer.ts drawZ (flushed by the
+   * renderer at the Layer.blockProp boundary — Java's exact sorted position
+   * between the block and prop layers).
+   */
+  drawUnderDynamic(): void {
+    if (!canDraw()) return;
+    // Java StackConveyorBuild.drawCracks (StackConveyor.java L206-209):
+    // Draw.z(Layer.block - 0.15f) then the base cracks — 29.85, between the
+    // 29.5 bases and the 29.9 craters, under every plain block (30). Java's
+    // cracks call is independent of the crater-draw early-return below.
+    if (this.damaged()) {
+      queueZDraw(Layer.block - 0.15, () => this.drawStackConveyorCracks());
+    }
 
-    // L156-164: power glow (surge conveyor) — Java Draw.z(Layer.blockAdditive)
+    // L156-164: power glow (surge conveyor) — Draw.z(Layer.blockAdditive)
     const glowRegion = findRegion(`${this.block.name}-glow`);
     if (glowRegion !== null && this.power !== null && this.power.status > 0) {
       const x = this.x, y = this.y, rot = this.rotation * 90;
@@ -594,7 +635,13 @@ export class StackConveyorBuild extends BehaviorBuild {
       });
     }
 
-    if (this.link === -1 || from === null || this.lastItem === null) return;
+    // Java L152/L181-183: the crater draws at 29.9 (no glow region) or 31.01
+    // (glow region exists — the stack renders just above the glow).
+    const stackZ = glowRegion !== null ? Layer.blockAdditive + 0.01 : Layer.block - 0.1;
+    const from = world.tile(this.link);
+    if (this.link === -1 || from === null || this.lastItem === null) {
+      return;
+    }
 
     // L168: source building may be gone — fall back to own rotation
     const fromRot = from.build === null ? this.rotation : from.build.rotation;
@@ -610,8 +657,6 @@ export class StackConveyorBuild extends BehaviorBuild {
     if (fromRot % 4 === 3 && this.rotation % 4 === 0) a = -90;
     if (fromRot % 4 === 0 && this.rotation % 4 === 3) a = 360;
 
-    // L181-183: when the glow region exists, the stack renders just above it
-    const stackZ = glowRegion !== null ? Layer.blockAdditive + 0.01 : Layer.block;
     // Java StackConveyor.java L186: Interp.smooth.apply(1f - Mathf.clamp(cooldown*2, 0, 1))
     // — the missing `1 -` inverted the crater's rotation timing (turned the
     // wrong way / at the wrong time during the 2-tick cooldown window).
@@ -620,7 +665,7 @@ export class StackConveyorBuild extends BehaviorBuild {
     // sprite as 'item-<name>' (Item.icon()) — bare '<name>' regions don't exist.
     const itemRegion = this.lastItem !== null ? findRegion(this.lastItem.icon()) : null;
     const stackSize = itemSize * Mathf.lerp(Math.min(this.items!.total / this.block.itemCapacity, 1), 1, 0.4);
-    drawZ(stackZ, () => {
+    const drawCrater = () => {
       // L186: stack
       const stackRegion = findRegion(`${this.block.name}-stack`);
       if (stackRegion !== null) {
@@ -631,7 +676,35 @@ export class StackConveyorBuild extends BehaviorBuild {
       if (itemRegion !== null) {
         Draw.rect(itemRegion, vx, vy, stackSize, stackSize, 0);
       }
-    });
+    };
+    if (glowRegion !== null) {
+      drawZ(stackZ, drawCrater);          // 31.01 — layer.ts queue (renderer blockProp flush)
+    } else {
+      queueZDraw(stackZ, drawCrater);      // 29.9 — blockrenderer under flush (before walls)
+    }
+  }
+
+  /**
+   * Java StackConveyorBuild.drawCracks (StackConveyor.java L206-209): the
+   * BlockRenderer outer cracks call must stay a no-op — the cracks are drawn
+   * from drawUnderDynamic at z=block-0.15 (the DrillBuild pattern,
+   * production.ts L253-258).
+   */
+  drawCracks(): void {}
+
+  /** BuildingComp.drawCracks body (BuildingComp.java L1236-1244) at z=29.85. */
+  private drawStackConveyorCracks(): void {
+    if (!canDraw()) return;
+    const block = this.block;
+    if (!block.drawCracks || block.size > maxCrackSize) return;
+    const cracks = blockrenderer.cracks;
+    if (cracks === null) return;
+    const idx = Mathf.clamp(Math.trunc((1 - this.healthf()) * crackRegions), 0, crackRegions - 1);
+    const region = cracks[block.size - 1]?.[idx] ?? null;
+    if (region === null) return;
+    Draw.colorla(0.2, 0.1 + (1 - this.healthf()) * 0.6);
+    Draw.rect(region, this.x, this.y, (this.pos() % 4) * 90);
+    Draw.color();
   }
 
   override write(write: Writes): void {
