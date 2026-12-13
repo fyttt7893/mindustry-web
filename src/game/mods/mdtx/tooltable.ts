@@ -60,7 +60,7 @@
  */
 import { Table } from '@/game/arc/scene/table';
 import { CheckBox, Slider, TextButton } from '@/game/arc/scene/widgets';
-import { ClickListener } from '@/game/arc/scene/element';
+import { ClickListener, type InputEvent } from '@/game/arc/scene/element';
 import { Dialog } from '@/game/arc/scene/dialog';
 import { Core } from '@/game/core';
 import { Color } from '@/game/arc/graphics/color';
@@ -294,11 +294,17 @@ export function showMindustryXSettings(): void {
 function bindQuickSettings(button: Table, settings: SliderPref[]): void {
   let startTime = Number.MAX_SAFE_INTEGER;
   button.addListener(new class extends ClickListener {
-    touchDown(_e: unknown, _x: number, _y: number, _pointer: number, _btn: KeyCode): boolean {
-      startTime = Time.millis();
+    // kt L392-399: touchDown records the press time (upstream calls super
+    // for the pressed-tracking; the returned flag gates the recording)
+    touchDown(e: InputEvent, x: number, y: number, pointer: number, btn: KeyCode | null): boolean {
+      if (super.touchDown(e, x, y, pointer, btn)) {
+        startTime = Time.millis();
+        return true;
+      }
       return false;
     }
-    clicked(_e: unknown, _x: number, _y: number): void {
+    // kt L401-413 clicked — shift or >500ms press opens the settings panel
+    clicked(_e: InputEvent, _x: number, _y: number): void {
       const input = Core.input;
       const shift = input != null && input.keyDown(KeyCode.shiftLeft);
       if (shift || Time.timeSinceMillis(startTime) > 500) {
