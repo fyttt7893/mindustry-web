@@ -14,7 +14,8 @@
  *   (minGameVersion above the port's 159.7 base = unsupported, still listed).
  */
 
-/** mindustry.mod.Mods.ModMeta (subset the loader consumes). */
+/** mindustry.mod.Mods.ModMeta (Mods.java L1411-1483, v160.8) — the field
+ *  list the loader consumes (full table in W22-J1-PROGRESS.md). */
 export interface ModManifest {
   /** Name as defined in mod.json. Stripped of colors; may contain spaces. */
   name: string;
@@ -29,11 +30,22 @@ export interface ModManifest {
   minGameVersion: string;
   /** JS main script path (unused by the content loader; scripts use main.js). */
   main: string | null;
+  /** ModMeta.repo (L1418) — GitHub "owner/repo" for the steam/browser listing. */
+  repo: string | null;
   /** Hidden mods do not support adding new content (ModMeta L1386-1387). */
   hidden: boolean;
-  /** Java class mod — cannot be loaded on the web port. */
+  /** Java class mod — cannot be fully loaded on the web port (W22-J1: jar
+   *  resources ARE loaded; the class code is not executed — experimental). */
   java: boolean;
   dependencies: string[];
+  /** ModMeta.softDependencies (L1420) — display-order hints, not required. */
+  softDependencies: string[];
+  /** ModMeta.texturescale (L1428) — sprite rescale (port: advisory only). */
+  texturescale: number;
+  /** ModMeta.pregenerated (L1430) — skip bleed/no icon generation. */
+  pregenerated: boolean;
+  /** ModMeta.legacyCompatible (L1434) — old-major mod that still works. */
+  legacyCompatible: boolean;
 }
 
 /** Java ModMeta.cleanup: Strings.stripColors — removes "[#hex]"-style tags. */
@@ -291,6 +303,10 @@ export function parseManifest(raw: Record<string, unknown>): ModManifest {
   const deps = Array.isArray(raw['dependencies'])
     ? raw['dependencies'].filter((d): d is string => typeof d === 'string')
     : [];
+  const softDeps = Array.isArray(raw['softDependencies'])
+    ? raw['softDependencies'].filter((d): d is string => typeof d === 'string')
+    : [];
+  const texturescaleRaw = raw['texturescale'];
 
   const manifest: ModManifest = {
     name: cleanedName,
@@ -302,9 +318,16 @@ export function parseManifest(raw: Record<string, unknown>): ModManifest {
     subtitle: subtitle == null ? null : stripColors(subtitle).replaceAll('\n', ''),
     minGameVersion: asString(raw['minGameVersion']) ?? '0',
     main: asString(raw['main']),
+    repo: asString(raw['repo']),
     hidden: asBool(raw['hidden']),
     java: asBool(raw['java']),
     dependencies: deps,
+    softDependencies: softDeps,
+    texturescale: typeof texturescaleRaw === 'number' && Number.isFinite(texturescaleRaw) && texturescaleRaw > 0
+      ? texturescaleRaw
+      : 1,
+    pregenerated: asBool(raw['pregenerated']),
+    legacyCompatible: asBool(raw['legacyCompatible']),
   };
   return manifest;
 }
@@ -316,6 +339,31 @@ export function shortDescription(manifest: ModManifest): string {
     ? manifest.subtitle
     : (manifest.description == null || manifest.description.length > max ? '' : manifest.description);
   return source.length > max ? `${source.slice(0, max)}...` : source;
+}
+
+/** Java ModMeta.getMinMajor (Mods.java L1457-1461): major part of
+ *  minGameVersion ("140.1" → 140). */
+export function minMajorOf(version: string): number {
+  const dot = version.indexOf('.');
+  const head = dot !== -1 ? version.slice(0, dot) : version;
+  const parsed = Number.parseInt(head, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/** The wave's legacy warn threshold — mods written for game versions below
+ *  this get a WARNING, never a rejection (W22-J1 spec; Java instead splits
+ *  into minModGameVersion 136 / minJavaModGameVersion 154, Vars.java L53/L55,
+ *  and marks them "outdated" in the browser list — still listed, not thrown
+ *  away). */
+export const LEGACY_VERSION_WARN = 146;
+
+/** minGameVersion below {@link LEGACY_VERSION_WARN} ⇒ warning text (Java
+ *  isOutdated equivalent, warn-only per W22-J1). null when acceptable. */
+export function legacyVersionWarning(manifest: ModManifest): string | null {
+  if (manifest.minGameVersion === '0' || manifest.minGameVersion.length === 0) return null;
+  const major = minMajorOf(manifest.minGameVersion);
+  if (major === 0 || major >= LEGACY_VERSION_WARN) return null;
+  return `targets game version ${manifest.minGameVersion} (< ${LEGACY_VERSION_WARN}) — may be incompatible with this build`;
 }
 
 /**
