@@ -396,14 +396,6 @@ class ModsDialogImpl extends BaseDialog {
         desc.add('[orange]Java mod (experimental) — resources loaded, class code not executed[]').growX().wrap().padTop(2);
         desc.row();
       }
-      // W22-J1: minGameVersion, when the mod declares one (Java shows it in
-      // the version line of the browser detail view).
-      if (mod.minGameVersion != null && mod.minGameVersion !== '0') {
-        desc.add(bundleGet('mod.mingameversion', 'min game version')).padRight(10).color(Color.gray).top();
-        desc.row();
-        desc.add(mod.minGameVersion).growX().wrap().padTop(2);
-        desc.row();
-      }
       if (mod.description != null) {
         desc.add(bundleGet('editor.description')).padRight(10).color(Color.gray).top();
         desc.row();
