@@ -76,6 +76,9 @@ import * as blockrenderer from '@/game/mindustry/graphics/blockrenderer';
 import { Styles, Pal } from '@/game/mindustry/ui/styles';
 import { Icon, getUnicodeStr } from '@/game/mindustry/ui/icons';
 import { UI } from '@/game/mindustry/ui/ui';
+// W22-M4b — the vanilla settings-menu category registration (Settings.java
+// L13 → SettingsMenuDialog.addCategory; dialogs.ts owns the vanilla port).
+import { addSettingsCategory } from '@/game/mindustry/ui/dialogs';
 import { mdt } from './mdtx-bundle';
 import { GridTable, showFloatPanel } from './overlayui';
 import {
@@ -85,6 +88,14 @@ import {
   unitHideExcludePlayersPref, unitHideMinHealthPref,
   drawBarsPref, drawBarsMendPref, healthBarMinHealthPref,
   unitHealthBarPref, radarPref, radarModePref, radarSizePref,
+  // W22-M4b P0 additions (settings.ts — all store-only pending hooks)
+  damagePopupPlayerOnlyPref, invertMapClickPref,
+  itemSelectionHeightPref, itemSelectionWidthPref,
+  additionInventoryColumnsPref, minimapSizePref, staticShieldsBorderPref,
+  allUnlockedPref, arcTurretPlaceCheckPref, arcTurretPlacementItemPref,
+  maxSchematicSizePref, autoSelectSchematicPref,
+  hiddenItemTransparencyPref, overdriveZoneTransparencyPref,
+  mendZoneTransparencyPref, logicDisplayNoBorderPref, renderSortPref,
   type CheckPref, type SliderPref,
 } from './settings';
 import { drawTimeControl } from './timecontrol';
@@ -172,25 +183,48 @@ function sliderRow(category: string, title: string, pref: SliderPref): SettingRo
 /** The ported SettingsV2.ALL subset (upstream key per row in the comments). */
 function settingRows(): SettingRow[] {
   return [
+    // -- VarsX flat keys (VarsX.kt L62-114; category "" — no dot in the key,
+    // SettingsV2.kt L161 category = "" → no category header). W22-M4b.
+    sliderRow('', mdt('mdtx.settings.additionInventoryColumns'), additionInventoryColumnsPref),
+    sliderRow('', mdt('mdtx.settings.minimapSize'), minimapSizePref),
+    checkRow('', mdt('mdtx.settings.staticShieldsBorder'), staticShieldsBorderPref),
+    checkRow('', mdt('mdtx.settings.allUnlocked'), allUnlockedPref),
+    checkRow('', mdt('mdtx.settings.arcTurretPlaceCheck'), arcTurretPlaceCheckPref),
+    checkRow('', mdt('mdtx.settings.arcTurretPlacementItem'), arcTurretPlacementItemPref),
+    sliderRow('', mdt('mdtx.settings.maxSchematicSize'), maxSchematicSizePref),
+    checkRow('', mdt('mdtx.settings.autoSelectSchematic'), autoSelectSchematicPref),
     // arcExtra.* (ArcRadar.java L51-54) — W22-M4
     sliderRow('arcExtra', mdt('mdtx.settings.arcExtra.radarMode'), radarModePref),
     sliderRow('arcExtra', mdt('mdtx.settings.arcExtra.radarSize'), radarSizePref),
-    // block.* (RenderExt.java L78-80)
+    // block.* (RenderExt.java L74-81, upstream order) — the W22-M4b
+    // transparency trio sits before healthBarMinHealth like upstream
+    sliderRow('block', mdt('mdtx.settings.block.hiddenItemTransparency'), hiddenItemTransparencyPref),
+    sliderRow('block', mdt('mdtx.settings.block.overdriveZoneTransparency'), overdriveZoneTransparencyPref),
+    sliderRow('block', mdt('mdtx.settings.block.mendZoneTransparency'), mendZoneTransparencyPref),
     sliderRow('block', mdt('mdtx.settings.block.healthBarMinHealth'), healthBarMinHealthPref),
     // block.renderLevel — ChoosePref (RenderExt.java L80 + SettingsV2.kt L285-289)
     sliderRow('block', mdt('mdtx.settings.block.renderLevel'), blockRenderLevelPref),
-    // damagePopup.* (DamagePopup.java L41-45)
+    checkRow('block', mdt('mdtx.settings.block.logicDisplayNoBorder'), logicDisplayNoBorderPref),
+    // damagePopup.* (DamagePopup.java L41-45, upstream order: enable,
+    // playerOnly, showHeal, minHealth)
     checkRow('damagePopup', mdt('mdtx.settings.damagePopup.enable'), damagePopupPref),
+    checkRow('damagePopup', mdt('mdtx.settings.damagePopup.playerOnly'), damagePopupPlayerOnlyPref),
     checkRow('damagePopup', mdt('mdtx.settings.damagePopup.showHeal'), healPopupPref),
     sliderRow('damagePopup', mdt('mdtx.settings.damagePopup.minHealth'), damagePopupMinHealthPref),
+    // debug.* (RenderExt.java L73 + bundle L191-193) — W22-M4b
+    checkRow('debug', mdt('mdtx.settings.debug.renderSort'), renderSortPref),
     // entityRender.* (RenderExt.java L60-65)
     checkRow('entityRender', mdt('mdtx.settings.entityRender.unitHide'), unitHidePref),
     checkRow('entityRender', mdt('mdtx.settings.entityRender.unitHideExcludePlayers'), unitHideExcludePlayersPref),
     sliderRow('entityRender', mdt('mdtx.settings.entityRender.unitHideMinHealth'), unitHideMinHealthPref),
     checkRow('entityRender', mdt('mdtx.settings.entityRender.noBulletShow'), noBulletShowPref),
-    // gameUI.* (RenderExt.java L67-70 + OverlayUI.kt L451)
+    // gameUI.* (RenderExt.java L67-70 + OverlayUI.kt L451 + LogicExt.java L26
+    // + VarsX.kt L86-93, bundle order L106-119)
     checkRow('gameUI', mdt('mdtx.settings.gameUI.spawnerWaveDisplay'), spawnerShowPref),
     checkRow('gameUI', mdt('mdtx.settings.gameUI.mouseInfo'), mouseInfoPref),
+    checkRow('gameUI', mdt('mdtx.settings.gameUI.invertMapClick'), invertMapClickPref),
+    sliderRow('gameUI', mdt('mdtx.settings.gameUI.itemSelectionHeight'), itemSelectionHeightPref),
+    sliderRow('gameUI', mdt('mdtx.settings.gameUI.itemSelectionWidth'), itemSelectionWidthPref),
     checkRow('gameUI', mdt('mdtx.settings.gameUI.overlayButton'), overlayButtonPref),
     // old ARC settings MindustryX surfaces (bundle setting.*.name)
     checkRow('arc', mdt('mdtx.settings.blockBars'), drawBarsPref),

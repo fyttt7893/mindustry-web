@@ -20,7 +20,9 @@
  *     The port uses the SAME names on the shared localStorage-backed settings
  *     instance (arc/settings.ts — one JSON blob under the 'arc-settings'
  *     localStorage key; the desktop original writes settings.bin, the
- *     browser-equivalent). The key table is in W22-M4-PROGRESS.md.
+ *     browser-equivalent). The key table is in W22-M4-PROGRESS.md; the
+ *     W22-M4b additions (the P0 VarsX/RenderExt/LogicExt keys — all
+ *     store-only pending their consumer hooks) are in W22-M4b-PROGRESS.md.
  *   - W20→W22 migration: the W20/W21 port stored prefs under "mdtx."-prefixed
  *     keys. addFallbackName() below reuses the upstream fallback mechanism
  *     (SettingsV2.kt L182-209 addFallback/mayLaterInit: on the FIRST read,
@@ -215,6 +217,23 @@ function radarSizeMode(v: number): string {
   return mdt('mdtx.label.radarSize.mult', autoFixed1(v * 0.1));
 }
 
+// W22-M4b label maps (UiTextBundle.kt L28-29 + UiTextBundleEn.kt L18-19 and
+// the zhToEn "无限制"→"Unlimited" L287; VarsX.kt L101-104's maxSchematicSize
+// labelMap).
+
+/** VarsX.kt L86 labelMap bundle.itemSelectionHeight — "{v} 行" / "{v} rows". */
+function rowsLabel(v: number): string {
+  return `${v} ${mdt('mdtx.label.rows')}`;
+}
+/** VarsX.kt L91 labelMap bundle.itemSelectionWidth — "{v} 列" / "{v} columns". */
+function columnsLabel(v: number): string {
+  return `${v} ${mdt('mdtx.label.columns')}`;
+}
+/** VarsX.kt L101-104 labelMap — 257 = i("无限制")/"Unlimited", else "{v}x{v}". */
+function schematicSizeLabel(v: number): string {
+  return v === 257 ? mdt('mdtx.label.unlimited') : `${v}x${v}`;
+}
+
 // ---------------------------------------------------------------------------
 // feature toggles (upstream keys in comments; mdtx.* legacy fallbacks)
 // ---------------------------------------------------------------------------
@@ -231,6 +250,13 @@ export const healPopupPref = new CheckPref('damagePopup.showHeal', true)
  * enemy; the slider restores the full upstream range). */
 export const damagePopupMinHealthPref = new SliderPref('damagePopup.minHealth', 0, 0, 4000, 50, hpOrAll)
   .addFallbackName('mdtx.damagePopup.minHealth');
+/** DamagePopup.java L43 `damagePopup.playerOnly` (upstream default true — only
+ * popups whose damage source is controlled by the local player, upstream
+ * check L70 `playerOnly.get() && !inControl(getOwner(event.source))`).
+ * W22-M4b: STORE-ONLY — the port's polling diff (damagepopup.ts) carries no
+ * damage-source payload, so attribution-based filtering cannot be wired;
+ * the value persists under the upstream key ready for the future hook. */
+export const damagePopupPlayerOnlyPref = new CheckPref('damagePopup.playerOnly', true);
 
 // -- RenderExt render filters (RenderExt.java L60-81) -------------------------
 
@@ -254,6 +280,28 @@ export const blockRenderLevelPref = new ChoosePref('block.renderLevel', [
   mdt('mdtx.blockLevel.0'), mdt('mdtx.blockLevel.1'), mdt('mdtx.blockLevel.2'),
 ], 2).addFallbackName('mdtx.blockRenderLevel');
 
+// -- W22-M4b P0 block.* additions (RenderExt.java L73-81, upstream order) ----
+// All three transparency sliders are STORE-ONLY: the carried-item overlay /
+// overdrive-zone / mend-zone draws they feed (RenderExt.draw) are unported.
+
+/** RenderExt.java L75 SliderPref `block.hiddenItemTransparency` 0..100 step 2 (default 0, percentOrOff — 带桥/交叉器内物品的不透明度). */
+export const hiddenItemTransparencyPref = new SliderPref('block.hiddenItemTransparency', 0, 0, 100, 2, percentOrOff);
+/** RenderExt.java L76 SliderPref `block.overdriveZoneTransparency` 0..100 step 2 (default 0, percentOrOff — 超速范围的不透明度). */
+export const overdriveZoneTransparencyPref = new SliderPref('block.overdriveZoneTransparency', 0, 0, 100, 2, percentOrOff);
+/** RenderExt.java L77 SliderPref `block.mendZoneTransparency` 0..100 step 2 (default 0, percentOrOff — 修复范围的不透明度). */
+export const mendZoneTransparencyPref = new SliderPref('block.mendZoneTransparency', 0, 0, 100, 2, percentOrOff);
+/** RenderExt.java L81 CheckPref `block.logicDisplayNoBorder` (default false —
+ * removes the LogicDisplay border draw). STORE-ONLY (blockrender border path
+ * unported; the RenderExt.java L123 field it feeds is upstream-only). */
+export const logicDisplayNoBorderPref = new CheckPref('block.logicDisplayNoBorder', false);
+
+// -- W22-M4b P0 debug.* (RenderExt.java L73 + bundle L191-193) -------------
+
+/** RenderExt.java L73 CheckPref `debug.renderSort` (default false — sort the
+ * draw batch by texture, bundle "渲染排序"). STORE-ONLY: the port's render
+ * pipeline keeps the upstream default draw order (no texture-sort pass). */
+export const renderSortPref = new CheckPref('debug.renderSort', false);
+
 // -- old ARC settings MindustryX surfaces (ArcOld; upstream keys are the
 //    legacy names themselves — bundle setting.*.name, no dots) ---------------
 
@@ -275,6 +323,56 @@ export const spawnerShowPref = new CheckPref('gameUI.spawnerWaveDisplay', true)
 /** RenderExt.java L69 `gameUI.mouseInfo` (upstream default: off; demo default on). */
 export const mouseInfoPref = new CheckPref('gameUI.mouseInfo', true)
   .addFallbackName('mdtx.mouseInfo');
+
+// -- W22-M4b P0 gameUI.* additions (LogicExt.java L26 + VarsX.kt L86-93) ----
+
+/** LogicExt.java L26 CheckPref `gameUI.invertMapClick` (default false — swaps
+ * the minimap left/right buttons; upstream reads it every update, L51).
+ * W22-M4b: STORE-ONLY — the minimap click layer lives in hud.ts (another
+ * agent's file; handover, see W22-M4b-PROGRESS.md). */
+export const invertMapClickPref = new CheckPref('gameUI.invertMapClick', false);
+/** VarsX.kt L86 SliderPref `gameUI.itemSelectionHeight` 4..12 (default 4,
+ * label rowsLabel — 建筑选择框行数). STORE-ONLY: the build-menu selection
+ * table row count is hud.ts (handover). */
+export const itemSelectionHeightPref = new SliderPref('gameUI.itemSelectionHeight', 4, 4, 12, 1, rowsLabel);
+/** VarsX.kt L91 SliderPref `gameUI.itemSelectionWidth` 4..12 (default 4,
+ * label columnsLabel — 建筑选择框列数). STORE-ONLY (hud.ts handover). */
+export const itemSelectionWidthPref = new SliderPref('gameUI.itemSelectionWidth', 4, 4, 12, 1, columnsLabel);
+
+// -- W22-M4b P0 — the VarsX flat keys (VarsX.kt L62-114; category "" — the
+//    key has no dot, Data.category = "" (SettingsV2.kt L161)) -----------------
+// All STORE-ONLY: their consumers live in unported modules / other agents'
+// files (see W22-M4b-PROGRESS.md for the per-key hook).
+
+/** VarsX.kt L63 SliderPref `additionInventoryColumns` 0..12 (default 0 — wider
+ * selection/inventory columns; upstream legacy fallback "blockInventoryWidth").
+ * STORE-ONLY (hud.ts inventory layout, handover). */
+export const additionInventoryColumnsPref = new SliderPref('additionInventoryColumns', 0, 0, 12);
+/** VarsX.kt L68 SliderPref `minimapSize` 40..400 step 10 (default 140).
+ * STORE-ONLY (minimap sizing is hud.ts, handover). */
+export const minimapSizePref = new SliderPref('minimapSize', 140, 40, 400, 10);
+/** VarsX.kt L77 CheckPref `staticShieldsBorder` (default false — patch 0017's
+ * force-shield static border). STORE-ONLY (patch 0017 unported). */
+export const staticShieldsBorderPref = new CheckPref('staticShieldsBorder', false);
+/** VarsX.kt L80 CheckPref `allUnlocked` (default false — 显示所有内容(含隐藏);
+ * toggled by the mappingTool 解禁 button, AdvanceToolTable.kt L95-96).
+ * STORE-ONLY (the content unlock layer is unported). */
+export const allUnlockedPref = new CheckPref('allUnlocked', false);
+/** VarsX.kt L71 CheckPref `arcTurretPlaceCheck` (default false — 炮台放置时显示
+ * 禁建范围). STORE-ONLY (ArcBuilds unported, C9). */
+export const arcTurretPlaceCheckPref = new CheckPref('arcTurretPlaceCheck', false);
+/** VarsX.kt L74 CheckPref `arcTurretPlacementItem` (default false — 炮台显示
+ * 不同弹药射程). STORE-ONLY (ArcBuilds unported, C9). */
+export const arcTurretPlacementItemPref = new CheckPref('arcTurretPlacementItem', false);
+/** VarsX.kt L101 SliderPref `maxSchematicSize` 64..257 (default
+ * Vars.maxSchematicSize = 64 — Vars.java L189; label schematicSizeLabel — 257
+ * shows 无限制/Unlimited). STORE-ONLY: the drag cap is a const in
+ * dialogs-schematics.ts L616 (handover). */
+export const maxSchematicSizePref = new SliderPref('maxSchematicSize', 64, 64, 257, 1, schematicSizeLabel);
+/** VarsX.kt L107 CheckPref `autoSelectSchematic` (default false — 蓝图自动选择).
+ * STORE-ONLY (schematic-dialog auto-filter unported). */
+export const autoSelectSchematicPref = new CheckPref('autoSelectSchematic', false);
+
 /** OverlayUI.kt L451 `gameUI.overlayButton` (upstream default: true). */
 export const overlayButtonPref = new CheckPref('gameUI.overlayButton', true)
   .addFallbackName('mdtx.gameUI.overlayButton');

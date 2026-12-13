@@ -1323,6 +1323,36 @@ function controlsDialog(): KeybindDialogImpl {
   return keybindDialogInstance;
 }
 
+// ---------------------------------------------------------------------------
+// Custom settings-menu categories (vanilla SettingsMenuDialog.categories)
+// ---------------------------------------------------------------------------
+
+/**
+ * Vanilla SettingsCategory (SettingsMenuDialog.java L685-693): a name + an
+ * icon + the per-category table. The port resolves the "@..." bundle name at
+ * registration time (bundleGet lives on the registrant's side) and builds a
+ * FRESH content table per show — the MindustryX patch 0022 SettingsTable
+ * behavior (`visible()` calls `tables.get(index).build()`, which for the
+ * settingV2 category re-runs SettingsV2.buildSettingsTable).
+ */
+export interface SettingsCategoryEntry {
+  /** The resolved category label. */
+  name: string;
+  /** The category icon (null → the icon-less text row, L359). */
+  icon: Drawable | null;
+  /** SettingsCategory's table.build() — a fresh Table per show. */
+  build(): Table;
+}
+
+/** Vanilla categories Seq (SettingsMenuDialog.java L46). */
+const settingsCategories: SettingsCategoryEntry[] = [];
+
+/** ui.settings.addCategory (SettingsMenuDialog.java L318-333) — how a mod
+ * (MindustryX Settings.java L13) appends its settings-menu category. */
+export function addSettingsCategory(entry: SettingsCategoryEntry): void {
+  settingsCategories.push(entry);
+}
+
 export function settingsDialog(): BaseDialog {
   const dialog = new BaseDialog(bundleGet('settings', 'Settings'), javaDialogStyle());
 
@@ -1346,7 +1376,11 @@ export function settingsDialog(): BaseDialog {
 
   const visible = (index: number): void => {
     prefs.clearChildren();
-    const tables = [game, graphics, sound, dev];
+    // Java visible() (SettingsMenuDialog.java L648-656): [game, graphics,
+    // sound, dev] + every registered category's table (patch 0022 makes the
+    // custom tables re-build on each show — c.build() here).
+    const tables: Table[] = [game, graphics, sound, dev];
+    for (const category of settingsCategories) tables.push(category.build());
     prefs.add(tables[index] ?? game);
   };
 
@@ -1364,6 +1398,15 @@ export function settingsDialog(): BaseDialog {
     menu.add(buttonOf(bundleGet('settings.game'), Icon.settings, style, isize, () => visible(0))).marginLeft(marg).row();
     menu.add(buttonOf(bundleGet('settings.graphics'), Icon.image, style, isize, () => visible(1))).marginLeft(marg).row();
     menu.add(buttonOf(bundleGet('settings.sound'), Icon.volumeUp, style, isize, () => visible(2))).marginLeft(marg).row();
+    // Vanilla v146 rebuildMenu L355-364 appends the custom-category buttons
+    // AFTER "dev"; the MindustryX client (patch 0022) moves them between
+    // "sound" and "language". The port keeps the 0022 placement — the
+    // categories only exist in the mdtx sessions replicating that client.
+    for (let i = 0; i < settingsCategories.length; i++) {
+      const category = settingsCategories[i];
+      const index = 4 + i; // Java L355: `int i = 4;` — dev is 3, custom 4+
+      menu.add(buttonOf(category.name, category.icon, style, isize, () => visible(index))).marginLeft(marg).row();
+    }
     menu.add(buttonOf(bundleGet('settings.language'), Icon.chat, style, isize, () => UI.language.show())).marginLeft(marg).row();
     // Java L350-352: "@settings.controls" (ui.controls::show) — shown when
     // !mobile || settings "keyboard" (always on desktop). Opens the
