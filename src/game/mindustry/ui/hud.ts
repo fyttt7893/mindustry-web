@@ -3499,10 +3499,14 @@ class ChatFragmentImpl extends Table {
     this.history.splice(1, 0, message);
     if (this.history.length > 20) this.history.pop();
 
-    // W22-N3: Java ChatFragment.sendMessage L236 — Call.sendChatMessage(message)
-    // when connected (the server validates + echoes the formatted line back
-    // via SendMessageCallPacket; no local echo on a real client).
-    if (netSendChatMessage(message)) return;
+    // Java ChatFragment.java L230: message = UI.formatIcons(message) — the
+    // ':icon:' markup resolves to the icon font glyphs before the wire.
+    const wire = formatIcons(message);
+
+    // W22-N3: Java L236 — Call.sendChatMessage(message) when connected (the
+    // server validates + echoes the formatted line back via
+    // SendMessageCallPacket; no local echo on a real client).
+    if (netSendChatMessage(wire)) return;
 
     // singleplayer echo (the net wave fires ClientChatEvent + remote sync)
     this.addMessage(`[accent]${Vars.player.name}:[white] ${message}`);

@@ -490,6 +490,17 @@ export class PacketWriter {
     this.out.push((v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
     return this;
   }
+  /** Writes.f. */
+  f(v: number): this {
+    const scratch = new DataView(new ArrayBuffer(4));
+    scratch.setFloat32(0, v);
+    for (let k = 0; k < 4; k++) this.out.push(scratch.getUint8(k));
+    return this;
+  }
+  /** Writes.bool. */
+  bool(v: boolean): this {
+    return this.b(v ? 1 : 0);
+  }
   /** Writes.b. */
   b(v: number): this {
     this.out.push(v & 0xff);
