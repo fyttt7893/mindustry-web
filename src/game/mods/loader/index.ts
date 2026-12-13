@@ -33,9 +33,9 @@ import { Liquids } from '@/game/mindustry/content/liquids';
 import { StatusEffects } from '@/game/mindustry/content/statuses';
 import { Mathf } from '@/game/arc/util/math';
 import { readZip, type ZipArchive } from './zip-reader';
-import { parseManifest, parseModJson, isSupported, type ModManifest } from './manifest';
+import { parseManifest, parseModJson, isSupported, legacyVersionWarning, type ModManifest } from './manifest';
 import {
-  parseModContent, registerModSprites, applyModBundles, findManifestEntry,
+  parseModContent, registerModSprites, registerModSounds, applyModBundles, findManifestEntry,
   detectJavaMod, type ContentParseResult, type JavaModInfo,
 } from './content-parser';
 import {
@@ -47,10 +47,13 @@ import {
   scanJavaClasses, javaShimNotes, JAVA_SHIM_NOTE,
 } from './java-shim';
 
-export { importZipBytes, listMods, removeMod, setModEnabled, getLoadStates, persistenceAvailable } from './mod-store';
+export { importZipBytes, listMods, removeMod, setModEnabled, getLoadStates, persistenceAvailable, manifestFromStored } from './mod-store';
 export { readZip, ZipArchive } from './zip-reader';
-export { parseManifest, isSupported, shortDescription, stripColors, ModLoadException, type ModManifest } from './manifest';
-export { parseModContent, modSpriteRegionName, detectJavaMod, type ContentParseResult, type JavaModInfo } from './content-parser';
+export { parseManifest, isSupported, shortDescription, stripColors, legacyVersionWarning, minMajorOf, LEGACY_VERSION_WARN, ModLoadException, type ModManifest } from './manifest';
+export {
+  parseModContent, modSpriteRegionName, detectJavaMod, registerModSounds, getModSounds,
+  type ContentParseResult, type JavaModInfo,
+} from './content-parser';
 export type { StoredMod, ModLoadState } from './mod-store';
 export {
   scanClassFile, scanJavaClasses, javaShimNotes,
@@ -237,6 +240,12 @@ async function doInitMods(): Promise<void> {
       const contentResult = parseModContent(stored.internalName, archive);
       applyModBundles(archive, contentResult);
       await registerModSprites(stored.internalName, archive, contentResult);
+      // W22-J1: sounds/*.ogg|.mp3 inventory + best-effort WebAudio decode
+      // (Java: FileTree.getAudioPath via the mod file tree; playback stub).
+      await registerModSounds(stored.internalName, archive, contentResult);
+
+      // W22-J1: minGameVersion < 146 → warn, never reject (legacy mod note)
+      const legacy = legacyVersionWarning(verified);
 
       if (detection.java) {
         // Java shim path (experimental): static class metadata extraction,
@@ -244,18 +253,21 @@ async function doInitMods(): Promise<void> {
         // scripts only for non-class mods — Scripts vs ClassLoader split).
         const scan = scanJavaClasses(archive, detection);
         const notes = javaShimNotes(verified, detection, scan, contentResult);
+        if (legacy != null) notes.unshift(legacy);
         contentResult.warnings.push(JAVA_SHIM_NOTE);
         recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null, notes });
         Log.info('mods', `loaded '${stored.displayName}' ${stored.version}: ${notes.join('; ')}`);
       } else {
         runModScripts(manifest, archive, contentResult);
 
-        recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null });
+        recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null, notes: legacy != null ? [legacy] : undefined });
         Log.info(
           'mods',
           `loaded '${stored.displayName}' ${stored.version}: `
           + `${contentResult.items} items, ${contentResult.liquids} liquids, ${contentResult.blocks} blocks, `
           + `${contentResult.bullets} bullets, ${contentResult.sprites} sprites, ${contentResult.bundleKeys} bundle keys`
+          + (contentResult.sounds.length > 0 ? `, ${contentResult.sounds.length} sounds` : '')
+          + (legacy != null ? ` [warning: ${legacy}]` : '')
           + (contentResult.patched.length > 0 ? `, patched: ${contentResult.patched.join(', ')}` : '')
           + (contentResult.errors.length > 0 ? ` (${contentResult.errors.length} file errors)` : ''),
         );

@@ -20,8 +20,7 @@
 
 import { parseManifest, parseModJson, ModLoadException, type ModManifest } from './manifest';
 import { readZip } from './zip-reader';
-import { findManifestEntry } from './content-parser';
-import { detectJavaMod } from './java-shim';
+import { findManifestEntry, detectJavaMod } from './content-parser';
 
 /** A mod as persisted in the store (zip bytes + manifest + state). */
 export interface StoredMod {
@@ -174,9 +173,9 @@ export async function importZipBytes(bytes: Uint8Array, fileName: string): Promi
 
   // W22-J1: .jar detection — manifest.java OR .class/.dex files in the
   // archive (Java loadMod L1175-1176 `(mainFile.exists() || meta.java)` +
-  // LoadedMod.isJava L1280-1282; implemented in java-shim.ts W22-J2). The
+  // LoadedMod.isJava L1280-1282; content-parser.ts detectJavaMod). The
   // store persists the flag so the mod list can badge Java mods.
-  const javaInfo = detectJavaMod(manifest, archive);
+  const javaInfo = detectJavaMod(archive, manifest);
 
   const existing = (await listMods()).find((m) => m.internalName === manifest.internalName);
   const mod: StoredMod = {

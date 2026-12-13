@@ -231,6 +231,7 @@ class ModsDialogImpl extends BaseDialog {
       const notes = state?.notes ?? [];
       const counts = state?.content != null
         ? `${state.content.items}i ${state.content.liquids}l ${state.content.blocks}b ${state.content.bullets}bl`
+          + (state.content.sounds.length > 0 ? ` ${state.content.sounds.length}snd` : '')
         : null;
       return { stored: mod, manifest, loadError, contentCounts: counts, notes };
     });
@@ -310,6 +311,10 @@ class ModsDialogImpl extends BaseDialog {
                   `[accent]${stripColors(row.stored.displayName)}[]\n`
                   + (shortDesc.length > 0 ? `[lightgray]${shortDesc}[]\n` : '')
                   + `[gray]v${row.stored.version}[] `
+                  // W22-J1: .jar mods badge (detected at import: mod.json
+                  // java/main flags or .class/.dex payload — Java mods show
+                  // the class icon in the vanilla browser).
+                  + (row.stored.java ? '[orange](Java)[] ' : '')
                   + (row.stored.enabled ? '' : `${bundleGet('mod.disabled')}[]`)
                   + stateText
                   + notesText,
@@ -386,6 +391,19 @@ class ModsDialogImpl extends BaseDialog {
       desc.row();
       desc.add(`${mod.version} (${bundleGet('mod.filename')}: ${mod.fileName})`).growX().wrap().padTop(2);
       desc.row();
+      // W22-J1: Java-mod badge line (resources load, class code never runs).
+      if (mod.java) {
+        desc.add('[orange]Java mod (experimental) — resources loaded, class code not executed[]').growX().wrap().padTop(2);
+        desc.row();
+      }
+      // W22-J1: minGameVersion, when the mod declares one (Java shows it in
+      // the version line of the browser detail view).
+      if (mod.minGameVersion != null && mod.minGameVersion !== '0') {
+        desc.add(bundleGet('mod.mingameversion', 'min game version')).padRight(10).color(Color.gray).top();
+        desc.row();
+        desc.add(mod.minGameVersion).growX().wrap().padTop(2);
+        desc.row();
+      }
       if (mod.description != null) {
         desc.add(bundleGet('editor.description')).padRight(10).color(Color.gray).top();
         desc.row();
