@@ -921,57 +921,11 @@ export function applyModBundles(archive: ZipArchive, result: ContentParseResult)
 }
 
 // ---------------------------------------------------------------------------
-// W22-J1 — .jar (Java) mod detection + sounds inventory
+// W22-J1 — mod sounds inventory (jar + zip)
 // ---------------------------------------------------------------------------
 
-/** Java mod detection result (Mods.loadMod L1121-1176 + LoadedMod.isJava
- *  L1280-1282). */
-export interface JavaModInfo {
-  /** true when the jar carries Java code: meta.java, meta.main, the main
-   *  class file being present, or ANY .class entry (W22-J1 lenient scan of
-   *  META-INF/ + package roots — Java checks only the main class path,
-   *  L1175-1176 `(mainFile.exists() || meta.java)`). */
-  java: boolean;
-  /** the fully-qualified main class (L1121-1122: meta.main, or the default
-   *  `<camelized-lowercase>.<camelized>Mod`). */
-  mainClass: string;
-  /** zip entry of the main class file when present (L1165:
-   *  mainClass.replace('.', '/') + ".class"), else null. */
-  mainClassFile: string | null;
-  /** every .class entry in the archive (root, packages, META-INF). */
-  classFiles: string[];
-}
-
-/**
- * Detects a Java-class mod (jar). Mirrors Mods.loadMod L1121-1123 + L1165-1183:
- * the main class defaults to `<name>.<CamelizedName>Mod` and is only
- * initialized when its .class entry exists (or meta.java forces it); the
- * isJava() definition (L1280-1282) adds meta.main != null. W22-J1 adds a
- * generic .class scan so jars without a mod.json main still count.
- */
-export function detectJavaMod(archive: ZipArchive, manifest: ModManifest): JavaModInfo {
-  // L1121-1122
-  const camelized = manifest.name.replaceAll(' ', '');
-  const mainClass = manifest.main == null
-    ? `${camelized.toLowerCase()}.${camelized}Mod`
-    : manifest.main;
-  // L1165: (mainClass.replace('.', '/') + ".class")
-  const mainClassPath = `${mainClass.replaceAll('.', '/')}.class`;
-  const mainClassFile = archive.getRooted(mainClassPath) != null || archive.get(mainClassPath) != null
-    ? mainClassPath
-    : null;
-
-  const classFiles = archive.names().filter((n) => n.toLowerCase().endsWith('.class'));
-
-  // (mainFile.exists() || meta.java) — L1175-1176 — plus isJava()'s
-  // meta.main != null (L1280-1282) and the W22-J1 lenient .class scan.
-  const java = manifest.java
-    || manifest.main != null
-    || mainClassFile != null
-    || classFiles.length > 0;
-
-  return { java, mainClass, mainClassFile, classFiles };
-}
+// (Java-class mod detection lives in java-shim.ts detectJavaMod — W22-J2;
+// the store/index loader imports it from there.)
 
 /** Decoded mod sound buffers: mod internalName → (sound name → AudioBuffer). */
 const modSoundBuffers = new Map<string, Map<string, AudioBuffer>>();

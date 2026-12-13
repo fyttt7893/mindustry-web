@@ -4,14 +4,18 @@
  * The web port has no JVM: .class bytecode is NEVER executed. A Java mod
  * loads through a three-stage downgrade ("垫片模式"):
  *
- *   1. detection  — mod.json `java`/`main` flags + .class/.dex presence in
- *                   the archive (Java LoadedMod.isJava + main-file existence).
- *   2. static metadata extraction — a JVM constant-pool scan pulls the UTF8
- *                   string literals out of every .class file (name/content
- *                   hints for the mod list) without running any code.
- *   3. resource passthrough — content/ JSON, sprites and bundles load via
- *                   the J1 loader unchanged; class logic is skipped with an
- *                   explicit log line ("Java code mod: resources loaded,
+ *   1. detection  — J1's detectJavaMod() (content-parser.ts): mod.json
+ *                   `java`/`main` flags, the main-class file or ANY .class
+ *                   payload (Java loadMod L1175-1176 + LoadedMod.isJava
+ *                   L1280-1282, plus the W22-J1 lenient scan).
+ *   2. static metadata extraction — a JVM constant-pool scan (below) pulls
+ *                   the UTF8 string literals out of every .class file
+ *                   (name/content hints for the mod list) without running
+ *                   any code. THIS FILE is the scanner.
+ *   3. resource passthrough — content/ JSON, sprites, bundles and sounds
+ *                   load via the J1 loader unchanged (index.ts calls the
+ *                   same stages for Java mods); class logic is skipped with
+ *                   an explicit log line ("Java code mod: resources loaded,
  *                   logic skipped (experimental)").
  *
  * Java references (v146, 1:1 查证):
@@ -25,14 +29,12 @@
  * - mindustry/mod/Plugin.java L3 — `public abstract class Plugin extends Mod`
  *   ("always hidden").
  * - Mods.java L1165 — main-class file inside the zip root:
- *   `mainClass.replace('.', '/') + ".class"`; L1165-1173 android uses
+ *   `mainClass.replace('.', '/') + ".class"`; L1163-1164 android uses
  *   "classes.dex" instead. L1173-1181 — the main class is only *initialized*
  *   when `(mainFile.exists() || meta.java) && enabled && Version.isAtLeast(..)`
  *   (and more); on iOS it throws ("Java class mods are not supported on
- *   iOS", L1183-1185) — the web port is the same class of platform: no
- *   bytecode execution, but unlike iOS it still loads the zip resources.
- * - Mods.java L1280-1282 — LoadedMod.isJava():
- *   `meta.java || main != null || meta.main != null`.
+ *   iOS", L1183-1185) — the web port is in the same no-JVM bucket, but
+ *   unlike iOS it still loads the zip resources.
  * - Mods.java L836-843 loadContent(): class mods' loadContent() runs BEFORE
  *   the JSON content folders (content.setCurrentMod(mod) L840-841); the shim
  *   mirrors the order by parsing resources and leaving the class stage empty.
@@ -55,55 +57,10 @@
 
 import type { ModManifest } from './manifest';
 import type { ZipArchive } from './zip-reader';
-import type { ContentParseResult } from './content-parser';
+import type { ContentParseResult, JavaModInfo } from './content-parser';
 
 // ---------------------------------------------------------------------------
-// 1. Java mod detection
-// ---------------------------------------------------------------------------
-
-/** Detection result (mirrors LoadedMod.isJava L1280 + loadMod L1165-1173). */
-export interface JavaModDetection {
-  /** Overall: is this a Java class mod? */
-  java: boolean;
-  /** mod.json `main` — the fully qualified main class, e.g. "com.foo.BarMod". */
-  mainClass: string | null;
-  /** Root-resolved zip entry of the main class (null when absent). */
-  mainEntry: string | null;
-  /** All root-resolved `.class` entry names. */
-  classEntries: string[];
-  /** classes.dex present (android packaging, loadMod L1163-1164). */
-  hasDex: boolean;
-}
-
-/** Detects whether an archive is a Java class mod (Mods.java L1163-1173). */
-export function detectJavaMod(manifest: ModManifest, archive: ZipArchive): JavaModDetection {
-  const root = archive.rootPrefix();
-  const classEntries: string[] = [];
-  let hasDex = false;
-  for (const name of archive.names()) {
-    const rel = root.length > 0 && name.startsWith(root) ? name.slice(root.length) : name;
-    if (rel.endsWith('.class')) classEntries.push(rel);
-    else if (rel === 'classes.dex') hasDex = true;
-  }
-
-  const mainClass = manifest.main != null && manifest.main.length > 0 ? manifest.main : null;
-  let mainEntry: string | null = null;
-  if (mainClass != null) {
-    // Mods.java L1165: mainClass.replace('.', '/') + ".class"
-    const path = `${mainClass.replaceAll('.', '/')}.class`;
-    mainEntry = archive.get(`${root}${path}`) != null || archive.get(path) != null ? path : null;
-  }
-
-  // LoadedMod.isJava() L1280-1282 (meta.java || main != null — the resolved
-  // `main` is only non-null when the class loaded) + mainFile.exists()
-  // (L1173). The port treats any .class/.dex payload as Java too: J1 stores
-  // `java` from the manifest alone, which misses unflagged class mods.
-  const java = manifest.java || mainClass != null || classEntries.length > 0 || hasDex;
-  return { java, mainClass, mainEntry, classEntries, hasDex };
-}
-
-// ---------------------------------------------------------------------------
-// 2. .class constant-pool scanner (JVM class file format, JVMS §4)
+// 1. .class constant-pool scanner (JVM class file format, JVMS §4)
 // ---------------------------------------------------------------------------
 
 /** One .class file scan: this/super class names + printable UTF8 literals. */
@@ -119,7 +76,7 @@ export interface ClassFileScan {
 /** JVM attribute + structural names — never mod metadata. */
 const JVM_NOISE = new Set([
   'Code', 'LineNumberTable', 'LocalVariableTable', 'LocalVariableTypeTable',
-  'SourceFile', 'InnerClasses', 'OuterClasses', 'EnclosingMethod', 'Signature',
+  'SourceFile', 'InnerClasses', 'EnclosingMethod', 'Signature',
   'StackMapTable', 'ConstantValue', 'Exceptions', 'MethodParameters',
   'BootstrapMethods', 'NestHost', 'NestMembers', 'PermittedSubclasses',
   'Deprecated', 'Record', 'Synthetic', 'RuntimeVisibleAnnotations',
@@ -127,7 +84,6 @@ const JVM_NOISE = new Set([
   'RuntimeInvisibleParameterAnnotations', 'RuntimeVisibleTypeAnnotations',
   'RuntimeInvisibleTypeAnnotations', 'AnnotationDefault', 'Module',
   'ModulePackages', 'ModuleMainClass', 'SourceDebugExtension', 'this',
-  'Ljava/lang/Object;', 'Code_attribute', 'MethodParameters',
 ]);
 
 const UTF8_BUDGET = 512;
@@ -137,7 +93,7 @@ function isUsefulLiteral(s: string): boolean {
   if (s.length === 0 || s.length > 256) return false;
   // descriptors ("()V", "Lcom/foo;"), signatures and binary names carry
   // ( ) ; / [ — everything useful for display is plain text.
-  if (/[();/[\]']/ .test(s)) return false;
+  if (/[();/[\]']/.test(s)) return false;
   if (JVM_NOISE.has(s)) return false;
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -161,7 +117,7 @@ export function scanClassFile(data: Uint8Array): ClassFileScan | null {
   const count = view.getUint16(p);
   p += 2;
 
-  const utf8Pool = new Map<number, string>(); // slot → text
+  const utf8Pool = new Map<number, string>(); // pool slot → text
   const classToUtf8 = new Map<number, number>(); // CONSTANT_Class slot → utf8 slot
   const decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -197,7 +153,7 @@ export function scanClassFile(data: Uint8Array): ClassFileScan | null {
       case 9: case 10: case 11: case 12: case 17: case 18: p += 4; break;
       case 15: p += 3; break; // MethodHandle: u1 kind + u2 index
       default:
-        return null; // unknown tag → malformed/unsupported (records etc. are fine, they aren't pool tags)
+        return null; // unknown tag → malformed/unsupported
     }
   }
 
@@ -226,7 +182,7 @@ export interface JavaClassScan {
   classes: number;
   /** .class files present but unreadable (malformed/truncated). */
   unreadable: number;
-  /** Binary name of the manifest main class when its file was found. */
+  /** Binary name of the main class when its file was found. */
   mainClassName: string | null;
   /** Superclass of the main class, e.g. "mindustry/mod/Mod" / Plugin. */
   mainSuperClass: string | null;
@@ -241,8 +197,11 @@ export interface JavaClassScan {
 const MAX_CONSTANTS = 256;
 const MAX_HINTS = 128;
 
-/** Scans every .class entry of the archive (never executes anything). */
-export function scanJavaClasses(archive: ZipArchive, detection: JavaModDetection): JavaClassScan {
+/**
+ * Scans every .class entry of the archive (never executes anything).
+ * Takes J1's detection result (JavaModInfo) — the .class list + main file.
+ */
+export function scanJavaClasses(archive: ZipArchive, info: JavaModInfo): JavaClassScan {
   const root = archive.rootPrefix();
   const result: JavaClassScan = {
     classes: 0, unreadable: 0, mainClassName: null, mainSuperClass: null,
@@ -251,8 +210,8 @@ export function scanJavaClasses(archive: ZipArchive, detection: JavaModDetection
   const seenConstants = new Set<string>();
   const seenSupers = new Set<string>();
 
-  for (const rel of detection.classEntries) {
-    const entry = archive.get(`${root}${rel}`) ?? archive.get(rel);
+  for (const name of info.classFiles) {
+    const entry = archive.get(name);
     if (entry == null) continue;
     const scan = scanClassFile(entry.data);
     if (scan == null) {
@@ -264,7 +223,9 @@ export function scanJavaClasses(archive: ZipArchive, detection: JavaModDetection
       seenSupers.add(scan.superClass);
       result.superClasses.push(scan.superClass);
     }
-    if (rel === detection.mainEntry) {
+    // J1's mainClassFile is the root-resolved "com/foo/BarMod.class" path.
+    const rel = root.length > 0 && name.startsWith(root) ? name.slice(root.length) : name;
+    if (rel === info.mainClassFile) {
       result.mainClassName = scan.thisClass;
       result.mainSuperClass = scan.superClass;
     }
@@ -287,7 +248,7 @@ export function scanJavaClasses(archive: ZipArchive, detection: JavaModDetection
 }
 
 // ---------------------------------------------------------------------------
-// 3. API shim surface — documented empty implementations
+// 2. API shim surface — documented empty implementations
 // ---------------------------------------------------------------------------
 
 /** arc.util.CommandHandler subset used by Mod.register*Commands (L36-43). */
@@ -413,7 +374,7 @@ export class ShimBlock {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Downgrade notes (load report for the mod list / logs)
+// 3. Downgrade notes (load report for the mod list / logs)
 // ---------------------------------------------------------------------------
 
 /** The load log line required by the W22-J2 downgrade contract. */
@@ -424,19 +385,19 @@ export const JAVA_SHIM_NOTE = 'Java code mod: resources loaded, logic skipped (e
  * mods dialog next to the content counts; the same first line is logged).
  */
 export function javaShimNotes(
-  manifest: ModManifest,
+  _manifest: ModManifest,
+  info: JavaModInfo,
   scan: JavaClassScan,
   _content: ContentParseResult,
 ): string[] {
   const notes = [JAVA_SHIM_NOTE];
-  const main = scan.mainClassName ?? manifest.main;
   const scanned = scan.classes + scan.unreadable;
   if (scanned === 0) {
     notes.push('no class files in archive (resource-only mod)');
   } else {
     notes.push(
       `${scanned} class file${scanned === 1 ? '' : 's'} scanned`
-      + `, main: ${main ?? 'unknown'}`
+      + `, main: ${scan.mainClassName ?? info.mainClass}`
       + (scan.mainSuperClass != null ? ` extends ${scan.mainSuperClass.replaceAll('/', '.')}` : ''),
     );
     if (scan.unreadable > 0) notes.push(`${scan.unreadable} class file(s) unreadable (skipped)`);

@@ -52,7 +52,7 @@ import { readZip } from './zip-reader';
 import { shortDescription, stripColors, type ModManifest } from './manifest';
 import {
   importZipBytes, listMods, removeMod, setModEnabled, getLoadStates,
-  type StoredMod,
+  manifestFromStored, type StoredMod,
 } from './mod-store';
 import {
   markFilePickerTarget, openFilePickerFor, type FilePickerRequest,
@@ -223,17 +223,7 @@ class ModsDialogImpl extends BaseDialog {
     const states = getLoadStates();
     this.modRows = stored.map((mod) => {
       const state = states.get(mod.internalName);
-      const manifest: ModManifest = {
-        name: mod.displayName,
-        internalName: mod.internalName,
-        displayName: mod.displayName,
-        author: mod.author,
-        version: mod.version,
-        description: mod.description,
-        subtitle: mod.subtitle,
-        minGameVersion: mod.minGameVersion,
-        main: null, hidden: false, java: mod.java, dependencies: [],
-      };
+      const manifest = manifestFromStored(mod);
       let loadError: string | null = state?.error ?? null;
       if (loadError == null && state != null && !state.loaded && mod.enabled) {
         loadError = bundleGet('mod.disabled');

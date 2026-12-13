@@ -36,25 +36,26 @@ import { readZip, type ZipArchive } from './zip-reader';
 import { parseManifest, parseModJson, isSupported, type ModManifest } from './manifest';
 import {
   parseModContent, registerModSprites, applyModBundles, findManifestEntry,
-  type ContentParseResult,
+  detectJavaMod, type ContentParseResult, type JavaModInfo,
 } from './content-parser';
 import {
   importZipBytes, listMods, removeMod, setModEnabled,
-  recordLoadState, getLoadStates, type StoredMod, type ModLoadState,
+  recordLoadState, getLoadStates, manifestFromStored,
+  type StoredMod, type ModLoadState,
 } from './mod-store';
 import {
-  detectJavaMod, scanJavaClasses, javaShimNotes, JAVA_SHIM_NOTE,
+  scanJavaClasses, javaShimNotes, JAVA_SHIM_NOTE,
 } from './java-shim';
 
 export { importZipBytes, listMods, removeMod, setModEnabled, getLoadStates, persistenceAvailable } from './mod-store';
 export { readZip, ZipArchive } from './zip-reader';
 export { parseManifest, isSupported, shortDescription, stripColors, ModLoadException, type ModManifest } from './manifest';
-export { parseModContent, modSpriteRegionName, type ContentParseResult } from './content-parser';
+export { parseModContent, modSpriteRegionName, detectJavaMod, type ContentParseResult, type JavaModInfo } from './content-parser';
 export type { StoredMod, ModLoadState } from './mod-store';
 export {
-  detectJavaMod, scanClassFile, scanJavaClasses, javaShimNotes,
+  scanClassFile, scanJavaClasses, javaShimNotes,
   javaShimRegistry, JavaModStub, ShimItem, ShimBlock, JAVA_SHIM_NOTE,
-  type JavaModDetection, type JavaClassScan, type ClassFileScan,
+  type JavaClassScan, type ClassFileScan,
 } from './java-shim';
 
 // ---------------------------------------------------------------------------
@@ -205,20 +206,7 @@ async function doInitMods(): Promise<void> {
   // Java orderedMods(): enabled mods in dependency order; the port sorts by
   // internal name (dependency resolution is out of scope — documented).
   for (const stored of mods) {
-    const manifest: ModManifest = {
-      name: stored.displayName,
-      internalName: stored.internalName,
-      displayName: stored.displayName,
-      author: stored.author,
-      version: stored.version,
-      description: stored.description,
-      subtitle: stored.subtitle,
-      minGameVersion: stored.minGameVersion,
-      main: null,
-      hidden: false,
-      java: stored.java,
-      dependencies: [],
-    };
+    const manifest = manifestFromStored(stored);
 
     if (!stored.enabled) {
       recordLoadState({ manifest, enabled: false, loaded: false, content: null, error: null });
@@ -239,9 +227,10 @@ async function doInitMods(): Promise<void> {
       if (metaEntry == null) throw new Error('Invalid file: No mod.json found.');
       const verified = parseManifest(parseModJson(metaEntry.text));
 
-      // Java mod detection (W22-J2): manifest java/main flags + .class/.dex
-      // presence (LoadedMod.isJava L1280 + loadMod L1165-1173).
-      const detection = detectJavaMod(verified, archive);
+      // Java mod detection (W22-J2 reuses J1's detectJavaMod): manifest
+      // java/main flags + the main-class file or any .class payload
+      // (LoadedMod.isJava L1280 + loadMod L1175-1176).
+      const detection: JavaModInfo = detectJavaMod(archive, verified);
 
       // bundles first, then sprites, then content (see file header) — the
       // resource stage runs identically for Java mods (resource passthrough).
@@ -254,7 +243,7 @@ async function doInitMods(): Promise<void> {
         // no bytecode execution. Scripts never run for class mods (Java runs
         // scripts only for non-class mods — Scripts vs ClassLoader split).
         const scan = scanJavaClasses(archive, detection);
-        const notes = javaShimNotes(verified, scan, contentResult);
+        const notes = javaShimNotes(verified, detection, scan, contentResult);
         contentResult.warnings.push(JAVA_SHIM_NOTE);
         recordLoadState({ manifest, enabled: true, loaded: true, content: contentResult, error: null, notes });
         Log.info('mods', `loaded '${stored.displayName}' ${stored.version}: ${notes.join('; ')}`);
