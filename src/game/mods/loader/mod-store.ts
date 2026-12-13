@@ -20,7 +20,7 @@
 
 import { parseManifest, parseModJson, ModLoadException, type ModManifest } from './manifest';
 import { readZip } from './zip-reader';
-import { findManifestEntry } from './content-parser';
+import { findManifestEntry, detectJavaMod } from './content-parser';
 
 /** A mod as persisted in the store (zip bytes + manifest + state). */
 export interface StoredMod {
@@ -133,6 +133,31 @@ export interface ModLoadOutcome {
   error: string | null;
 }
 
+/** ModManifest reconstructed from a stored record (advisory ModMeta fields
+ * at their defaults — they are re-parsed from the zip at load time,
+ * Java loadMod L1114 findMeta). Used by index.ts + mods-dialog.ts. */
+export function manifestFromStored(stored: StoredMod): ModManifest {
+  return {
+    name: stored.displayName,
+    internalName: stored.internalName,
+    displayName: stored.displayName,
+    author: stored.author,
+    version: stored.version,
+    description: stored.description,
+    subtitle: stored.subtitle,
+    minGameVersion: stored.minGameVersion,
+    main: null,
+    repo: null,
+    hidden: false,
+    java: stored.java,
+    dependencies: [],
+    softDependencies: [],
+    texturescale: 1,
+    pregenerated: false,
+    legacyCompatible: false,
+  };
+}
+
 /**
  * Mods.importMod + loadMod meta step: parse the manifest out of the zip
  * bytes and persist the archive. Same internalName replaces the old entry
@@ -146,6 +171,11 @@ export async function importZipBytes(bytes: Uint8Array, fileName: string): Promi
   }
   const manifest = parseManifest(parseModJson(metaEntry.text));
 
+  // W22-J1: .jar detection — manifest.java OR class files in the archive
+  // (Java loadMod L1175-1176 `(mainFile.exists() || meta.java)`; the store
+  // persists the flag so the mod list can badge Java mods without unzip).
+  const javaInfo = detectJavaMod(archive, manifest);
+
   const existing = (await listMods()).find((m) => m.internalName === manifest.internalName);
   const mod: StoredMod = {
     internalName: manifest.internalName,
@@ -157,7 +187,7 @@ export async function importZipBytes(bytes: Uint8Array, fileName: string): Promi
     minGameVersion: manifest.minGameVersion,
     fileName,
     enabled: existing?.enabled ?? true,
-    java: manifest.java,
+    java: manifest.java || javaInfo.java,
     importedAt: Date.now(),
     zip: bytes.slice().buffer as ArrayBuffer,
   };
