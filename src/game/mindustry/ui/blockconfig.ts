@@ -46,6 +46,7 @@ import { Table } from '@/game/arc/scene/table';
 import type { Group } from '@/game/arc/scene/element';
 import { ButtonGroup, ScrollPane, openOsTextInput } from '@/game/arc/scene/widgets';
 import type { TextField, ImageButton } from '@/game/arc/scene/widgets';
+import { requestText } from '@/game/platform/textinput';
 import { BaseDialog } from '@/game/arc/scene/dialog';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
 import type { TextureRegion } from '@/game/arc/graphics/region';
@@ -434,15 +435,26 @@ function buildConstructConfig(table: Table, build: ConstructBuild): void {
 function buildMessageConfig(table: Table, build: MessageBuild): void {
   table.button(Icon.pencil, Styles.cleari, () => {
     // Java L111-124 (mobile branch): the OS input dialog replaces the whole
-    // edit dialog — the web openOsTextInput bar is the getTextInput analog.
-    if (Vars.mobile && openOsTextInput({
-      text: build.message.toString(),
-      multiline: true,
-      maxLength: build.maxTextLength,
-      accepted: (str: string) => {
-        if (str !== build.message.toString()) build.configure(str);
-      },
-    })) {
+    // edit dialog. W22-M1 (Issue 3): on touch devices the browser-native
+    // prompt is the OS-input analog (window.prompt — single-line; the
+    // multiline message is preserved as the prefilled text, typed newlines
+    // are the documented prompt limitation); non-touch mobile-mode keeps
+    // the web openOsTextInput bar as the getTextInput analog.
+    const accepted = (str: string): void => {
+      if (str !== build.message.toString()) build.configure(str);
+    };
+    if (Vars.mobile
+      && (requestText({
+        text: build.message.toString(),
+        multiline: true,
+        maxLength: build.maxTextLength,
+      }, accepted)
+        || openOsTextInput({
+          text: build.message.toString(),
+          multiline: true,
+          maxLength: build.maxTextLength,
+          accepted,
+        }))) {
       // Java calls deselect() here (→ config.hideConfig()); our Building.deselect
       // is a UI-wave stub, so call the fragment directly.
       blockConfig.hideConfig();

@@ -23,6 +23,7 @@ import { Core } from '../../core';
 import { Mathf, Vec2, Rect } from '../util/math';
 import { KeyCode } from '../input/input';
 import { SystemCursor, cursor as setCursor, restoreCursor } from '../graphics/cursor';
+import { requestText } from '../../platform/textinput';
 
 const tmpColor = new Color();
 
@@ -1610,27 +1611,42 @@ export class TextField extends Element {
 
   /**
    * The OS text-input dialog body (Java TextField.addInputDialog L180-198).
-   * openOsTextInput dedups by owner, so the DOM-gesture open (user-activation
-   * window) and this queued scene tapped call cannot open two bars.
+   * W22-M1 (Issue 3): touch devices collect the text through the browser-
+   * NATIVE prompt (platform/textinput.ts requestText — window.prompt is the
+   * exact analog of the Android AlertDialog behind Core.input.getTextInput,
+   * AndroidInput.java L136-195); the sync-native modal also means no canvas
+   * gesture can leak while it is open. Non-touch (e.g. `?device=mobile` on a
+   * desktop) keeps the W15-P2 DOM keyboard bar (openOsTextInput, which dedups
+   * by owner — the DOM-gesture open inside the user-activation window and
+   * this queued scene tapped call cannot open two bars).
    */
   protected openOsInputDialog(): void {
+    const accepted = (text: string): void => {
+      // Java L191-194: clearText(); appendText(text); change();
+      // (setOnscreenKeyboardVisible(false) — the input surface's removal
+      // blurs its field, the web equivalent.)
+      this.clearText();
+      this.appendText(text);
+      this.change();
+    };
+    const canceled = (): void => {
+      // Java L195-199: `if(hasKeyboard()) scene.setKeyboardFocus(null);`
+      const scene = this.getScene();
+      if (scene != null && scene.getKeyboardFocus() === this) scene.setKeyboardFocus(null);
+    };
+    if (requestText({
+      text: this.getText(),
+      maxLength: this.maxLength > 0 ? this.maxLength : undefined,
+      canceled,
+    }, accepted)) {
+      return;
+    }
     openOsTextInput({
       owner: this,
       text: this.getText(),
       maxLength: this.maxLength > 0 ? this.maxLength : undefined,
-      accepted: (text: string) => {
-        // Java L191-194: clearText(); appendText(text); change();
-        // (setOnscreenKeyboardVisible(false) — the bar's removal blurs its
-        // field, the web equivalent.)
-        this.clearText();
-        this.appendText(text);
-        this.change();
-      },
-      canceled: () => {
-        // Java L195-199: `if(hasKeyboard()) scene.setKeyboardFocus(null);`
-        const scene = this.getScene();
-        if (scene != null && scene.getKeyboardFocus() === this) scene.setKeyboardFocus(null);
-      },
+      accepted,
+      canceled,
     });
   }
 

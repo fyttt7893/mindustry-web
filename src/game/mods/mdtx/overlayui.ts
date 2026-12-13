@@ -58,7 +58,7 @@ import { Styles, Pal } from '@/game/mindustry/ui/styles';
 import { Icon } from '@/game/mindustry/ui/icons';
 import { UI } from '@/game/mindustry/ui/ui';
 import { mdt } from './mdtx-bundle';
-import { CheckPref } from './settings';
+import { overlayButtonPref } from './settings';
 
 /** Vars.java L139: iconLarge = 8*5, iconMed = 8*4, iconSmall = 8*3
  * (Scl.scl() is 1 on desktop). */
@@ -188,9 +188,11 @@ export class OverlayWindow extends Table {
     this.name = name;
     this.title = title;
     this.content = content;
-    this.data = appSettings().getJson<WindowData>(`mdtx.overlayUI.${name}`, {
-      enabled: false, pinned: false, cx: 0, cy: 0,
-    });
+    // OverlayUI.kt L55 `SettingsV2.Data<WindowData>(name, ...)` — the window
+    // data persists under the BARE window name (upstream Core.settings key;
+    // W20-W21 used `mdtx.overlayUI.<name>` — migrated once on load, the same
+    // addFallback mechanism as settings.ts)
+    this.data = loadWindowData(name);
     this.titleLabel = new Label(title);
     this.titleLabel.setEllipsis(true);
     this.rebuild();
@@ -231,7 +233,8 @@ export class OverlayWindow extends Table {
   }
 
   private persist(): void {
-    appSettings().putJson(`mdtx.overlayUI.${this.name}`, this.data);
+    // upstream key = the bare window name (OverlayUI.kt L55)
+    appSettings().putJson(this.name, this.data);
   }
 
   /** OverlayUI.kt L322-392 rebuild() — edit chrome vs. preview passthrough. */
@@ -430,8 +433,32 @@ export function registerWindow(
   return win;
 }
 
-/** OverlayUI.kt L451 `showOverlayButton = CheckPref("gameUI.overlayButton", true)`. */
-export const overlayButtonPref = new CheckPref('mdtx.gameUI.overlayButton', true);
+/** OverlayUI.kt L451 `showOverlayButton = CheckPref("gameUI.overlayButton", true)`
+ * (moved to settings.ts with the other SettingsV2 prefs in W22-M4). */
+
+/** The window-data load + one-time legacy-key migration (`mdtx.overlayUI.<name>`
+ * → the upstream bare-name key, SettingsV2.addFallback semantics). */
+function loadWindowData(name: string): WindowData {
+  const def: WindowData = { enabled: false, pinned: false, cx: 0, cy: 0 };
+  try {
+    const s = appSettings();
+    const legacyKey = `mdtx.overlayUI.${name}`;
+    const current = s.has(name) ? s.getJson<WindowData>(name, def) : def;
+    const legacy = s.has(legacyKey) ? s.getJson<WindowData>(legacyKey, def) : null;
+    if (legacy != null) {
+      // upstream: only copy while unmodified, always consume the legacy key
+      if (!s.has(name) || (current.enabled === def.enabled && current.pinned === def.pinned
+        && current.cx === def.cx && current.cy === def.cy)) {
+        s.putJson(name, legacy);
+      }
+      s.remove(legacyKey);
+      return s.getJson<WindowData>(name, def);
+    }
+    return current;
+  } catch {
+    return def;
+  }
+}
 
 /** OverlayUI.toggle (OverlayUI.kt L591-597). */
 export function toggle(): void {

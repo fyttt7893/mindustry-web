@@ -48,6 +48,7 @@ import {
   Label, Image, ImageButton, ScrollPane, ButtonGroup, TextField, TextButton, ImageButtonStyle, TextFieldStyle,
   openOsTextInput,
 } from '@/game/arc/scene/widgets';
+import { requestText } from '@/game/platform/textinput';
 
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { TextureRegionDrawable } from '@/game/arc/scene/drawable';
@@ -3415,16 +3416,30 @@ class ChatFragmentImpl extends Table {
       // hidden DOM input would steal focus back from the OS bar's field.
       if (Vars.mobile) {
         this.shownFlag = true;
+        const accepted = (text: string): void => {
+          // Java order (L248-251): setText → sendMessage → hide (hide
+          // clears the field, so it must run AFTER the send reads it).
+          this.chatfield?.setText(text);
+          this.sendMessage();
+          this.hide();
+        };
+        const canceled = (): void => this.hide();
+        // W22-M1 (Issue 3): touch devices use the browser-native prompt
+        // (ChatFragment.java L244-254 mobile branch → Core.input.getTextInput;
+        // the Java TextInput carries no title here, so the prompt heading
+        // stays empty too).
+        if (requestText({
+          maxLength: Vars.maxTextLength,
+          canceled,
+        }, accepted)) {
+          return;
+        }
+        // Non-touch mobile-mode (e.g. ?device=mobile on a desktop): the
+        // W15-P2 DOM keyboard bar.
         openOsTextInput({
           maxLength: Vars.maxTextLength,
-          accepted: (text: string) => {
-            // Java order (L248-251): setText → sendMessage → hide (hide
-            // clears the field, so it must run AFTER the send reads it).
-            this.chatfield?.setText(text);
-            this.sendMessage();
-            this.hide();
-          },
-          canceled: () => this.hide(),
+          accepted,
+          canceled,
         });
       } else {
         Core.scene?.setKeyboardFocus(this.chatfield);

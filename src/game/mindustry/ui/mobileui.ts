@@ -43,6 +43,7 @@ import type { Touchable } from '@/game/arc/scene/element';
 import { Table, WidgetGroup } from '@/game/arc/scene/table';
 import type { Cell } from '@/game/arc/scene/table';
 import { ImageButton, Label, TextField, Image, openOsTextInput } from '@/game/arc/scene/widgets';
+import { requestText } from '@/game/platform/textinput';
 import { Dialog } from '@/game/arc/scene/dialog';
 import { Color } from '@/game/arc/graphics/color';
 import { Draw } from '@/game/arc/graphics/batch';
@@ -581,8 +582,13 @@ function showSchematicSave(): void {
  *
  * MOBILE branch (Java L317-330): the OS input dialog
  * (`Core.input.getTextInput(new TextInput{ title, text, maxLength, accepted })`)
- * — the desktop Dialog NEVER opens on phones. Port: the W15-P2 DOM keyboard
- * bar (arc/scene/widgets.ts openOsTextInput — the same bridge chat
+ * — the desktop Dialog NEVER opens on phones. W22-M1 (Issue 3): on touch
+ * devices the browser-native prompt is the OS-input analog
+ * (platform/textinput.ts requestText — window.prompt(title, current); the
+ * sync-native modal sidesteps the soft-keyboard problems of the custom
+ * bar: covering, layout jump, focus delay). Non-touch mobile-mode
+ * (`?device=mobile` on a desktop) keeps the W15-P2 DOM keyboard bar
+ * (arc/scene/widgets.ts openOsTextInput — the same bridge chat
  * (hud.ts ChatFragment.toggle) and message-block config (blockconfig.ts)
  * use). This is also the R9-4 layout fix for this file: the desktop Dialog's
  * fixed 330f field + 30f margins ≈ 452 UI units overflows a 393-CSS-px screen
@@ -597,6 +603,17 @@ function promptText(
   titleText: string, text: string, textLength: number, def: string,
   confirmed: (text: string) => void,
 ): void {
+  // W22-M1: touch devices → window.prompt (requestText handles the
+  // allowEmpty=false refusal + maxLength slicing).
+  if (requestText({
+    title: titleText,
+    message: text,
+    text: def,
+    maxLength: textLength,
+    allowEmpty: false,
+  }, confirmed)) {
+    return;
+  }
   if (Vars.mobile && openOsTextInput({
     title: titleText,
     text: def,
