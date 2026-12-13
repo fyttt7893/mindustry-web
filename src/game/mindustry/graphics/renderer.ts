@@ -27,6 +27,17 @@
  * graphicsWidth / camerascale. Zoom bounds: minZoom 1.5 / maxZoom 6 for
  * cutscenes, minZoomInGame 0.5 / maxZoomInGame 6 in gameplay.
  *
+ * W22-R5 zoom audit (measured, do NOT "fix"): the chain above is 1:1 with
+ * Java and pixel-verified equivalent — Java xvfb (1280x720, DPR 1) renders
+ * 32 px/tile at default zoom, and so does this port (js-ingame.png
+ * autocorrelation: exact 32-px period on both axes). The DPR mapping is
+ * ALSO equivalent: Java HdpiMode.logical (SdlConfig.java L11 — graphics
+ * width is LOGICAL px, GL viewport is the physical back buffer, SdlGraphics
+ * L124-130 + L93) gives camerascale CSS-px per world unit; the port's
+ * camera.width = cssWidth/camerascale + viewport = backing px (webapp.ts
+ * applyResize) gives exactly the same. Tile size in CSS px = 8 × camerascale
+ * on BOTH sides at any DPR — no constant to re-tune.
+ *
  * ─── Frame maintenance (R-E fix) ────────────────────────────────────────────
  * Java drives Renderer.update() from the application loop; our launcher's
  * render callback calls renderer.draw() only — so draw() runs the same
@@ -318,15 +329,26 @@ class RendererImpl {
   }
 
   /**
-   * Java SettingsMenuDialog L545-557 — apply the "linear" atlas filter
-   * setting (desktop default ON) to every atlas page texture. Exposed for the
-   * settings live-toggle callback (Java L546-550; dialogs.ts L1526 currently
-   * registers the pref without the callback — see W21-A2 handoff).
+   * Java SettingsMenuDialog L540-552 — apply the "linear" atlas filter
+   * setting (desktop default ON, `checkPref("linear", !mobile, …)` at L540;
+   * L547-552 applies linear to every atlas page at startup when enabled) to
+   * every atlas page texture. Exposed for the settings live-toggle callback
+   * (Java L541-544; dialogs.ts registers it with this method).
+   *
+   * W22-R5 filter audit: this is the Java-faithful state — Mindustry desktop
+   * defaults to LINEAR filtering ("Linear Filtering" setting, bundle key
+   * setting.linear.name — present in the running v146 jar AND the v160.8
+   * ref; GLTexture.java L18-19 default NEAREST only covers textures nobody
+   * re-filters, and the atlas startup loop overrides it to linear).
+   * switching the atlas to NEAREST would DEViate from vanilla; nearest is
+   * correct only for the minimap (MinimapRenderer.java L215/L227 → minimap.ts
+   * uploadFull). Measured color check: java vs port central-crop RGB
+   * percentiles match within ~1-2/255 per channel.
    */
   applyAtlasFilterSetting(): void {
     const atlas = Core.atlas;
     if (atlas === null) return;
-    // Java L545: default `!mobile` (desktop ON); L547: linear when on,
+    // Java L540: default `!mobile` (desktop ON); L541-552: linear when on,
     // nearest when off.
     const filter: TextureFilterName = settings.getBool('linear', !Vars.mobile) ? 'linear' : 'nearest';
     for (const tex of atlas.textures) {
