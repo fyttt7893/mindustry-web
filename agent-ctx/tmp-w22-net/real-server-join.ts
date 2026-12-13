@@ -24,7 +24,7 @@ import {
 import { CRC32 } from '@/game/arc/util/io';
 
 const PROXY = 'ws://127.0.0.1:3001/';
-const SERVER_HOST = '127.0.0.1';
+const SERVER_HOST = '213.165.76.25';
 const SERVER_PORT = 6567;
 
 let failures = 0;
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
 
   // 3) drive frames; collect server packets
   ws.addEventListener('message', (ev) => {
-    if (typeof ev.data === 'string') return; // control json
+    if (typeof ev.data === 'string') { console.log('  [ctrl]', ev.data.slice(0, 160)); return; }
     ev.data.arrayBuffer?.().then?.((buf: ArrayBuffer) => {
       const data = new Uint8Array(buf);
       if (data[0] === 0x01) {
