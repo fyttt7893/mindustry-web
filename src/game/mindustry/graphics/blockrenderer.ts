@@ -2361,12 +2361,31 @@ class BlockRendererImpl {
 
     this.tileview.length = 0;
     this.consumerView.length = 0;
-    // Java grows the camera bounds by 2 tiles; the quadtree's spatial order is
-    // reproduced with row-major (y-major) iteration for stable painter order.
-    const x1 = Math.max(0, avgx - rangex - 2);
-    const y1 = Math.max(0, avgy - rangey - 2);
-    const x2 = Math.min(world.width() - 1, avgx + rangex + 2);
-    const y2 = Math.min(world.height() - 1, avgy + rangey + 2);
+    // Java BlockRenderer.processBlocks (BlockRenderer.java L554): the visible
+    // tile set comes from a quadtree intersect over
+    // `camera.bounds(Tmp.r3).grow(tilesize * 2f)` — each tile's hitbox being
+    // `setCentered(worldx + block.offset, worldy + block.offset, clipSize,
+    // clipSize)` (BlockQuadtree.hitbox, BlockRenderer.java L909-911) with
+    // clipSize = max(clipSize, size*tilesize) (Block.java L1418) — i.e. a tile
+    // joins tileview when its clipSize hitbox OVERLAPS the camera bounds grown
+    // by 16 world units (effective edge margin 16 + clipSize/2 = 20u for 1×1).
+    // The old ±2-tile box (16u) was 4u short on every side: conveyors/belts
+    // and their in-transit items entered the screen a tile late — the "edge
+    // item clipping" residual (W21-A3 §5.4). The quadtree's spatial order is
+    // reproduced with row-major (y-major) iteration for stable painter order;
+    // membership is now the exact Java rect test.
+    const grow = Vars.tilesize * 2;
+    const bx1 = cam.position.x - cam.width / 2 - grow;
+    const by1 = cam.position.y - cam.height / 2 - grow;
+    const bx2 = cam.position.x + cam.width / 2 + grow;
+    const by2 = cam.position.y + cam.height / 2 + grow;
+    // candidate integer tile box: grown bounds ± 1 tile headroom for the
+    // clipSize/2 overhang (Java's quadtree reaches tiles whose hitbox — up to
+    // clipSize/2 beyond the tile rect — pokes into the grown bounds).
+    const x1 = Math.max(0, Math.floor(bx1 / Vars.tilesize) - 1);
+    const y1 = Math.max(0, Math.floor(by1 / Vars.tilesize) - 1);
+    const x2 = Math.min(world.width() - 1, Math.ceil(bx2 / Vars.tilesize));
+    const y2 = Math.min(world.height() - 1, Math.ceil(by2 / Vars.tilesize));
     // Java scanTiles L566/L579-581: Team pteam = player.team(); every tile in
     // the grown bounds contributes its building to tileWithConsumerView when
     // it has consumers and is on the player's team (multiblock proxy tiles
@@ -2376,10 +2395,18 @@ class BlockRendererImpl {
     for (let y = y1; y <= y2; y++) {
       for (let x = x1; x <= x2; x++) {
         const tile = world.rawTile(x, y);
-        this.tileview.push(tile);
-        const build = tile.build;
-        if (build !== null && tile.block.hasConsumers && build.team === pteam) {
-          this.consumerView.push(build);
+        // clipSize hitbox overlap (Java BlockQuadtree.hitbox + arc
+        // Rect.overlaps — strict inequalities; air's clipSize is the tile
+        // itself after init).
+        const cs = tile.block.clipSize > 0 ? tile.block.clipSize : Vars.tilesize;
+        const cx = tile.worldx() + tile.block.offset;
+        const cy = tile.worldy() + tile.block.offset;
+        if (cx - cs / 2 < bx2 && cx + cs / 2 > bx1 && cy - cs / 2 < by2 && cy + cs / 2 > by1) {
+          this.tileview.push(tile);
+          const build = tile.build;
+          if (build !== null && tile.block.hasConsumers && build.team === pteam) {
+            this.consumerView.push(build);
+          }
         }
       }
     }
