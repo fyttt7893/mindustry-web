@@ -355,12 +355,13 @@ class RendererImpl {
    * renderer, documented deviation, the path is practically unreachable on
    * WebGL2). */
   private setupBloom(): void {
+    if (this.gl === null) return; // headless — no GL context to bloom with
     try {
       if (this.bloom !== null) {
         this.bloom.dispose();
         this.bloom = null;
       }
-      this.bloom = new Bloom(this.gl as GL, true);
+      this.bloom = new Bloom(this.gl, true);
     } catch (e) {
       settings.put('bloom', false);
       Log.err('renderer', `bloom setup failed (Java setupBloom L284-287): ${e instanceof Error ? e.message : String(e)}`);

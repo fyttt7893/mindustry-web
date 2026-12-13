@@ -886,6 +886,10 @@ function closeActiveJoin(): void {
     clearInterval(join.udpRegisterTimer);
     join.udpRegisterTimer = null;
   }
+  if (join.pingTimer !== null) {
+    clearInterval(join.pingTimer);
+    join.pingTimer = null;
+  }
   if (join.keepAliveTimer !== null) {
     clearInterval(join.keepAliveTimer);
     join.keepAliveTimer = null;
@@ -1138,8 +1142,9 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
   // onWorldLoaded callback).
   state.set(State.playing);
   // Java gates the whole Logic wave section on !net.active() — from here on
-  // the SERVER owns waves (they arrive as in-world packets, not ported yet);
-  // the client must not tick the timer or spawn enemies locally.
+  // the SERVER owns waves (they arrive as in-world packets — the 1s
+  // stateSnapshot broadcast above — landing in W22-L1r); the client must not
+  // tick the timer or spawn enemies locally.
   state.isNetClient = true;
   const confirm = new Uint8Array(6);
   confirm[0] = 0; // u16 frame length = 4
@@ -1161,7 +1166,93 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
     routeInWorldPacket(join, q.id, q.data);
     if (activeJoin !== join || join.cancelled || join.failed) return;
   }
+  // Java NetClient.update (L657-663): state.isGame() && !connecting → sync()
+  // from the next tick — the ping half starts here (W22-L1r).
+  startPingLoop(join);
   join.handlers.onWorldLoaded(netViewPos !== null ? { ...netViewPos } : { x: 0, y: 0 });
+}
+
+// ===========================================================================
+// W22-L1r — the first in-world sync slices: stateSnapshot receive (UDP) +
+// the sync() ping loop (TCP). Java NetClient.java L402-410/L613-655/L761-786.
+// ===========================================================================
+
+/**
+ * Java NetClient.stateSnapshot (NetClient.java L613-655). Wire payload (the
+ * generated writer: primitives + TypeIO.writeBytes L1280-1283 for coreData):
+ * [f32 waveTime][i32 wave][i32 enemies][bool paused][bool gameOver]
+ * [i32 timeData][i8 tps][i64 rand0][i64 rand1][s16 len][coreData bytes],
+ * where coreData = [u8 teamCount]{ [u8 teamId] ItemModule.write } (NetServer
+ * writeStateSnapshot L1130-1150 — every core of a team shares the team
+ * ItemModule, so the first core's items ARE the team resource counts).
+ *
+ * Port gaps (documented, TODO next wave): universe.updateNetSeconds (L635 —
+ * the port has no net-seconds of the in-game date); the 20s entity-snapshot
+ * timeout (L666-672, armed by entitySnapshot L562) is NOT armed — without
+ * the entity layer it would disconnect a live client mid-session.
+ */
+function handleStateSnapshotPacket(data: Uint8Array): void {
+  const read = new PacketReader(data);
+  const waveTime = read.f();
+  const wave = read.i();
+  const enemies = read.i();
+  const paused = read.bool();
+  const gameOver = read.bool();
+  const timeData = read.i();
+  const tps = read.b();
+  const rand0 = read.l();
+  const rand1 = read.l();
+  const coreData = read.bytes(read.s());
+
+  // Java L641-650 parses coreData BEFORE applying anything (one try block —
+  // a malformed snapshot applies nothing); same structure here.
+  const coreRead = new Reads(wrapBytes(coreData));
+  const teamCount = coreRead.b();
+  const coreItems: ItemModule[] = [];
+  for (let i = 0; i < teamCount; i++) {
+    const teamData = state.teams.get(Team.get(coreRead.b()));
+    const core = teamData.cores.length > 0 ? teamData.cores[0] : null;
+    const items = (core as { items?: ItemModule | null } | null)?.items;
+    coreItems.push(items instanceof ItemModule ? items : new ItemModule());
+    coreItems[i].read(coreRead, false);
+  }
+
+  if (wave > state.wave) {
+    state.wave = wave;
+    Events.fire(new WaveEvent());
+  }
+
+  state.gameOver = gameOver;
+  state.wavetime = waveTime;
+  state.wave = wave;
+  state.enemies = enemies;
+  if (!state.isMenu) {
+    state.set(paused ? State.paused : State.playing);
+  }
+  state.serverTps = tps & 0xff;
+
+  // L630-633 — GlobalVars.rand seeds (bigint-exact; Logic op rand parity).
+  logicRand.setState(rand0, rand1);
+
+  // L635 — universe.updateNetSeconds(timeData): port gap (see header TODO).
+  void timeData;
+}
+
+/**
+ * Java NetClient.sync() (L761-786), ping half only: pingTime =
+ * Timekeeper.ofSeconds(1f) (L45) polls Call.ping(Time.millis()) (L402-405) —
+ * [i64] over TCP; the server body echoes pingResponse (L407-410), handled
+ * in handleFrame above. The clientSnapshot (66ms) and clientPlanSnapshot
+ * (0.5s) halves stay TODO: the port's joined client has no live unit or
+ * BuildPlan state to serialize yet (the player-unit control layer is the
+ * remaining in-world work).
+ */
+function startPingLoop(join: ActiveJoin): void {
+  if (join.pingTimer !== null) return;
+  join.pingTimer = setInterval(() => {
+    if (activeJoin !== join || join.cancelled || join.failed || !join.clientLoaded) return;
+    sendCallPacket('PingCallPacket', new PacketWriter().l(Time.millis()).build());
+  }, 1000);
 }
 
 /**
@@ -1196,6 +1287,7 @@ export function joinNet(
     gameConnected: false,
     udpRegisterTimer: null,
     clientLoaded: false,
+    pingTimer: null,
     cancelled: false,
     failed: false,
     streams: new Map(),
