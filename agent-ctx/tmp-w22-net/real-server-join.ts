@@ -24,7 +24,7 @@ import {
 import { CRC32 } from '@/game/arc/util/io';
 
 const PROXY = 'ws://127.0.0.1:3001/';
-const SERVER_HOST = '213.165.76.25';
+const SERVER_HOST = '127.0.0.1';
 const SERVER_PORT = 6567;
 
 let failures = 0;
@@ -33,12 +33,16 @@ function check(name: string, ok: boolean, detail = ''): void {
   if (!ok) failures++;
 }
 
+/** arc TypeIO.writeString (io/TypeIO.java L1241-1248): b(1) present flag +
+ *  Writes.str (u16 len + UTF bytes). The present-flag byte is MANDATORY —
+ *  ConnectPacket.read uses readString per field (Packets.java L177-180). */
 function writeStringBytes(s: string): Uint8Array {
   const enc = new TextEncoder().encode(s);
-  const out = new Uint8Array(2 + enc.length);
-  out[0] = (enc.length >> 8) & 0xff;
-  out[1] = enc.length & 0xff;
-  out.set(enc, 2);
+  const out = new Uint8Array(1 + 2 + enc.length);
+  out[0] = 1; // b(1) — not-null present flag
+  out[1] = (enc.length >> 8) & 0xff;
+  out[2] = enc.length & 0xff;
+  out.set(enc, 3);
   return out;
 }
 
