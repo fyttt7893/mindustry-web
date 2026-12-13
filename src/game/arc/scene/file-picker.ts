@@ -201,8 +201,10 @@ function installGestureHook(): void {
     while (el != null && !pickerTargets.has(el)) el = el.parent;
     if (el == null) return;
     if (isDisabledElem(el)) return;
-    // never stack pickers: a session from this gesture chain is already open
-    if (currentSession != null && currentSession.state === 'open') return;
+    // A fresh session REPLACES any older one: while a picker sheet is up the
+    // page receives no pointer input (OS modality), so a pointerup here means
+    // the previous session is a zombie (e.g. an old iOS that never fires the
+    // input's `cancel` on dismissal) — it must never block the next import.
     openInput(pickerTargets.get(el)!, null);
   }, true);
 }
