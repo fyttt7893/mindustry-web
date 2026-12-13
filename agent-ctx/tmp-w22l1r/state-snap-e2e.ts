@@ -6,7 +6,16 @@
  * rand seeds/core items).
  */
 import '@/game/boot/launcher';
+import '@/game/mindustry/ui/ui';
 import { Items } from '@/game/mindustry/content/items';
+import { StatusEffects } from '@/game/mindustry/content/statuses';
+import { Liquids } from '@/game/mindustry/content/liquids';
+import { Bullets } from '@/game/mindustry/entities/bullets';
+import { UnitTypes } from '@/game/mindustry/content/units';
+import { Blocks } from '@/game/mindustry/content/blocks';
+import { Weathers } from '@/game/mindustry/content/weathers';
+import { Planets, SectorPresets } from '@/game/mindustry/content/planets';
+import { applyBlockBehaviors } from '@/game/mindustry/world/blocks/apply';
 import { netStateSnapshot, netPing } from '@/game/mindustry/net/net-client';
 import { state } from '@/game/mindustry/core/state';
 import { Events, WaveEvent } from '@/game/mindustry/core/events';
