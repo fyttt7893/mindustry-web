@@ -33,7 +33,10 @@
  *     lasers, splash, regeneration), equivalent to upstream running with
  *     playerOnly=false (attribution to the local player is not possible
  *     without the source-entity payload; upstream default playerOnly=true
- *     filters to player-caused damage only).
+ *     filters to player-caused damage only). W22-M4b: the upstream key
+ *     damagePopup.playerOnly is now persisted (settings.ts
+ *     damagePopupPlayerOnlyPref, store-only) so a future source-aware
+ *     pipeline can consume it.
  *   - Splash popups (L125-131, blasted emoji) need the isSplash event flag
  *     — not ported.
  *   - minHealth (L45 SliderPref damagePopup.minHealth 0..4000 step 50):

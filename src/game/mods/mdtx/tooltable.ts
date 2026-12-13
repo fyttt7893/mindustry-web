@@ -52,9 +52,11 @@
  *     are not ported (multiplayer); the gear row shows the settings gear
  *     only, with the upstream 自定义指令 tooltip (kt L100).
  *   - The vanilla settings-menu "MindustryX" category (patch
- *     0022-HC-Settings, settings.category.settingV2) lives in
- *     mindustry/ui/dialogs.ts (another agent's file) — handover item; the
- *     in-game entry is the gear button here (upstream NewToolTable.kt L82).
+ *     0022-HC-Settings, settings.category.settingV2) is ported since W22-M4b
+ *     (initSettingsEntry below registers it through the dialogs.ts
+ *     SettingsCategory registry — the mdtx-side counterpart of Settings.java
+ *     L12-27); the in-game entry remains the gear button here (upstream
+ *     NewToolTable.kt L82).
  *   - mappingTool skipped buttons stay documented per-row above (1:1 TODO
  *     list in W22-M4-PROGRESS.md); nothing renders that does not work.
  */
