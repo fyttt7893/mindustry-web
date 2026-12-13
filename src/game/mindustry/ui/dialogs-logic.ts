@@ -47,6 +47,7 @@ import { BaseDialog } from '@/game/arc/scene/dialog';
 import { TextField, Label, TextButtonStyle } from '@/game/arc/scene/widgets';
 import type { Button, ImageButtonStyle } from '@/game/arc/scene/widgets';
 import { KeyCode } from '@/game/arc/input/input';
+import { requestText } from '@/game/platform/textinput';
 import { Color } from '@/game/arc/graphics/color';
 import { state, State } from '@/game/mindustry/core/state';
 import { Team } from '@/game/mindustry/core/teams';
@@ -142,8 +143,19 @@ function showErrorMessage(message: string): void {
   dialog.show();
 }
 
-/** ui.showTextInput (title, text, maxLen, def, cons) — dialogs.ts shape. */
+/** ui.showTextInput (title, text, maxLen, def, cons) — dialogs.ts shape.
+ *  W22-M1 (Issue 3): touch devices go through the browser-native prompt
+ *  FIRST (Java mobile branch, UI.java L310-322 — Core.input.getTextInput); the
+ *  modal below stays the desktop branch (L323-355). */
 function showTextInput(titleText: string, text: string, textLength: number, def: string, confirmed: (t: string) => void): void {
+  if (requestText({
+    title: titleText,
+    message: text,
+    text: def,
+    maxLength: textLength,
+  }, confirmed)) {
+    return;
+  }
   const dialog = new BaseDialog(titleText);
   dialog.setFillParent(false);
   dialog.cont.add(text).pad(6);

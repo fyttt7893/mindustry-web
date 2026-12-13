@@ -82,6 +82,7 @@ import { Texture } from '@/game/arc/graphics/texture';
 import { TextureRegion } from '@/game/arc/graphics/region';
 import { Pixmap } from '@/game/arc/graphics/pixmap';
 import { KeyCode, KeyCodeNumbers } from '@/game/arc/input/input';
+import { requestText } from '@/game/platform/textinput';
 import { Mathf, Scl } from '@/game/arc/util/math';
 import { Vec2 } from '@/game/arc/util/math';
 import { Align } from '@/game/arc/graphics/font';
@@ -2488,11 +2489,25 @@ class MapLocalesDialogImpl extends BaseDialog {
  *  dialog with the message + 330x50 field, 120x54 Cancel/OK buttons (OK
  *  disabled while empty unless allowEmpty), enter confirms, keyboard focus
  *  on the field. Used by EditorMapsDialog's "New Map" (EditorMapsDialog.java
- *  L28) and the locales rename. */
+ *  L28) and the locales rename.
+ *  W22-M1 (Issue 3): touch devices go through the browser-native prompt FIRST
+ *  (Java mobile branch, UI.java L310-322 — Core.input.getTextInput; the
+ *  prompt branch keeps this function's allowEmpty refusal and the closed
+ *  hook on cancel); the modal below stays the desktop branch (L323-355). */
 function showTextInputLocal(
   titleText: string, text: string, textLength: number, def: string,
   confirmed: (text: string) => void, allowEmpty = false, closed: () => void = () => {},
 ): void {
+  if (requestText({
+    title: titleText,
+    message: text,
+    text: def,
+    maxLength: textLength,
+    allowEmpty,
+    canceled: closed,
+  }, confirmed)) {
+    return;
+  }
   const dialog = new Dialog(titleText, dialogStyle());
   dialog.cont.margin(30).add(text).padRight(6);
   const field = new TextField(def);

@@ -62,6 +62,7 @@ import { Vec2 } from '@/game/arc/util/math';
 import { Mathf } from '@/game/arc/util/math';
 import { Time } from '@/game/arc/util/time';
 import { KeyCode } from '@/game/arc/input/input';
+import { requestText } from '@/game/platform/textinput';
 import { Color } from '@/game/arc/graphics/color';
 import { Draw } from '@/game/arc/graphics/batch';
 import type { SpriteBatch } from '@/game/arc/graphics/batch';
@@ -114,8 +115,19 @@ function showInfo(info: string): void {
   dialog.show();
 }
 
-/** Local UI.showTextInput (desktop branch). */
+/** Local UI.showTextInput (desktop branch). W22-M1 (Issue 3): touch
+ *  devices go through the browser-native prompt FIRST (Java mobile branch,
+ * UI.java L310-322 — Core.input.getTextInput); the modal below stays the
+ * desktop branch (L323-355). */
 function showTextInput(titleText: string, text: string, textLength: number, def: string, confirmed: (text: string) => void): void {
+  if (requestText({
+    title: titleText,
+    message: text,
+    text: def,
+    maxLength: textLength,
+  }, confirmed)) {
+    return;
+  }
   const dialog = new Dialog(titleText);
   dialog.cont.margin(30).add(text).padRight(6);
   const field = new TextField(def);

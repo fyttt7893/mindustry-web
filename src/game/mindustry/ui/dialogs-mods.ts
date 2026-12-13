@@ -52,6 +52,7 @@ import { ColorDrawable } from '@/game/arc/scene/drawable';
 import type { Drawable } from '@/game/arc/scene/drawable';
 import { Color } from '@/game/arc/graphics/color';
 import { Align } from '@/game/arc/graphics/font';
+import { requestText } from '@/game/platform/textinput';
 import { inflateRaw } from '@/game/arc/util/inflate';
 import { Vars } from '@/game/mindustry/core/vars';
 import { Styles, Pal } from './styles';
@@ -117,8 +118,18 @@ function showConfirm(title: string, text: string, onConfirmed: () => void): void
   dialog.show();
 }
 
-/** Local UI.showTextInput (desktop branch, UI.java L328-350). */
+/** Local UI.showTextInput (desktop branch, UI.java L328-350).
+ *  W22-M1 (Issue 3): touch devices go through the browser-native prompt FIRST
+ *  (Java mobile branch, UI.java L310-322 — Core.input.getTextInput); the modal
+ *  below stays the desktop branch (L323-355). */
 function showTextInput(titleText: string, text: string, def: string, confirmed: (text: string) => void): void {
+  if (requestText({
+    title: titleText,
+    message: text,
+    text: def,
+  }, confirmed)) {
+    return;
+  }
   const dialog = new Dialog(titleText);
   dialog.cont.margin(30).add(text).padRight(6);
   const input = new TextField(def);

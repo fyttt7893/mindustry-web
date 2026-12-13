@@ -62,6 +62,7 @@ import { ByteBuf, base64Decode, base64Encode, readUTFBytes, writeUTFBytes } from
 import { inflateSync, deflateStoredSync } from '@/game/arc/util/inflate';
 import { deflate } from '@/game/arc/util/deflate';
 import { KeyCode } from '@/game/arc/input/input';
+import { requestText } from '@/game/platform/textinput';
 import { content, ContentType, Content, MappableContent } from '@/game/mindustry/core/content';
 import { Team } from '@/game/mindustry/core/teams';
 import { world } from '@/game/mindustry/world/world';
@@ -133,8 +134,19 @@ function showConfirm(title: string, text: string, onConfirmed: () => void): void
 /**
  * Local UI.showTextInput (desktop branch, UI.java L328-350): title dialog,
  * description text, 330x50 field, Cancel/OK (120x54).
+ * W22-M1 (Issue 3): touch devices go through the browser-native prompt FIRST
+ * (platform/textinput.ts requestText — Java UI.showTextInput mobile branch,
+ * UI.java L310-322 `Core.input.getTextInput`); the modal below stays the
+ * desktop branch (L323-355) for non-touch devices.
  */
 function showTextInput(titleText: string, text: string, def: string, confirmed: (text: string) => void): void {
+  if (requestText({
+    title: titleText,
+    message: text,
+    text: def,
+  }, confirmed)) {
+    return;
+  }
   const dialog = new Dialog(titleText);
   dialog.cont.margin(30).add(text).padRight(6);
   const field = new TextField(def);

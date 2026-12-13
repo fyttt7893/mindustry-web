@@ -17,6 +17,12 @@
  *   zip into IndexedDB and registers its content after a reload; the
  *   GitHub downloader is out of P0 scope (browser cannot fetch codeload
  *   zips — CORS; see the W8-I1a stub's notes).
+ * - File picker (W22-M2): the import button opens the system chooser via
+ *   arc/scene/file-picker.ts — a DOM pointerup gesture hook + session
+ *   hand-off — because a plain input.click() from the clicked() callback
+ *   (rAF-drained queue) is outside the browser user-activation window and
+ *   mobile never shows the picker. Same fix shape as the W17-A9 R9-20
+ *   soft-keyboard gesture hook.
  * - showMod L378-456: name/author/version/description table.
  * - hidden(): Java `mods.reload()` restarts content — the web equivalent is
  *   a page reload, offered as a confirm dialog when a reload is required
@@ -48,6 +54,9 @@ import {
   importZipBytes, listMods, removeMod, setModEnabled, getLoadStates,
   type StoredMod,
 } from './mod-store';
+import {
+  markFilePickerTarget, openFilePickerFor, type FilePickerRequest,
+} from '@/game/arc/scene/file-picker';
 
 // ---------------------------------------------------------------------------
 // localized text helpers (local copies — this module must not import ui.ts)
@@ -71,6 +80,14 @@ function isMobile(): boolean { return Vars.mobile; }
 
 /** Java Vars.modGuideURL. */
 const MOD_GUIDE_URL = 'https://mindustrygame.github.io/wiki/modding/1-modding/';
+
+/**
+ * Java FileChooser.open("zip", "jar") — ModsDialog.java L157: the ONLY
+ * extensions the vanilla chooser filters for (v146 has no ".mindustry"
+ * extension anywhere in mod code). allowMultiple comes from submitMulti
+ * (FileChooser.java L92).
+ */
+const MOD_IMPORT_REQUEST: FilePickerRequest = { accept: '.zip,.jar', multiple: true };
 
 /** Local UI.showInfo — centered text + OK. */
 function showInfo(info: string): void {
@@ -120,24 +137,6 @@ function openURI(url: string): void {
 function matches(query: string, text: string | null | undefined): boolean {
   if (query == null || query.length === 0) return true;
   return (text ?? '').toLowerCase().includes(query.toLowerCase());
-}
-
-/** FileChooser.open("zip","jar") — hidden <input type=file>. */
-function pickFiles(accept: string, multiple: boolean, onPicked: (files: File[]) => void): void {
-  if (typeof document === 'undefined') return;
-  const input = document.createElement('input');
-  input.type = 'file';
-  input.accept = accept;
-  input.multiple = multiple;
-  input.style.display = 'none';
-  const cleanup = (): void => input.remove();
-  input.addEventListener('change', () => {
-    onPicked(Array.from(input.files ?? []));
-    cleanup();
-  });
-  input.addEventListener('cancel', cleanup);
-  document.body.appendChild(input);
-  input.click();
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +408,35 @@ class ModsDialogImpl extends BaseDialog {
     dialog.show();
   }
 
+  /**
+   * The "@mod.import.file" continuation — Java ModsDialog.java L158-168:
+   * for each picked file → mods.importMod (web: importZipBytes, the single
+   * zip-reader/mod-store import entry), errors shown per file, then setup().
+   */
+  private importFiles(files: File[]): void {
+    let index = 0;
+    const next = (): void => {
+      if (index >= files.length) {
+        this.reloadRequired = true;
+        this.setup();
+        return;
+      }
+      const file = files[index++]!;
+      void file.arrayBuffer().then((buffer) => importZipBytes(new Uint8Array(buffer), file.name)).then(
+        (outcome) => {
+          console.log(`[mods] imported ${outcome.manifest.displayName} ${outcome.manifest.version}`
+            + (outcome.replaced ? ' (replaced existing)' : ''));
+          next();
+        },
+        (e: unknown) => {
+          showInfo(bundleFormat('connectfail', [e instanceof Error ? e.message : String(e)]));
+          next();
+        },
+      );
+    };
+    next();
+  }
+
   /** The import sub-dialog ("@mod.import"): file import (P0). */
   showImport(): void {
     const dialog = new BaseDialog(bundleGet('mod.import'), Styles.defaultDialog ?? undefined);
@@ -421,32 +449,15 @@ class ModsDialogImpl extends BaseDialog {
         t.margin(12);
 
         // "@mod.import.file" — FileChooser.open("zip","jar") → mods.importMod
-        textIconButton(t, bundleGet('mod.import.file'), Icon.file, bstyle, () => {
+        // (ModsDialog.java L154-168). The picker itself is opened by the
+        // file-picker gesture hook (markFilePickerTarget below) inside the DOM
+        // user-activation window; this clicked() callback only consumes the
+        // session — on mobile the input.click() from here would be ignored.
+        const fileCell = textIconButton(t, bundleGet('mod.import.file'), Icon.file, bstyle, () => {
           dialog.hide();
-          pickFiles('.zip,.jar', true, (files) => {
-            let index = 0;
-            const next = (): void => {
-              if (index >= files.length) {
-                this.reloadRequired = true;
-                this.setup();
-                return;
-              }
-              const file = files[index++]!;
-              void file.arrayBuffer().then((buffer) => importZipBytes(new Uint8Array(buffer), file.name)).then(
-                (outcome) => {
-                  console.log(`[mods] imported ${outcome.manifest.displayName} ${outcome.manifest.version}`
-                    + (outcome.replaced ? ' (replaced existing)' : ''));
-                  next();
-                },
-                (e: unknown) => {
-                  showInfo(bundleFormat('connectfail', [e instanceof Error ? e.message : String(e)]));
-                  next();
-                },
-              );
-            };
-            next();
-          });
+          openFilePickerFor(MOD_IMPORT_REQUEST, (files) => this.importFiles(files));
         }).margin(12);
+        markFilePickerTarget(fileCell.get(), MOD_IMPORT_REQUEST);
       });
     });
 
