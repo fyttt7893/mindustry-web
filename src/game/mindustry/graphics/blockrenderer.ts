@@ -2638,14 +2638,18 @@ class BlockRendererImpl {
           // Java BlockRenderer.java L748-752 calls the VIRTUAL build.drawCracks()
           // — DrillBuild/SolidPumpBuild (and BurstDrillBuild via DrillBuild)
           // override it with an EMPTY body (Drill.java L339, SolidPump.java L97),
-          // drawing their cracks inside draw() instead; Conveyor/StackConveyor
-          // re-z to block-0.15; ShockMine is empty. Base Building has no
-          // drawCracks in the port, so a per-instance override (behavior class
-          // method) routes to it and everything else falls through to the base
-          // cracks (W12-R9b C8 — replaces the suppressOuterCracks block-flag
-          // workaround; Java's other overrides are follow-ups for their owners).
+          // drawing their cracks inside draw() instead; ConveyorBuild/
+          // StackConveyorBuild route their cracks through the under-pass at
+          // z=block-0.15 (W22-R3, Conveyor.java L186-188); ShockMine is empty.
+          // Dispatch = the hasDrawOverride pattern: only an override that
+          // DIFFERS from the (empty) base method counts — the old
+          // `typeof override === 'function'` check was always true (the base
+          // Building DOES define drawCracks, building.ts L1948), so the else
+          // branch below was dead code and NO plain building ever drew cracks
+          // (W22-R3: BuildingComp.java L1236-1244 — walls/routers/etc. cracks
+          // restored).
           const override = (build as Building & { drawCracks?(): void }).drawCracks;
-          if (typeof override === 'function') override.call(build);
+          if (override !== undefined && override !== Building.prototype.drawCracks) override.call(build);
           else this.drawCracks(build, block);
           Draw.z(Layer.block);
         }

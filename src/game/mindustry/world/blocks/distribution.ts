@@ -42,7 +42,7 @@ import { Layer } from '../../graphics/layer';
 // blockrenderer's queueZDraw/flushStaticZ is the port's equivalent of Java's
 // single z-sorted batch (Renderer.java L326 Draw.sort(true)); verified no
 // import cycle (blockrenderer imports world/block+building only).
-import { queueZDraw } from '../../graphics/blockrenderer';
+import { queueZDraw, blockrenderer, crackRegions, maxCrackSize } from '../../graphics/blockrenderer';
 import { renderer } from '../../graphics/renderer';
 import { Drawf } from '../../graphics/drawf';
 import { Pal } from '../../entities/effects';
@@ -478,11 +478,49 @@ export class ConveyorBuild extends BehaviorBuild {
   /**
    * W21-A1 hook: the under-z portions of Java ConveyorBuild.draw
    * (Conveyor.java L144-178), queued at their exact Java layers.
+   * W22-R3: + the cracks pass (Java Conveyor.java L186-188: Draw.z(
+   * Layer.block - 0.15f) → super.drawCracks()) — 29.85, between the belt body
+   * (29.8) and the belt items (29.9), under every plain block (30). Queued
+   * from THIS hook (not the outer cracks call — see drawCracks below) so the
+   * blockrenderer under-flush places them in the Java sorted position; the
+   * pre-fix port drew them at blockCracks=30.1 — OVER the items — during the
+   * block pass (the W21-A3 §5.2 residual: damaged belts' cracks covering
+   * their in-transit items).
    */
   drawUnderDynamic(): void {
     queueZDraw(Layer.blockUnder, () => this.drawConveyorBlends());
     queueZDraw(Layer.block - 0.2, () => this.drawConveyorBody());
     queueZDraw(Layer.block - 0.1, () => this.drawConveyorItems());
+    // Java ConveyorBuild.drawCracks tail (Conveyor.java L187-188): the base
+    // cracks gated on damaged() exactly like BlockRenderer.java L748.
+    if (this.damaged()) {
+      queueZDraw(Layer.block - 0.15, () => this.drawConveyorCracks());
+    }
+  }
+
+  /**
+   * Java ConveyorBuild.drawCracks (Conveyor.java L186-188) — EMPTY override:
+   * the cracks draw at z=block-0.15 from drawUnderDynamic above, so
+   * BlockRenderer's outer virtual cracks call (BlockRenderer.java L748-752)
+   * must stay a no-op (the DrillBuild pattern, production.ts L253-258;
+   * Java's own override re-zs and calls super — equivalent outcome).
+   */
+  drawCracks(): void {}
+
+  /** BuildingComp.drawCracks body (BuildingComp.java L1236-1244) at z=29.85. */
+  private drawConveyorCracks(): void {
+    if (!canDraw()) return;
+    const block = this.block;
+    if (!block.drawCracks || block.size > maxCrackSize) return;
+    const cracks = blockrenderer.cracks;
+    if (cracks === null) return;
+    const idx = Mathf.clamp(Math.trunc((1 - this.healthf()) * crackRegions), 0, crackRegions - 1);
+    const region = cracks[block.size - 1]?.[idx] ?? null;
+    if (region === null) return;
+    Draw.colorla(0.2, 0.1 + (1 - this.healthf()) * 0.6);
+    // (id % 4) * 90 rotation — id = pos() (BuildingComp.java L1238/L1242)
+    Draw.rect(region, this.x, this.y, (this.pos() % 4) * 90);
+    Draw.color();
   }
 
   /** Java ConveyorBuild.draw frame pick (Conveyor.java L145-147, v160.8 L146). */

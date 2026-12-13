@@ -1522,8 +1522,11 @@ export function settingsDialog(): BaseDialog {
   graphics.checkPref('bloom', true); // Java: changed → renderer.toggleBloom (bloom pipeline unported — gap)
   graphics.checkPref('pixelate', false); // Pixelator unported — gap
   // Java L545-547: iOS/Android GPUs handle nearest filtering better — the
-  // linear filter DEFAULT is desktop-only.
-  graphics.checkPref('linear', !Vars.mobile); // Java: re-filters atlas textures live (gap)
+  // linear filter DEFAULT is desktop-only. L540-545: the changed-handler
+  // re-filters every atlas page texture LIVE (linear↔nearest); wired to
+  // renderer.applyAtlasFilterSetting (W22-R3 — the "floor tearing" P2
+  // follow-up: the boot-time apply alone left mid-session toggles inert).
+  graphics.checkPref('linear', !Vars.mobile, () => renderer.applyAtlasFilterSetting());
   graphics.checkPref('skipcoreanimation', false);
   graphics.checkPref('hidedisplays', false);
 

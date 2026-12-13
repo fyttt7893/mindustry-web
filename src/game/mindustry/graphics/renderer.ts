@@ -765,6 +765,16 @@ class RendererImpl {
         // passes, the exact Java spot (W14-A8 report patch; the old
         // renderRange(-Infinity, Layer.blockProp) approximation here would
         // have drawn them a second time — deleted).
+        // W22-R3 (Issue 1, W10-F8c residual / W21-A1 handover #4): flush the
+        // layer.ts z-queue below Layer.blockProp RIGHT AFTER the block pass —
+        // Java's sorted batch draws every blockAdditive(31) entry (StackConveyor
+        // + StackRouter power glows, heat.ts turbine/therm. glows, drawers.ts
+        // additive DrawBlock layers, the L30.05 landed thruster) BETWEEN the
+        // cracks (30.1/30.2) and the props (32). Before this they flushed at
+        // the flyingUnit boundary below — after ground units AND the darkness
+        // overlay — so every additive glow painted OVER units/darkness (the
+        // 管道/Router 贴图重叠 class of bug, now at the 31 layer).
+        flushZUpTo(Layer.blockProp);
         flushStaticZ(Layer.groundUnit); // queued prop sprites (z<60: boulder/arkyic
                                        // props 32) — Java sorted order: under
                                        // ground units (shadows flushed in blocks.draw)
@@ -772,6 +782,15 @@ class RendererImpl {
         // shadow pass (59) and ground units (60). Residual: over turret
         // sprites(50) — turrets draw inside blocks.draw (W14-A8).
         Effect.renderRange(Layer.blockProp, Layer.groundUnit);
+        // W22-R3 (Issue 1, W10-F8c residual / W21-A1 handover #4): flush the
+        // layer.ts z-queue below Layer.groundUnit HERE — Java's single sorted
+        // batch draws every blockOver(35)/blockBuilding(40)/turret-ish
+        // (z<60) entry under the unit-shadow pass (59) and the ground units
+        // (60). Before this they stayed queued until the flushZUpTo(
+        // Layer.flyingUnit) call below — AFTER the darkness overlay (80) and
+        // the ground-unit pass — e.g. drawers.ts DrawBlock blockOver layers
+        // painted over units + the darkness quad.
+        flushZUpTo(Layer.groundUnit);
         // turret PART heat glows queued during the blocks pass (drawparts
         // heatGlowQueue at turretHeatLayer 50.1 / 49.8) — Java's sorted batch
         // draws them UNDER ground units (60) and unit shadows (59); the unit
@@ -837,10 +856,11 @@ class RendererImpl {
         // SuppressionField orb — navanax/quell/disrupt) land between the
         // bullet pass and the flying bodies, under overlayUI(120). Before this
         // they stayed queued to the single late flushZUpTo(fogOfWar) and drew
-        // above the overlays. Every <115 entry (blockAdditive 31 heat glows,
-        // blockOver 35, blockBuilding 40, launch effect 110.001) now flushes
-        // strictly closer to its Java slot — none regresses (they were all
-        // drawn at the end-of-frame point above the overlays before).
+        // above the overlays. The sub-60 entries (blockAdditive 31 glows,
+        // blockOver 35, blockBuilding 40) flush even earlier since W22-R3 — at
+        // the blockProp/groundUnit boundaries above, their exact Java slots —
+        // so this boundary now only releases the [60, 115) range (bullet-100
+        // tractor beams, launch effect 110.001).
         flushZUpTo(Layer.flyingUnit);
         this.units.drawFlying();       // flying units (Layer.flyingUnit)
         // FX 115..120 — over flying units, under the overlayUI pass.

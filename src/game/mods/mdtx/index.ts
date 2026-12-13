@@ -34,6 +34,8 @@
  *   shiftreplace.ts patch 0062            — shift-drag conveyor replacement
  *   overlayui.ts    OverlayUI.kt          — the window manager (entry UI)
  *   tooltable.ts    NewToolTable.kt + SettingsV2.kt + AdvanceToolTable.kt
+ *   teamsstats.ts   TeamsStatDisplay.kt + Format.kt — multi-team resource
+ *                    display (W22-M4: the teamsStats OverlayUI window)
  *
  * The UI entry is the MindustryX OverlayUI (UIExtKt.init): a left-edge gear
  * button (or the Z key) opens the window manager; the feature panels are
@@ -56,6 +58,7 @@ import { initOverlayUI, registerWindow } from './overlayui';
 import { buildNewToolTable, buildAdvanceToolTable } from './tooltable';
 import { buildWaveInfoPanel } from './waveinfo';
 import { buildCoreItemsPanel, coreItemsWindowSettings } from './coreitems';
+import { buildTeamsStatPanel, initTeamsStats } from './teamsstats';
 
 let activated = false;
 
@@ -78,14 +81,20 @@ export function activate(): void {
   initMinimapExt();
   initShiftReplace();
   initCoreItems();
+  // W22-M4: TeamsStatDisplay (multi-team resource display)
+  initTeamsStats();
 
   // UIExtKt.init L23-65: OverlayUI.init() first, then window registration.
   // `val inGameOnly = Prov { Vars.state.isGame }`
   initOverlayUI();
   const inGameOnly = (): boolean => state.isGame;
-  // registration order = the panel-picker order (upstream L29-65 subset)
+  // registration order = the panel-picker order (upstream UIExtKt.init L29-65
+  // subset: debug/auxiliaryTools/quickTool/mappingTool/advanceBuildTool/
+  // teamsStats/coreItems/waveInfo/… — the not-ported ones are documented in
+  // W22-M4-PROGRESS.md)
   registerWindow('quickTool', buildNewToolTable(), { availability: inGameOnly });
   registerWindow('mappingTool', buildAdvanceToolTable(), { availability: inGameOnly });
+  registerWindow('teamsStats', buildTeamsStatPanel(), { availability: inGameOnly });
   registerWindow('coreItems', buildCoreItemsPanel(), {
     availability: inGameOnly,
     settings: coreItemsWindowSettings(),

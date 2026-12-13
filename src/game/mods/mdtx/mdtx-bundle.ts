@@ -39,6 +39,8 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.overlayUI.mappingTool': ['作图工具箱', 'Mapping Toolbox'],
   'mdtx.overlayUI.coreItems': ['队伍资源显示', 'Team Resource Display'],
   'mdtx.overlayUI.waveInfo': ['新波次信息显示', 'New Wave Info Display'],
+  // bundle settingV2.overlayUI.teamsStats.name
+  'mdtx.overlayUI.teamsStats': ['多队伍资源显示', 'Multi-team Resource Display'],
 
   // -- NewToolTable.kt L39-73 button tooltips (i() → UiTextBundleEn) --------
   'mdtx.tool.blockRender': ['建筑显示', 'Block Rendering'],
@@ -64,6 +66,21 @@ const STRINGS: Record<string, MdtxEntry> = {
   // -- AdvanceToolTable.kt L45/L131 (the mappingTool window) -----------------
   'mdtx.mapping.warning': ['警告：该页功能主要供单机作图使用', 'Single-player map tools only.'],
   'mdtx.mapping.hourglass': ['沙漏：', 'Hourglass:'],
+  // W22-M4 completion — AdvanceToolTable.kt L47/L75/L113 i() strings
+  // (UiTextBundle.kt + UiTextBundleEn.kt L200/L394/L366)
+  'mdtx.mapping.unit': ['单位：', 'Unit:'],
+  'mdtx.mapping.team': ['队伍：', 'Team:'],
+  'mdtx.mapping.rules': ['规则：', 'Rules:'],
+  'mdtx.mapping.fillCore': ['填满核心的所有资源', 'Fill core resources'],
+  'mdtx.mapping.clearCore': ['清空核心的所有资源', 'Clear all core resources'],
+  'mdtx.mapping.suicide': ['自杀', 'Self-Destruct'],
+  'mdtx.mapping.infiniteFirepower': ['无限火力', 'Cheat'],
+  'mdtx.mapping.infiniteFirepowerTip': ['开关自己队的无限火力', "Toggle your team's Cheat"],
+  'mdtx.mapping.editor': ['编辑器', 'Editor'],
+  'mdtx.mapping.sandbox': ['沙盒', 'Sandbox'],
+
+  // -- TeamsStatDisplay.kt L78 (the teamsStats window) ----------------------
+  'mdtx.teamsStats.addTeam': ['添加队伍', 'Add Team'],
 
   // -- WaveInfoDisplay.java L39-51 + patch 0060 (bundle mdtx.wave.*) --------
   'mdtx.wave.info': ['波次信息', 'Wave Info'],
@@ -94,6 +111,8 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.settings.cat.damagePopup': ['血量跳字(伤害跳字)', 'Health Popups (Damage Popups)'],
   'mdtx.settings.cat.block': ['建筑相关设置', 'Block Settings'],
   'mdtx.settings.cat.arc': ['学术功能', 'ARC Features'],
+  // bundle settingV2.arcExtra.category (W22-M4)
+  'mdtx.settings.cat.arcExtra': ['ARC-扩展功能', 'ARC - Extended Features'],
   'mdtx.settings.entityRender.unitHide': ['隐藏单位', 'Hide Units'],
   'mdtx.settings.entityRender.unitHideExcludePlayers': ['始终显示玩家单位', 'Always Show Player Units'],
   'mdtx.settings.entityRender.noBulletShow': ['隐藏弹丸[grey]显著降低渲染(DW)开销', 'Hide Bullets [grey]Significantly reduces render (DW) cost'],
@@ -102,7 +121,15 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.settings.gameUI.overlayButton': ['OverlayUI按钮[grey]推荐PC使用快捷键Z', 'OverlayUI Button [grey]PC recommended shortcut: Z'],
   'mdtx.settings.damagePopup.enable': ['开启血量跳字显示', 'Enable Health Popups'],
   'mdtx.settings.damagePopup.showHeal': ['回血跳字[grey](否则只显示伤害)', 'Show Heal Popups [grey](Otherwise Only Shows Damage)'],
+  // bundle settingV2.damagePopup.minHealth.name (W22-M4)
+  'mdtx.settings.damagePopup.minHealth': ['最低血量限制', 'Minimum Health Threshold'],
   'mdtx.settings.block.renderLevel': ['建筑渲染等级', 'Block Render Level'],
+  // bundle settingV2.entityRender.unitHideMinHealth.name + block.healthBarMinHealth.name (W22-M4)
+  'mdtx.settings.entityRender.unitHideMinHealth': ['隐藏低于指定血量单位', 'Hide Units Below Health Threshold'],
+  'mdtx.settings.block.healthBarMinHealth': ['建筑血量显示最低血量', 'Minimum Building Health for HP Bar'],
+  // bundle settingV2.arcExtra.*.name (W22-M4)
+  'mdtx.settings.arcExtra.radarMode': ['雷达扫描速度', 'Radar Scan Speed'],
+  'mdtx.settings.arcExtra.radarSize': ['雷达大小', 'Radar Size'],
   // old ARC settings shown by MindustryX (bundle setting.*.name)
   'mdtx.settings.blockBars': ['建筑属性', 'Building Attributes'],
   'mdtx.settings.blockBarsMend': ['修复：进度条', 'Repair: Progress Bar'],
@@ -112,6 +139,14 @@ const STRINGS: Record<string, MdtxEntry> = {
   'mdtx.blockLevel.0': ['隐藏全部建筑', 'Hide all buildings'],
   'mdtx.blockLevel.1': ['只显示建筑状态', 'Show building status only'],
   'mdtx.blockLevel.2': ['全部显示', 'Show all'],
+
+  // -- VarsX.bundle label maps (UiTextBundle.kt L113-123 + En L86-95, W22-M4) -
+  'mdtx.label.off': ['关闭', 'Off'],
+  'mdtx.label.hpOrAll': ['全部显示', 'Show all'],
+  'mdtx.label.radarSpeed.instant': ['瞬间完成', 'Instant'],
+  'mdtx.label.radarSpeed.mult': ['[lightgray]x[white]{0}倍搜索速度', '[lightgray]x[white]{0}x scan speed'],
+  'mdtx.label.radarSize.fixed': ['固定大小', 'Fixed size'],
+  'mdtx.label.radarSize.mult': ['[lightgray]x[white]{0}倍', '[lightgray]x[white]{0}x'],
 
   // -- NewCoreItemsDisplay window settings (bundle settingV2.coreItems.*) ----
   'mdtx.coreItems.showItem': ['显示核心物品', 'Show Core Items'],
