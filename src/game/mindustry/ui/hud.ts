@@ -66,6 +66,7 @@ import { getSound } from '@/game/arc/audio/audio';
 import { state, State } from '@/game/mindustry/core/state';
 import {
   Events, ResetEvent, Trigger, WorldLoadEvent, BlockInfoEvent, UnlockEvent, PlayEvent,
+  ClientChatEvent,
 } from '@/game/mindustry/core/events';
 import { Vars } from '@/game/mindustry/core/vars';
 import { content, ContentType } from '@/game/mindustry/core/content';
@@ -138,7 +139,9 @@ import { initMessagesUI } from './dialogs-messages';
 import { initNetMessagesUI } from './dialogs-net';
 // W22-N3: Call.sendChatMessage when connected (net-client has no ui imports —
 // no cycle; the local-echo fallback below stays the singleplayer path).
-import { netSendChatMessage } from '@/game/mindustry/net/net-client';
+// W22-N2: netActive gates the send/echo branch (Java ChatFragment L234-236)
+// + netPingLocation for checkPing (L202-219).
+import { netActive, netPingLocation, netSendChatMessage } from '@/game/mindustry/net/net-client';
 // W14-M2b: the Java-1:1 mobile UI builders (HudFragment mobile buttons row,
 // MobileInput buildPlacementUI/buildUI overlays). Import position matters for
 // module-eval order: this sits AFTER the inputhandler import above, so
@@ -3341,6 +3344,36 @@ function mouseWorld(): { x: number; y: number } {
 
 const messagesShown = 10;
 
+/** Java ChatFragment.ChatMode (L321-352): normal(""), team("/t"), admin("/a",
+ *  valid only while the player is admin). ChatMode is cycled with TAB
+ *  (Binding.chatMode); the prefix is part of the sent message — the server's
+ *  clientCommands interprets "/" commands (NetServer.java L346-391). */
+const CHAT_MODES = [
+  { prefix: '' },
+  { prefix: '/t' },
+  { prefix: '/a', adminOnly: true },
+] as const;
+
+/** Java Strings.parseInt(s, radix, def) — NaN-safe parse with a default. */
+function parseIntOr(s: string, def: number): number {
+  const n = parseInt(s, 10);
+  return Number.isFinite(n) ? n : def;
+}
+
+/**
+ * NetServer.java L77 (the default ChatFormatter) + PlayerComp.java L454-455:
+ * `"[coral][[" + player.coloredName() + "[coral]]:[white] " + message`, where
+ * coloredName = "[#" + arc Color.toString() + "]" + name — arc Color.toString
+ * prints 8 uppercase AARRGGBB hex digits (Color.java), so "[[" escapes the
+ * literal brackets for the markup parser. Used for the singleplayer echo (the
+ * server does this formatting for real games).
+ */
+function chatFormatPlayer(player: { name: string; color: Color }, message: string): string {
+  const hex = (v: number) => Math.round(Math.min(Math.max(v, 0), 1) * 255).toString(16).padStart(2, '0');
+  const coloredName = `[#${(hex(player.color.a) + hex(player.color.r) + hex(player.color.g) + hex(player.color.b)).toUpperCase()}]${player.name}`;
+  return `[coral][[${coloredName}[coral]]:[white] ${message}`;
+}
+
 class ChatFragmentImpl extends Table {
   private readonly messages: string[] = [];
   private fadetime = 0;
@@ -3350,6 +3383,11 @@ class ChatFragmentImpl extends Table {
   private readonly logTable = new Table();
   private readonly history: string[] = [''];
   private historyPos = 0;
+  /** ChatMode ordinal (Java `mode` field, L33) — cycled by TAB. */
+  private modeIndex = 0;
+  /** Net.active() as of the last update — drives the Java visible() L51-57
+   * disconnect cleanup (clear messages + close the chat when the net drops). */
+  private netWasActive = false;
 
   constructor() {
     super();
@@ -3397,10 +3435,22 @@ class ChatFragmentImpl extends Table {
 
     // single update loop (Element.update replaces the previous one)
     this.update(() => {
-      // chat fade timer
+      // chat fade timer (Java draw() L196-198: fadetime -= Time.delta/180f)
       if (this.fadetime > 0 && !this.shownFlag) {
         this.fadetime -= Time.delta / 180;
       }
+
+      // Java visible() L50-57 (adapted): when the net goes inactive, clear the
+      // messages and close the chat — Java runs this check EVERY frame while
+      // !net.active(), which would also wipe the port's singleplayer echo;
+      // the transition edge keeps that extension while matching the Java
+      // disconnect behavior (messages gone after leaving a server).
+      const netOn = netActive();
+      if (!netOn && this.netWasActive && this.messages.length > 0) {
+        this.clearMessages();
+        if (this.shownFlag) this.hide();
+      }
+      this.netWasActive = netOn;
 
       // Enter/T toggles chat (Binding.chat = enter; T is the classic key)
       const input = Core.input;
@@ -3409,6 +3459,27 @@ class ChatFragmentImpl extends Table {
         && (input.keyTap(KeyCode.t) || input.keyTap(KeyCode.enter))
         && !(Core.scene?.hasField() ?? false) && !(Core.scene?.hasDialog() ?? false)) {
         this.toggle();
+        return;
+      }
+
+      if (this.shownFlag && this.chatfield != null) {
+        // Java update() L70-78: chat history navigation (Binding.
+        // chatHistoryPrev = UP walks toward older entries — history[0] is the
+        // draft slot, history[1] the newest sent line; the current field text
+        // is saved into the draft before leaving position 0).
+        if (input.keyTap(KeyCode.up) && this.historyPos < this.history.length - 1) {
+          if (this.historyPos === 0) this.history[0] = this.chatfield.getText();
+          this.historyPos++;
+          this.updateChat();
+        }
+        if (input.keyTap(KeyCode.down) && this.historyPos > 0) {
+          this.historyPos--;
+          this.updateChat();
+        }
+        // Java update() L79-81: Binding.chatMode = TAB cycles the mode.
+        if (input.keyTap(KeyCode.tab)) {
+          this.nextMode();
+        }
       }
     });
   }
@@ -3492,30 +3563,118 @@ class ChatFragmentImpl extends Table {
 
   private sendMessage(): void {
     if (this.chatfield == null) return;
+    // Java ChatFragment.sendMessage (L221-237), verbatim order:
     const message = this.chatfield.getText().trim();
     this.clearChatInput();
 
-    if (message.length === 0) return;
-    this.history.splice(1, 0, message);
-    if (this.history.length > 20) this.history.pop();
+    // L226: avoid sending prefix-empty messages ("", "/t", "/t "…).
+    const prefix = this.modePrefix();
+    if (message.length === 0
+      || (message.startsWith(prefix) && message.slice(prefix.length).length === 0)) return;
 
-    // Java ChatFragment.java L230: message = UI.formatIcons(message) — the
-    // ':icon:' markup resolves to the icon font glyphs before the wire.
+    // L228: history insert with consecutive-dedup — Java's Seq has NO size
+    // cap (the old port's 20-entry cap was a deviation, removed).
+    if (this.history.length < 2 || this.history[1] !== message) {
+      this.history.splice(1, 0, message);
+    }
+
+    // L230: message = UI.formatIcons(message) — the ':icon:' markup resolves
+    // to the icon font glyphs before the wire; the history stores the RAW
+    // text (Java inserts at L228 before the reassignment).
     const wire = formatIcons(message);
 
-    // W22-N3: Java L236 — Call.sendChatMessage(message) when connected (the
-    // server validates + echoes the formatted line back via
-    // SendMessageCallPacket; no local echo on a real client).
-    if (netSendChatMessage(wire)) return;
+    // L232: checkPing — "x,y [text]" becomes a map ping.
+    this.checkPing(wire);
 
-    // singleplayer echo (the net wave fires ClientChatEvent + remote sync)
-    this.addMessage(`[accent]${Vars.player.name}:[white] ${message}`);
+    if (netActive()) {
+      // L234-236: Events.fire(ClientChatEvent) + Call.sendChatMessage. The
+      // SERVER formats + relays the line back as SendMessageCallPacket2 (a
+      // UDP datagram) — a local echo would double it.
+      Events.fire(new ClientChatEvent(wire));
+      netSendChatMessage(wire);
+    } else {
+      // Singleplayer local-call branch (the generated Call.sendChatMessage
+      // runs `if(net.server() || !net.active()) NetClient.sendChatMessage(player,
+      // message)` locally → the server-side handler → the chatFormatter
+      // broadcast, NetServer.java L77) + the sendMessage handler's uiChat
+      // sound (NetClient.java L310).
+      this.addMessage(chatFormatPlayer(Vars.player, wire));
+      getSound('uiChat').play();
+    }
+  }
+
+  /** Java ChatFragment.checkPing (L201-219): "x,y [text]" → Call.pingLocation
+   * (player, x*tilesize, y*tilesize, text) — targets=Loc.both so the client
+   * writer omits the player. The RECEIVE side (drawing the ping marker) rides
+   * the unported in-world sync layer. */
+  private checkPing(message: string): void {
+    const comma = message.indexOf(',');
+    if (comma === -1) return;
+    let space = message.indexOf(' ', comma + 1);
+    // handle a space after the comma ("12, 34 text")
+    let extra = false;
+    if (space === comma + 1) {
+      extra = true;
+      space = message.indexOf(' ', comma + 2);
+    }
+    if (space === -1) return;
+    const x = parseIntOr(message.substring(0, comma), -1);
+    const y = parseIntOr(message.substring(comma + 1 + (extra ? 1 : 0), space), -1);
+    if (world.tiles.in(x, y)) {
+      netPingLocation(x * Vars.tilesize, y * Vars.tilesize, message.substring(space).trim());
+    }
+  }
+
+  /** Java ChatMode helpers (L321-352). */
+  private modePrefix(): string {
+    return CHAT_MODES[this.modeIndex].prefix;
+  }
+
+  private normalizedPrefix(): string {
+    const prefix = this.modePrefix();
+    return prefix.length === 0 ? '' : `${prefix} `;
+  }
+
+  private modeValid(): boolean {
+    const mode = CHAT_MODES[this.modeIndex];
+    return !('adminOnly' in mode) || Vars.player.admin;
+  }
+
+  /** Java updateChat (L275-278): prefix + history entry. */
+  private updateChat(): void {
+    this.chatfield?.setText(this.normalizedPrefix() + (this.history[this.historyPos] ?? ''));
+    this.updateCursor();
+  }
+
+  /** Java nextMode (L280-294): cycle, skipping invalid (admin) modes; the
+   * previous prefix is stripped from the field before the new one is added. */
+  private nextMode(): void {
+    const prev = this.normalizedPrefix();
+    do {
+      this.modeIndex = (this.modeIndex + 1) % CHAT_MODES.length;
+    } while (!this.modeValid());
+    const text = this.chatfield?.getText() ?? '';
+    if (text.startsWith(prev)) {
+      this.chatfield?.setText(this.normalizedPrefix() + text.slice(prev.length));
+    } else {
+      this.chatfield?.setText(this.normalizedPrefix());
+    }
+    this.updateCursor();
   }
 
   private clearChatInput(): void {
+    // Java L296-301: reset the draft slot and re-seed the mode prefix.
     this.historyPos = 0;
     this.history[0] = '';
-    this.chatfield?.setText('');
+    this.chatfield?.setText(this.normalizedPrefix());
+    this.updateCursor();
+  }
+
+  /** Java updateCursor (L303-305). */
+  private updateCursor(): void {
+    const field = this.chatfield;
+    if (field == null) return;
+    field.setCursorPosition(field.getText().length);
   }
 
   private rebuildLog(): void {
