@@ -29,6 +29,12 @@
  *     the keyboard (BindingExt.pollKeys L45-51).
  *
  * Deviations (documented):
+ *   - W22-M3: the DragListener (L129-152) is now the faithful single-listener
+ *     form — mouse AND touch (mobile first finger = pointer 0) drag through
+ *     the same listener, and the drag END persists the window center via
+ *     act() exactly like upstream; the previous `Element.dragged()` +
+ *     separate touchUp-listener form never received touchUp (scene touchFocus
+ *     only follows listeners whose touchDown returned true).
  *   - AdsorptionSystem edge-snapping (AdsorptionSystem.kt, snap lines drawn
  *     at OverlayUI.kt L517-541) and per-window `scale`/`size` (resize
  *     handles, Window.kt L154-228/L421-443) are not ported — windows keep
