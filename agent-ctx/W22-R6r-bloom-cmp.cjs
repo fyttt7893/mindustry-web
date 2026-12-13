@@ -41,9 +41,15 @@ async function run(browser, bloomOn, tag) {
     const c = document.createElement('canvas');
     return !!(c.getContext('webgl2') || c.getContext('experimental-webgl2'));
   });
+  await page.waitForTimeout(3500); // let the menu slide-in animation settle
   for (const c of CLICKS) {
-    await page.mouse.click(c.x, c.y);
+    await page.mouse.move(c.x, c.y);
+    await page.waitForTimeout(150);
+    await page.mouse.down();
+    await page.waitForTimeout(70);
+    await page.mouse.up();
     await page.waitForTimeout(c.wait || 0);
+    await page.screenshot({ path: SHOT(`W22-R6r-${tag}-st${c.name}.png`) });
   }
   await page.waitForTimeout(18000);
   await page.screenshot({ path: SHOT(`W22-R6r-glacier-${tag}.png`) });
