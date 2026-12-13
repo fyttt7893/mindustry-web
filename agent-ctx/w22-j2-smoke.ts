@@ -8,21 +8,18 @@
 import { Items } from '@/game/mindustry/content/items';
 import { StatusEffects } from '@/game/mindustry/content/statuses';
 import { Liquids } from '@/game/mindustry/content/liquids';
-import { Blocks } from '@/game/mindustry/content/blocks';
-import { Bullets } from '@/game/mindustry/entities/bullets';
 import {
   initMods, importZipBytes, getLoadStates, persistenceAvailable,
-  detectJavaMod, readZip, parseManifest, parseModJson,
-  scanJavaClasses, scanClassFile, javaShimRegistry, JAVA_SHIM_NOTE,
-  JavaModStub, ShimItem, ShimBlock,
+  detectJavaMod, readZip, scanJavaClasses, scanClassFile, javaShimRegistry,
+  JAVA_SHIM_NOTE, JavaModStub, ShimItem, ShimBlock,
 } from '@/game/mods/loader/index';
+import { parseManifest, parseModJson } from '@/game/mods/loader/manifest';
 
-// ---- base content graph (launcher.ts L301-309 subset) ----
+// ---- base content graph (minimal: items/statuses/liquids — enough for the
+// item content path; the loader's own imports evaluate the rest) ----
 Items.load();
 StatusEffects.load();
 Liquids.load();
-Bullets.load();
-Blocks.load();
 
 // ---- zip writer (STORED entries, CRC32) ----
 const CRC_TABLE = (() => {
