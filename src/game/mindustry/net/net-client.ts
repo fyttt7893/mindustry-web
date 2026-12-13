@@ -59,7 +59,6 @@ import {
   PACKET_STREAM_BEGIN,
   PACKET_STREAM_CHUNK,
   PACKET_WORLD_STREAM,
-  PACKET_CONNECT_CONFIRM,
   PACKET_KICK_REASON,
   PACKET_KICK_STRING,
   KICK_REASONS,
@@ -73,6 +72,11 @@ import {
 } from '@/game/mindustry/net/packet-io';
 import { loadWorldFromZlib, netViewPos } from '@/game/mindustry/net/network-io';
 import { state, State } from '@/game/mindustry/core/state';
+import {
+  getId as protocolGetId,
+  mapId as protocolMapId,
+  mockProtocol,
+} from '@/game/mindustry/net/protocol-map';
 
 // ===========================================================================
 // Legacy proxy-bridge plumbing (unchanged protocol; still the transport layer)
@@ -514,7 +518,12 @@ function writeTypeIOString(out: number[], s: string | null): void {
 /** LZ4 literals-only compression now lives in packet-io.ts (lz4CompressLiterals). */
 
 export interface ConnectPacketParams {
-  /** Java Version.build (159 for this port). */
+  /**
+   * Java ConnectPacket.version — upstream vanilla writes Version.build here;
+   * MindustryX 0047 overrides the WRITE with LogicExt.mockProtocol, so this
+   * field is no longer what goes on the wire (kept for API parity: the wire
+   * value is protocol-map.ts mockProtocol()).
+   */
   version: number;
   /** Java Version.type. */
   versionType: string;
@@ -539,13 +548,23 @@ export interface ConnectPacketParams {
  *   PacketSerializer.write (ArcNetProvider.java L545-575) + ConnectPacket.write
  *   (Packets.java L147-168). Packet id 3: Net.java static block L46-56
  *   (0 StreamBegin, 1 StreamChunk, 2 WorldStream, 3 ConnectPacket).
+ *
+ * W22-N4 version negotiation (MindustryX patches/client/0047 Packets.java
+ * hunk): the version field + versionType are written from
+ * LogicExt.mockProtocol, not the packet fields — `buffer.i(LogicExt.mockProtocol)`
+ * and `writeString(buffer, LogicExt.mockProtocol < 1000 ? "official" :
+ * versionType)` (a faked "official" type for real builds so vanilla servers
+ * never see a typeMismatch). With mockProtocol == Version.build (every normal
+ * join) the bytes are IDENTICAL to vanilla: Version.build + Version.type.
  */
 export function buildConnectPacket(p: ConnectPacketParams): Uint8Array {
   const payload: number[] = [];
-  // buffer.i(Version.build)
-  payload.push((p.version >> 24) & 0xff, (p.version >> 16) & 0xff, (p.version >> 8) & 0xff, p.version & 0xff);
+  // buffer.i(LogicExt.mockProtocol) — MindustryX 0047 (vanilla: Version.build)
+  const version = mockProtocol();
+  payload.push((version >> 24) & 0xff, (version >> 16) & 0xff, (version >> 8) & 0xff, version & 0xff);
   // TypeIO.writeString x4: versionType, name, locale, usid
-  writeTypeIOString(payload, p.versionType);
+  // MindustryX 0047: mockProtocol < 1000 ? "official" : versionType
+  writeTypeIOString(payload, version < 1000 ? 'official' : p.versionType);
   writeTypeIOString(payload, p.name);
   writeTypeIOString(payload, p.locale);
   writeTypeIOString(payload, p.usid);
@@ -580,7 +599,10 @@ export function buildConnectPacket(p: ConnectPacketParams): Uint8Array {
   const frame = new Uint8Array(2 + serLen);
   frame[0] = (serLen >> 8) & 0xff;
   frame[1] = serLen & 0xff;
-  frame[2] = 3; // ConnectPacket id (Net.java L46-56)
+  // Net.getPacketId → ProtocolMap.getId (MindustryX 0063 Net.java hunk): the
+  // wire id under the mocked protocol — 3 for every build 146..160 (base ids
+  // never shifted), by construction from packets.jsonl.
+  frame[2] = protocolGetId('ConnectPacket');
   frame[3] = (raw.length >> 8) & 0xff;
   frame[4] = raw.length & 0xff;
   frame[5] = compressed ? 1 : 0;
@@ -853,7 +875,19 @@ function handleFrame(join: ActiveJoin, frame: import('./packet-io').TcpFrame): v
     return;
   }
 
-  const { id, data } = frame;
+  const { data } = frame;
+  // Net.newPacket(byte id) → ProtocolMap.mapId (MindustryX 0063 Net.java
+  // hunk): incoming WIRE ids are re-based into the current-space registry
+  // before any comparison — a no-op while mockProtocol >= Version.build, so
+  // normal joins see the raw v160.8 ids unchanged. A mapped id with no
+  // current analog throws (upstream `check`), which is a protocol mismatch.
+  let id: number;
+  try {
+    id = protocolMapId(frame.id);
+  } catch (e) {
+    failJoin(join, `mismatch (${e instanceof Error ? e.message : String(e)})`);
+    return;
+  }
   if (id === PACKET_STREAM_BEGIN) {
     // Net.java L292-298: streams.put(id, new StreamBuilder(begin, incremental))
     const begin = readStreamBegin(data);
@@ -945,7 +979,10 @@ async function onWorldStreamComplete(join: ActiveJoin, builder: StreamBuilder): 
   const confirm = new Uint8Array(6);
   confirm[0] = 0; // u16 frame length = 4
   confirm[1] = 4;
-  confirm[2] = PACKET_CONNECT_CONFIRM; // v160.8 packet id 34 (W21-A8), empty payload
+  // Net.getPacketId → ProtocolMap.getId (MindustryX 0063 Net.java hunk):
+  // ConnectConfirmCallPacket wire id under the mocked protocol — v160.8 id
+  // 34 (W21-A8) when mocking >= this build, 33 at v159, 22 at v146.
+  confirm[2] = protocolGetId('ConnectConfirmCallPacket');
   confirm[3] = 0; // u16 uncompressed length = 0
   confirm[4] = 0;
   confirm[5] = 0; // no compression
